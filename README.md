@@ -9,7 +9,7 @@ unmodified upstream releases under the SIL Open Font License 1.1 (`tests/fonts/S
 
 ## Versioning and compatibility
 
-umber uses [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`, currently `0.1.0.0`, exposed
+umber uses [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`, currently `0.1.0.1`, exposed
 as `UMBER_VERSION` in `include/umber.h`). It is a source-level C11 API and promises no stable ABI
 yet. `src/backend.h` is an internal contract and not yet a promised public extension interface.
 

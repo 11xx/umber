@@ -42,9 +42,13 @@ $(OUT)/inspector.o: extensions/inspector/inspector.c extensions/inspector/inspec
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -Iextensions/inspector -c $< -o $@
 
-$(OUT)/umber.pc: umber.pc.in VERSION
+# Install variables may change between the build and the install invocation.
+PC_LIBDIR = $(patsubst $(PREFIX)/%,$${prefix}/%,$(LIBDIR))
+PC_INCLUDEDIR = $(patsubst $(PREFIX)/%,$${prefix}/%,$(INCLUDEDIR))
+$(OUT)/umber.pc: umber.pc.in VERSION FORCE
 	@mkdir -p $(OUT)
-	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@VERSION@|$(VERSION)|g' $< > $@
+	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@LIBDIR@|$(PC_LIBDIR)|g' \
+	    -e 's|@INCLUDEDIR@|$(PC_INCLUDEDIR)|g' -e 's|@VERSION@|$(VERSION)|g' "$<" > "$@"
 
 libs:
 	@echo $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
@@ -74,7 +78,13 @@ check-shaders:
 
 check-install:
 	@stage=$$(mktemp -d) && trap 'rm -rf "$$stage"' EXIT && \
-	$(MAKE) --no-print-directory OUT="$$stage/build" PREFIX="$$stage/prefix" install && \
+	$(MAKE) --no-print-directory OUT="$$stage/build" all && \
+	$(MAKE) --no-print-directory OUT="$$stage/build" PREFIX="$$stage/prefix" \
+		LIBDIR="$$stage/prefix/lib64" INCLUDEDIR="$$stage/prefix/headers" install && \
+	export PKG_CONFIG_PATH="$$stage/prefix/lib64/pkgconfig" && \
+	test "$$(pkg-config --variable=prefix umber)" = "$$stage/prefix" && \
+	test "$$(pkg-config --variable=libdir umber)" = "$$stage/prefix/lib64" && \
+	test "$$(pkg-config --variable=includedir umber)" = "$$stage/prefix/headers" && \
 	printf '%s\n' \
 	  '#include <umber.h>' \
 	  '#include <umber/inspector.h>' \
@@ -89,9 +99,9 @@ check-install:
 	  '  umber_inspector_close(ins); umber_close(g); return 0;' \
 	  '}' > "$$stage/consumer.c" && \
 	$(CC) -std=c11 -Wall -Wextra -Werror "$$stage/consumer.c" \
-		$$(PKG_CONFIG_PATH="$$stage/prefix/lib/pkgconfig" pkg-config --cflags --static umber) \
-		-L"$$stage/prefix/lib" -lumber_inspector \
-		$$(PKG_CONFIG_PATH="$$stage/prefix/lib/pkgconfig" pkg-config --static --libs umber) \
+		$$(pkg-config --cflags --static umber) \
+		$$(pkg-config --libs-only-L umber) -lumber_inspector \
+		$$(pkg-config --static --libs umber) \
 		-o "$$stage/consumer" && \
 	"$$stage/consumer" && \
 	echo "INSTALL CHECK OK"
@@ -104,4 +114,6 @@ check: check-style test check-install
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all libs sanitized sanitized-libs install check-style check-clang check-shaders check-install test check clean
+FORCE:
+
+.PHONY: FORCE all libs sanitized sanitized-libs install check-style check-clang check-shaders check-install test check clean

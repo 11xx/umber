@@ -1,2 +1,2 @@
-[check]
-command = ["make", "check"]
+[gates.offline]
+command = "make check"
