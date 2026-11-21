@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compiles the shaders once each from Slang to SPIR-V, which the Vulkan backend embeds through
-# src/shaders.h, and to WGSL, which a WebGPU backend would load (shaders/wgsl/). Both outputs are
+# src/shaders.h, and to WGSL, which the WebGPU backend loads (shaders/wgsl/). Both outputs are
 # committed so a build needs no shader compiler. The compiler is the Slang release pinned-slangc
 # pins, kept where UMBER_TOOLS names; SLANGC names a copy of that release instead, and a compiler of
 # any other version is refused. --check compiles them again and fails where an output differs.

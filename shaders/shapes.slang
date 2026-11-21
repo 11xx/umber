@@ -1,11 +1,5 @@
-// Every instance a frame draws, from one pipeline: a quad over what it may touch, its pixels'
-// colour and coverage computed from the shape's signed distance. Output is premultiplied and
-// blended over the target, one and one less the source's alpha.
-//
-// The coverage rule: a pixel takes the share of the pixel-wide span across the outline at its
-// centre that the shape lies over. Across a band WIDE pixels in from the outline of a shape THICK
-// pixels across, that is the length of [s - 1/2, s + 1/2], s the centre's depth inside the outline,
-// within [0, THICK], less its length within the band's open middle [WIDE, THICK - WIDE].
+// Single-pipeline instance shader: premultiplied RGBA output over signed-distance coverage.
+// Coverage rule and lens compositing are documented in DEVELOPMENT.md.
 
 #include "common.slang"
 
@@ -23,13 +17,11 @@ struct Instance {
 };
 
 static const uint FILL = 1, GRADIENT = 2, BORDER = 3, ARC = 4, SHADOW = 5, IMAGE = 6, GLYPH = 7, LENS = 8;
-static const uint COLOUR_GLYPH = 1, LENS_TEXTURE = 2, TURNED = 4;
+static const uint COLOUR_GLYPH = 1, TURNED = 4;
 
 #ifdef UMBER_WGSL
-// WGSL in browsers has no arrays of textures, so a draw binds a page of PAGE textures at a time,
-// group 1's bindings 0 to PAGE - 1, and the frame's uniform names the slot each holds (none:
-// 0xffffffff); a backend splits a frame's draws wherever their instances read more textures than a
-// page holds.
+// platform: browser WGSL lacks binding_array, so each draw binds a 16-texture page in group 1
+// and passes the slot table in Frame.pages (0xffffffff for unused bindings).
 static const uint PAGE = 16;
 struct Frame {
     float2 viewport;  // the target's size in pixels

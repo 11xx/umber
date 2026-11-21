@@ -33,13 +33,13 @@ browser on WebGPU, compiled to WebAssembly. It is released into the public domai
   owns it, and it can be shared between projects as a dependency. It is linked in: umber loads and
   discovers nothing at run time, so an extension is not a plugin, and since "module" already names a
   WebAssembly module and a C source file here, it is not a module either.
-- **Seam:** a public part of umber's API an extension is built against. An extension names the seam
-  it uses.
-  - **Backend:** draws umber's plans on a GPU API (`src/backend.h`, [The backend
-    contract](#the-backend-contract)). Vulkan and WebGPU are umber's own backends; one an application
-    writes, such as a fallback for machines without Vulkan, is a backend extension.
-  - **Overlay:** draws over a frame after its commands, in the same frame, and may read the frame's
-    record ([Overlays](#overlays)). The inspector in `extensions/inspector/` is an overlay extension.
+- **Seam:** a part of umber an extension is built against.
+  - **Overlay** (public seam): draws over a frame after its commands, in the same frame, and may
+    read the frame's record ([Overlays](#overlays)). The inspector in `extensions/inspector/` is an
+    overlay extension.
+  - **Backend** (internal contract in `src/backend.h`): draws umber's plans on a GPU API
+    ([The backend contract](#the-backend-contract)). Vulkan and WebGPU are umber's own backends;
+    `src/backend.h` is not yet a promised public extension interface.
 
 ## Drawing
 
@@ -688,3 +688,23 @@ anywhere; `UMBER_ARCHIVE` names an archive to take instead of downloading it.
 | `zlib` | zlib's sources, which libpng inflates with | 1.4 |
 | `libpng` | libpng's sources, through which FreeType reads PNG-coded glyphs | 1.6.59 |
 | `browser` | Chrome for Testing's headless shell, `chrome-headless-shell` | 157.0.8103.78, Linux x86_64 |
+
+## Versioning and style rules
+
+umber is versioned with PVP (`MAJOR.MINOR.PATCH.TWEAK`, recorded in `VERSION`, `UMBER_VERSION` in
+`include/umber.h`, and `CHANGELOG.md`). It is a source-level C11 API and promises no stable ABI yet.
+
+Code style and hygiene rules enforced by `scripts/check-style.py`, `.clang-format` and the build:
+
+- **Public headers** (`include/*.h`, `extensions/inspector/inspector.h`): concise 1–2 line caller
+  contracts at each declaration (ownership, lifetime, units, failure state); longer design notes live
+  here in `DEVELOPMENT.md`.
+- **Comments**: no separator banners (`----`, `====`, `****`); comment blocks in `.c`, `.mjs` and
+  `.slang` are at most 3 lines unless prefixed with `platform:` or `driver:` for a non-obvious
+  specification or driver fact.
+- **C11 hygiene**: strict `-Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wvla -Werror`
+  (plus `-Wcomma -Wenum-float-conversion` under Clang), no writable function-local `static`
+  variables, functions kept at or below 100 lines, and no path-deleting or truncating calls in
+  `src/*.c`.
+- **Cross-language layout**: `src/webgpu.c` `_Static_assert`s and `web/umber-webgpu.mjs` `LAYOUT`
+  offsets are checked for agreement by `scripts/check-style.py`.
