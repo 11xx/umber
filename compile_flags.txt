@@ -1,0 +1,5 @@
+-std=c11
+-Iinclude
+-Isrc
+-I/usr/include/freetype2
+-I/usr/include/harfbuzz

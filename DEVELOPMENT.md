@@ -1,0 +1,690 @@
+# umber
+
+umber is a GPU renderer for Clay-style command lists: a frame is the list of commands a layout
+pass produces, in drawing order, and umber draws it, glass included, with every frame's cost
+recorded. It is C11, depends on FreeType and HarfBuzz for text, and draws on Vulkan 1.3, and in a
+browser on WebGPU, compiled to WebAssembly. It is released into the public domain (`LICENSE`, the Unlicense).
+
+## The pieces
+
+| Path | What it holds |
+| --- | --- |
+| `include/umber.h` | The API: commands, frames and their lenses, faces, images, targets, records. Backend-free. |
+| `include/umber_vulkan.h` | The Vulkan backend's options, window targets, presented readback and validation counts. |
+| `include/umber_webgpu.h` | The WebGPU backend's opening, its canvas targets, its description, and why it declines lenses where it does. |
+| `src/core.c` | Commands to instances, lenses planned, the pass order, the record and its JSON. |
+| `src/text.c`, `src/text.h` | Faces, family fallback, synthetic bold, HarfBuzz shaping with a kept-run cache, measuring, the FreeType glyph atlas. |
+| `src/backend.h` | The contract between the core and a backend: the plan a backend draws. |
+| `src/vulkan.c` | The Vulkan backend. |
+| `src/webgpu.c` | The WebGPU backend's planning: draws split into texture pages, lens backdrops between them, their uniform blocks. |
+| `web/umber-webgpu.mjs` | The WebGPU backend's GPU side, in JavaScript, which the module imports as `umber_webgpu`. |
+| `web/wasi.mjs` | The WASI a module needs in a page: files read from memory, output, clocks. |
+| `shaders/*.slang` | Every shader, once, in Slang. |
+| `shaders/generate.sh` | Compiles them to SPIR-V (`src/shaders.h`) and to WGSL (`shaders/wgsl/`); both committed. |
+| `shaders/pinned-slangc` | Prints the path of the pinned Slang compiler, fetching it into `UMBER_TOOLS` first. |
+| `web/build.sh` | Builds the core, FreeType and HarfBuzz for WebAssembly ([Building for the web](#building-for-the-web)). |
+| `web/pinned` | Prints the path of a pinned tool or source the web build and its browser use, fetching it first. |
+| `extensions/inspector/` | The inspector, an overlay extension: the frame's record drawn over the frame ([Overlays](#overlays)). |
+
+## Terms
+
+- **Extension:** code outside umber's core, built against one of umber's public seams, that umber
+  neither ships as part of its core nor knows by name. An application or another project writes and
+  owns it, and it can be shared between projects as a dependency. It is linked in: umber loads and
+  discovers nothing at run time, so an extension is not a plugin, and since "module" already names a
+  WebAssembly module and a C source file here, it is not a module either.
+- **Seam:** a public part of umber's API an extension is built against. An extension names the seam
+  it uses.
+  - **Backend:** draws umber's plans on a GPU API (`src/backend.h`, [The backend
+    contract](#the-backend-contract)). Vulkan and WebGPU are umber's own backends; one an application
+    writes, such as a fallback for machines without Vulkan, is a backend extension.
+  - **Overlay:** draws over a frame after its commands, in the same frame, and may read the frame's
+    record ([Overlays](#overlays)). The inspector in `extensions/inspector/` is an overlay extension.
+
+## Drawing
+
+A command is a fill, gradient, border, arc, shadow, text run, image, lens or punch over a box with
+per-corner radii, in an optional clip rectangle, and carries the id of the element that drew it. A
+lens's parameters are not in its command: the frame holds a table of lenses, and a lens command
+names its entry by index, so every command is 80 bytes.
+
+A turn (`UMBER_TURN`) draws the commands after it, as many as its `ref`, turned `p[0]` degrees
+clockwise about its box's centre: the fills, gradients, borders, arcs, shadows, images and punches
+among them, as a host fans cards or tilts a cover. It draws nothing itself; a text among its
+commands draws unturned, and so do a lens and its fallbacks, so the fallbacks draw where the lens
+would, whether it draws as glass or not; the commands after them are turned again, and another turn
+among them ends it. Each instance a turn holds
+carries the turn's cosine, sine and centre. The vertex shader turns each corner of its quad back
+into the shape's own frame, and since a turn is affine the fragment shader is given its pixel's
+centre turned back exactly, and works out everything there from it, so a turned shape's edges keep
+the coverage rule below and an image is read between its texels where the turned pixel falls; an
+unturned instance's pixels take their own position, and cost nothing more. Its
+quad is the turned shape's bounds, and its clip is the target's, unturned. Its element's row counts
+the turn among its commands and takes each turned command's turned bounds into its box; the turn's
+own box, which draws nothing, is no part of it.
+Every edge where a shape meets what lies beneath is antialiased by one coverage rule: a pixel
+takes the share of the pixel-wide span across the outline at its centre that the shape covers.
+For a band `wide` pixels in from the outline of a shape `thick` across (its box's shorter side),
+that is the length of `[s - 1/2, s + 1/2]` within `[0, thick]`, `s` the pixel centre's depth inside
+the outline, less its length within the band's open middle `[wide, thick - wide]`. A border's
+outer edge therefore falls where its fill's does, its inner edge blends into the fill, and a border
+under a pixel wide draws at the share it covers. Depth comes from the rounded box's signed
+distance, whose level sets are the outline grown and shrunk with each corner's radius grown and
+shrunk with it.
+
+A shadow is the rounded box blurred analytically: its alpha at a point is the Gaussian's integral
+past the point's distance from the box, the deviation half the blur. Text is shaped by HarfBuzz
+with FreeType's light hinting (vertical alone), each glyph placed at the floor of its pen position
+plus its bitmap's left bearing, the pen carried unrounded from one face's run to the next, so a
+glyph lies where it would were every glyph before it in its own face. A line's extent runs from its
+first pixel, the leftmost of the pen's start and any glyph's ink, to its last, the rightmost of the
+pen's end floored and any glyph's ink; the line is drawn with its first pixel on the box's left
+edge, rounded, or, where the command's `p[2]` is not 0, with its pen's start there, so each glyph
+keeps the column its pen gives it whatever ink a first glyph has left of its pen (a monospaced
+text's `_` does), and its baseline from the face of the family the text names (family 0's where that
+family has none), centred in the box, on a whole pixel, so a text in a family of its own sits on its
+own line whatever the faces before it hold. A weight
+a family has no face for is a synthetic bold, as SDL_ttf makes one: each glyph's advance grows by a
+tenth of its pixels per em, floored, and its coverage is smeared rightward that many pixels, each
+pass adding a column's coverage to the next, held to full. Glyphs are rasterised once into a
+2048-pixel RGBA atlas; when it fills it is emptied and the frame placed again. A core keeps 256
+faces opened at a size (a face, a size in pixels, and whether it is emboldened); opening one more
+closes them all, empties the atlas and the kept runs keyed by them, and the frame is placed again, so
+a frame needs at most 255 of them. A face of fixed strikes, as colour emoji are, is scaled to family
+0's line.
+
+A text's characters fall back from the family it names to the families after it, each the first
+that holds the character, but only to families in the same group (`umber_face.group`, 0 unless
+set; every face of a family in one group). So faces added in a group of their own, after the
+others, change nothing those others draw or measure: a host can give one core its app's faces and a
+tool's faces, and the app's text, a character none of its faces hold included, draws and measures
+as it would without the tool's. Two characters look back before they fall back: one the named family
+lacks draws from the family of the character before it where that family holds it, so a punctuation
+mark several scripts' faces hold, as the Indic scripts' danda is, draws in the face of the text it
+ends; and one of the inherited script (a combining mark, ZWJ or ZWNJ, a variation selector) draws
+from the family of the character before it wherever that family holds it, so a cluster is shaped
+whole in one face even where an earlier face holds its joiner. A core holds at most
+`UMBER_MAX_FACES` (128) faces and refuses more, saying so, rather than keeping the first of them;
+a character's family is found among the families that have a face, each face of one looked at once.
+
+A text is shaped in runs, each of one family and one script: a character of a script of its own
+starts a run where it differs from the run's, and one of no script of its own (Common, Inherited:
+spaces, digits, punctuation, marks) joins the run it is in. Latin, Greek and Cyrillic, which HarfBuzz
+shapes alike, share a run in one face, its script the first of them. A text has as many runs as it
+needs, every character in a face that holds it however often its faces and scripts alternate; a
+frame with no memory for a text's runs fails, saying so in `umber_error`. Each run goes to
+HarfBuzz with its script, that script's direction, and no language, so a face's default forms draw
+whatever locale the host runs in, and two hosts shape alike. A right-to-left script's run is shaped right to left, its glyphs
+drawn in the order HarfBuzz gives them, but runs follow one another left to right in the text's
+order; and a line breaks only at spaces, so a script written without them stays one word however long.
+
+## Measuring
+
+`umber_measure(umber, text, length, size, weight, family, wrap, breaks, capacity)` gives a text's
+extent as it draws: the same runs and faces, synthetic bold, shaping, kept runs and rounding, so a
+text command whose box is as wide as its width draws within it. Its width is the widest line's,
+its line the height of its family's face at that size and weight. A line breaks at each line break
+and, where `wrap` is above 0, after the spaces before the first word that would take it past `wrap`
+pixels, a line holding a word at least; each line after the first has its first byte written into
+`breaks`, as many as `capacity`, and `breaks` says how many there are. It needs no backend, so
+layout can measure, as a Clay measure callback does, on a core opened with none before anything
+draws. For a text in one face its width is SDL_ttf's (`TTF_GetStringSize`); a text in several faces
+can measure a pixel wider than SDL_ttf measures it, where SDL_ttf starts each face's run on a whole
+pixel past the last. Measuring keeps the runs it shapes in the kept-run table drawing uses, and
+counts them apart in the record. The kept runs' glyphs share one pool of 1,048,576; a run that does
+not fit what is left empties the table, and a run longer than the pool grows it to hold that run.
+
+A lens takes what the frame holds when its backdrop command is about to draw: the frame's pass
+breaks, the region around the lens is averaged down by a tent to a texel every `factor` pixels (the
+largest power of two up to 16 that keeps the blur at least three texels deep), blurred by a
+separable Gaussian across and along, and the pass resumes. The lens composites as an instance like
+any other: its rim bends and scatters what it shows, its blur is drawn more saturated, the tint
+lies over it, and the result is dithered to the 8-bit target. Its region reaches past the lens by
+as far as its rim may read there, and by the blur's own taps. The rim reads outward by its reach where
+that is positive; read inward, at a depth `d` inside the edge, it reads `-reach k^2 + scatter k`
+further in, `k = 1 - d / band`, which passes the lens's far side only where the lens is thinner than
+that and `d` together. Each lens's region takes its own such reach; a lens drawn in at a fold, whose
+outline is no box, takes the whole of its reach and scatter.
+A lens's outline is its command's rounded box, or, where its `waist` is above 0, that box drawn in at
+a fold, as a timeline's range draws in around a stretch it folds away: at the target's row
+`fold` each side lies `waist` pixels inside the box, easing back to it over `span` pixels above and
+below. The outline there is the box's signed distance plus `waist (1 - t^2)^2`, `t` the row's
+distance from the fold over the span, divided by its change across a pixel, so its edge keeps the
+coverage of a distance and its rim bends and scatters along the drawn-in edge. Lenses past 64 MiB of blur textures
+in a frame draw their fallbacks. `umber_faults` draws lenses with deliberate faults, so a judge of
+their quality can be shown catching each: the dither left out, averaging down four times too far,
+averaging down by one read a texel without the tent, and the blur left out.
+
+All instances of a frame come from one shader: a quad per instance, its shape decided in the
+fragment shader from the instance's kind, its textures indexed from one array (in WGSL, from a page
+of them; see [The backend contract](#the-backend-contract)). A frame is one draw
+call per stretch between lens backdrops and punches. A punch, as a transparent window's see-through
+region is cleared, takes away what lies beneath by its rounded box's coverage, colour and alpha
+alike, through a pipeline of the same shader whose blend keeps only what the coverage leaves.
+
+## Targets and lifetimes
+
+A backend is the device; what a frame draws into is a target, made apart from it:
+`umber_offscreen_target` keeps its pixels for `umber_target_capture` and `umber_target_read`, and
+the Vulkan backend's `umber_window_target` presents to a surface made with the backend's instance,
+and the WebGPU backend's `umber_webgpu_canvas_target` to a page's canvas.
+`umber_background_target` is an offscreen target for work no frame shown waits for (see
+[Background targets](#background-targets)). `umber_draw(umber, target, frame, record)` draws one
+frame into one target. `umber_target_resize` makes a target another size without waiting: the image
+it had goes once the frames that use it have finished. A window's target makes its swapchain again
+before its next frame, and whenever the surface says it is out of date or suboptimal, at the size the
+surface gives where it gives one, without waiting: the swapchain before and its present semaphores
+go once the presents to them have finished (see [The Vulkan backend](#the-vulkan-backend)). A
+surface with no area draws nothing until it has some, and what that frame would have uploaded, the
+glyphs it placed and the images given before it, goes up with the next frame drawn. A frame kept
+by `umber_target_capture` has the size it was drawn at, which a window's target may have taken from
+its surface during the draw: `umber_target_captured` gives it, and `umber_target_read` copies the
+frame only into a buffer that holds it. `umber_target_read` waits for the kept frame;
+`umber_target_done` says, waiting for nothing, whether it has finished, and `umber_target_ready`
+whether a frame drawn into a target now would start without waiting for an earlier frame of its
+lane. Closing an offscreen target waits for nothing: its memory goes once the frames drawn so far
+have finished. A window's target waits for its presents and the device as it closes, as its swapchain must.
+
+Images have explicit lifetimes: `umber_image` makes or replaces one, `umber_image_drop` lets it
+go, and either frees the image it displaces only once the frames drawn with it have finished,
+without waiting for the device. `umber_faces` replaces the faces text draws in. `umber_prepare`
+readies a frame so that drawing it first costs what drawing it again does: it shapes and rasterises
+the frame's text, draws the frame once into an offscreen target of its own, out of sight, and waits
+for it, so its glyphs and images go up and every texture it reads is read once, then makes its
+lenses' textures in each slot of the frames in flight that holds no unfinished frame. A cold first
+frame need not show. With no backend, or one without the `prepare` op, it shapes and rasterises
+alone.
+
+### Background targets
+
+A caller that draws and reads back work of its own between its frames, a quality gate's steps for
+one, draws it into a background target, so no frame shown ever waits for it. A backend runs frames
+on two lanes. The front lane draws windows and offscreen targets; the background lane draws
+background targets, with command buffers, fences, descriptor sets, instance buffers and lens
+textures of its own, and in the Vulkan backend on a queue of its own where the drawing family gives
+two, at the lower priority (`umber_background_apart` says whether it has one, and
+`umber_vulkan_describe` says `background=own`, else `shared`).
+
+- A frame waits only for an earlier frame of its own lane, and only when every slot of that lane
+  holds one unfinished: the frames-in-flight backpressure of a ring that is drawing faster than
+  the GPU. A front frame never waits for a background one, whatever the background lane holds.
+- On the GPU, a background frame runs after the front frames submitted before it, so it reads the
+  images they took up. A front frame runs after a background one only where it draws an image that
+  background frame took up and has not finished.
+- A background frame draws no text and takes up only the images it draws; the atlas's changes,
+  the text's counts and the images' bytes stay for the next front frame, and `umber_finish` with
+  no record never names it.
+- With `background=shared`, the lanes keep their own slots but share the queue: a front frame
+  still never waits on a background frame's fence, but the GPU may run the front work submitted
+  after a background frame only once that frame has run, and a front frame waiting for its own
+  earlier frames then waits behind it. A submitted frame cannot be taken back off the queue, so
+  no schedule makes that safe while frames are drawn: a caller that keeps its frames on time draws
+  nothing into a background target where `umber_background_apart` gives 0.
+
+## The record
+
+`umber_draw` fills a `umber_record` and `umber_finish` waits for the frame that record was drawn
+with and adds its GPU times, whatever frames were drawn after it, as long as its lane's ring still
+holds its timestamps; finishing a record again leaves the same times in it. It always holds CPU spans (intake, batching, upload, recording, submit, presenting), the
+frame's whole GPU time and counts (instances, draws, pipeline and descriptor binds, pass breaks,
+lenses drawn and drawn as their fallbacks, bytes uploaded by kind, atlas hits, misses and
+evictions, runs shaped and kept, glyphs drawn, texts whose last pixel lies past their box's right
+edge by more than half a pixel, texts measured since the frame before with the runs measuring shaped
+and found kept, those measured before a `umber_prepare` among them, device memory, and what the
+backend recovered from since it opened). `umber_recording` asks for more:
+GPU timestamps per pass (upload, each stretch of the frame, each lens backdrop, readback or
+present, `UMBER_RECORD_PASSES`), and a row per element (`UMBER_RECORD_ELEMENTS`): its commands,
+instances, glyphs, the pixels its quads cover within their clips (a glyph its clip cuts counted by
+the part it leaves), the GPU time of passes of its own, the CPU time
+taking its commands in, counted from the first of a run of its commands to the next element's,
+and its box, the boxes of its commands each cut to its clip, together. With the rows comes one for
+each lens command, as many as 64, which `UMBER_RECORD_LENSES` asks for without the element rows:
+its element, its command, its box, its backdrop's region where one was planned, and its outcome,
+`glass` or why its fallbacks drew in its place (`no-backdrops`, `too-many`, `past-budget`,
+`backdrop-after`, `unnamed`, `unseen`). An overlay's commands and instances, and its
+CPU time, are counted apart from the frame's ([Overlays](#overlays)).
+`umber_record_json` writes it as one line of JSON: an element row as `[element, commands, instances,
+glyphs, pixels, gpu_ns, cpu_ns, x, y, w, h]`, a lens row as `[element, command, outcome, x, y, w, h,
+region x, y, w, h]`.
+
+## Overlays
+
+`umber_overlay(umber, draw, data)` has `draw` draw over every frame drawn into a window or
+offscreen target from then on, in the same frame, after the frame's commands, with umber's own
+commands: fills, gradients, borders, arcs, shadows, text and images, given through the sink it is
+handed (`umber_overlay_command`, `umber_overlay_clip`, `umber_overlay_text`). A lens or punch an
+overlay gives draws nothing, and its commands have no element rows. It is called once the frame's
+commands are taken in and before the passes are planned; where the glyph atlas fills and the frame
+is taken in again, its rows made anew, it is called again, and its last call's commands draw, so
+what it read is the record the frame ends with. Its instances join
+the frame's last draw: the frame's draws, pass breaks and GPU passes are those it has without the
+overlay. It is not called for a background target's frames or `umber_prepare`'s. The record counts
+its commands and instances apart (`overlay_commands`, `overlay_instances`, which the frame's
+`instances` leave out) and its CPU time: its call, its commands taken in, and reading earlier
+frames' GPU times for its view, in which a driver may block (llvmpipe's query results wait for the
+queue), all in `overlay_ns`, which no span holds; its text is shaped, placed and counted with the
+frame's. Every moment `umber_draw` takes with an overlay set is in some span or in `overlay_ns`.
+
+An overlay reads the frame through its view. The frame's own commands and lenses are there, and the
+frame's record as far as it is made: its counts, element rows and lens rows, so every box an overlay
+draws is this frame's. A frame's GPU times exist only once the GPU has run it, after the frame is
+submitted and presented, so the view's `finished` is the record of the newest frame whose GPU times
+have come, an earlier one, and the overlay labels the frame it names. The alternative, waiting for
+the frame's GPU work before drawing over it, would hold every frame until the GPU was idle: it would
+serialise the CPU and the GPU and draw the overlay a frame later all the same, measuring a renderer
+other than the one it shows. umber keeps a copy of each of the last four frames' records while an
+overlay is set and fills their GPU times as each finishes: asking the backend without waiting (the
+`finished` op) as a frame starts and again before it draws, or as `umber_finish` finishes the frame.
+A frame drawn into a lane whose every slot holds an unfinished frame waits for the oldest and takes
+its slot, its timestamps with it; with the ring full, umber waits for the oldest kept frame first,
+a wait the drawing would make all the same and which the new frame's present span holds, so a
+caller that never waits for its frames still has their times. `finished` is NULL until one has
+finished, after the overlay is set. The WebGPU backend knows a frame finished only by its
+timestamps coming back: where the adapter withholds `timestamp-query`, `finished` comes only from
+the frames the caller finishes with `umber_finish`, whose GPU times stay 0.
+
+With no overlay set, umber keeps nothing for one and a frame costs, draws and records exactly what it
+does were there no overlays: the overlay's fields stay 0.
+
+The inspector (`extensions/inspector/`, its own `DEVELOPMENT.md`) is an overlay extension: each
+element's box and tag, a heat map of each element's cost with its legend in milliseconds, each lens's
+region and outcome, the finished frame's totals, and recoveries and fallbacks.
+
+## The backend contract
+
+The core needs no GPU. It hands a backend a plan (`src/backend.h`): the instance stream, the ops
+(draw a range of instances; take a lens's backdrop), the clear colour and the atlas rectangle that
+changed since it last went up; the backend says whether it drew the plan or skipped it for want of
+area, and only a frame drawn takes the atlas's changes as uploaded. A backend gives a frame's GPU
+times as `umber_finish` asks, waiting for the frame, and may give them without waiting where the
+frame has finished (`finished`), which an overlay's finished record comes from. Textures are numbered slots: 0 the atlas, 1 to 2048 images, then each lens of the frame.
+A backend that takes no lens backdrops says so (`no_lenses`), and the core plans every lens of its
+frames as the lens's fallbacks, with no backdrop to take and no lens instance, each counted among the
+record's `lens_fallbacks`.
+A backend uploads, records the passes, presents and reads its timestamps. Vulkan is the first;
+WebGPU, from WebAssembly, is the second ([The WebGPU backend](#the-webgpu-backend)), and draws the same plan with the same shaders
+compiled to WGSL. The shapes shader indexes an unbounded texture array, which WGSL in browsers does
+not offer (`binding_array` is native-only), so its WGSL, compiled with `-DUMBER_WGSL`, binds a page of
+16 textures per draw (group 1) and takes the slot each binding holds from the draw's uniform block,
+which stands for the push constants browsers lack too (group 0, binding 2): an instance reads its
+texture from the page's binding holding its slot, a lens's blurred texture as an image's. A backend
+splits a plan's draw wherever its instances read more textures than a page holds; the instances
+still draw in order. The lens passes' WGSL takes its constants from a uniform block in the same
+place (group 0, binding 2) and its source as a texture and a sampler (bindings 0 and 1).
+
+## The Vulkan backend
+
+A backend draws on the device the instance offers that it wants most: one offering Vulkan 1.3 before
+any that does not, and among those a discrete GPU, then an integrated, a virtual, then a CPU one, the
+first listed of equals, so an integrated GPU is never passed over for llvmpipe; with
+`umber_vulkan_options.cpu`, on a device that runs on the CPU (`VK_PHYSICAL_DEVICE_TYPE_CPU`, as
+llvmpipe is) and on no other, so its frames depend on no GPU, the open failing where none is offered.
+With `cpu_retry`, a device that does not open, or whose queue cannot present to a window target asked
+for, gives way to one on the CPU (see [Recovery](#recovery)).
+`umber_vulkan_describe` names the device, and the driver as it names itself with its version in its
+own words (`VkPhysicalDeviceDriverProperties`): for llvmpipe, Mesa's release.
+
+Vulkan 1.3: dynamic rendering and synchronization2, descriptor indexing with update-after-bind for
+the texture array, push descriptors for the lens passes, timeline semaphores, a front ring of up to
+three frames in flight and a background ring of two. A frame takes a slot of its lane's ring whose
+frame has finished where one has, so it waits for an earlier frame only when every slot it may take
+holds one unfinished, never for one that finished after another. Each lane signals a timeline with
+its frames' serials, which the other lane's frames wait on where they must. Images' pixels are
+staged in pages of host memory, 4 MiB or one upload where that is more, a stretch an upload one after
+another; a page starts again once its uploads have finished, and four are kept, so allocating and
+freeing host memory, either of which can stall a frame, happens only as the most staged at once grows.
+Each target is an image of its own the frame draws into (RGBA8, blended in the target's own values,
+as an sRGB-unaware 2D renderer does), which is blitted to a swapchain image or copied out for
+readback. A window target's swapchain is its own: the format asked for, else RGBA8, the target's
+own, then BGRA8; composite alpha premultiplied where the surface offers it and the window is
+transparent, else opaque (`umber_vulkan_window_alpha` says whether the surface offers it), since
+post-multiplied alpha composites straight colour and the target holds premultiplied; present mode
+FIFO with vsync or else mailbox, immediate, FIFO. A frame's fence says
+nothing of its present, which runs after it, so a window target needs the instance and device to
+offer surface and swapchain maintenance (`present_fences=on` in `umber_vulkan_describe`);
+`umber_window_target` declines a window, saying so, where they don't. Every present takes a fence,
+and a swapchain made again keeps the one before and its present semaphores, one for each image and
+reused once that image is acquired again, until umber has seen every present to them signal its
+fence and the frames that signalled those semaphores have finished. A present whose fence cannot be
+made is not submitted, and the frame fails with the reason; a present the driver does not enqueue
+(any failure but out of date, surface lost or full-screen exclusivity lost) has its fence destroyed
+unused. Either way the image's semaphore stays signalled, so the swapchain is made again before the
+next frame, and that semaphore goes with the swapchain's retirement.
+`umber_vulkan_capture_presented` reads back the swapchain image as the blit left it, in the
+swapchain's byte order, for a four-byte RGBA or BGRA swapchain alone. A lost device's fences count as
+signalled, as nothing it was given runs any more, so what was let go on it goes without waiting. A
+surface lost while its swapchain is made, an image acquired or one presented, where the window
+target was given no `make_surface`, marks that target alone (`umber_vulkan_surface_lost`), its error
+saying the surface was lost: its frames fail from then on, and the caller closes it and makes a
+window target on a new surface with the same backend. The texture array has a copy
+for each slot of either ring, and a texture changed is written into a slot's copy only once that
+slot's earlier work has finished; a retired texture goes once both lanes' frames drawn while it was
+held have finished. An image given again before the frame that draws it replaces the
+upload waiting for it, so a frame shows the pixels given last. With validation on, the Khronos layer runs with synchronization
+validation (`VK_EXT_validation_features`), and its errors and warnings are counted.
+
+### Loading Vulkan
+
+umber links no Vulkan library: a process that has no Vulkan loader runs all the same, and
+`umber_vulkan_open` fails saying so (`no Vulkan loader: ...`). The loader is found at the first open
+and serves the process: the one whose `vkGetInstanceProcAddr` the caller gives in
+`umber_vulkan_options.get_instance_proc_addr`, as a host does with the loader its windows' surfaces
+are made through, else `libvulkan.so.1`, loaded with `dlopen` and made global, which
+`umber_vulkan_load` does ahead of an open, so a library that loads it by that name afterwards shares
+it. A later open that names another loader fails. Every entry point comes through the loader's
+`vkGetInstanceProcAddr`: those that need no instance with none, the rest through the first instance
+that gives them, which gives the loader's trampolines, serving every instance and device; the
+surface's are given only by an instance that enabled `VK_KHR_surface`, so they are sought again at
+each instance until one does. An entry point the process defines ahead of the loader is taken in its
+place, which is how a check stands in for some of them (`tests/interpose.h`): it defines
+`vkX`, links with `-rdynamic` and reaches the loader's own through `dlsym(RTLD_NEXT, ...)`.
+
+### Recovery
+
+umber recovers from whatever it can behind its API, and the caller rebuilds nothing: a frame drawn
+across a recovery draws, and the caller learns of the recovery only through the record, which
+counts each kind since the backend opened (`recovered_devices`, `recovered_memory`,
+`recovered_surfaces`, `recovered_cpu`). umber carries no second renderer. Where it cannot recover it
+fails with the reason, and whether to draw some other way is the calling application's choice,
+made outside umber's core: a backend of the application's own through the backend contract, say.
+
+- **A lost device**, found by any call, the pipeline maker's on its own thread included, and **a
+  device whose pipelines cannot be made**: the backend waits for the device to idle, lets go
+  everything made on it, and opens a device again, of the same kind, else on the CPU where
+  `cpu_retry` asks, with its pipelines made through the same cache. Every target is made again on
+  it at its size, a window's swapchain on the same surface. Each image goes up again from the pixels
+  the backend keeps of every image it was given, as a frame first draws it, and the glyph atlas
+  whole with the next frame that draws text; lens textures are made again as frames need them. The
+  frame that met the loss is drawn again on the new device. A frame kept for reading that was lost
+  with its device is drawn again before `umber_target_read` or `umber_target_done` answers, so
+  what is read is what was asked for; one that draws an image given again or dropped since it was
+  kept cannot be, so the capture is lost: the read fails and the target holds no captured frame.
+  Where no device opens, or the one opened cannot present to a
+  window target's surface, the backend is lost for good (`umber_backend_lost`): every frame fails
+  at once, its error giving the loss and why no device opened.
+- **Out of memory**, host or device, from an allocation, an image or buffer made, or a
+  submission: the backend waits for the device to idle and frees what it can make again, then tries
+  the call once more. It frees each image whose pixels it keeps that the frame being made neither
+  draws nor carries up (it goes up again with the next frame that draws it), the staging pages no
+  upload holds, what was let go and is waiting for its frames, and the lens textures of every slot
+  but the frame's own. What is being made as the call runs out is never freed under it: the image
+  or buffer itself, an image's upload with its staging, the lens textures being fitted; so an image
+  given between frames (`umber_image`) goes up or fails as a frame's call does. A frame allocates
+  everything it can before a window's image is acquired, so most failures leave no image acquired.
+  Where the call still fails, the frame fails with the call and its result, nothing it made left
+  held, and the next frame draws as if it had not been tried: a frame that fails once its window
+  image is acquired, its submission refused even after freeing, gives the image back unpresented,
+  its acquisition's semaphore waited on (or replaced, the swapchain made again, where even that wait
+  cannot be submitted), and puts back the layouts it recorded and the uploads it carried; what it
+  was asked to keep is not read. An
+  open that runs out of memory is tried once more. Glyphs live in one atlas, all of which a frame
+  may name, so the atlas is never freed.
+- **A GPU that does not open, or cannot present to a window**: with `cpu_retry`, the backend opens
+  the device on the CPU in its place, as llvmpipe is, says so once on standard error, and draws
+  everything there, lenses included; `umber_vulkan_retried` gives why. Without a device on the CPU,
+  the open or the window target fails with both reasons.
+- **A lost surface**: where the window target was given `make_surface`, the swapchain on the lost
+  surface and the surface go once the device is idle and their presents have signalled, the maker
+  gives a surface for the same window, the swapchain is made on it, and the frame is drawn there.
+  Where the maker gives none, or the device cannot present to it, the target is marked as above.
+
+A frame is drawn again at most once for a loss or a surface, and a device opened again that is lost
+before it submits a frame is not opened once more, the backend then lost for good, so a fault that
+comes back at once ends in a failed frame, not a loop. Recovery leaves nothing behind: everything made on a device is
+destroyed with it.
+
+### Failures
+
+Every allocation and every list Vulkan, FreeType or HarfBuzz gives is checked before its contents
+are read. Opening (`umber_vulkan_open`, `umber_open`) fails with the reason in the caller's buffer,
+FreeType not starting among them; a frame that cannot be made, for want of host memory for its
+instances, passes or uploads, for a face FreeType could not open or size, a run HarfBuzz could not
+shape, a glyph FreeType could not load or render, or for any Vulkan call that does not succeed, fails
+with the reason in `umber_error`, FreeType's error with it. A Vulkan call's reason is the first
+failure that call met, never one an earlier call left, except a lost device's, which stays until the
+device is opened again or the backend is lost for good. The first text failure stays: every frame
+drawn after a text that could not be measured fails with it, since the text was laid out as far as
+it was measured. Where an image or buffer let go cannot be kept until the frames that use it have
+finished, for want of memory to keep it in, it goes once the device is idle; presentation let go
+likewise once its presents have signalled. A failed frame leaves the backend able to draw the next;
+a backend lost for good (`umber_backend_lost`) draws none, and either way the failed frame was not
+drawn.
+
+### Start-up
+
+`umber_vulkan_open` makes the instance and device, then makes the four pipelines (shapes, punch,
+and the lens's averaging down and blur) on a thread of its own, through a pipeline cache, while the
+caller makes its targets, faces and images; the first frame drawn, `umber_prepare`'s included, waits
+for the thread, and a failure to make the pipelines is that frame's. A driver that compiles a
+pipeline's shaders, or the code that samples a texture, as it first runs them, as llvmpipe does,
+compiles them in the first frame that does: `umber_prepare` draws the frame it readies once, out of
+sight, so that frame is its own and not the first one shown. Mesa's shader cache keeps llvmpipe's
+compiled code from one run to the next; its pipeline cache holds none of it.
+
+`umber_vulkan_options.pipeline_cache_dir` names the directory the cache is kept in; umber names no
+path of its own and makes no directory. Its file there is
+`umber-pipelines-VENDOR-DEVICE-UUID`, the device's vendor and device ids and its
+`pipelineCacheUUID` in hex, so each device and driver keeps a file of its own, and a driver that
+compiles differently, as an update does, gives a new UUID and so a new file. The file is umber's
+header (a magic line, the vendor and device ids, the driver's version, the cache's UUID, the data's
+size and FNV-1a hash), then the driver's data. `umber_vulkan_describe` says what lay there at open,
+`pipeline_cache=`:
+
+| Found | Meaning | Read | Written |
+| --- | --- | --- | --- |
+| `none` | no directory given | no | no |
+| `absent` | nothing there | no | once, into place where still nothing lies there |
+| `loaded` | umber's header, this device and driver, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing | yes | no |
+| `stale` | umber's header, another driver version of the same UUID | no | no |
+| `corrupt` | umber's header, the file short or long, its hash or its Vulkan header wrong | no | no |
+| `foreign` | a file not umber's, or one that cannot be read | no | no |
+
+Whatever lies there and is not read is left as it is, and umber says once on standard error which
+file it is, for a person to remove. The cache is written only where the file was absent, once its
+pipelines are made: whole and synced into a file with no name in the cache's directory
+(`O_TMPFILE`), then given its name with `linkat` (`AT_EMPTY_PATH`, or the descriptor's
+`/proc/self/fd` link where that needs privilege), which fails where anything has come to lie there
+meanwhile; a file left unnamed vanishes as its descriptor closes. umber's cache code holds no call
+that removes, moves or truncates a path, so nothing at the place is ever lost, and the files of
+drivers no longer installed stay for a person to remove. Where the directory's filesystem cannot
+hold a file with no name, umber keeps no cache and says so once on standard error.
+
+## The WebGPU backend
+
+umber reaches the browser as a WebAssembly module of its own: the core, FreeType, HarfBuzz and
+`src/webgpu.c`, built as [Building for the web](#building-for-the-web) says. WebGPU is reached from
+JavaScript alone, so the backend is in two halves: `src/webgpu.c` plans each frame for WebGPU's
+bindings, and `web/umber-webgpu.mjs` holds the device and does the GPU work, given to the module as
+the functions it imports as `umber_webgpu`. A page makes the device (`umberDevice`, which asks for
+`timestamp-query` where the adapter offers it) and the pipelines (`UmberWebGPU.create`, which compiles
+`shaders/wgsl/shapes.wgsl` and, where it is given, `shaders/wgsl/lens.wgsl`, and waits for them),
+instantiates the module with `imports()`, `bind`s it, and then opens the backend with
+`umber_webgpu_open`. The open backend owns what it makes on the device: the atlas, a blank texture,
+its instance and uniform buffers and their bindings, its images' textures, its lenses' and its
+targets', their readbacks, its timing queries and the buffers its frames'
+timestamps are read back through, and a listener for the device's errors. `umber_backend_close`
+destroys every one of them, those still being read back too, and removes the listener, and leaves
+the device, the caller's, as it was; a map that ends after its backend closed changes nothing. A
+module's JavaScript side serves one open backend at a time and opens again once it has closed. `web/wasi.mjs` gives the module the WASI it
+needs: files from memory, by absolute path, read-only, its output a line at a time, the clocks and
+random bytes.
+
+umber is a module of its own rather than C linked into an application's module, and reaches WebGPU
+through imports of its own rather than Emscripten's `webgpu.h`:
+
+- A frame crosses into umber's module once, as a copy of its commands and strings: a 1280x800 frame
+  of 292 commands and their strings, 24 KB, copies from one module's memory into another's in 0.3 µs
+  in Chrome 157. A text measured from another module through JavaScript costs 365–395 ns warm,
+  against 300 ns from within umber's module and 810–970 ns for a canvas's `measureText`.
+- Linked in, umber would bring WebGPU's imports and WebAssembly's exception handling, on which
+  FreeType's `longjmp` rests, into the application's module, which every host of that module would
+  then have to give: WAMR, for one, runs exception handling only in its interpreter, not in the
+  modules it compiles ahead of time, and has no WebGPU.
+- The module, the core, FreeType, HarfBuzz and the backend, is 1.57 MB after `wasm-opt -Oz`,
+  442 KB with Brotli.
+- It is built with wasi-sdk, as GHC's WebAssembly toolchain builds, and needs no Emscripten: the
+  backend's WebGPU calls are the few its plans need, made from JavaScript of its own, and nothing
+  in C waits for the GPU. Emscripten's `webgpu.h` would serve too, through its callbacks and events,
+  which return without blocking; only a call that blocks until WebGPU answers, as a timed
+  `wgpuInstanceWaitAny` does, needs Asyncify or JSPI there.
+
+A frame crosses once: the module hands JavaScript one record of the frame, the plan's instances,
+its steps in order, each a draw or a lens backdrop, each draw's and each backdrop pass's uniform
+block, and the atlas's changed rectangle, all read from the module's memory where they lie. A draw
+holds a page of 16 textures (see [The backend contract](#the-backend-contract)): the module splits
+each of the plan's draws where its instances read a 17th texture, and gives each draw the slots its
+page holds; JavaScript writes the instances, the uniform blocks and the atlas's rectangle, encodes
+a render pass cleared to the plan's colour, binds a page's textures per draw, takes each backdrop
+between render passes, and submits. Pipelines are those of the Vulkan backend: one shader,
+premultiplied over what lies beneath, a punch through a blend of its own, and the lens's averaging
+down and blur into RGBA16F. Targets are RGBA8 textures; a background target shares the one queue
+(`umber_background_apart` gives 0). A canvas shows a target of its own: `UmberWebGPU`'s `canvas()`
+configures the canvas's context on the device, RGBA8 and copied into, and gives a number for
+`umber_webgpu_canvas_target`, whose frames are drawn into the target's texture and copied onto the
+canvas's current texture, as much as both hold, in the frame's own submission, as the Vulkan backend
+blits its target to a swapchain image; the browser shows it once the page's task ends. The page sizes
+the canvas and resizes the target with it, and a frame captured from it is the frame it presented. Resizing a target makes its texture again and keeps the frame it captured, whether its pixels
+have come back or not, at the size it was drawn at, until a frame captured later or the target's
+closing supersedes it. An image given or let go replaces or destroys its texture at once, as WebGPU
+keeps a texture destroyed until the work submitted with it has finished.
+
+A page cannot block, so nothing waits for the GPU. A captured frame's pixels and a frame's
+timestamps are mapped back as the browser delivers them; `settle()` resolves once every one asked
+for has come. `umber_target_done` says whether the captured frame's pixels have come;
+`umber_target_read` gives them once they have and fails before, saying so; `umber_finish` fills the
+GPU times that have come and waits for none; `umber_target_ready` always gives 1. `umber_prepare` draws its frame out of sight into a target of
+its own, as on Vulkan, which makes each lens's textures at its size, uploads the frame's glyphs and
+images, and runs each pipeline it draws with, a driver's first-use compiling included; WebGPU keeps a
+lens's textures once, so its `prepare` op has nothing left to make, and the first frame shown draws
+as a later one does.
+
+What can be known as a call is made fails the call, with its reason, which `umber_webgpu_error`
+gives (a target made or resized among them): a target or image past the device's
+`maxTextureDimension2D`, a frame's instances, uniforms or readback past its buffer sizes.
+WebGPU says the rest only later: a call's validation, memory running out, a readback's or
+timestamps' map refused, the device lost. Each call's errors are caught by error scopes around it,
+the device's uncaptured errors by the listener, and the maps' refusals as they come; the first
+reason is held until the backend closes, a lost device's own reason before it. From then on
+`settle()` rejects with that reason, and every frame drawn, `umber_finish` and `umber_target_read`
+fail with it; a readback that failed ends (`umber_target_done` gives 1), its read fails with its own
+reason, and its buffer goes. Every reason is kept in `errors`, in order. A page that sets
+`onFailure` hears the held reason as it is first held, a lost device's too, whether or not it draws
+meanwhile, so an idle page learns of a loss without drawing a frame.
+
+### Lenses on WebGPU
+
+Lenses draw as glass as they do on Vulkan, from the same Slang compiled to WGSL
+(`shaders/wgsl/lens.wgsl`), which the page gives `UmberWebGPU.create` beside the shapes shader. At
+a backdrop the frame's render pass ends; the target's pixels in the lens's region are averaged down
+into the lens's RGBA16F texture, blurred across into a second and along back into the first, each a
+render pass of one triangle; and a render pass over the target begins again, loading what it holds.
+The lens instance reads the first texture as the slot its lens number gives from the lens base,
+through its draw's page. The draws, pipeline binds, bindings and pass breaks the record counts are
+those the Vulkan backend counts for the same plan. Where WebGPU gives the frame another shape:
+
+- **Push constants** are uniform blocks: each backdrop's three passes take theirs after the draws'
+  in the frame's one uniform buffer, at 256 bytes apart, bound at a dynamic offset.
+- **Push descriptors** are bind groups: each lens pass binds its source, the sampler and its uniform
+  block in a bind group made as the frame is encoded.
+- **A lens's textures are kept once**, not for each frame in flight. WebGPU's one queue runs a
+  frame's passes after the last frame's, and orders every texture's uses as they were submitted,
+  so a lens's texture written by a frame is never read by an earlier one; the Vulkan backend keeps
+  a copy for each slot of its rings, whose frames may overlap. A lens's textures are made again
+  only at another size, and go with the backend.
+- **The target is sampled between render passes.** A WebGPU texture is a render attachment or
+  read within one render pass, never both, and WebGPU tracks its use itself, so the target is read
+  by the averaging down in a pass of its own, where Vulkan moves the image's layout between
+  rendering and sampling in one command buffer.
+- **Texture pages:** a lens's texture takes a binding of its draw's page like an image's, so a
+  draw holding many lenses and images splits sooner.
+
+The backend declines lenses (`no_lenses`) where the page gave no lens shader, or where the device
+cannot make what the passes need: the lens shader's module and its two pipelines, and an RGBA16F
+texture drawn into and read, made within an error scope at `create`. Every lens then draws its
+fallbacks, counted in the record's `lens_fallbacks`; `umber_webgpu_describe` says `lenses=fallback`
+(else `lenses=glass`), and `umber_webgpu_declined` gives the reason, WebGPU's own where it gave one.
+
+Where the adapter offers `timestamp-query`, each frame's passes write timestamps: each stretch of
+drawing at its start and end, and each backdrop at the start of its first pass and the end of its
+last. The record's GPU time runs from the first to the last; with `UMBER_RECORD_PASSES` its passes
+are `main` and `lens` in turn, as the Vulkan backend names them, each lasting until the next
+begins, a lens's counted to its element. Browsers quantise these times (Chrome to 100 µs unless its
+WebGPU developer features are on). Where the adapter withholds the feature, `umber_webgpu_describe`
+says `timestamps=none` and the record's GPU time stays 0.
+
+## Building
+
+A program using umber links FreeType, HarfBuzz, libm and threads (`make libs` prints them), and
+needs the Vulkan headers to build; it links no Vulkan library. A program linking the sanitized
+library links the sanitizers' runtimes too (`make sanitized-libs` prints them with the rest); the
+text tests run against it, so a write past one of the text module's tables stops them.
+
+```sh
+make OUT=build                       # build/libumber.a
+make OUT=build sanitized             # build/sanitized/libumber.a, under AddressSanitizer and UndefinedBehaviorSanitizer
+shaders/generate.sh          # after editing a shader
+shaders/generate.sh --check  # the committed outputs match the sources
+```
+
+The shaders compile with one Slang release, which `shaders/pinned-slangc` pins by version and by
+the SHA-256 of its Linux x86_64 archive. It keeps the compiler in the directory `UMBER_TOOLS` names,
+by default `${XDG_CACHE_HOME:-$HOME/.cache}/umber`, as an entry named by the release and the
+digest, fetching the archive on first use or taking it from `SLANG_ARCHIVE`. It unpacks the archive
+into a fresh directory beside `UMBER_TOOLS`, taken by its canonical path (links followed, `.`, `..`
+and a trailing `/` resolved) so that the fresh directory is never inside it, and renames that
+directory into place whole unless another run put the entry there first.
+
+`pinned-slangc` removes and replaces nothing, anywhere. It runs no command that deletes a path; its
+redirections are no-clobber (`set -C`); a download is written to a new file only; and each rename
+is `renameat2` with `RENAME_NOREPLACE`, which neither replaces its target nor copies across
+filesystems. A completed run leaves the entry, and the archive where it downloaded one, and nothing
+else; where another run put the entry in place first, its own fresh directory stays, and it prints
+that path. A run that stops after making its fresh directory leaves it, prints its path and says
+that a person may remove it. A project can share the directory among its checkouts: an entry once in
+place is never changed, and one that does not match the pin stops the run with what to remove.
+A `UMBER_TOOLS`, `TMPDIR` or archive path holding a newline or another control character is refused, as is a `UMBER_TOOLS` that is not the
+directory its canonical path names. The committed SPIR-V and WGSL are what that release writes, so `generate.sh` refuses any
+other version of `slangc`, including one that `SLANGC` names or the system has installed. Moving to
+another release means changing the pin and committing the outputs it writes.
+
+## Building for the web
+
+umber builds for WebAssembly as C for `wasm32-wasi`, with the compiler, C library and C++ library of
+wasi-sdk 29, the release GHC's WebAssembly toolchain uses. `web/build.sh OUT` compiles FreeType 2.15.0
+(with libpng 1.6.59 and zlib 1.4) and HarfBuzz 15.1.0 from their released sources and umber's core, each into a static library in OUT,
+and writes the flags a program compiles with into `OUT/flags`:
+
+```sh
+cc=$(web/build.sh OUT)
+"$cc" -mexec-model=reactor $(cat OUT/flags) program.c OUT/libumber.a OUT/libharfbuzz.a OUT/libfreetype.a \
+  -lc++ -lc++abi -lsetjmp -o program.wasm
+```
+
+FreeType is configured as text is drawn natively: light hinting through its autofitter, which reads
+HarfBuzz's coverage, the TrueType, CFF and SFNT drivers and the smooth rasteriser alone, error
+strings, PNG-coded colour glyphs through libpng and zlib, built from their pinned sources into
+FreeType's library, so a colour emoji face of PNG strikes draws as it does natively, and no
+compressed fonts (WOFF, gzip, bzip2, Brotli). Its rasteriser leaves a glyph too large for its pool by
+`longjmp`, which WebAssembly gives through its exception handling, so the module runs only where
+exception handling is offered, as every current browser and Node offer it. Placed text is the
+native build's: the same glyphs, at the same positions, with the same coverage, for the same faces,
+sizes and weights. Every source is compiled with its directory mapped to its release's name
+(`harfbuzz/`, `freetype/`, `umber/`, OUT as `build/`), so a module carries no path of the machine
+that built it, as HarfBuzz's assertions would otherwise name theirs. FreeType's and HarfBuzz's
+libraries are named by the pins and the flags they are made with, the mappings among them, and are
+kept in `UMBER_WEB_LIBS` (OUT by default), each written whole under a name of its own before it is
+named, so checkouts can share them and a build after the first compiles umber's sources alone.
+
+`web/pinned NAME` pins each by version and the SHA-256 of its archive, as `pinned-slangc` pins Slang,
+and keeps it in `UMBER_TOOLS` the same way: an entry named by the release and the digest, unpacked
+into a fresh directory beside `UMBER_TOOLS` and renamed into place whole, nothing removed or replaced
+anywhere; `UMBER_ARCHIVE` names an archive to take instead of downloading it.
+
+| NAME | What | Release |
+| --- | --- | --- |
+| `wasi-sdk` | the compiler, `bin/clang` | wasi-sdk 29.0, Linux x86_64 |
+| `freetype` | FreeType's sources | 2.15.0 |
+| `harfbuzz` | HarfBuzz's sources | 15.1.0 |
+| `zlib` | zlib's sources, which libpng inflates with | 1.4 |
+| `libpng` | libpng's sources, through which FreeType reads PNG-coded glyphs | 1.6.59 |
+| `browser` | Chrome for Testing's headless shell, `chrome-headless-shell` | 157.0.8103.78, Linux x86_64 |

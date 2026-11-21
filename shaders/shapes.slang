@@ -1,0 +1,243 @@
+// Every instance a frame draws, from one pipeline: a quad over what it may touch, its pixels'
+// colour and coverage computed from the shape's signed distance. Output is premultiplied and
+// blended over the target, one and one less the source's alpha.
+//
+// The coverage rule: a pixel takes the share of the pixel-wide span across the outline at its
+// centre that the shape lies over. Across a band WIDE pixels in from the outline of a shape THICK
+// pixels across, that is the length of [s - 1/2, s + 1/2], s the centre's depth inside the outline,
+// within [0, THICK], less its length within the band's open middle [WIDE, THICK - WIDE].
+
+#include "common.slang"
+
+struct Instance {
+    float4 quad;   // x0, y0, x1, y1 of the pixels it may touch
+    float4 box;    // the shape's x, y, width, height
+    float4 radii;  // top left, top right, bottom right, bottom left
+    float4 clip;   // x0, y0, x1, y1: a pixel draws where its centre lies within
+    float4 c0;     // colour, straight; a lens's fold: its row, waist and span
+    float4 c1;     // a gradient's end; a lens's tint
+    float4 p0;     // by kind
+    float4 p1;     // an image's or glyph's texture rectangle; a lens's blurred region
+    float4 p2;     // a lens's saturation and scatter; a turned instance's cosine, sine and centre
+    uint4 meta;    // kind, texture, element, flags
+};
+
+static const uint FILL = 1, GRADIENT = 2, BORDER = 3, ARC = 4, SHADOW = 5, IMAGE = 6, GLYPH = 7, LENS = 8;
+static const uint COLOUR_GLYPH = 1, LENS_TEXTURE = 2, TURNED = 4;
+
+#ifdef UMBER_WGSL
+// WGSL in browsers has no arrays of textures, so a draw binds a page of PAGE textures at a time,
+// group 1's bindings 0 to PAGE - 1, and the frame's uniform names the slot each holds (none:
+// 0xffffffff); a backend splits a frame's draws wherever their instances read more textures than a
+// page holds.
+static const uint PAGE = 16;
+struct Frame {
+    float2 viewport;  // the target's size in pixels
+    uint first;       // the first instance of this draw
+    uint lens_base;   // the texture a lens's own number counts from
+    uint4 pages[PAGE / 4]; // the texture slot each binding of the page holds
+};
+[[vk::binding(2, 0)]] ConstantBuffer<Frame> frame;
+[[vk::binding(1, 0)]] SamplerState linear_sampler;
+#define PAGE_TEXTURE(k) [[vk::binding(k, 1)]] Texture2D page_##k;
+PAGE_TEXTURE(0) PAGE_TEXTURE(1) PAGE_TEXTURE(2) PAGE_TEXTURE(3) PAGE_TEXTURE(4) PAGE_TEXTURE(5) PAGE_TEXTURE(6)
+PAGE_TEXTURE(7) PAGE_TEXTURE(8) PAGE_TEXTURE(9) PAGE_TEXTURE(10) PAGE_TEXTURE(11) PAGE_TEXTURE(12)
+PAGE_TEXTURE(13) PAGE_TEXTURE(14) PAGE_TEXTURE(15)
+#else
+struct Frame {
+    float2 viewport;  // the target's size in pixels
+    uint first;       // the first instance of this draw
+    uint lens_base;   // the texture a lens's own number counts from
+};
+[[vk::push_constant]] ConstantBuffer<Frame> frame;
+[[vk::binding(1, 0)]] Sampler2D textures[];
+#endif
+[[vk::binding(0, 0)]] StructuredBuffer<Instance> instances;
+
+struct Out {
+    float4 position : SV_Position;
+    nointerpolation uint index : INDEX;
+    // a turned instance's position turned back into its shape's own frame; a turn is affine, so it is
+    // exact between the corners
+    float2 turned : TURNED;
+};
+
+[shader("vertex")]
+Out vertex_main(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    uint index = frame.first + instance;
+    float4 q = instances[index].quad;
+    // two triangles: 0 1 2, 2 1 3 over the corners (x0 y0) (x1 y0) (x0 y1) (x1 y1)
+    uint corner = vertex == 3 ? 2 : vertex == 4 ? 1 : vertex == 5 ? 3 : vertex;
+    float2 p = float2((corner & 1) != 0 ? q.z : q.x, (corner & 2) != 0 ? q.w : q.y);
+    Out o;
+    float2 ndc = p / frame.viewport * 2.0 - 1.0;
+#ifdef UMBER_WGSL
+    ndc.y = -ndc.y;
+#endif
+    o.position = float4(ndc, 0.0, 1.0);
+    o.index = index;
+    float4 t = instances[index].p2;
+    float2 d = p - t.zw;
+    o.turned = (instances[index].meta.w & TURNED) != 0 ? t.zw + float2(t.x * d.x + t.y * d.y, t.x * d.y - t.y * d.x) : p;
+    return o;
+}
+
+// The share of [s - 1/2, s + 1/2] within [lo, hi].
+float span_over(float s, float lo, float hi) {
+    return max(0.0, min(s + 0.5, hi) - max(s - 0.5, lo));
+}
+
+// The coverage rule over a band WIDE pixels in from the outline of a shape THICK across.
+float band_cover(float s, float thick, float wide) {
+    s = min(s, thick * 0.5);
+    float over = span_over(s, 0.0, thick);
+    if (2.0 * wide < thick) {
+        over -= span_over(s, wide, thick - wide);
+    }
+    return over;
+}
+
+#ifdef UMBER_WGSL
+float4 sample_page(uint k, float2 uv) {
+#define PAGE_CASE(k) case k: return page_##k.SampleLevel(linear_sampler, uv, 0.0);
+    switch (k) {
+    PAGE_CASE(0) PAGE_CASE(1) PAGE_CASE(2) PAGE_CASE(3) PAGE_CASE(4) PAGE_CASE(5) PAGE_CASE(6) PAGE_CASE(7)
+    PAGE_CASE(8) PAGE_CASE(9) PAGE_CASE(10) PAGE_CASE(11) PAGE_CASE(12) PAGE_CASE(13) PAGE_CASE(14) PAGE_CASE(15)
+    default: return float4(0.0);
+    }
+}
+
+// Texture slot T, from the binding of the draw's page that holds it; nothing where none does.
+float4 sample_texture(uint t, float2 uv) {
+    for (uint k = 0; k < PAGE; k++) {
+        if (frame.pages[k / 4][k % 4] == t) {
+            return sample_page(k, uv);
+        }
+    }
+    return float4(0.0);
+}
+#else
+float4 sample_texture(uint t, float2 uv) {
+    return textures[NonUniformResourceIndex(t)].SampleLevel(uv, 0.0);
+}
+#endif
+
+[shader("fragment")]
+float4 fragment_main(Out input) : SV_Target {
+    Instance i = instances[input.index];
+    float2 p = input.position.xy;
+    if (p.x < i.clip.x || p.y < i.clip.y || p.x >= i.clip.z || p.y >= i.clip.w) {
+        discard;
+    }
+    if ((i.meta.w & TURNED) != 0) {
+        // the pixel turned back about the turn's centre, into the shape's own frame
+        p = input.turned;
+    }
+    uint kind = i.meta.x;
+    float2 centre = i.box.xy + 0.5 * i.box.zw;
+    float2 half_size = 0.5 * i.box.zw;
+    float thick = min(i.box.z, i.box.w);
+    float4 colour = i.c0;
+    float cover = 1.0;
+    if (kind == FILL || kind == GRADIENT || kind == IMAGE) {
+        cover = band_cover(-rounded_box(p - centre, half_size, i.radii), thick, 1e9);
+        if (kind == GRADIENT) {
+            float t = clamp(dot(p - centre, i.p0.xy) + 0.5, 0.0, 1.0);
+            colour = lerp(i.c0, i.c1, t);
+        } else if (kind == IMAGE) {
+            float2 uv = (p - i.box.xy) / i.box.zw;
+            colour = i.c0 * sample_texture(i.meta.y, lerp(i.p1.xy, i.p1.zw, uv));
+        }
+    } else if (kind == BORDER) {
+        cover = band_cover(-rounded_box(p - centre, half_size, i.radii), thick, i.p0.x);
+    } else if (kind == ARC) {
+        float radius = thick * 0.5;
+        float2 d = p - centre;
+        cover = band_cover(radius - length(d), 2.0 * radius, i.p0.x);
+        if (i.p0.z < 1.0) {
+            float turn = atan2(d.x, -d.y) / (2.0 * 3.14159265);
+            float along = frac(turn - i.p0.y + 1.0);
+            cover = along <= i.p0.z ? cover : 0.0;
+        }
+    } else if (kind == SHADOW) {
+        float d = rounded_box(p - centre, half_size, float4(i.p0.y));
+        cover = 0.5 - 0.5 * erf_of(d / (i.p0.x * 0.5 * 1.41421356));
+    } else if (kind == GLYPH) {
+        float2 uv = (p - i.quad.xy) / (i.quad.zw - i.quad.xy);
+        float4 t = sample_texture(i.meta.y, lerp(i.p1.xy, i.p1.zw, uv));
+        if ((i.meta.w & COLOUR_GLYPH) != 0) {
+            // a colour glyph's texture is premultiplied
+            return t * i.c0.a;
+        }
+        cover = t.a;
+    } else if (kind == LENS) {
+        return lens_composite(i, p);
+    }
+    float a = colour.a * clamp(cover, 0.0, 1.0);
+    return float4(colour.rgb * a, a);
+}
+
+// A lens's outline at P: its rounded box's distance, drawn in at its fold (c0: the fold's row, its
+// waist and span) by WAIST (1 - t^2)^2, t the row's distance from the fold over the span.
+float lens_outline(Instance i, float2 p) {
+    float d = rounded_box(p - (i.box.xy + 0.5 * i.box.zw), 0.5 * i.box.zw, i.radii);
+    float t = (p.y - i.c0.x) / i.c0.z;
+    if (i.c0.y > 0.0 && abs(t) < 1.0) {
+        float b = 1.0 - t * t;
+        d += i.c0.y * b * b;
+    }
+    return d;
+}
+
+// A lens over its surface: the blurred backdrop, read where its rim bends it to and, where the rim
+// scatters, averaged from there inward, drawn from its grey by the saturation, the tint over it,
+// dithered to the 8-bit target, its edge antialiased, premultiplied.
+float4 lens_composite(Instance i, float2 p) {
+    float4 region = i.p1;
+    float reach = i.p0.x, band = i.p0.y, opacity = i.p0.z, dither = i.p0.w;
+    float vivid = i.p2.x, scatter = i.p2.y;
+    uint t = i.meta.y + frame.lens_base;
+    float d;
+    float2 g = float2(0.0);
+    float n = 0.0;
+    if (i.c0.y > 0.0) {
+        // a fold's outline is no distance: over its change across a pixel, it is one at the edge
+        d = lens_outline(i, p);
+        g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
+                   lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
+        n = length(g);
+        d = n > 0.0 ? d / n : d;
+    } else {
+        float2 centre = i.box.xy + 0.5 * i.box.zw;
+        float2 half_size = 0.5 * i.box.zw;
+        d = rounded_box(p - centre, half_size, i.radii);
+        if (band > 0.0) {
+            g = float2(rounded_box(p + float2(0.5, 0.0) - centre, half_size, i.radii) - rounded_box(p - float2(0.5, 0.0) - centre, half_size, i.radii),
+                       rounded_box(p + float2(0.0, 0.5) - centre, half_size, i.radii) - rounded_box(p - float2(0.0, 0.5) - centre, half_size, i.radii));
+            n = length(g);
+        }
+    }
+    float2 q = p;
+    float2 smear = float2(0.0);
+    if (band > 0.0) {
+        float k = clamp(1.0 - (-d) / band, 0.0, 1.0);
+        if (n > 0.0 && k > 0.0) {
+            q = p + g / n * reach * k * k;
+            smear = -g / n * scatter * k;
+        }
+    }
+    float3 c = sample_texture(t, (q - region.xy) / region.zw).rgb;
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+        }
+        c /= 8.0;
+    }
+    float grey = dot(c, float3(0.213, 0.715, 0.072));
+    c = clamp(grey + (c - grey) * (1.0 + vivid), 0.0, 1.0);
+    c = lerp(c, i.c1.rgb, i.c1.a);
+    float noise = frac(52.9829189 * frac(dot(floor(p), float2(0.06711056, 0.00583715))));
+    c += (noise - 0.5) * dither / 255.0;
+    float coverage = clamp(0.5 - d, 0.0, 1.0) * opacity;
+    return float4(c * coverage, coverage);
+}
