@@ -1,33 +1,104 @@
-# umber as a static library. The shaders are compiled ahead (shaders/generate.sh); this needs a C11
-# compiler, the Vulkan headers, FreeType and HarfBuzz. The Vulkan loader is loaded at run time
-# (libvulkan.so.1), so nothing links it.
+# umber static libraries, pkg-config metadata, install, and verification targets.
+# Shaders are precompiled (shaders/generate.sh); Vulkan is loaded at run time (libvulkan.so.1).
 CC ?= cc
 CFLAGS ?= -O2 -g
 OUT ?= build
+PREFIX ?= /usr/local
+LIBDIR ?= $(PREFIX)/lib
+INCLUDEDIR ?= $(PREFIX)/include
+PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
+
+VERSION := $(shell cat VERSION)
 PKGS = freetype2 harfbuzz
-override CFLAGS += -std=c11 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Iinclude -Isrc $(shell pkg-config --cflags vulkan $(PKGS))
+IS_CLANG := $(findstring clang,$(shell $(CC) --version 2>/dev/null | head -n 1))
+STRICT = -std=c11 -Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wvla \
+         -Wno-unused-parameter -Wno-missing-field-initializers -Werror
+ifneq ($(IS_CLANG),)
+STRICT += -Wcomma -Wenum-float-conversion
+endif
+
+override CFLAGS += $(STRICT) -Iinclude -Isrc $(shell pkg-config --cflags vulkan $(PKGS))
+
 SOURCES = src/core.c src/text.c src/vulkan.c
 OBJECTS = $(SOURCES:src/%.c=$(OUT)/%.o)
+INSPECTOR_OBJ = $(OUT)/inspector.o
+HEADERS = src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
+
+SANITIZERS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+
+all: $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/umber.pc
 
 $(OUT)/libumber.a: $(OBJECTS)
 	ar rcs $@ $^
 
-$(OUT)/%.o: src/%.c src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
+$(OUT)/libumber_inspector.a: $(INSPECTOR_OBJ)
+	ar rcs $@ $^
+
+$(OUT)/%.o: src/%.c $(HEADERS)
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUT)/inspector.o: extensions/inspector/inspector.c extensions/inspector/inspector.h include/umber.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -Iextensions/inspector -c $< -o $@
+
+$(OUT)/umber.pc: umber.pc.in VERSION
+	@mkdir -p $(OUT)
+	sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@VERSION@|$(VERSION)|g' $< > $@
 
 libs:
 	@echo $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
 
-SANITIZERS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
-
 sanitized:
-	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitized CFLAGS='-O0 -g $(SANITIZERS)' $(OUT)/sanitized/libumber.a
+	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitized CFLAGS='-O0 -g $(SANITIZERS)' \
+		$(OUT)/sanitized/libumber.a $(OUT)/sanitized/libumber_inspector.a
 
 sanitized-libs:
 	@echo $(SANITIZERS) $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
 
-clean:
-	rm -f $(OUT)/*.o $(OUT)/libumber.a $(OUT)/sanitized/*.o $(OUT)/sanitized/libumber.a
+install: all
+	install -d $(DESTDIR)$(INCLUDEDIR) $(DESTDIR)$(INCLUDEDIR)/umber $(DESTDIR)$(LIBDIR) $(DESTDIR)$(PKGCONFIGDIR)
+	install -m 644 include/umber.h include/umber_vulkan.h include/umber_webgpu.h $(DESTDIR)$(INCLUDEDIR)/
+	install -m 644 extensions/inspector/inspector.h $(DESTDIR)$(INCLUDEDIR)/umber/inspector.h
+	install -m 644 $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(DESTDIR)$(LIBDIR)/
+	install -m 644 $(OUT)/umber.pc $(DESTDIR)$(PKGCONFIGDIR)/umber.pc
 
-.PHONY: libs sanitized sanitized-libs clean
+check-style:
+	python3 scripts/check-style.py
+
+check-clang:
+	@$(MAKE) --no-print-directory CC=clang OUT=$(OUT)/clang all
+
+check-shaders:
+	./shaders/generate.sh --check
+
+check-install:
+	@stage=$$(mktemp -d) && trap 'rm -rf "$$stage"' EXIT && \
+	$(MAKE) --no-print-directory OUT="$$stage/build" PREFIX="$$stage/prefix" install && \
+	printf '%s\n' \
+	  '#include <umber.h>' \
+	  '#include <umber/inspector.h>' \
+	  '#include <string.h>' \
+	  'int main(void) {' \
+	  '  char why[128] = "";' \
+	  '  if (strcmp(UMBER_VERSION, "$(VERSION)") != 0) return 2;' \
+	  '  umber *g = umber_open(NULL, NULL, 0, why, sizeof why);' \
+	  '  if (!g) return 3;' \
+	  '  umber_inspector *ins = umber_inspector_open(g, 0, 1.0f);' \
+	  '  if (!ins) { umber_close(g); return 4; }' \
+	  '  umber_inspector_close(ins); umber_close(g); return 0;' \
+	  '}' > "$$stage/consumer.c" && \
+	$(CC) -std=c11 -Wall -Wextra -Werror "$$stage/consumer.c" \
+		$$(PKG_CONFIG_PATH="$$stage/prefix/lib/pkgconfig" pkg-config --cflags --static umber) \
+		-L"$$stage/prefix/lib" -lumber_inspector \
+		$$(PKG_CONFIG_PATH="$$stage/prefix/lib/pkgconfig" pkg-config --static --libs umber) \
+		-o "$$stage/consumer" && \
+	"$$stage/consumer" && \
+	echo "INSTALL CHECK OK"
+
+check: check-style all sanitized check-install
+
+clean:
+	rm -rf $(OUT)
+
+.PHONY: all libs sanitized sanitized-libs install check-style check-clang check-shaders check-install check clean

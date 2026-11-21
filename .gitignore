@@ -1,6 +1,1 @@
-build/
-build-web/
-*.o
-*.a
-*.pc
-__pycache__/
+/build/
