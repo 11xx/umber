@@ -96,9 +96,12 @@ check-install:
 	"$$stage/consumer" && \
 	echo "INSTALL CHECK OK"
 
-check: check-style all sanitized check-install
+test: all sanitized
+	OUT=$(OUT) CC=$(CC) python3 tests/run.py
+
+check: check-style test check-install
 
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all libs sanitized sanitized-libs install check-style check-clang check-shaders check-install check clean
+.PHONY: all libs sanitized sanitized-libs install check-style check-clang check-shaders check-install test check clean

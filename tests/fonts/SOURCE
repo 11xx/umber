@@ -1,0 +1,19 @@
+Unmodified upstream Open Font License 1.1 test faces used by umber's standalone test suite and example.
+
+LiberationMono-Regular.ttf, LiberationMono-Bold.ttf and LiberationMono-OFL.txt (upstream LICENSE):
+  Liberation Fonts 2.1.5
+  https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz
+  SHA-256 7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
+
+NotoSansMono-Regular.ttf and NotoSansMono-OFL.txt (upstream OFL.txt):
+  Noto Sans Mono 2.014
+  https://github.com/notofonts/latin-greek-cyrillic/releases/download/NotoSansMono-v2.014/NotoSansMono-v2.014.zip
+  SHA-256 090cf6c5e03f337a755630ca888b1fef463e64ae7b33ee134e9309c05f978732
+
+Both font families are licensed under the SIL Open Font License 1.1. File SHA-256 digests:
+
+f2b83c763e8afd21709333370bed4774337fae82267937e2b5aea7e2fbd922c1  LiberationMono-Regular.ttf
+bd62a0672d0b9b6710b01df434c80ad54fa5f0835207eb7b17b7a761463067bb  LiberationMono-Bold.ttf
+93fed46019c38bbe566b479d22148e2e8a1e85ada614accb0211c37b2c61c19b  LiberationMono-OFL.txt
+87f8ce0522a6c99b743ee5fc75b4073cfdd575639119672828b7b9944b65b4f4  NotoSansMono-Regular.ttf
+cee9892f9f0cc8fe882c9e9537ee6a89621d86ee7ceaf70b02e2b2b1c25c061a  NotoSansMono-OFL.txt

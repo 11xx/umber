@@ -1,0 +1,225 @@
+/* Standalone Vulkan rendering, inspector, background target and pipeline cache tests.
+ * Usage: test_vulkan FONT.ttf CACHE_DIR */
+#include "inspector.h"
+#include "umber.h"
+#include "umber_vulkan.h"
+
+#include <assert.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RGBA(r, g, b, a) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | (uint32_t)(a) << 24)
+
+static const uint8_t *px(const uint8_t *buf, int w, int x, int y) { return buf + ((size_t)y * (size_t)w + (size_t)x) * 4; }
+
+static void test_render_and_inspector(const char *font_path, const char *cache_dir) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .pipeline_cache_dir = cache_dir};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    if (b == NULL) {
+        fprintf(stderr, "umber_vulkan_open failed: %s\n", why);
+        exit(1);
+    }
+    assert(strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
+
+    umber_face face = {.path = font_path, .family = 0, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    assert(g != NULL);
+    umber_target *t = umber_offscreen_target(b, 200, 120, why, sizeof why);
+    assert(t != NULL);
+
+    /* Upload a solid cyan 8x8 image into slot 1. */
+    uint8_t img[8 * 8 * 4];
+    for (int i = 0; i < 64; i++) {
+        img[4 * i + 0] = 0;
+        img[4 * i + 1] = 200;
+        img[4 * i + 2] = 240;
+        img[4 * i + 3] = 255;
+    }
+    assert(umber_image(g, 1, 8, 8, img) == 1);
+    assert(umber_has_image(g, 1) == 1);
+
+    umber_lens lens = {
+        .deviation = 4.0f,
+        .reach = 6.0f,
+        .band = 8.0f,
+        .scatter = 1.0f,
+        .vivid = 0.1f,
+        .opacity = 1.0f,
+        .tint = {1.0f, 1.0f, 1.0f, 0.25f},
+        .backdrop = 3,
+        .fallbacks = 1,
+    };
+    const char *txt = "Hi";
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 10, .y = 10, .w = 40, .h = 40, .colour = RGBA(220, 40, 40, 255)},
+        {.kind = UMBER_IMAGE, .element = 2, .x = 60, .y = 10, .w = 30, .h = 30, .colour = RGBA(255, 255, 255, 255), .ref = 1},
+        {.kind = UMBER_GRADIENT, .element = 3, .x = 100, .y = 10, .w = 80, .h = 40,
+         .colour = RGBA(20, 60, 200, 255), .colour2 = RGBA(240, 200, 20, 255), .p = {0.0f}},
+        {.kind = UMBER_LENS, .element = 4, .x = 110, .y = 16, .w = 60, .h = 28, .radii = {6, 6, 6, 6}, .ref = 0},
+        {.kind = UMBER_FILL, .element = 4, .x = 110, .y = 16, .w = 60, .h = 28, .colour = RGBA(255, 0, 255, 255)},
+        {.kind = UMBER_BORDER, .element = 5, .x = 10, .y = 60, .w = 40, .h = 40, .colour = RGBA(255, 255, 255, 255), .p = {4.0f}},
+        {.kind = UMBER_ARC, .element = 6, .x = 60, .y = 60, .w = 40, .h = 40, .colour = RGBA(40, 220, 80, 255), .p = {6.0f, 0.0f, 0.75f}},
+        {.kind = UMBER_TEXT, .element = 7, .x = 110, .y = 66, .w = 70, .h = 28, .colour = RGBA(255, 255, 255, 255),
+         .p = {20.0f, 400.0f, 0.0f}, .ref = 0, .length = 2, .text = txt},
+        {.kind = UMBER_PUNCH, .element = 8, .x = 175, .y = 95, .w = 20, .h = 20},
+    };
+    umber_frame frame = {
+        .commands = cmds,
+        .count = (uint32_t)(sizeof cmds / sizeof *cmds),
+        .lenses = &lens,
+        .lens_count = 1,
+        .clear = RGBA(10, 20, 30, 255),
+    };
+
+    assert(umber_prepare(g, &frame) == 1);
+
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec) == 1);
+    assert(umber_finish(g, rec) == 1);
+    assert(rec->lenses == 1 && rec->lens_fallbacks == 0);
+    assert(rec->pass_count > 0);
+
+    /* Calling umber_finish a second time must be idempotent for element gpu_ns. */
+    uint64_t lens_gpu_first = 0;
+    for (uint32_t i = 0; i < rec->element_count; i++) {
+        if (rec->elements[i].element == 4) {
+            lens_gpu_first = rec->elements[i].gpu_ns;
+        }
+    }
+    assert(umber_finish(g, rec) == 1);
+    for (uint32_t i = 0; i < rec->element_count; i++) {
+        if (rec->elements[i].element == 4) {
+            assert(rec->elements[i].gpu_ns == lens_gpu_first);
+        }
+    }
+
+    char json[16384];
+    size_t jlen = umber_record_json(rec, json, sizeof json);
+    assert(jlen > 50 && jlen < sizeof json && json[0] == '{' && json[jlen - 1] == '}');
+
+    int cw = 0;
+    int ch = 0;
+    assert(umber_target_captured(t, &cw, &ch) == 1 && cw == 200 && ch == 120);
+    uint8_t *rgba = calloc((size_t)cw * (size_t)ch * 4, 1);
+    assert(rgba != NULL);
+    assert(umber_target_read(t, rgba, (size_t)cw * (size_t)ch * 4) == 1);
+
+    /* Clear pixel at (2, 2). */
+    const uint8_t *c0 = px(rgba, cw, 2, 2);
+    assert(c0[0] == 10 && c0[1] == 20 && c0[2] == 30 && c0[3] == 255);
+    /* Red fill at (30, 30). */
+    const uint8_t *c1 = px(rgba, cw, 30, 30);
+    assert(c1[0] == 220 && c1[1] == 40 && c1[2] == 40 && c1[3] == 255);
+    /* Cyan image at (75, 25). */
+    const uint8_t *c2 = px(rgba, cw, 75, 25);
+    assert(c2[0] == 0 && c2[1] == 200 && c2[2] == 240 && c2[3] == 255);
+    /* Punched region at (185, 105) cleared to transparent black. */
+    const uint8_t *cp = px(rgba, cw, 185, 105);
+    assert(cp[0] == 0 && cp[1] == 0 && cp[2] == 0 && cp[3] == 0);
+    /* Text region (110..180, 66..94) contains lit white pixels. */
+    int text_lit = 0;
+    for (int y = 66; y < 94; y++) {
+        for (int x = 110; x < 180; x++) {
+            const uint8_t *p = px(rgba, cw, x, y);
+            if (p[0] > 180 && p[1] > 180 && p[2] > 180) {
+                text_lit++;
+            }
+        }
+    }
+    assert(text_lit > 10);
+
+    /* Inspector overlay integration. */
+    umber_inspector *ins = umber_inspector_open(g, 0, 1.0f);
+    assert(ins != NULL);
+    assert(umber_overlay(g, umber_inspector_draw, ins) == 1);
+    assert(umber_draw(g, t, &frame, rec) == 1);
+    assert(umber_finish(g, rec) == 1);
+    assert(rec->overlay_commands > 0 && rec->overlay_instances > 0);
+    size_t ijlen = umber_inspector_json(ins, json, sizeof json);
+    assert(ijlen > 40 && ijlen < sizeof json && strstr(json, "\"elements\"") != NULL);
+    assert(umber_overlay(g, NULL, NULL) == 1);
+    umber_inspector_close(ins);
+
+    /* Background target renders non-text scene cleanly. */
+    umber_target *bg = umber_background_target(b, 32, 32, why, sizeof why);
+    assert(bg != NULL);
+    umber_command bg_cmd = {.kind = UMBER_FILL, .x = 4, .y = 4, .w = 24, .h = 24, .colour = RGBA(12, 180, 90, 255)};
+    umber_frame bg_frame = {.commands = &bg_cmd, .count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(bg);
+    assert(umber_draw(g, bg, &bg_frame, NULL) == 1);
+    uint8_t bg_px[32 * 32 * 4];
+    assert(umber_target_read(bg, bg_px, sizeof bg_px) == 1);
+    const uint8_t *bp = px(bg_px, 32, 16, 16);
+    assert(bp[0] == 12 && bp[1] == 180 && bp[2] == 90 && bp[3] == 255);
+    umber_target_close(bg);
+
+    free(rgba);
+    free(rec);
+    umber_image_drop(g, 1);
+    assert(umber_has_image(g, 1) == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_pipeline_cache_reload_and_preserve(const char *cache_dir) {
+    /* Second open in the same cache dir must load the written cache (if driver gave >= 32 bytes). */
+    char cache_file[512] = "";
+    DIR *d = opendir(cache_dir);
+    assert(d != NULL);
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "umber-pipelines-", 16) == 0) {
+            snprintf(cache_file, sizeof cache_file, "%s/%s", cache_dir, ent->d_name);
+            break;
+        }
+    }
+    closedir(d);
+
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .pipeline_cache_dir = cache_dir};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    if (cache_file[0] != '\0') {
+        assert(strstr(umber_vulkan_describe(b), "pipeline_cache=loaded") != NULL);
+    }
+    umber_backend_close(b);
+
+    /* A foreign file placed at the cache path must neither be read nor overwritten. */
+    if (cache_file[0] != '\0') {
+        FILE *f = fopen(cache_file, "wb");
+        assert(f != NULL);
+        const char *foreign = "not-an-umber-pipeline-cache";
+        fwrite(foreign, 1, strlen(foreign), f);
+        fclose(f);
+
+        b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        assert(strstr(umber_vulkan_describe(b), "pipeline_cache=foreign") != NULL);
+        umber_backend_close(b);
+
+        char check[64] = "";
+        f = fopen(cache_file, "rb");
+        assert(f != NULL);
+        size_t got = fread(check, 1, sizeof check - 1, f);
+        fclose(f);
+        assert(got == strlen(foreign) && strcmp(check, foreign) == 0);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR\n", argv[0]);
+        return 2;
+    }
+    test_render_and_inspector(argv[1], argv[2]);
+    test_pipeline_cache_reload_and_preserve(argv[2]);
+    printf("test_vulkan OK\n");
+    return 0;
+}
