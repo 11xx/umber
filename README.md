@@ -4,12 +4,12 @@ C11 GPU renderer for Clay-style command lists, with a FreeType/HarfBuzz text eng
 and WebAssembly/WebGPU backends, Slang shaders (precompiled to SPIR-V and WGSL), and an inspector
 overlay extension.
 
-Released into the public domain under the [Unlicense](LICENSE). Test fonts under `tests/fonts/` are
+Released into the public domain under the [Unlicense](UNLICENSE). Test fonts under `tests/fonts/` are
 unmodified upstream releases under the SIL Open Font License 1.1 (`tests/fonts/SOURCE`).
 
 ## Versioning and compatibility
 
-umber uses [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`, currently `0.1.0.1`, exposed
+umber uses [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`, currently `0.1.0.2`, exposed
 as `UMBER_VERSION` in `include/umber.h`). It is a source-level C11 API and promises no stable ABI
 yet. `src/backend.h` is an internal contract and not yet a promised public extension interface.
 
@@ -60,7 +60,7 @@ Both `shaders/pinned-slangc` and `web/pinned` pin exact releases by SHA-256 and 
 ## Vendoring
 
 Projects that vendor umber from source should pin an exact release tag and commit SHA (and record
-file digests), copying `LICENSE`, `VERSION`, `CHANGELOG.md`, `DEVELOPMENT.md`, `README.md`,
+file digests), copying `UNLICENSE`, `VERSION`, `CHANGELOG.md`, `DEVELOPMENT.md`, `README.md`,
 `Makefile`, `umber.pc.in`, `include/`, `src/`, `shaders/`, `web/`, and `extensions/`.
 
 ## Documentation

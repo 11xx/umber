@@ -3,7 +3,7 @@
 umber is a GPU renderer for Clay-style command lists: a frame is the list of commands a layout
 pass produces, in drawing order, and umber draws it, glass included, with every frame's cost
 recorded. It is C11, depends on FreeType and HarfBuzz for text, and draws on Vulkan 1.3, and in a
-browser on WebGPU, compiled to WebAssembly. It is released into the public domain (`LICENSE`, the Unlicense).
+browser on WebGPU, compiled to WebAssembly. It is released into the public domain (`UNLICENSE`, the Unlicense).
 
 ## The pieces
 
