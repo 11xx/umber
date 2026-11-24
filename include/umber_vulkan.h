@@ -50,6 +50,10 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
 /* Returns non-zero if window target T's surface offered premultiplied alpha. */
 int umber_vulkan_window_alpha(const umber_target *t);
 
+/* Returns non-zero if the last umber_draw on Vulkan target T accepted a window present.
+ * Skipped and failed draws, targets before their first draw, and offscreen targets return 0. */
+int umber_vulkan_window_presented(const umber_target *t);
+
 /* Returns non-zero if window target T lost its surface without recovery. */
 int umber_vulkan_surface_lost(const umber_target *t);
 

@@ -1024,8 +1024,8 @@ static void abandon_present(vk *v, target *t, uint32_t swap) {
     t->stale = true;
 }
 
-/* driver: Vulkan enqueues presents returning these results (fence signals, semaphore waited on). */
-static bool enqueued(VkResult result) {
+/* driver: Vulkan enqueues the present's synchronization operations even for some WSI errors. */
+static bool present_wait_enqueued(VkResult result) {
     return result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR ||
            result == VK_ERROR_SURFACE_LOST_KHR || result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT;
 }
@@ -2926,11 +2926,11 @@ static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_
     return true;
 }
 
-static bool present_frame(vk *v, lane *l, target *t, uint32_t swap) {
+static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
     VkFence fence = present_fence(v, t, swap);
     if (fence == VK_NULL_HANDLE) {
         abandon_present(v, t, swap);
-        return false;
+        return 0;
     }
     VkSwapchainPresentFenceInfoKHR fenced = {
         VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR,
@@ -2947,14 +2947,20 @@ static bool present_frame(vk *v, lane *l, target *t, uint32_t swap) {
         .pImageIndices = &swap,
     };
     VkResult p = vkQueuePresentKHR(l->queue, &pi);
-    if (!enqueued(p)) {
+    if (!present_wait_enqueued(p)) {
         abandon_present(v, t, swap);
     }
     if (p == VK_SUBOPTIMAL_KHR || p == VK_ERROR_OUT_OF_DATE_KHR) {
         t->stale = true;
-        return true;
     }
-    return p == VK_SUCCESS ? true : surface_check(v, t, p, "vkQueuePresentKHR");
+    if (p == VK_ERROR_OUT_OF_DATE_KHR) {
+        return UMBER_FRAME_SKIPPED;
+    }
+    if (p == VK_SUCCESS || p == VK_SUBOPTIMAL_KHR) {
+        return UMBER_FRAME_DRAWN;
+    }
+    surface_check(v, t, p, "vkQueuePresentKHR");
+    return 0;
 }
 
 static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *rec) {
@@ -3035,7 +3041,8 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
         return v->lost ? 0 : unsubmit(v, l, t, r, &undo, window, swap);
     }
     uint64_t t4 = now_ns();
-    if (window && !present_frame(v, l, t, swap)) {
+    int drawn = window ? present_frame(v, l, t, swap) : UMBER_FRAME_DRAWN;
+    if (drawn == 0) {
         return 0;
     }
     uint64_t t5 = now_ns();
@@ -3043,7 +3050,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     rec->cpu_ns[UMBER_SPAN_RECORD] = t3 - t2;
     rec->cpu_ns[UMBER_SPAN_SUBMIT] = t4 - t3;
     rec->cpu_ns[UMBER_SPAN_PRESENT] = (t1 - t0) + (t5 - t4);
-    return UMBER_FRAME_DRAWN;
+    return drawn;
 }
 
 static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan, umber_record *rec) {
@@ -3277,6 +3284,10 @@ int umber_vulkan_surface_lost(const umber_target *base) {
 }
 int umber_vulkan_window_alpha(const umber_target *base) {
     return ((const target *)base)->alpha_offered;
+}
+
+int umber_vulkan_window_presented(const umber_target *base) {
+    return ((const target *)base)->surface != VK_NULL_HANDLE && base->last_drawn;
 }
 
 int umber_vulkan_capture_presented(umber_target *base) {

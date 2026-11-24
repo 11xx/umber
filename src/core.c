@@ -977,11 +977,13 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     if (viewing != NULL && drawn == UMBER_FRAME_DRAWN) {
         overlay_keep(g, r);
     }
-    return 1;
+    return drawn;
 }
 
 int umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record) {
-    return draw(g, target, frame, record != NULL ? record : &g->scratch[target->background != 0], false);
+    int drawn = draw(g, target, frame, record != NULL ? record : &g->scratch[target->background != 0], false);
+    target->last_drawn = drawn == UMBER_FRAME_DRAWN;
+    return drawn != 0;
 }
 
 int umber_prepare(umber *g, const umber_frame *frame) {

@@ -112,6 +112,7 @@ struct umber_backend {
 struct umber_target {
     umber_backend *backend;
     int background;
+    bool last_drawn;
 };
 
 #endif

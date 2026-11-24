@@ -232,6 +232,7 @@ void umber_faults(umber *g, uint32_t faults);
 int umber_prepare(umber *g, const umber_frame *frame);
 
 /* Draws FRAME into TARGET; borrows FRAME and text pointers until return.
+ * Returns 1 for a successful or skipped draw, or 0 on failure (reason in umber_error).
  * Non-NULL RECORD must stay valid until the next visible draw if umber_finish(g, NULL) is used. */
 int umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
 

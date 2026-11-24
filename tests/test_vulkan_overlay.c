@@ -1,35 +1,105 @@
 /* Exercises Vulkan Wayland presentation against a private shared-memory compositor. */
 #define _GNU_SOURCE
 #define VK_USE_PLATFORM_WAYLAND_KHR
+#include "interpose.h"
 #include "umber_vulkan.h"
 
 #include <assert.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <threads.h>
 #include <time.h>
+#include <unistd.h>
 #include <wayland-client.h>
 #include <wayland-server.h>
 
 enum { WIDTH = 80, HEIGHT = 42, CHURN = 64, REOPENS = 8 };
 
+static bool zero_extent;
+static bool present_out_of_date;
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice device,
+                                                                         VkSurfaceKHR surface,
+                                                                         VkSurfaceCapabilitiesKHR *caps) {
+    VkResult result = REAL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(device, surface, caps);
+    if (result == VK_SUCCESS && zero_extent) {
+        caps->currentExtent = (VkExtent2D){0, 0};
+        caps->minImageExtent = (VkExtent2D){0, 0};
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
+    if (!present_out_of_date) {
+        return REAL(vkQueuePresentKHR)(queue, info);
+    }
+    const VkSwapchainPresentFenceInfoKHR *fenced = info->pNext;
+    assert(fenced != NULL && fenced->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR);
+    assert(fenced->swapchainCount == 1 && info->waitSemaphoreCount == 1);
+    const VkSemaphoreSubmitInfo wait = {
+        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = info->pWaitSemaphores[0],
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    const VkSubmitInfo2 submit = {
+        VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = 1,
+        .pWaitSemaphoreInfos = &wait,
+    };
+    /* Out-of-date WSI still queues the wait and fence, without a Wayland commit. */
+    assert(REAL(vkQueueSubmit2)(queue, 1, &submit, fenced->pFences[0]) == VK_SUCCESS);
+    return VK_ERROR_OUT_OF_DATE_KHR;
+}
+
 typedef struct {
+    struct wl_display *server;
+    struct wl_listener disconnect;
+    thrd_t thread;
+    struct wl_display *display;
+    struct wl_compositor *compositor;
+    struct wl_shm *shm;
+    unsigned resized_surfaces;
+} wayland;
+
+typedef struct {
+    wayland *wl;
     struct wl_resource *buffer;
+    struct wl_listener buffer_destroyed;
     struct wl_list callbacks;
+    int32_t committed[2][2];
+    unsigned commits;
 } pending_surface;
 
 static void destroy_resource(struct wl_client *client, struct wl_resource *resource) {
     wl_resource_destroy(resource);
 }
 
+static void clear_buffer(pending_surface *pending) {
+    if (pending->buffer != NULL) {
+        wl_list_remove(&pending->buffer_destroyed.link);
+        pending->buffer = NULL;
+    }
+}
+
+static void buffer_destroyed(struct wl_listener *listener, void *data) {
+    pending_surface *pending = wl_container_of(listener, pending, buffer_destroyed);
+    clear_buffer(pending);
+}
+
 static void attach(struct wl_client *client, struct wl_resource *resource, struct wl_resource *buffer, int32_t x,
                    int32_t y) {
     pending_surface *pending = wl_resource_get_user_data(resource);
+    clear_buffer(pending);
     pending->buffer = buffer;
+    if (buffer != NULL) {
+        wl_resource_add_destroy_listener(buffer, &pending->buffer_destroyed);
+    }
 }
 
 static void damage(struct wl_client *client, struct wl_resource *resource, int32_t x, int32_t y, int32_t width,
@@ -58,9 +128,13 @@ static void finish_callbacks(pending_surface *pending, bool committed) {
 static void commit(struct wl_client *client, struct wl_resource *resource) {
     pending_surface *pending = wl_resource_get_user_data(resource);
     if (pending->buffer != NULL) {
-        assert(wl_shm_buffer_get(pending->buffer) != NULL);
+        struct wl_shm_buffer *shm = wl_shm_buffer_get(pending->buffer);
+        assert(shm != NULL && pending->commits < 2);
+        pending->committed[pending->commits][0] = wl_shm_buffer_get_width(shm);
+        pending->committed[pending->commits][1] = wl_shm_buffer_get_height(shm);
+        pending->commits++;
         wl_buffer_send_release(pending->buffer);
-        pending->buffer = NULL;
+        clear_buffer(pending);
         finish_callbacks(pending, true);
     }
 }
@@ -78,6 +152,14 @@ static const struct wl_surface_interface SURFACE = {
 
 static void destroy_surface(struct wl_resource *resource) {
     pending_surface *pending = wl_resource_get_user_data(resource);
+    if (pending->commits > 0) {
+        assert(pending->committed[0][0] == WIDTH && pending->committed[0][1] == HEIGHT);
+    }
+    if (pending->commits == 2) {
+        assert(pending->committed[1][0] == WIDTH + 3 && pending->committed[1][1] == HEIGHT + 2);
+        pending->wl->resized_surfaces++;
+    }
+    clear_buffer(pending);
     finish_callbacks(pending, false);
     free(pending);
 }
@@ -87,6 +169,8 @@ static void create_surface(struct wl_client *client, struct wl_resource *parent,
         wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(parent), id);
     pending_surface *pending = calloc(1, sizeof *pending);
     assert(resource != NULL && pending != NULL);
+    pending->wl = wl_resource_get_user_data(parent);
+    pending->buffer_destroyed.notify = buffer_destroyed;
     wl_list_init(&pending->callbacks);
     wl_resource_set_implementation(resource, &SURFACE, pending, destroy_surface);
 }
@@ -95,16 +179,8 @@ static void bind_compositor(struct wl_client *client, void *data, uint32_t versi
     static const struct wl_compositor_interface compositor = {.create_surface = create_surface};
     struct wl_resource *resource = wl_resource_create(client, &wl_compositor_interface, (int)version, id);
     assert(resource != NULL);
-    wl_resource_set_implementation(resource, &compositor, NULL, NULL);
+    wl_resource_set_implementation(resource, &compositor, data, NULL);
 }
-
-typedef struct {
-    struct wl_display *server;
-    struct wl_listener disconnect;
-    thrd_t thread;
-    struct wl_display *display;
-    struct wl_compositor *compositor;
-} wayland;
 
 static void disconnected(struct wl_listener *listener, void *data) {
     wayland *wl = wl_container_of(listener, wl, disconnect);
@@ -120,6 +196,8 @@ static void global(void *data, struct wl_registry *registry, uint32_t name, cons
     wayland *wl = data;
     if (strcmp(interface, wl_compositor_interface.name) == 0) {
         wl->compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 4);
+    } else if (strcmp(interface, wl_shm_interface.name) == 0) {
+        wl->shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
     }
 }
 
@@ -130,7 +208,7 @@ static void wayland_open(wayland *wl) {
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
     wl->server = wl_display_create();
     assert(wl->server != NULL && wl_display_init_shm(wl->server) == 0);
-    assert(wl_global_create(wl->server, &wl_compositor_interface, 4, NULL, bind_compositor) != NULL);
+    assert(wl_global_create(wl->server, &wl_compositor_interface, 4, wl, bind_compositor) != NULL);
     struct wl_client *client = wl_client_create(wl->server, sockets[0]);
     assert(client != NULL);
     wl->disconnect.notify = disconnected;
@@ -141,15 +219,32 @@ static void wayland_open(wayland *wl) {
     struct wl_registry *registry = wl_display_get_registry(wl->display);
     static const struct wl_registry_listener listener = {global, global_remove};
     wl_registry_add_listener(registry, &listener, wl);
-    assert(wl_display_roundtrip(wl->display) >= 0 && wl->compositor != NULL);
+    assert(wl_display_roundtrip(wl->display) >= 0 && wl->compositor != NULL && wl->shm != NULL);
     wl_registry_destroy(registry);
 }
 
 static void wayland_close(wayland *wl) {
+    wl_shm_destroy(wl->shm);
     wl_compositor_destroy(wl->compositor);
     wl_display_disconnect(wl->display);
     assert(thrd_join(wl->thread, NULL) == thrd_success);
     wl_display_destroy(wl->server);
+}
+
+static void check_destroyed_attachment(wayland *wl) {
+    int fd = memfd_create("umber-test-shm", MFD_CLOEXEC);
+    assert(fd >= 0 && ftruncate(fd, 4) == 0);
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl->shm, fd, 4);
+    assert(pool != NULL && close(fd) == 0);
+    struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
+    assert(buffer != NULL);
+    wl_shm_pool_destroy(pool);
+    struct wl_surface *surface = wl_compositor_create_surface(wl->compositor);
+    wl_surface_attach(surface, buffer, 0, 0);
+    wl_buffer_destroy(buffer);
+    wl_surface_commit(surface);
+    wl_surface_destroy(surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
 }
 
 typedef struct {
@@ -231,7 +326,7 @@ static void frame_done(void *data, struct wl_callback *callback, uint32_t timest
     wl_callback_destroy(callback);
 }
 
-static void draw(umber *g, umber_target *t, window *win, bool *done) {
+static bool draw(umber *g, umber_target *t, window *win, bool *done) {
     static const struct wl_callback_listener listener = {frame_done};
     struct wl_callback *callback = wl_surface_frame(win->surface);
     assert(wl_callback_add_listener(callback, &listener, done) == 0);
@@ -239,6 +334,41 @@ static void draw(umber *g, umber_target *t, window *win, bool *done) {
         fprintf(stderr, "draw: %s\n", umber_error(g));
         assert(false);
     }
+    if (!umber_vulkan_window_presented(t)) {
+        wl_callback_destroy(callback);
+        return false;
+    }
+    return true;
+}
+
+static void check_skipped_present(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    assert(!umber_vulkan_window_presented(t));
+
+    bool done = false;
+    assert(umber_target_resize(t, WIDTH + 1, HEIGHT));
+    zero_extent = true;
+    assert(!draw(g, t, &win, &done));
+    assert(wl_display_roundtrip(wl->display) >= 0 && !done);
+    zero_extent = false;
+
+    assert(umber_target_resize(t, WIDTH, HEIGHT));
+    present_out_of_date = true;
+    assert(!draw(g, t, &win, &done));
+    assert(wl_display_roundtrip(wl->display) >= 0 && !done);
+    present_out_of_date = false;
+
+    bool retry_done = false;
+    assert(draw(g, t, &win, &retry_done));
+    assert(wl_display_roundtrip(wl->display) >= 0 && retry_done && !done);
+    const umber_command invalid = {.kind = UMBER_TEXT, .text = "x", .length = 1, .p = {NAN, 400}};
+    const umber_frame failed = {.commands = &invalid, .count = 1};
+    assert(umber_draw(g, t, &failed, NULL) == 0 && !umber_vulkan_window_presented(t));
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland frame callback re-arm OK (zero extent and out-of-date present)");
 }
 
 static void check_pixels(umber_target *t, int format) {
@@ -292,16 +422,18 @@ static void churn(wayland *wl, umber_backend *b, umber *g) {
         window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
         umber_target *t = open_target(b, &win);
         bool first = false, resized = false;
-        draw(g, t, &win, &first);
+        assert(draw(g, t, &win, &first));
+        assert(wl_display_roundtrip(wl->display) >= 0 && first);
         assert(umber_target_resize(t, WIDTH + 3, HEIGHT + 2));
         int format = umber_vulkan_capture_presented(t);
         assert(format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM);
-        draw(g, t, &win, &resized);
+        assert(draw(g, t, &win, &resized));
+        assert(wl_display_roundtrip(wl->display) >= 0 && resized);
         assert(strstr(umber_vulkan_describe_target(t), "swapchain=83x44") != NULL);
         check_pixels(t, format);
         umber_target_close(t);
         wl_surface_destroy(win.surface);
-        assert(wl_display_roundtrip(wl->display) >= 0 && first && resized);
+        assert(wl_display_roundtrip(wl->display) >= 0);
         zero_validation(b);
         if (i == 0) {
             settled_fds = fd_count();
@@ -344,14 +476,20 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
     window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
     umber_target *t = open_target(b, &win);
     bool done = false;
-    draw(g, t, &win, &done);
+    assert(draw(g, t, &win, &done));
     assert(wl_display_roundtrip(wl->display) >= 0 && done);
     double elapsed = monotonic_ms() - start;
     umber_target_close(t);
     wl_surface_destroy(win.surface);
     assert(wl_display_roundtrip(wl->display) >= 0);
     if (exercise_churn) {
+        check_destroyed_attachment(wl);
+        check_skipped_present(wl, b, g);
+        puts("Wayland sanitized target churn starting");
+        fflush(stdout);
         churn(wl, b, g);
+        puts("Wayland sanitized full-backend reopen phase");
+        fflush(stdout);
     }
     umber_close(g);
     zero_validation(b);
@@ -397,6 +535,7 @@ int main(int argc, char **argv) {
         assert(fd_count() == starting_fds);
     }
     wayland_close(&wl);
+    assert(wl.resized_surfaces == (reopen ? CHURN : 0));
     assert(fd_count() == process_fds);
     return 0;
 }

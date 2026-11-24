@@ -63,7 +63,7 @@ def check_wayland_overlay(scratch: Path, icd: str | None, vk_cflags: list[str], 
         ["pkg-config", "--cflags", "--libs", "wayland-client", "wayland-server"], text=True
     ))
     common = [
-        CC, "-std=c11", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes", "-Wmissing-prototypes",
+        CC, "-std=c11", "-g", "-rdynamic", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes", "-Wmissing-prototypes",
         "-Wvla", "-Wno-unused-parameter", "-Werror", *vk_cflags, f"-I{ROOT / 'include'}",
         str(ROOT / "tests/test_vulkan_overlay.c"),
     ]

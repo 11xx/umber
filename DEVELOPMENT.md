@@ -228,10 +228,14 @@ unset for translucent content, and check `umber_vulkan_window_alpha` for premult
 support. Pass configured or chosen dimensions in target pixels and update them with
 `umber_target_resize` on later configures.
 
-Request `wl_surface_frame` and install its listener before the `umber_draw` that should
-present the frame. Wayland Vulkan presentation sends the attach, damage and commit requests
-during `vkQueuePresentKHR`. Leave that frame's commit to Vulkan and dispatch the Wayland
-connection to receive its callback. [Vulkan Wayland WSI specification](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)
+Request `wl_surface_frame` and install its listener before calling `umber_draw`. When
+`umber_vulkan_window_presented(target)` is nonzero, leave the frame's attach, damage and commit to
+`vkQueuePresentKHR` and dispatch Wayland for the callback. A skipped draw, such as one with a
+zero-area surface or an out-of-date swapchain, returns 1 from `umber_draw` and 0 from the query.
+When the query returns 0, destroy the callback proxy with `wl_callback_destroy` and clear the
+outstanding callback pointer. Keep the frame pending after a skip and arrange a retry when the
+surface can draw again. Request a fresh callback before that draw. Handle a return of 0 from
+`umber_draw` through `umber_error`. [Vulkan Wayland WSI specification](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)
 
 On hide, stop scheduling frames, release the outstanding callback, and close the target before
 destroying the layer role and `wl_surface`. The core and backend can stay open for the next
@@ -389,11 +393,11 @@ offer surface and swapchain maintenance (`present_fences=on` in `umber_vulkan_de
 `umber_window_target` declines a window, saying so, where they don't. Every present takes a fence,
 and a swapchain made again keeps the one before and its present semaphores, one for each image and
 reused once that image is acquired again, until umber has seen every present to them signal its
-fence and the frames that signalled those semaphores have finished. A present whose fence cannot be
-made is not submitted, and the frame fails with the reason; a present the driver does not enqueue
-(any failure but out of date, surface lost or full-screen exclusivity lost) has its fence destroyed
-unused. Either way the image's semaphore stays signalled, so the swapchain is made again before the
-next frame, and that semaphore goes with the swapchain's retirement.
+fence and the frames that signalled those semaphores have finished. A fence allocation failure
+fails the frame before presentation. A present rejected before Vulkan enqueues the semaphore wait
+and fence signal has its unused fence destroyed. The image's semaphore stays signalled and goes
+with the retired swapchain, which is rebuilt for the next frame. An out-of-date present queues the
+synchronization operations, marks the swapchain stale, and skips the window presentation.
 `umber_vulkan_capture_presented` reads back the swapchain image as the blit left it, in the
 swapchain's byte order, for a four-byte RGBA or BGRA swapchain alone. A lost device's fences count as
 signalled, as nothing it was given runs any more, so what was let go on it goes without waiting. A
