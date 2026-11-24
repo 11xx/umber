@@ -210,6 +210,32 @@ lenses' textures in each slot of the frames in flight that holds no unfinished f
 frame need not show. With no backend, or one without the `prepare` op, it shapes and rasterises
 alone.
 
+### Wayland layer-shell overlays
+
+Open the Vulkan backend with `VK_KHR_surface` and `VK_KHR_wayland_surface` in its instance
+extensions. Create a `wl_surface` and give it a `zwlr_layer_surface_v1` role. Set its layer-shell
+properties, commit the surface without a buffer, then wait for and acknowledge its first configure.
+[Layer-shell protocol](https://raw.githubusercontent.com/swaywm/wlr-protocols/master/unstable/wlr-layer-shell-unstable-v1.xml)
+
+Create a `VkSurfaceKHR` with `vkCreateWaylandSurfaceKHR` using `umber_vulkan_instance` and pass
+it to `umber_window_target` with `transparent = true` and `vsync = false`. Supply
+`make_surface` with a context that can recreate the Vulkan surface on the same live Wayland
+display and surface. Use `clear = 0x00000000` for transparent pixels, leave the opaque region
+unset for translucent content, and check `umber_vulkan_window_alpha` for premultiplied alpha
+support. Pass configured or chosen dimensions in target pixels and update them with
+`umber_target_resize` on later configures.
+
+Request `wl_surface_frame` and install its listener before the `umber_draw` that should
+present the frame. Wayland Vulkan presentation sends the attach, damage and commit requests
+during `vkQueuePresentKHR`. Leave that frame's commit to Vulkan and dispatch the Wayland
+connection to receive its callback. [Vulkan Wayland WSI specification](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)
+
+On hide, stop scheduling frames, release the outstanding callback, and close the target before
+destroying the layer role and `wl_surface`. The core and backend can stay open for the next
+surface; a process that tears down the renderer closes the core before the backend. For fast
+repeated cold opens, create an application cache directory under
+`${XDG_CACHE_HOME:-$HOME/.cache}` and pass it as `pipeline_cache_dir` on every open.
+
 ### Background targets
 
 A caller that draws and reads back work of its own between its frames, a quality gate's steps for
@@ -632,7 +658,14 @@ says `timestamps=none` and the record's GPU time stays 0.
 A program using umber links FreeType, HarfBuzz, libm and threads (`make libs` prints them), and
 needs the Vulkan headers to build; it links no Vulkan library. A program linking the sanitized
 library links the sanitizers' runtimes too (`make sanitized-libs` prints them with the rest); the
-text tests run against it, so a write past one of the text module's tables stops them.
+text and Wayland lifecycle tests run against it. The Wayland check needs the client and server
+development libraries (`wayland-client` and `wayland-server`), Mesa lavapipe with swapchain
+maintenance, and the Khronos validation layer. It runs against a private shared-memory
+compositor, checking real Vulkan Wayland swapchain presentation, resize, premultiplied pixels,
+validation diagnostics and file-descriptor balance. It reports first-present latency on fresh
+processes after seeding the pipeline and Mesa shader caches. That latency depends on the driver
+and machine. The compositor fixture implements the buffer and frame-callback requests used by
+Vulkan WSI.
 
 ```sh
 make OUT=build                       # build/libumber.a
