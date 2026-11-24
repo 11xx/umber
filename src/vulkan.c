@@ -2959,7 +2959,7 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
         t->stale = true;
     }
     if (p == VK_ERROR_OUT_OF_DATE_KHR) {
-        return UMBER_FRAME_SKIPPED;
+        return UMBER_FRAME_PRESENT_OUT_OF_DATE;
     }
     if (p == VK_SUCCESS || p == VK_SUBOPTIMAL_KHR) {
         return UMBER_FRAME_DRAWN;
@@ -3150,7 +3150,7 @@ static bool redraw(vk *v, target *t) {
     }
     int drawn = op_frame(&v->base, &t->base, &plan, rec);
     free(rec);
-    return drawn == UMBER_FRAME_DRAWN;
+    return umber_frame_submitted(drawn);
 }
 
 static bool kept_ready(vk *v, target *t, bool wait) {

@@ -23,6 +23,7 @@ enum { WIDTH = 80, HEIGHT = 42, CHURN = 64, REOPENS = 8 };
 
 static bool zero_extent;
 static bool present_out_of_date;
+static bool lose_device_on_fence_status;
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice device,
                                                                          VkSurfaceKHR surface,
@@ -39,6 +40,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
     if (!present_out_of_date) {
         return REAL(vkQueuePresentKHR)(queue, info);
     }
+    present_out_of_date = false;
     const VkSwapchainPresentFenceInfoKHR *fenced = info->pNext;
     assert(fenced != NULL && fenced->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR);
     assert(fenced->swapchainCount == 1 && info->waitSemaphoreCount == 1);
@@ -55,6 +57,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
     /* Out-of-date WSI still queues the wait and fence, without a Wayland commit. */
     assert(REAL(vkQueueSubmit2)(queue, 1, &submit, fenced->pFences[0]) == VK_SUCCESS);
     return VK_ERROR_OUT_OF_DATE_KHR;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) {
+    if (!lose_device_on_fence_status) {
+        return REAL(vkGetFenceStatus)(device, fence);
+    }
+    lose_device_on_fence_status = false;
+    assert(REAL(vkWaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    return VK_ERROR_DEVICE_LOST;
 }
 
 typedef struct {
@@ -356,8 +367,8 @@ static void check_skipped_present(wayland *wl, umber_backend *b, umber *g) {
     assert(umber_target_resize(t, WIDTH, HEIGHT));
     present_out_of_date = true;
     assert(!draw(g, t, &win, &done));
+    assert(!present_out_of_date);
     assert(wl_display_roundtrip(wl->display) >= 0 && !done);
-    present_out_of_date = false;
 
     bool retry_done = false;
     assert(draw(g, t, &win, &retry_done));
@@ -369,6 +380,55 @@ static void check_skipped_present(wayland *wl, umber_backend *b, umber *g) {
     wl_surface_destroy(win.surface);
     assert(wl_display_roundtrip(wl->display) >= 0);
     puts("Wayland frame callback re-arm OK (zero extent and out-of-date present)");
+}
+
+static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    const umber_command glyph = {.kind = UMBER_TEXT, .x = 4, .y = 4, .w = 20, .h = 20, .p = {13, 400},
+                                 .text = "Z", .length = 1, .colour = RGBA(255, 255, 255, 255)};
+    const umber_frame frame = {.commands = &glyph, .count = 1};
+    umber_record *record = calloc(1, sizeof *record);
+    assert(record != NULL);
+    int w, h;
+
+    assert(umber_vulkan_capture_presented(t));
+    assert(umber_target_resize(t, WIDTH + 1, HEIGHT));
+    zero_extent = true;
+    assert(umber_draw(g, t, &frame, record) && !umber_vulkan_window_presented(t));
+    assert(record->glyph_bytes == 0 && !umber_target_captured(t, &w, &h));
+    zero_extent = false;
+
+    assert(umber_target_resize(t, WIDTH, HEIGHT));
+    present_out_of_date = true;
+    assert(umber_draw(g, t, &frame, record) && !umber_vulkan_window_presented(t));
+    assert(!present_out_of_date && record->glyph_bytes > 0);
+    assert(umber_target_captured(t, &w, &h) && w == WIDTH && h == HEIGHT);
+    uint8_t expected[WIDTH * HEIGHT * 4];
+    assert(umber_target_read(t, expected, sizeof expected));
+    unsigned ink = 0;
+    for (size_t i = 3; i < sizeof expected; i += 4) {
+        ink += expected[i];
+    }
+    assert(ink > 0);
+
+    assert(umber_vulkan_capture_presented(t));
+    present_out_of_date = true;
+    assert(umber_draw(g, t, &frame, record) && !umber_vulkan_window_presented(t));
+    assert(!present_out_of_date && record->glyph_bytes == 0);
+
+    lose_device_on_fence_status = true;
+    present_out_of_date = true;
+    uint8_t recovered[sizeof expected] = {0};
+    assert(umber_target_read(t, recovered, sizeof recovered));
+    assert(!lose_device_on_fence_status && !present_out_of_date && !umber_vulkan_window_presented(t));
+    assert(memcmp(recovered, expected, sizeof recovered) == 0);
+
+    free(record);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland rejected present preserves capture recovery and clears the submitted atlas upload");
 }
 
 static void check_pixels(umber_target *t, int format) {
@@ -485,6 +545,7 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
     if (exercise_churn) {
         check_destroyed_attachment(wl);
         check_skipped_present(wl, b, g);
+        check_submitted_capture(wl, b, g);
         puts("Wayland sanitized target churn starting");
         fflush(stdout);
         churn(wl, b, g);

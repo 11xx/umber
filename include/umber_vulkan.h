@@ -57,7 +57,8 @@ int umber_vulkan_window_presented(const umber_target *t);
 /* Returns non-zero if window target T lost its surface without recovery. */
 int umber_vulkan_surface_lost(const umber_target *t);
 
-/* Requests next frame readback from T's swapchain image; returns its VkFormat or 0. */
+/* Requests next frame readback from T's swapchain image; returns its VkFormat or 0.
+ * A submitted frame can be read even if its present is rejected as out of date. */
 int umber_vulkan_capture_presented(umber_target *t);
 
 /* Returns why B fell back to a CPU device (cpu_retry), or NULL if it did not. */

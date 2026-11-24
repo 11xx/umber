@@ -964,7 +964,7 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     }
     r->cpu_ns[UMBER_SPAN_PRESENT] += waited;
     if (!background) {
-        if (drawn == UMBER_FRAME_DRAWN) {
+        if (umber_frame_submitted(drawn)) {
             umber_text_uploaded(g->text);
         } else {
             g->image_bytes = r->image_bytes;

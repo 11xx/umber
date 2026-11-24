@@ -230,8 +230,8 @@ support. Pass configured or chosen dimensions in target pixels and update them w
 
 Request `wl_surface_frame` and install its listener before calling `umber_draw`. When
 `umber_vulkan_window_presented(target)` is nonzero, leave the frame's attach, damage and commit to
-`vkQueuePresentKHR` and dispatch Wayland for the callback. A skipped draw, such as one with a
-zero-area surface or an out-of-date swapchain, returns 1 from `umber_draw` and 0 from the query.
+`vkQueuePresentKHR` and dispatch Wayland for the callback. A zero-area surface or a present
+rejected as out of date returns 1 from `umber_draw` and 0 from the query.
 When the query returns 0, destroy the callback proxy with `wl_callback_destroy` and clear the
 outstanding callback pointer. Keep the frame pending after a skip and arrange a retry when the
 surface can draw again. Request a fresh callback before that draw. Handle a return of 0 from
@@ -397,7 +397,9 @@ fence and the frames that signalled those semaphores have finished. A fence allo
 fails the frame before presentation. A present rejected before Vulkan enqueues the semaphore wait
 and fence signal has its unused fence destroyed. The image's semaphore stays signalled and goes
 with the retired swapchain, which is rebuilt for the next frame. An out-of-date present queues the
-synchronization operations, marks the swapchain stale, and skips the window presentation.
+synchronization operations and marks the swapchain stale. The submitted frame's glyph uploads and
+capture copy still run. A zero-area swapchain skips submission and leaves pending glyph uploads and
+capture requests for the next draw.
 `umber_vulkan_capture_presented` reads back the swapchain image as the blit left it, in the
 swapchain's byte order, for a four-byte RGBA or BGRA swapchain alone. A lost device's fences count as
 signalled, as nothing it was given runs any more, so what was let go on it goes without waiting. A

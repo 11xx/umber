@@ -78,8 +78,13 @@ typedef struct umber_plan {
 
 enum {
     UMBER_FRAME_DRAWN = 1,
-    UMBER_FRAME_SKIPPED = 2,
+    UMBER_FRAME_SKIPPED,
+    UMBER_FRAME_PRESENT_OUT_OF_DATE,
 };
+
+static inline bool umber_frame_submitted(int result) {
+    return result == UMBER_FRAME_DRAWN || result == UMBER_FRAME_PRESENT_OUT_OF_DATE;
+}
 
 typedef struct umber_backend_ops {
     int (*image)(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba);
