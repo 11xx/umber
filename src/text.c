@@ -554,7 +554,10 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
     hb_direction_t direction = hb_script_get_horizontal_direction(r->script);
     hb_buffer_set_script(t->buffer, r->script);
     hb_buffer_set_direction(t->buffer, direction == HB_DIRECTION_INVALID ? HB_DIRECTION_LTR : direction);
-    hb_shape(s->hb, t->buffer, NULL, 0);
+    if (!hb_shape_full(s->hb, t->buffer, NULL, 0, NULL)) {
+        snprintf(t->error, sizeof t->error, "HarfBuzz could not shape a run");
+        return NULL;
+    }
     unsigned n = 0;
     hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buffer, &n);
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buffer, NULL);

@@ -140,6 +140,7 @@ def main() -> int:
             str(ROOT / "tests/test_text.c"),
             str(OUT / "sanitized/libumber.a"),
             "-Wl,--wrap=hb_buffer_allocation_successful",
+            "-Wl,--wrap=hb_shape_full",
             *san_libs,
             "-o", str(text_bin),
         ])

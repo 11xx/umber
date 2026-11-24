@@ -12,6 +12,7 @@
 #include <string.h>
 
 static unsigned fail_hb_check;
+static bool fail_hb_shape;
 
 hb_bool_t __real_hb_buffer_allocation_successful(hb_buffer_t *buffer);
 hb_bool_t __wrap_hb_buffer_allocation_successful(hb_buffer_t *buffer) {
@@ -19,6 +20,19 @@ hb_bool_t __wrap_hb_buffer_allocation_successful(hb_buffer_t *buffer) {
         return false;
     }
     return __real_hb_buffer_allocation_successful(buffer);
+}
+
+hb_bool_t __real_hb_shape_full(hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features,
+                             unsigned count, const char *const *shapers);
+hb_bool_t __wrap_hb_shape_full(hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features,
+                             unsigned count, const char *const *shapers) {
+    hb_bool_t shaped = __real_hb_shape_full(font, buffer, features, count, shapers);
+    if (fail_hb_shape) {
+        fail_hb_shape = false;
+        assert(shaped && __real_hb_buffer_allocation_successful(buffer));
+        return false;
+    }
+    return shaped;
 }
 
 typedef struct mock_backend {
@@ -240,6 +254,13 @@ static void test_ellipsize_shaping_failures(const char *regular) {
         assert(umber_measure(g, "x", 1, 20, 400, 0, 0, NULL, 0).lines == 0);
         umber_close(g);
     }
+    char why[256] = "";
+    umber *g = umber_open(NULL, &face, 1, why, sizeof why);
+    assert(g != NULL);
+    fail_hb_shape = true;
+    expect_fit_failure(g, "aa", 2, 20, 40);
+    assert(!fail_hb_shape && strstr(umber_error(g), "HarfBuzz could not shape a run") != NULL);
+    umber_close(g);
 }
 
 static void test_text_numeric_domain(const char *regular, const char *bold) {
