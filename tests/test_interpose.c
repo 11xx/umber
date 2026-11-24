@@ -148,10 +148,48 @@ static void test_per_call_error_clearing(const char *font_path) {
     umber_backend_close(b);
 }
 
+static PFN_vkGetInstanceProcAddr real_instance_proc;
+static bool hide_messenger;
+
+static VKAPI_ATTR VkResult VKAPI_CALL reject_messenger(VkInstance instance,
+                                                       const VkDebugUtilsMessengerCreateInfoEXT *info,
+                                                       const VkAllocationCallbacks *allocator,
+                                                       VkDebugUtilsMessengerEXT *messenger) {
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL validation_proc(VkInstance instance, const char *name) {
+    if (strcmp(name, "vkCreateDebugUtilsMessengerEXT") == 0) {
+        return hide_messenger ? NULL : (PFN_vkVoidFunction)reject_messenger;
+    }
+    return real_instance_proc(instance, name);
+}
+
+static void test_validation_registration(void) {
+    void *loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_GLOBAL);
+    assert(loader != NULL);
+    real_instance_proc = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
+    assert(real_instance_proc != NULL);
+    umber_vulkan_options opts = {.frames_in_flight = 1, .validation = true, .cpu = true,
+                                 .get_instance_proc_addr = validation_proc};
+    char why[512] = "";
+    assert(umber_vulkan_open(&opts, why, sizeof why) == NULL);
+    assert(strstr(why, "vkCreateDebugUtilsMessengerEXT") != NULL && strstr(why, "VkResult -3") != NULL);
+    hide_messenger = true;
+    assert(umber_vulkan_open(&opts, why, sizeof why) == NULL);
+    assert(strstr(why, "loader has no vkCreateDebugUtilsMessengerEXT") != NULL);
+    assert(dlclose(loader) == 0);
+    puts("test_interpose validation registration OK");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s FONT.ttf\n", argv[0]);
+        fprintf(stderr, "usage: %s FONT.ttf | --validation-registration\n", argv[0]);
         return 2;
+    }
+    if (strcmp(argv[1], "--validation-registration") == 0) {
+        test_validation_registration();
+        return 0;
     }
     test_device_ranking();
     test_per_call_error_clearing(argv[1]);

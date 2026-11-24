@@ -671,8 +671,9 @@ maintenance, and the Khronos validation layer. It runs against a private shared-
 compositor, checking real Vulkan Wayland swapchain presentation, resize, premultiplied pixels,
 validation diagnostics and file-descriptor balance. It reports first-present latency on fresh
 processes after seeding the pipeline and Mesa shader caches. That latency depends on the driver
-and machine. The compositor fixture implements the buffer and frame-callback requests used by
-Vulkan WSI.
+and machine. Set `VK_DRIVER_FILES` (or `VK_ICD_FILENAMES`) to select a lavapipe manifest outside
+the system driver directories. The compositor fixture implements the buffer and frame-callback
+requests used by Vulkan WSI.
 
 ```sh
 make OUT=build                       # build/libumber.a

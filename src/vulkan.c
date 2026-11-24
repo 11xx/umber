@@ -1695,10 +1695,15 @@ static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
     if (o->validation) {
         PFN_vkCreateDebugUtilsMessengerEXT make =
             (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(v->instance, "vkCreateDebugUtilsMessengerEXT");
-        messenger.pNext = NULL;
-        if (make != NULL) {
-            make(v->instance, &messenger, NULL, &v->messenger);
+        if (make == NULL) {
+            return fail_error(v, "the Vulkan loader has no vkCreateDebugUtilsMessengerEXT");
         }
+        messenger.pNext = NULL;
+        VkDebugUtilsMessengerEXT registered = VK_NULL_HANDLE;
+        if (!check(v, make(v->instance, &messenger, NULL, &registered), "vkCreateDebugUtilsMessengerEXT")) {
+            return false;
+        }
+        v->messenger = registered;
     }
     return true;
 }

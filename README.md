@@ -19,7 +19,8 @@ yet. `src/backend.h` is an internal contract and not yet a promised public exten
 - FreeType (`freetype2`) and HarfBuzz (`harfbuzz`) development packages
 - Vulkan headers (`vulkan`) — `libvulkan.so.1` is loaded dynamically at run time and not linked
 - Python 3 and `clang-format` for style and test checks
-- Mesa lavapipe and the Khronos validation layer to run the Vulkan tests and example
+- Mesa lavapipe and the Khronos validation layer for the Vulkan tests
+- A Vulkan CPU driver, such as lavapipe, for the offscreen example
 - Wayland client and server development packages for the private compositor test
 
 ## Build, test and install

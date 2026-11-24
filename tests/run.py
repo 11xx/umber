@@ -10,6 +10,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
+from collections.abc import Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,26 +41,56 @@ def check_font_digests() -> None:
     print("test_fonts OK")
 
 
-def find_lavapipe_icd() -> str | None:
-    candidates = [
-        "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
-        "/usr/share/vulkan/icd.d/lvp_icd.json",
-        "/etc/vulkan/icd.d/lvp_icd.x86_64.json",
-    ]
+def lavapipe_library(manifest: Path) -> str | None:
+    try:
+        driver = json.loads(manifest.read_text())["ICD"]["library_path"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(driver, str) or not re.fullmatch(r"libvulkan_lvp\.so(?:\.\d+)*", Path(driver).name):
+        return None
+    if "/" in driver:
+        library = manifest.parent / driver
+        return str(library) if library.is_file() else None
+    return driver
+
+
+def find_lavapipe_icd(env: Mapping[str, str]) -> tuple[Path, str] | None:
+    configured = env.get("VK_DRIVER_FILES", env.get("VK_ICD_FILENAMES", ""))
+    candidates = [Path(item).absolute() for item in configured.split(os.pathsep) if item]
+    candidates.extend((Path("/usr/share/vulkan/icd.d"), Path("/etc/vulkan/icd.d")))
     for path in candidates:
-        if os.path.exists(path):
-            return path
+        for manifest in sorted(path.glob("*.json")) if path.is_dir() else (path,):
+            driver = lavapipe_library(manifest)
+            if driver is not None:
+                return manifest, driver
     return None
 
 
-def check_wayland_overlay(scratch: Path, icd: str | None, vk_cflags: list[str], libs: list[str],
+def overlay_phase(name: str, cmd: list[str], env: dict[str, str], timeout: int,
+                  capture_validation: bool = False) -> None:
+    print(f"Wayland overlay {name} starting (timeout {timeout}s)", flush=True)
+    start = time.monotonic()
+    try:
+        result = subprocess.run(cmd, env=env, timeout=timeout, text=True,
+                                stderr=subprocess.PIPE if capture_validation else None)
+    except subprocess.TimeoutExpired as error:
+        if error.stderr:
+            sys.stderr.write(error.stderr.decode(errors="replace"))
+        raise SystemExit(f"Wayland overlay {name} timed out after {timeout}s") from None
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    if result.returncode:
+        raise SystemExit(f"Wayland overlay {name} failed (exit status {result.returncode})")
+    if capture_validation and re.search(r"umber: validation (?:error|warning):", result.stderr):
+        raise SystemExit(f"Wayland overlay {name} reported Vulkan validation diagnostics")
+    print(f"Wayland overlay {name} OK ({time.monotonic() - start:.2f}s)", flush=True)
+
+
+def check_wayland_overlay(scratch: Path, icd: tuple[Path, str] | None, vk_cflags: list[str], libs: list[str],
                           san_libs: list[str]) -> None:
     if icd is None:
-        raise SystemExit("Wayland overlay check requires a lavapipe ICD")
-    manifest = Path(icd)
-    driver = json.loads(manifest.read_text())["ICD"]["library_path"]
-    if "/" in driver:
-        driver = str(manifest.parent / driver)
+        raise SystemExit("Wayland overlay check requires a lavapipe ICD (set VK_DRIVER_FILES to its manifest)")
+    manifest, driver = icd
     wayland = shlex.split(subprocess.check_output(
         ["pkg-config", "--cflags", "--libs", "wayland-client", "wayland-server"], text=True
     ))
@@ -76,24 +108,21 @@ def check_wayland_overlay(scratch: Path, icd: str | None, vk_cflags: list[str], 
         directory.mkdir(mode=0o700)
     env = dict(os.environ)
     env.pop("VK_ADD_DRIVER_FILES", None)
-    env.update(VK_DRIVER_FILES=icd, VK_ICD_FILENAMES=icd, XDG_RUNTIME_DIR=str(runtime),
+    env.update(VK_DRIVER_FILES=str(manifest), VK_ICD_FILENAMES=str(manifest), XDG_RUNTIME_DIR=str(runtime),
                MESA_SHADER_CACHE_DIR=str(shaders), MESA_SHADER_CACHE_DISABLE="false")
     args = [str(REGULAR), str(cache)]
-    subprocess.run([str(fast), *args, "seed"], check=True, env=env, timeout=30)
-    for _ in range(5):
-        subprocess.run([str(fast), *args, "latency"], check=True, env=env, timeout=30)
+    overlay_phase("cache seed", [str(fast), *args, "seed"], env, 30)
+    for i in range(5):
+        overlay_phase(f"warm-cache sample {i + 1}/5", [str(fast), *args, "latency"], env, 30)
     env["ASAN_OPTIONS"] = f"{env.get('ASAN_OPTIONS', '')}:detect_leaks=1"
-    result = subprocess.run([str(sanitized), *args, "reopen", driver], env=env, timeout=30,
-                            stderr=subprocess.PIPE, text=True)
-    sys.stderr.write(result.stderr)
-    result.check_returncode()
-    if re.search(r"umber: validation (?:error|warning):", result.stderr):
-        raise SystemExit("Wayland overlay check reported Vulkan validation diagnostics at teardown")
+    overlay_phase("sanitized churn and teardown", [str(sanitized), *args, "reopen", driver], env, 180,
+                  capture_validation=True)
 
 
 def main() -> int:
     check_font_digests()
     run([sys.executable, str(ROOT / "tests/test_pinned.py")])
+    run([sys.executable, "-B", str(ROOT / "tests/test_runner.py")])
 
     libs = shlex.split(subprocess.check_output(["make", "-s", "-C", str(ROOT), "libs"], text=True))
     san_libs = shlex.split(subprocess.check_output(["make", "-s", "-C", str(ROOT), "sanitized-libs"], text=True))
@@ -117,10 +146,10 @@ def main() -> int:
         run([str(text_bin), str(REGULAR), str(BOLD), str(FALLBACK)])
 
         # 2. Vulkan rendering, lifecycle, pipeline cache, interposer, and example.
-        icd = find_lavapipe_icd()
         vk_env = dict(os.environ)
+        icd = find_lavapipe_icd(vk_env)
         if icd and "VK_ICD_FILENAMES" not in vk_env and "VK_DRIVER_FILES" not in vk_env:
-            vk_env["VK_ICD_FILENAMES"] = icd
+            vk_env["VK_ICD_FILENAMES"] = str(icd[0])
 
         vk_bin = scratch / "test_vulkan"
         run([
@@ -149,6 +178,7 @@ def main() -> int:
             "-o", str(interpose_bin),
         ])
         run([str(interpose_bin), str(REGULAR)], env=vk_env)
+        run([str(interpose_bin), "--validation-registration"], env=vk_env)
 
         example_bin = scratch / "offscreen_ppm"
         ppm_out = scratch / "example.ppm"
