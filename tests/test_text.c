@@ -120,6 +120,85 @@ static void test_face_limit_and_measure(const char *regular, const char *bold, c
     umber_close(g);
 }
 
+static umber_extent measure_line(umber *g, const char *text) {
+    return umber_measure(g, text, (uint32_t)strlen(text), 19.5f, 700, 1, 0, NULL, 0);
+}
+
+static void expect_fit(umber *g, const char *text, float width, umber_ellipsize_mode mode, const char *expected) {
+    char out[64];
+    size_t capacity = strlen(expected) + 1;
+    assert(capacity < sizeof out);
+    memset(out, '!', sizeof out);
+    umber_extent extent;
+    assert(umber_ellipsize(g, text, (uint32_t)strlen(text), 19.5f, 700, 1, width, mode, out, sizeof out, &extent));
+    assert(strcmp(out, expected) == 0 && out[capacity] == '!');
+    umber_extent measured = measure_line(g, out);
+    assert(extent.width == measured.width && extent.width <= width);
+    assert(extent.line == measured.line && extent.lines == 1 && extent.breaks == 0);
+}
+
+static void test_ellipsize(const char *regular, const char *fallback) {
+    char why[256] = "";
+    umber_face faces[] = {
+        {.path = regular, .family = 1, .weight = 400},
+        {.path = fallback, .family = 2, .weight = 400},
+    };
+    umber *g = umber_open(NULL, faces, 2, why, sizeof why);
+    assert(g != NULL);
+
+    const struct {
+        const char *text;
+        const char *end;
+        const char *start;
+    } cases[] = {
+        {"abcdef", "abc…", "…def"},   {"éabcdñ", "éa…", "…dñ"},
+        {"字abcd界", "字a…", "…d界"}, {"🙂abcd😎", "🙂a…", "…d😎"},
+        {"éabcdefñ", "é…", "…ñ"},     {"👩🏽‍💻abcdef🇵🇱", "👩🏽‍💻…", "…🇵🇱"},
+    };
+    const umber_ellipsize_mode modes[] = {UMBER_ELLIPSIZE_START, UMBER_ELLIPSIZE_END};
+    float ellipsis = measure_line(g, "…").width;
+    for (size_t m = 0; m < sizeof modes / sizeof *modes; m++) {
+        umber_ellipsize_mode mode = modes[m];
+        expect_fit(g, "", 0, mode, "");
+        expect_fit(g, "abcdef", ellipsis - 0.5f, mode, "");
+        expect_fit(g, "abcdef", ellipsis, mode, "…");
+        expect_fit(g, "a👩🏽‍💻b", measure_line(g, "a…👩").width, mode,
+                   mode == UMBER_ELLIPSIZE_END ? "a…" : "…b");
+        expect_fit(g, "ab🇵🇱cd", measure_line(g, "ab🇵…").width, mode, mode == UMBER_ELLIPSIZE_END ? "ab…" : "…cd");
+        for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+            const char *text = cases[i].text;
+            const char *truncated = mode == UMBER_ELLIPSIZE_END ? cases[i].end : cases[i].start;
+            expect_fit(g, text, measure_line(g, text).width, mode, text);
+            expect_fit(g, text, measure_line(g, truncated).width, mode, truncated);
+        }
+
+        char out[8] = "untouch";
+        umber_extent extent = {17, 42, 5, 4};
+        assert(!umber_ellipsize(g, "abcdef", 6, 19.5f, 700, 1, ellipsis, mode, out, 3, &extent));
+        assert(!umber_ellipsize(g, "abcdef", 6, 19.5f, 700, 1, 200, mode, out, 6, &extent));
+        assert(!umber_ellipsize(g, "", 0, 19.5f, 700, 1, 0, mode, out, 0, &extent));
+        assert(!umber_ellipsize(g, "a\nb", 3, 19.5f, 700, 1, 200, mode, out, sizeof out, &extent));
+        assert(!umber_ellipsize(g, "a\0b", 3, 19.5f, 700, 1, 200, mode, out, sizeof out, &extent));
+        assert(strcmp(out, "untouch") == 0);
+        assert(extent.width == 17 && extent.line == 42 && extent.lines == 5 && extent.breaks == 4);
+
+        const char span[] = {'a', 'b', 'c'};
+        assert(umber_ellipsize(g, span, sizeof span, 19.5f, 700, 1, 200, mode, out, 4, NULL));
+        assert(strcmp(out, "abc") == 0);
+        assert(umber_ellipsize(g, "abcdef", 6, 19.5f, 700, 1, ellipsis, mode, out, 4, NULL));
+        assert(strcmp(out, "…") == 0);
+        assert(umber_ellipsize(g, NULL, 0, 19.5f, 700, 1, 0, mode, out, 1, &extent));
+        assert(out[0] == '\0' && extent.width == 0 && extent.lines == 1);
+        char long_line[512];
+        memset(long_line, 'a', sizeof long_line);
+        const char *expected = mode == UMBER_ELLIPSIZE_END ? "aaa…" : "…aaa";
+        assert(umber_ellipsize(g, long_line, sizeof long_line, 19.5f, 700, 1, measure_line(g, expected).width, mode,
+                               long_line, sizeof long_line, NULL));
+        assert(strcmp(long_line, expected) == 0);
+    }
+    umber_close(g);
+}
+
 static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
     mock_backend mb = {.base = {.ops = &MOCK_OPS, .no_lenses = true}};
     char why[256] = "";
@@ -182,6 +261,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     test_face_limit_and_measure(argv[1], argv[2], argv[3]);
+    test_ellipsize(argv[1], argv[3]);
     test_mock_lenses_and_clipped_glyph_pixels(argv[1]);
     printf("test_text OK\n");
     return 0;

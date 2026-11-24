@@ -7,6 +7,7 @@
 #include FT_TRUETYPE_TABLES_H
 #include <hb-ft.h>
 #include <hb.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -386,7 +387,7 @@ static uint32_t step_utf8(const char **p, const char *end) {
     const uint8_t *s = (const uint8_t *)*p;
     uint32_t c = s[0];
     int n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-    if ((const char *)s + n > end) {
+    if (end - *p < n) {
         n = 1;
     }
     if (n == 2) {
@@ -876,6 +877,121 @@ umber_extent umber_text_measure(umber_text *t, const char *text, uint32_t length
     }
     t->measuring = false;
     return out;
+}
+
+static const char ELLIPSIS[] = "…";
+enum { ELLIPSIS_BYTES = sizeof ELLIPSIS - 1, FIT_LOCAL = 256 };
+
+static bool regional_indicator(uint32_t cp) {
+    return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+static uint32_t fit_cuts(const char *text, uint32_t length, uint32_t *cuts) {
+    hb_unicode_funcs_t *unicode = hb_unicode_funcs_get_default();
+    const char *end = text + length;
+    uint32_t count = 0, before = 0, indicators = 0;
+    for (const char *p = text; p < end;) {
+        uint32_t at = (uint32_t)(p - text);
+        uint32_t cp = step_utf8(&p, end);
+        hb_unicode_general_category_t category = hb_unicode_general_category(unicode, cp);
+        bool mark = category == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK ||
+                    category == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
+                    category == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK;
+        bool joined = cp == 0x200c || cp == 0x200d || before == 0x200d;
+        bool emoji = (cp >= 0x1f3fb && cp <= 0x1f3ff) || (cp >= 0xe0020 && cp <= 0xe007f);
+        bool indicator = regional_indicator(cp);
+        if (at == 0 || !(mark || joined || emoji || (indicator && indicators % 2 != 0))) {
+            cuts[count++] = at;
+        }
+        indicators = indicator ? indicators + 1 : 0;
+        before = cp;
+    }
+    cuts[count] = length;
+    return count;
+}
+
+static uint32_t fit_candidate(char *out, const char *text, uint32_t length, uint32_t at, umber_ellipsize_mode mode) {
+    if (mode == UMBER_ELLIPSIZE_START) {
+        memcpy(out, ELLIPSIS, ELLIPSIS_BYTES);
+        memcpy(out + ELLIPSIS_BYTES, text + at, length - at);
+        return length - at + ELLIPSIS_BYTES;
+    }
+    memcpy(out, text, at);
+    memcpy(out + at, ELLIPSIS, ELLIPSIS_BYTES);
+    return at + ELLIPSIS_BYTES;
+}
+
+static int fit_copy(char *out, size_t capacity, const char *text, uint32_t length, umber_extent measured,
+                    umber_extent *result) {
+    if (capacity <= length) {
+        return 0;
+    }
+    memmove(out, text, length);
+    out[length] = '\0';
+    if (result != NULL) {
+        *result = measured;
+    }
+    return 1;
+}
+
+int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                    float max_width, umber_ellipsize_mode mode, char *out, size_t capacity, umber_extent *out_extent) {
+    if (g == NULL || out == NULL || capacity == 0 || !(max_width >= 0) || length > INT_MAX - ELLIPSIS_BYTES ||
+        (mode != UMBER_ELLIPSIZE_START && mode != UMBER_ELLIPSIZE_END) || (text == NULL && length != 0)) {
+        return 0;
+    }
+    if (length == 0) {
+        text = "";
+    }
+    if (memchr(text, '\0', length) || memchr(text, '\n', length) || memchr(text, '\r', length)) {
+        return 0;
+    }
+    umber_extent measured = umber_measure(g, text, length, size, weight, family, 0, NULL, 0);
+    if (measured.width <= max_width) {
+        return fit_copy(out, capacity, text, length, measured, out_extent);
+    }
+    measured = umber_measure(g, ELLIPSIS, ELLIPSIS_BYTES, size, weight, family, 0, NULL, 0);
+    if (measured.width > max_width) {
+        measured.width = 0;
+        return fit_copy(out, capacity, "", 0, measured, out_extent);
+    }
+
+    uint32_t local_cuts[FIT_LOCAL + 1];
+    char local_candidate[FIT_LOCAL + ELLIPSIS_BYTES];
+    uint32_t *cuts = local_cuts;
+    char *candidate = local_candidate;
+    if (length > FIT_LOCAL) {
+        size_t slots = (size_t)length + 1;
+        if (slots > (SIZE_MAX - length - ELLIPSIS_BYTES) / sizeof *cuts) {
+            return 0;
+        }
+        cuts = malloc(slots * sizeof *cuts + length + ELLIPSIS_BYTES);
+        if (cuts == NULL) {
+            return 0;
+        }
+        candidate = (char *)(cuts + slots);
+    }
+    uint32_t count = fit_cuts(text, length, cuts);
+    uint32_t low = 0, high = count;
+    while (high - low > 1) {
+        uint32_t mid = low + (high - low) / 2;
+        uint32_t at = cuts[mode == UMBER_ELLIPSIZE_START ? count - mid : mid];
+        uint32_t bytes = fit_candidate(candidate, text, length, at, mode);
+        umber_extent trial = umber_measure(g, candidate, bytes, size, weight, family, 0, NULL, 0);
+        if (trial.width <= max_width) {
+            low = mid;
+            measured = trial;
+        } else {
+            high = mid;
+        }
+    }
+    uint32_t at = cuts[mode == UMBER_ELLIPSIZE_START ? count - low : low];
+    uint32_t bytes = fit_candidate(candidate, text, length, at, mode);
+    int copied = fit_copy(out, capacity, candidate, bytes, measured, out_extent);
+    if (cuts != local_cuts) {
+        free(cuts);
+    }
+    return copied;
 }
 
 int umber_text_place(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,

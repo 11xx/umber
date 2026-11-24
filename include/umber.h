@@ -250,6 +250,17 @@ typedef struct umber_extent {
 umber_extent umber_measure(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
                            float wrap, uint32_t *breaks, uint32_t capacity);
 
+typedef enum umber_ellipsize_mode {
+    UMBER_ELLIPSIZE_START, /* keep a suffix after U+2026 */
+    UMBER_ELLIPSIZE_END, /* keep a prefix before U+2026 */
+} umber_ellipsize_mode;
+
+/* Fits one valid UTF-8 line to MAX_WIDTH px (nonnegative), with no NUL, CR or LF in TEXT.
+ * Returns 1 and writes NUL-terminated OUT (empty if U+2026 cannot fit) and optional OUT_EXTENT.
+ * Returns 0 on failure, including insufficient CAPACITY, leaving OUT and OUT_EXTENT untouched. */
+int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                    float max_width, umber_ellipsize_mode mode, char *out, size_t capacity, umber_extent *out_extent);
+
 /* Overlay view passed to umber_overlay_draw; valid only during the callback. */
 typedef struct umber_overlay_view {
     const umber_frame *frame;
