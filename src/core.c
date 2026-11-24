@@ -3,6 +3,7 @@
 #include "backend.h"
 #include "text.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -233,9 +234,34 @@ void umber_image_drop(umber *g, uint32_t ref) {
     g->images[ref] = false;
 }
 
+static bool text_size(float size, int *px) {
+    if (!(size > 0) || (double)size > INT_MAX) {
+        return false;
+    }
+    *px = (int)lroundf(size);
+    return true;
+}
+
+bool umber_measure_checked(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                           float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out) {
+    int px;
+    if (g == NULL || !text_size(size, &px) || !isfinite(wrap) || length > INT_MAX || (text == NULL && length != 0) ||
+        (breaks == NULL && capacity != 0)) {
+        return false;
+    }
+    if (!umber_text_measure(g->text, text != NULL ? text : "", length, px, weight, family, wrap, breaks, capacity,
+                            out)) {
+        snprintf(g->error, sizeof g->error, "%s", umber_text_error(g->text));
+        return false;
+    }
+    return true;
+}
+
 umber_extent umber_measure(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
                            float wrap, uint32_t *breaks, uint32_t capacity) {
-    return umber_text_measure(g->text, text, length, (int)lroundf(size), weight, family, wrap, breaks, capacity);
+    umber_extent out = {0};
+    umber_measure_checked(g, text, length, size, weight, family, wrap, breaks, capacity, &out);
+    return out;
 }
 
 static umber_instance *instance(umber *g) {
@@ -460,10 +486,16 @@ static void clip_of(const int32_t *clips, uint32_t count, uint16_t n, float out[
 
 static intake_status take_in_text(umber *g, const umber_command *c, const float clip[4], umber_element_cost *ec,
                                   umber_record *r, bool own) {
+    int px;
+    double weight = c->p[1];
+    if (!text_size(c->p[0], &px) || !isfinite(weight) || weight < INT_MIN || weight > INT_MAX || c->length > INT_MAX) {
+        snprintf(g->error, sizeof g->error, "text size, weight or length is out of range");
+        return INTAKE_FAILED;
+    }
     float box[4] = {c->x, c->y, c->w, c->h};
     float right = 0;
-    int n = umber_text_place(g->text, c->text, c->length, (int)lroundf(c->p[0]), (int)c->p[1], c->ref, box,
-                             c->p[2] != 0, g->placed, GLYPHS_PER_TEXT, &right);
+    int n = umber_text_place(g->text, c->text, c->length, px, (int)weight, c->ref, box, c->p[2] != 0, g->placed,
+                             GLYPHS_PER_TEXT, &right);
     if (n == UMBER_TEXT_PLACE_FAILED) {
         snprintf(g->error, sizeof g->error, "%s", umber_text_error(g->text));
         return INTAKE_FAILED;

@@ -134,9 +134,10 @@ pixel past the last. Measuring keeps the runs it shapes in the kept-run table dr
 counts them apart in the record. The kept runs' glyphs share one pool of 1,048,576; a run that does
 not fit what is left empties the table, and a run longer than the pool grows it to hold that run.
 
-`umber_ellipsize` fits one valid UTF-8 line within a width in pixels using the same measuring path.
-Pass the byte length and a writable buffer whose capacity includes the terminating NUL. Text that
-fits, including an exact fit, is copied byte for byte. `UMBER_ELLIPSIZE_START` keeps a suffix after
+`umber_ellipsize` fits a caller-supplied valid UTF-8 line within a finite, nonnegative width in pixels
+using the same measuring path. Pass a positive size that fits in an `int`, the byte length, and a
+writable buffer whose capacity includes the terminating NUL. Text that fits, including an exact
+fit, is copied byte for byte. `UMBER_ELLIPSIZE_START` keeps a suffix after
 U+2026, and `UMBER_ELLIPSIZE_END` keeps a prefix before it. If the ellipsis is too wide, the result
 is an empty line. Input and output may share a buffer. The function returns 1 on success and can
 give the resulting `umber_extent`; it returns 0 and leaves both outputs untouched if the buffer is
@@ -144,10 +145,12 @@ too small or the call fails. Use the output bytes as the text of a `UMBER_TEXT` 
 same size, weight and family.
 
 The search uses a logarithmic number of measurements and shapes each candidate with its ellipsis
-in place. A cut is at a UTF-8 codepoint boundary. Combining marks, variation selectors, emoji
-modifiers, emoji tag sequences, regional indicator pairs and ZWJ sequences stay together. Widths
-can vary with shaping context, so the resulting text fits without a guarantee that it retains
-the most possible characters.
+in place. Cuts fall between UTF-8 code points. Marks (including variation selectors), emoji
+modifiers, emoji tags, and ZWNJ stay with the preceding code point. ZWJ joins both adjacent sides,
+and consecutive regional indicators are grouped in pairs from the start of each run. These cut
+rules cover a subset of UAX #29 grapheme boundaries. For example, a cut may fall between Hangul
+leading and vowel Jamo or after the virama inside an Indic conjunct. Widths can vary with shaping
+context, so the resulting text fits without a guarantee that it retains the most possible characters.
 
 A lens takes what the frame holds when its backdrop command is about to draw: the frame's pass
 breaks, the region around the lens is averaged down by a tent to a texel every `factor` pixels (the

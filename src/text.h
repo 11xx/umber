@@ -27,8 +27,10 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, int px, i
 /* Returns the first sticky text error, or NULL if none. */
 const char *umber_text_error(const umber_text *t);
 
-umber_extent umber_text_measure(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
-                                float wrap, uint32_t *breaks, uint32_t capacity);
+bool umber_measure_checked(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                           float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out);
+bool umber_text_measure(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
+                        float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out);
 
 /* Returns atlas RGBA pixels and writes the changed rectangle (x, y, w, h) into DIRTY. */
 const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4]);

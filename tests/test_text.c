@@ -4,9 +4,22 @@
 #include "umber.h"
 
 #include <assert.h>
+#include <hb.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static unsigned fail_hb_check;
+
+hb_bool_t __real_hb_buffer_allocation_successful(hb_buffer_t *buffer);
+hb_bool_t __wrap_hb_buffer_allocation_successful(hb_buffer_t *buffer) {
+    if (fail_hb_check != 0 && --fail_hb_check == 0) {
+        return false;
+    }
+    return __real_hb_buffer_allocation_successful(buffer);
+}
 
 typedef struct mock_backend {
     umber_backend base;
@@ -199,6 +212,69 @@ static void test_ellipsize(const char *regular, const char *fallback) {
     umber_close(g);
 }
 
+static void expect_fit_failure(umber *g, const char *text, uint32_t length, float size, float width) {
+    char out[1024] = "untouched";
+    const char expected[sizeof out] = "untouched";
+    umber_extent extent = {17, 42, 5, 4};
+    assert(!umber_ellipsize(g, text, length, size, 400, 0, width, UMBER_ELLIPSIZE_END, out, sizeof out, &extent));
+    assert(memcmp(out, expected, sizeof out) == 0);
+    assert(extent.width == 17 && extent.line == 42 && extent.lines == 5 && extent.breaks == 4);
+}
+
+static void test_ellipsize_shaping_failures(const char *regular) {
+    const umber_face face = {.path = regular};
+    char input[512];
+    memset(input, 'a', sizeof input);
+    /* Whole line, ellipsis and first binary-search candidate each shape a new run. */
+    for (unsigned step = 1; step <= 3; step++) {
+        char why[256] = "";
+        umber *g = umber_open(NULL, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        fail_hb_check = step;
+        const char *text = step == 1 ? "aa" : input;
+        uint32_t length = step == 1 ? 2 : sizeof input;
+        expect_fit_failure(g, text, length, 20, 40);
+        assert(fail_hb_check == 0 && strstr(umber_error(g), "shaping a run: no memory") != NULL);
+        expect_fit_failure(g, text, length, 20, 40);
+        expect_fit_failure(g, "", 0, 20, 40);
+        assert(umber_measure(g, "x", 1, 20, 400, 0, 0, NULL, 0).lines == 0);
+        umber_close(g);
+    }
+}
+
+static void test_text_numeric_domain(const char *regular, const char *bold) {
+    char why[256] = "";
+    const umber_face faces[] = {{.path = bold, .weight = 700}, {.path = regular, .weight = 400}};
+    umber *g = umber_open(NULL, faces, 2, why, sizeof why);
+    assert(g != NULL);
+    const float bad_sizes[] = {NAN, INFINITY, -INFINITY, -1, 0, (float)((double)INT_MAX + 1)};
+    for (size_t i = 0; i < sizeof bad_sizes / sizeof *bad_sizes; i++) {
+        expect_fit_failure(g, "A", 1, bad_sizes[i], 40);
+        assert(umber_measure(g, "A", 1, bad_sizes[i], 400, 0, 0, NULL, 0).lines == 0);
+    }
+    const float bad_widths[] = {NAN, INFINITY, -INFINITY, -1};
+    for (size_t i = 0; i < sizeof bad_widths / sizeof *bad_widths; i++) {
+        expect_fit_failure(g, "A", 1, 20, bad_widths[i]);
+    }
+    assert(umber_measure(g, "A", 1, 20, 400, 0, NAN, NULL, 0).lines == 0);
+    assert(umber_measure(g, "A", 1, 20, 400, 0, INFINITY, NULL, 0).lines == 0);
+    char out[2];
+    umber_extent extent;
+    assert(umber_ellipsize(g, "A", 1, 20, INT_MIN, 0, 40, UMBER_ELLIPSIZE_END, out, sizeof out, &extent));
+    assert(strcmp(out, "A") == 0 && extent.width == umber_measure(g, "A", 1, 20, 400, 0, 0, NULL, 0).width);
+
+    /* Individual glyphs fit, but their accumulated pen exceeds the pixel range. */
+    const uint32_t length = 140000;
+    char *long_line = malloc(length);
+    assert(long_line != NULL);
+    assert(umber_measure(g, "a", 1, 30000, 400, 0, 0, NULL, 0).width > (double)INT_MAX / length);
+    memset(long_line, 'a', length);
+    expect_fit_failure(g, long_line, length, 30000, 40);
+    assert(strstr(umber_error(g), "text extent exceeds") != NULL);
+    free(long_line);
+    umber_close(g);
+}
+
 static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
     mock_backend mb = {.base = {.ops = &MOCK_OPS, .no_lenses = true}};
     char why[256] = "";
@@ -262,6 +338,8 @@ int main(int argc, char **argv) {
     }
     test_face_limit_and_measure(argv[1], argv[2], argv[3]);
     test_ellipsize(argv[1], argv[3]);
+    test_ellipsize_shaping_failures(argv[1]);
+    test_text_numeric_domain(argv[1], argv[2]);
     test_mock_lenses_and_clipped_glyph_pixels(argv[1]);
     printf("test_text OK\n");
     return 0;

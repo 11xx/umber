@@ -246,6 +246,7 @@ typedef struct umber_extent {
 } umber_extent;
 
 /* Measures UTF-8 TEXT at SIZE px and WEIGHT in FAMILY; writes up to CAPACITY break offsets.
+ * SIZE must be positive and fit in int pixels; WRAP must be finite. Returns a zero extent on failure.
  * Needs no backend; borrows TEXT until return. */
 umber_extent umber_measure(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
                            float wrap, uint32_t *breaks, uint32_t capacity);
@@ -255,8 +256,10 @@ typedef enum umber_ellipsize_mode {
     UMBER_ELLIPSIZE_END, /* keep a prefix before U+2026 */
 } umber_ellipsize_mode;
 
-/* Fits one valid UTF-8 line to MAX_WIDTH px (nonnegative), with no NUL, CR or LF in TEXT.
- * Returns 1 and writes NUL-terminated OUT (empty if U+2026 cannot fit) and optional OUT_EXTENT.
+/* Fits caller-supplied valid UTF-8 without NUL, CR or LF to finite, nonnegative MAX_WIDTH px.
+ * Keeps marks, ZWJ sequences, emoji modifiers/tags and regional indicator pairs together.
+ * Uses limited cut rules; Hangul Jamo and Indic conjuncts can split (see DEVELOPMENT.md). */
+/* Returns 1 and writes NUL-terminated OUT (empty if U+2026 cannot fit) and optional OUT_EXTENT.
  * Returns 0 on failure, including insufficient CAPACITY, leaving OUT and OUT_EXTENT untouched. */
 int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
                     float max_width, umber_ellipsize_mode mode, char *out, size_t capacity, umber_extent *out_extent);

@@ -103,8 +103,8 @@ struct umber_text {
     uint32_t measured, measure_shaped, measure_hits;
 };
 
-static int css_weight_distance(int weight, int has) {
-    int d = has - weight;
+static int64_t css_weight_distance(int weight, int64_t has) {
+    int64_t d = has - weight;
     if (weight > 500) {
         return d >= 0 ? d : 1000 - d;
     }
@@ -484,8 +484,9 @@ static int runs_of(umber_text *t, const char *text, uint32_t length, uint32_t fi
             continue;
         }
         if (n == t->split_capacity) {
-            int more = n > 0 ? 2 * n : 64;
-            run *grown = realloc(t->split, (size_t)more * sizeof *grown);
+            int more = n > INT_MAX / 2 ? INT_MAX : n > 0 ? 2 * n : 64;
+            run *grown =
+                SIZE_MAX / (size_t)more >= sizeof *grown ? realloc(t->split, (size_t)more * sizeof *grown) : NULL;
             if (grown == NULL) {
                 snprintf(t->error, sizeof t->error, "no memory for a text's %d runs", more);
                 return -1;
@@ -499,22 +500,27 @@ static int runs_of(umber_text *t, const char *text, uint32_t length, uint32_t fi
     return n;
 }
 
-static void ink_of(umber_text *t, sized *s, uint32_t id, int *left, int *width) {
-    *left = 0;
-    *width = 0;
+static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
     FT_Int32 flags = FT_LOAD_TARGET_LIGHT | (t->faces[s->face].colour ? FT_LOAD_COLOR : 0);
-    if (!freetype_failed(t, FT_Load_Glyph(s->ft, id, flags), "loading a glyph to measure it")) {
-        FT_GlyphSlot slot = s->ft->glyph;
-        int l = slot->bitmap_left;
-        int w = (int)slot->bitmap.width;
-        if (l == 0 && w == 0 && slot->bitmap_top == 0 && slot->bitmap.rows == 0) {
-            l = (int)(slot->metrics.horiBearingX >> 6);
-            w = (int)((slot->metrics.horiBearingX + slot->metrics.width + 63) >> 6) - l;
-        }
-        *left = (int)lroundf((float)l * s->scale);
-        *width = (int)lroundf((float)w * s->scale);
+    if (freetype_failed(t, FT_Load_Glyph(s->ft, id, flags), "loading a glyph to measure it")) {
+        return false;
     }
-    *width += s->bold;
+    FT_GlyphSlot slot = s->ft->glyph;
+    FT_Pos l = slot->bitmap_left;
+    FT_Pos w = slot->bitmap.width;
+    if (l == 0 && w == 0 && slot->bitmap_top == 0 && slot->bitmap.rows == 0) {
+        l = slot->metrics.horiBearingX >> 6;
+        w = ((slot->metrics.horiBearingX + slot->metrics.width + 63) >> 6) - l;
+    }
+    float left = roundf((float)l * s->scale);
+    float width = roundf((float)w * s->scale) + s->bold;
+    if (!(left >= INT16_MIN && left <= INT16_MAX && width >= INT16_MIN && width <= INT16_MAX)) {
+        snprintf(t->error, sizeof t->error, "glyph ink exceeds the supported range");
+        return false;
+    }
+    g->left = (int16_t)left;
+    g->width = (int16_t)width;
+    return true;
 }
 
 static uint64_t hash_run(const char *chars, uint32_t length, int sized_index) {
@@ -549,14 +555,14 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
     hb_buffer_set_script(t->buffer, r->script);
     hb_buffer_set_direction(t->buffer, direction == HB_DIRECTION_INVALID ? HB_DIRECTION_LTR : direction);
     hb_shape(s->hb, t->buffer, NULL, 0);
-    if (!hb_buffer_allocation_successful(t->buffer)) {
-        snprintf(t->error, sizeof t->error, "shaping a run: no memory");
-        return NULL;
-    }
     unsigned n = 0;
     hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buffer, &n);
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buffer, NULL);
-    if (t->run_count >= RUN_SLOTS / 2 || t->pool_used + n > t->pool_capacity) {
+    if (!hb_buffer_allocation_successful(t->buffer) || (n > 0 && pos == NULL)) {
+        snprintf(t->error, sizeof t->error, "shaping a run: no memory");
+        return NULL;
+    }
+    if (t->run_count >= RUN_SLOTS / 2 || n > t->pool_capacity - t->pool_used) {
         empty_runs(t);
         i = (uint32_t)h & (RUN_SLOTS - 1);
     }
@@ -570,26 +576,20 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
         t->pool_capacity = n;
     }
     shaped *k = &t->runs[i];
-    *k = (shaped){h, si, t->pool_used, n, 0};
     float pen = 0;
     for (unsigned g = 0; g < n; g++) {
-        int left = 0;
-        int width = 0;
-        ink_of(t, s, info[g].codepoint, &left, &width);
-        t->pool[t->pool_used + g] = (run_glyph){
-            info[g].codepoint,
-            (pen + pos[g].x_offset / 64.0f) * s->scale,
-            -pos[g].y_offset / 64.0f * s->scale,
-            (int16_t)left,
-            (int16_t)width,
+        run_glyph *rg = &t->pool[t->pool_used + g];
+        *rg = (run_glyph){
+            .id = info[g].codepoint,
+            .x = (pen + pos[g].x_offset / 64.0f) * s->scale,
+            .y = -(pos[g].y_offset / 64.0f) * s->scale,
         };
+        if (!ink_of(t, s, rg->id, rg)) {
+            return NULL;
+        }
         pen += pos[g].x_advance / 64.0f + (float)s->bold;
     }
-    if (t->error[0] != '\0') {
-        k->hash = 0;
-        return NULL;
-    }
-    k->advance = pen * s->scale;
+    *k = (shaped){h, si, t->pool_used, n, pen * s->scale};
     t->pool_used += n;
     t->run_count++;
     if (t->measuring) {
@@ -778,38 +778,48 @@ typedef struct extent {
     int right;
 } extent;
 
-static void reach(extent *e, int from, int width) {
-    if (from < e->left) {
-        e->left = from;
+static bool reach(umber_text *t, extent *e, double pen, int left, int width) {
+    double from = pen + left;
+    double to = from + width;
+    double low = from < e->left ? from : e->left;
+    double high = to > e->right ? to : e->right;
+    if (!(from >= -INT_MAX && to <= INT_MAX && to >= INT_MIN && from <= INT_MAX) || high - low > INT_MAX) {
+        snprintf(t->error, sizeof t->error, "text extent exceeds the supported pixel range");
+        return false;
     }
-    if (from + width > e->right) {
-        e->right = from + width;
-    }
+    e->left = (int)low;
+    e->right = (int)high;
+    return true;
 }
 
-static extent line_extent(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family) {
+static bool line_extent(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
+                        extent *e) {
     int n = runs_of(t, text, length, family, weight);
+    if (n < 0) {
+        return false;
+    }
     const run *runs = t->split;
-    extent e = {0, 0};
+    *e = (extent){0};
     float pen = 0;
     for (int r = 0; r < n; r++) {
         int fi = face_for(t, runs[r].family, weight);
-        sized *s = fi >= 0 ? sized_for(t, fi, px, weight) : NULL;
-        if (s == NULL) {
+        if (fi < 0) {
             continue;
         }
-        const shaped *k = shape(t, s, &runs[r]);
+        sized *s = sized_for(t, fi, px, weight);
+        const shaped *k = s != NULL && t->error[0] == '\0' ? shape(t, s, &runs[r]) : NULL;
         if (k == NULL) {
-            break;
+            return false;
         }
         for (uint32_t gi = 0; gi < k->count; gi++) {
             const run_glyph *rg = &t->pool[k->first + gi];
-            reach(&e, (int)floorf(pen + rg->x) + rg->left, rg->width);
+            if (!reach(t, e, floorf(pen + rg->x), rg->left, rg->width)) {
+                return false;
+            }
         }
         pen += k->advance;
     }
-    reach(&e, (int)floorf(pen), 0);
-    return e;
+    return reach(t, e, floorf(pen), 0, 0);
 }
 
 static uint32_t skip_spaces(const char *text, uint32_t i, uint32_t end) {
@@ -826,13 +836,14 @@ static uint32_t word_end(const char *text, uint32_t i, uint32_t end) {
     return i;
 }
 
-umber_extent umber_text_measure(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
-                                float wrap, uint32_t *breaks, uint32_t capacity) {
-    t->measuring = true;
-    t->measured++;
+static bool measure(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family, float wrap,
+                    uint32_t *breaks, uint32_t capacity, umber_extent *result) {
     umber_extent out = {0};
     int main_face = line_face(t, family, weight);
     sized *line = main_face >= 0 ? sized_for(t, main_face, px, weight) : NULL;
+    if (t->error[0] != '\0') {
+        return false;
+    }
     out.line = line != NULL ? (float)line->height : 0;
     for (uint32_t para = 0;;) {
         uint32_t end = para;
@@ -841,13 +852,19 @@ umber_extent umber_text_measure(umber_text *t, const char *text, uint32_t length
         }
         for (uint32_t start = para;;) {
             uint32_t to = wrap > 0 ? word_end(text, skip_spaces(text, start, end), end) : end;
-            extent e = line_extent(t, text + start, to - start, px, weight, family);
+            extent e;
+            if (!line_extent(t, text + start, to - start, px, weight, family, &e)) {
+                return false;
+            }
             while (to < end) {
                 uint32_t further = word_end(text, skip_spaces(text, to, end), end);
                 if (further == to) {
                     break;
                 }
-                extent f = line_extent(t, text + start, further - start, px, weight, family);
+                extent f;
+                if (!line_extent(t, text + start, further - start, px, weight, family, &f)) {
+                    return false;
+                }
                 if (wrap > 0 && (float)(f.right - f.left) > wrap) {
                     break;
                 }
@@ -875,8 +892,20 @@ umber_extent umber_text_measure(umber_text *t, const char *text, uint32_t length
         }
         out.breaks++;
     }
+    *result = out;
+    return true;
+}
+
+bool umber_text_measure(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
+                        float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out) {
+    if (t->error[0] != '\0') {
+        return false;
+    }
+    t->measuring = true;
+    t->measured++;
+    bool measured = measure(t, text, length, px, weight, family, wrap, breaks, capacity, out);
     t->measuring = false;
-    return out;
+    return measured;
 }
 
 static const char ELLIPSIS[] = "…";
@@ -936,8 +965,9 @@ static int fit_copy(char *out, size_t capacity, const char *text, uint32_t lengt
 
 int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
                     float max_width, umber_ellipsize_mode mode, char *out, size_t capacity, umber_extent *out_extent) {
-    if (g == NULL || out == NULL || capacity == 0 || !(max_width >= 0) || length > INT_MAX - ELLIPSIS_BYTES ||
-        (mode != UMBER_ELLIPSIZE_START && mode != UMBER_ELLIPSIZE_END) || (text == NULL && length != 0)) {
+    if (g == NULL || out == NULL || capacity == 0 || !isfinite(max_width) || max_width < 0 ||
+        length > INT_MAX - ELLIPSIS_BYTES || (mode != UMBER_ELLIPSIZE_START && mode != UMBER_ELLIPSIZE_END) ||
+        (text == NULL && length != 0)) {
         return 0;
     }
     if (length == 0) {
@@ -946,11 +976,16 @@ int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int
     if (memchr(text, '\0', length) || memchr(text, '\n', length) || memchr(text, '\r', length)) {
         return 0;
     }
-    umber_extent measured = umber_measure(g, text, length, size, weight, family, 0, NULL, 0);
+    umber_extent measured;
+    if (!umber_measure_checked(g, text, length, size, weight, family, 0, NULL, 0, &measured)) {
+        return 0;
+    }
     if (measured.width <= max_width) {
         return fit_copy(out, capacity, text, length, measured, out_extent);
     }
-    measured = umber_measure(g, ELLIPSIS, ELLIPSIS_BYTES, size, weight, family, 0, NULL, 0);
+    if (!umber_measure_checked(g, ELLIPSIS, ELLIPSIS_BYTES, size, weight, family, 0, NULL, 0, &measured)) {
+        return 0;
+    }
     if (measured.width > max_width) {
         measured.width = 0;
         return fit_copy(out, capacity, "", 0, measured, out_extent);
@@ -973,11 +1008,15 @@ int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int
     }
     uint32_t count = fit_cuts(text, length, cuts);
     uint32_t low = 0, high = count;
+    int copied = 0;
     while (high - low > 1) {
         uint32_t mid = low + (high - low) / 2;
         uint32_t at = cuts[mode == UMBER_ELLIPSIZE_START ? count - mid : mid];
         uint32_t bytes = fit_candidate(candidate, text, length, at, mode);
-        umber_extent trial = umber_measure(g, candidate, bytes, size, weight, family, 0, NULL, 0);
+        umber_extent trial;
+        if (!umber_measure_checked(g, candidate, bytes, size, weight, family, 0, NULL, 0, &trial)) {
+            goto done;
+        }
         if (trial.width <= max_width) {
             low = mid;
             measured = trial;
@@ -987,7 +1026,8 @@ int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int
     }
     uint32_t at = cuts[mode == UMBER_ELLIPSIZE_START ? count - low : low];
     uint32_t bytes = fit_candidate(candidate, text, length, at, mode);
-    int copied = fit_copy(out, capacity, candidate, bytes, measured, out_extent);
+    copied = fit_copy(out, capacity, candidate, bytes, measured, out_extent);
+done:
     if (cuts != local_cuts) {
         free(cuts);
     }
@@ -1038,7 +1078,9 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, int px, i
         for (uint32_t gi = 0; gi < k->count; gi++) {
             const run_glyph *rg = &t->pool[k->first + gi];
             float at = floorf(pen + rg->x);
-            reach(&e, (int)at + rg->left, rg->width);
+            if (!reach(t, &e, at, rg->left, rg->width)) {
+                return UMBER_TEXT_PLACE_FAILED;
+            }
             if (placed == capacity) {
                 continue;
             }
@@ -1064,7 +1106,9 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, int px, i
         }
         pen += k->advance;
     }
-    reach(&e, (int)floorf(pen), 0);
+    if (!reach(t, &e, floorf(pen), 0, 0)) {
+        return UMBER_TEXT_PLACE_FAILED;
+    }
     int shift = pen_on_edge ? 0 : -e.left;
     for (int q = 0; q < placed; q++) {
         out[q].quad[0] += (float)shift;

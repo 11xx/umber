@@ -98,6 +98,7 @@ def main() -> int:
     libs = shlex.split(subprocess.check_output(["make", "-s", "-C", str(ROOT), "libs"], text=True))
     san_libs = shlex.split(subprocess.check_output(["make", "-s", "-C", str(ROOT), "sanitized-libs"], text=True))
     vk_cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "vulkan"], text=True))
+    hb_cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "harfbuzz"], text=True))
 
     with tempfile.TemporaryDirectory(prefix="umber-tests-") as tmp:
         scratch = Path(tmp)
@@ -106,9 +107,10 @@ def main() -> int:
         text_bin = scratch / "test_text"
         run([
             CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
-            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}", *hb_cflags,
             str(ROOT / "tests/test_text.c"),
             str(OUT / "sanitized/libumber.a"),
+            "-Wl,--wrap=hb_buffer_allocation_successful",
             *san_libs,
             "-o", str(text_bin),
         ])
