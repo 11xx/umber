@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shlex
 import subprocess
@@ -21,6 +22,7 @@ FONTS = ROOT / "tests/fonts"
 REGULAR = FONTS / "LiberationMono-Regular.ttf"
 BOLD = FONTS / "LiberationMono-Bold.ttf"
 FALLBACK = FONTS / "NotoSansMono-Regular.ttf"
+SYSTEM_ICD_DIRS = (Path("/usr/share/vulkan/icd.d"), Path("/etc/vulkan/icd.d"))
 
 
 def run(cmd: list[str], env: dict[str, str] | None = None) -> None:
@@ -41,13 +43,21 @@ def check_font_digests() -> None:
     print("test_fonts OK")
 
 
-def lavapipe_library(manifest: Path) -> str | None:
+def lavapipe_library(manifest: Path, bits: str | None = None) -> str | None:
     try:
-        driver = json.loads(manifest.read_text())["ICD"]["library_path"]
+        icd = json.loads(manifest.read_text())["ICD"]
+        driver = icd["library_path"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
     if not isinstance(driver, str) or not re.fullmatch(r"libvulkan_lvp\.so(?:\.\d+)*", Path(driver).name):
         return None
+    if bits is not None:
+        foreign_arch = r"i[3-6]86|armhf|armv[5-8]l" if bits == "64" else r"x86_64|aarch64"
+        foreign_lib = "lib32" if bits == "64" else "lib64"
+        suffix = manifest.stem.rpartition(".")[2]
+        if (icd.get("library_arch", bits) != bits or re.fullmatch(foreign_arch, suffix)
+                or foreign_lib in Path(driver).parts):
+            return None
     if "/" in driver:
         library = manifest.parent / driver
         return str(library) if library.is_file() else None
@@ -57,12 +67,19 @@ def lavapipe_library(manifest: Path) -> str | None:
 def find_lavapipe_icd(env: Mapping[str, str]) -> tuple[Path, str] | None:
     configured = env.get("VK_DRIVER_FILES", env.get("VK_ICD_FILENAMES", ""))
     candidates = [Path(item).absolute() for item in configured.split(os.pathsep) if item]
-    candidates.extend((Path("/usr/share/vulkan/icd.d"), Path("/etc/vulkan/icd.d")))
     for path in candidates:
         for manifest in sorted(path.glob("*.json")) if path.is_dir() else (path,):
             driver = lavapipe_library(manifest)
             if driver is not None:
                 return manifest, driver
+
+    native_suffix = f".{platform.machine().lower()}"
+    bits = "64" if sys.maxsize > 2**32 else "32"
+    manifests = (manifest for directory in SYSTEM_ICD_DIRS for manifest in sorted(directory.glob("*.json")))
+    for manifest in sorted(manifests, key=lambda path: not path.stem.endswith(native_suffix)):
+        driver = lavapipe_library(manifest, bits)
+        if driver is not None:
+            return manifest, driver
     return None
 
 
