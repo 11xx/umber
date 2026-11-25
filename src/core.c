@@ -69,7 +69,6 @@ typedef struct frame_overlay {
     uint64_t intake_ns;
     uint64_t polled_ns;
     uint64_t waited_ns;
-    bool made;
 } frame_overlay;
 
 struct umber {
@@ -859,12 +858,9 @@ static intake_status intake_overlay_commands(umber *g, const umber_frame *frame,
     }
     *punching = false;
     uint64_t t0 = now_ns();
-    if (!over->made) {
-        intake_status made = overlay_made(g, &over->view);
-        if (made != INTAKE_DONE) {
-            return made;
-        }
-        over->made = true;
+    intake_status made = overlay_made(g, &over->view);
+    if (made != INTAKE_DONE) {
+        return made;
     }
     const overlay *o = &g->over;
     uint32_t own = r->instances;
@@ -883,14 +879,13 @@ static intake_status intake_overlay_commands(umber *g, const umber_frame *frame,
         const turn *turned = k < turning.until && turns(c) ? &turning : NULL;
         intake_status took = take_in(g, k, c, clip, NULL, r, frame, NULL, &skip, false, turned);
         if (took != INTAKE_DONE) {
-            over->intake_ns += now_ns() - t0;
             return took;
         }
     }
     r->overlay_commands = o->count;
     r->overlay_instances = r->instances - own;
     r->instances = own;
-    over->intake_ns += now_ns() - t0;
+    over->intake_ns = now_ns() - t0;
     return INTAKE_DONE;
 }
 
@@ -907,6 +902,9 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     r->overlay_commands = 0;
     r->overlay_instances = 0;
     r->overlay_ns = 0;
+    if (over != NULL) {
+        over->intake_ns = 0;
+    }
     planned lenses = {0};
     plan_frame_lenses(g, frame, r, &lenses);
     uint32_t first = 0;
@@ -968,7 +966,6 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
                              frame_overlay *over, bool preparing) {
     for (int attempt = 0; attempt < 2; attempt++) {
         bool no_lenses = g->backend->no_lenses;
-        uint64_t prior_overlay = over != NULL ? over->intake_ns : 0;
         uint64_t t0 = now_ns();
         if (!intake_whole(g, frame, r, over)) {
             return 0;
@@ -977,7 +974,7 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
         umber_plan plan = frame_plan(g, frame, r, target->background != 0, no_lenses);
         uint64_t t2 = now_ns();
         uint64_t overlay_ns = over != NULL ? over->intake_ns : 0;
-        r->cpu_ns[UMBER_SPAN_INTAKE] += t1 - t0 - (overlay_ns - prior_overlay);
+        r->cpu_ns[UMBER_SPAN_INTAKE] += t1 - t0;
         r->cpu_ns[UMBER_SPAN_BATCH] += t2 - t1;
         if (over != NULL && attempt == 0) {
             over->waited_ns = overlay_before_frame(g, target, &over->polled_ns);
@@ -985,6 +982,7 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
         r->overlay_ns = over != NULL ? overlay_ns + over->polled_ns : 0;
         int drawn = g->backend->ops->frame(g->backend, target, &plan, r);
         if (drawn != UMBER_FRAME_REPLAN) {
+            r->cpu_ns[UMBER_SPAN_INTAKE] -= overlay_ns;
             if (!target->background) {
                 umber_text_take(g->text, r);
                 if (!preparing) {

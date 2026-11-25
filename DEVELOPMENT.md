@@ -338,17 +338,19 @@ region x, y, w, h]`.
 offscreen target from then on, in the same frame, after the frame's commands, with umber's own
 commands: fills, gradients, borders, arcs, shadows, text and images, given through the sink it is
 handed (`umber_overlay_command`, `umber_overlay_clip`, `umber_overlay_text`). A lens or punch an
-overlay gives draws nothing, and its commands have no element rows. It is called once the frame's
-commands are taken in and before the passes are planned; where the glyph atlas fills and the frame
-is taken in again, its rows made anew, it is called again, and its last call's commands draw, so
-what it read is the record the frame ends with. Its instances join
-the frame's last draw: the frame's draws, pass breaks and GPU passes are those it has without the
-overlay. It is not called for a background target's frames or `umber_prepare`'s. The record counts
-its commands and instances apart (`overlay_commands`, `overlay_instances`, which the frame's
-`instances` leave out) and its CPU time: its call, its commands taken in, and reading earlier
-frames' GPU times for its view, in which a driver may block (llvmpipe's query results wait for the
-queue), all in `overlay_ns`, which no span holds; its text is shaped, placed and counted with the
-frame's. Every moment `umber_draw` takes with an overlay set is in some span or in `overlay_ns`.
+overlay gives draws nothing, and its commands have no element rows. The callback runs after intake
+of the frame's own commands and before the passes are planned. A full glyph atlas or a change in
+glass capability can require a fresh plan. When intake reaches the overlay again, the callback
+receives the rebuilt record under the same frame number. The submitted plan uses the commands
+from its own callback.
+
+The overlay's instances join the frame's last draw. Draws, pass breaks and GPU passes are the same
+as for the frame alone. Background targets and `umber_prepare` omit the overlay. The record
+counts its commands and instances separately in `overlay_commands` and `overlay_instances`.
+The frame's `instances` counts its own commands' instances. `overlay_ns` includes the final
+callback, intake of its commands, and polling earlier frames' GPU times for the view, in which
+a driver may block. The intake span includes work on discarded plans. Overlay text is shaped,
+placed, and counted with the frame's text.
 
 An overlay reads the frame through its view. The frame's own commands and lenses are there, and the
 frame's record as far as it is made: its counts, element rows and lens rows, so every box an overlay
@@ -493,8 +495,8 @@ made outside umber's core: a backend of the application's own through the backen
   the backend keeps of every image it was given, as a frame first draws it, and the glyph atlas
   whole with the next frame that draws text; lens textures are made again as frames need them. The
   frame that met the loss is drawn again on the new device. When glass capability changes, the
-  core rebuilds the live plan under the same frame number. It reuses the overlay command stream
-  from that frame's single callback, and counts glyph placements from the plan it submits.
+  core rebuilds the live plan under the same frame number. The overlay callback reads the rebuilt
+  record, and the result counts glyph placements from the submitted plan.
   Preparation warms lens slots only on devices that support glass. A capture lost with its device
   is drawn again before `umber_target_read` or `umber_target_done` answers. A capture is lost if it draws an image given again or
   dropped since it was kept, if it draws glyphs and an atlas tile was evicted or its text state

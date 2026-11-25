@@ -459,11 +459,17 @@ static uint64_t monotonic_ns(void) {
 static void record_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
     uint64_t start = monotonic_ns();
     overlay_probe *probe = data;
-    probe->calls++;
-    probe->frame = view->record->frame;
+    if (probe->calls++ == 0) {
+        probe->frame = view->record->frame;
+    }
+    assert(view->record->frame == probe->frame);
+    assert(view->record->lens_row_count == 1);
+    uint32_t outcome = view->record->lens_rows[0].outcome;
+    assert(outcome == UMBER_LENS_GLASS || outcome == UMBER_LENS_NO_BACKDROPS);
+    uint32_t colour = outcome == UMBER_LENS_GLASS ? 0xff00ff00 : 0xff0000ff;
     umber_command *fill = umber_overlay_command(sink);
     assert(fill != NULL);
-    *fill = (umber_command){.kind = UMBER_FILL, .w = 4, .h = 4, .colour = 0xff00ff00};
+    *fill = (umber_command){.kind = UMBER_FILL, .w = 4, .h = 4, .colour = colour};
     probe->elapsed_ns = monotonic_ns() - start;
 }
 
@@ -502,13 +508,16 @@ static void test_live_replan(const char *font_path, bool from_cpu) {
     assert(rec->recovered_devices == 1 && rec->lens_row_count == 1);
     assert(rec->lens_rows[0].outcome == (from_cpu ? UMBER_LENS_GLASS : UMBER_LENS_NO_BACKDROPS));
     assert(lens_passes == (from_cpu ? 3u : 0u));
-    assert(probe.calls == 1 && probe.frame == expected_frame && rec->frame == expected_frame);
     assert(rec->glyphs_drawn == 1);
     assert(rec->overlay_commands == 1 && rec->overlay_instances == 1);
     assert(rec->overlay_ns > 0 && rec->overlay_ns >= probe.elapsed_ns);
     uint8_t rgba[32 * 32 * 4];
     assert(umber_target_read(t, rgba, sizeof rgba));
-    assert(memcmp(rgba + (2 * 32 + 2) * 4, (uint8_t[]){0, 255, 0, 255}, 4) == 0);
+    const uint8_t glass_overlay[] = {0, 255, 0, 255};
+    const uint8_t fallback_overlay[] = {255, 0, 0, 255};
+    const uint8_t *expected_overlay = rec->lens_rows[0].outcome == UMBER_LENS_GLASS ? glass_overlay : fallback_overlay;
+    assert(memcmp(rgba + (2 * 32 + 2) * 4, expected_overlay, 4) == 0);
+    assert(probe.calls == 2 && probe.frame == expected_frame && rec->frame == expected_frame);
     const uint8_t *background = rgba + (28 * 32 + 28) * 4;
     const uint8_t fallback[] = {48, 32, 16, 255};
     assert((memcmp(background, fallback, 4) == 0) == !from_cpu);
@@ -517,6 +526,53 @@ static void test_live_replan(const char *font_path, bool from_cpu) {
     umber_close(g);
     umber_backend_close(b);
     active_list = NULL;
+}
+
+static void refill_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    overlay_probe *probe = data;
+    if (probe->calls++ == 0) {
+        probe->frame = view->record->frame;
+    }
+    assert(view->record->frame == probe->frame);
+    umber_command *fill = umber_overlay_command(sink);
+    assert(fill != NULL);
+    uint32_t colour = probe->calls == 1 ? 0xff0000ff : 0xff00ff00;
+    *fill = (umber_command){.kind = UMBER_FILL, .w = 4, .h = 4, .colour = colour};
+    umber_command *text = umber_overlay_command(sink);
+    assert(text != NULL);
+    *text = (umber_command){.kind = UMBER_TEXT, .x = 8, .w = 2000, .h = 1200, .text = "MA", .length = 2,
+                            .p = {800, 400}, .colour = 0xffffffff};
+}
+
+static void test_overlay_atlas_refill(const char *font_path) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_face face = {.path = font_path, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    /* The previous frame fills the large tile. The overlay pins M before A needs the tile evicted. */
+    umber_command text = {.kind = UMBER_TEXT, .w = 2000, .h = 1200, .text = "HM", .length = 2,
+                          .p = {800, 400}, .colour = 0xffffffff};
+    umber_frame preceding = {.commands = &text, .count = 1};
+    assert(umber_draw(g, t, &preceding, rec));
+    uint64_t expected_frame = rec->frame + 1;
+    overlay_probe probe = {0};
+    assert(umber_overlay(g, refill_overlay, &probe));
+    umber_frame frame = {.clear = 0xff000000};
+    uint8_t rgba[32 * 32 * 4];
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec) && umber_target_read(t, rgba, sizeof rgba));
+    assert(memcmp(rgba + (2 * 32 + 2) * 4, (uint8_t[]){0, 255, 0, 255}, 4) == 0);
+    assert(probe.calls == 2 && rec->frame == expected_frame && rec->frame == probe.frame);
+    assert(rec->overlay_commands == 2 && rec->atlas_evictions > 0);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
 }
 
 static void test_pending_capture_after_loss(void) {
@@ -793,6 +849,7 @@ int main(int argc, char **argv) {
     test_prepare_after_loss();
     test_live_replan(argv[1], false);
     test_live_replan(argv[1], true);
+    test_overlay_atlas_refill(argv[1]);
     test_pending_capture_after_loss();
     test_instance_extensions();
     for (enum atlas_change change = ATLAS_UNCHANGED; change <= ATLAS_CLOSED; change++) {
