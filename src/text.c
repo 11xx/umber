@@ -51,7 +51,7 @@ typedef struct sized {
     int px;
     FT_Face ft;
     hb_font_t *hb;
-    float scale; /* raster scale for oversized integer-size bitmap strikes */
+    float raster_scale; /* atlas reduction for oversized fallback strikes */
     float strike_px; /* nominal ppem for fixed strikes */
     bool embolden;
     int bold; /* synthetic bold horizontal smear and advance delta in px */
@@ -70,6 +70,7 @@ typedef struct glyph {
     uint64_t key; /* sized serial in the high bits, glyph index in the low bits */
     int16_t x, y, w, h;
     int16_t left, top;
+    int ink_w, ink_h;
     uint8_t tile;
 } glyph;
 
@@ -422,7 +423,7 @@ static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px,
 static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) {
     face *f = &t->faces[fi];
     bool embolden = weight >= BOLD && f->weight < BOLD;
-    int main_face = !smooth && f->family > 0 && !f->scalable ? face_for(t, 0, weight) : -1;
+    int main_face = f->family > 0 && !f->scalable ? face_for(t, 0, weight) : -1;
     int at = -1;
     for (int i = 0; i < t->sized_count; i++) {
         sized *s = &t->sized[i];
@@ -460,7 +461,7 @@ static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) 
     sized opened = {
         .face = fi,
         .px = px,
-        .scale = 1,
+        .raster_scale = 1,
         .embolden = embolden,
         .smooth = smooth,
         .line_face = main_face,
@@ -492,7 +493,7 @@ static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) 
     }
     hb_ft_font_set_load_flags(s->hb, s->flags);
     if (line_height > 0 && s->height > 2 * line_height) {
-        s->scale = line_height / s->height;
+        s->raster_scale = line_height / s->height;
     }
     s->serial = ++t->serial;
     s->used = ++t->clock;
@@ -624,6 +625,10 @@ static int runs_of(umber_text *t, const char *text, uint32_t length, uint32_t fi
     return n;
 }
 
+static float layout_scale(const sized *s) {
+    return s->smooth ? 1 : s->raster_scale;
+}
+
 static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
     if (freetype_failed(t, FT_Load_Glyph(s->ft, id, s->flags), "loading a glyph to measure it")) {
         return false;
@@ -635,8 +640,9 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
         l = slot->metrics.horiBearingX >> 6;
         w = ((slot->metrics.horiBearingX + slot->metrics.width + 63) >> 6) - l;
     }
-    float left = roundf((float)l * s->scale);
-    float width = roundf((float)w * s->scale) + s->bold;
+    float ratio = layout_scale(s);
+    float left = roundf((float)l * ratio);
+    float width = roundf((float)w * ratio) + s->bold;
     if (!(left >= INT16_MIN && left <= INT16_MAX && width >= INT16_MIN && width <= INT16_MAX)) {
         snprintf(t->error, sizeof t->error, "glyph ink exceeds the supported range");
         return false;
@@ -722,13 +728,14 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
         t->key_capacity = next;
     }
     shaped *k = &t->runs[i];
+    float ratio = layout_scale(s);
     float pen = 0;
     for (unsigned g = 0; g < n; g++) {
         run_glyph *rg = &t->pool[t->pool_used + g];
         *rg = (run_glyph){
             .id = info[g].codepoint,
-            .x = (pen + pos[g].x_offset / 64.0f) * s->scale,
-            .y = -(pos[g].y_offset / 64.0f) * s->scale,
+            .x = (pen + pos[g].x_offset / 64.0f) * ratio,
+            .y = -(pos[g].y_offset / 64.0f) * ratio,
         };
         if (!ink_of(t, s, rg->id, rg)) {
             return NULL;
@@ -736,7 +743,7 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
         pen += pos[g].x_advance / 64.0f + (float)s->bold;
     }
     memcpy(t->run_keys + t->key_used, r->chars, r->length);
-    *k = (shaped){h, s->serial, t->key_used, r->length, t->pool_used, n, pen * s->scale};
+    *k = (shaped){h, s->serial, t->key_used, r->length, t->pool_used, n, pen * ratio};
     t->key_used = keys_needed;
     t->pool_used += n;
     t->run_count++;
@@ -918,10 +925,10 @@ static void copy_glyph_bitmap(umber_text *t, const FT_Bitmap *b, const sized *s,
     for (int r = 0; r < h; r++) {
         uint8_t *row = atlas_pixel(t, x, y + r);
         for (int c = 0; c < w - smear; c++) {
-            int x0 = (int)(c / s->scale);
-            int x1 = (int)((c + 1) / s->scale);
-            int y0 = (int)(r / s->scale);
-            int y1 = (int)((r + 1) / s->scale);
+            int x0 = (int)(c / s->raster_scale);
+            int x1 = (int)((c + 1) / s->raster_scale);
+            int y0 = (int)(r / s->raster_scale);
+            int y1 = (int)((r + 1) / s->raster_scale);
             if (x1 <= x0) {
                 x1 = x0 + 1;
             }
@@ -989,8 +996,14 @@ static const glyph *glyph_of(umber_text *t, sized *s, uint32_t id) {
     FT_Bitmap *b = &slot->bitmap;
     bool colour = b->pixel_mode == FT_PIXEL_MODE_BGRA;
     int smear = colour || b->width == 0 ? 0 : s->bold;
-    int w = (int)lroundf(b->width * s->scale) + smear;
-    int h = (int)lroundf(b->rows * s->scale);
+    int atlas_smear = s->smooth ? (int)lroundf(smear * s->raster_scale) : smear;
+    int w = (int)lroundf(b->width * s->raster_scale);
+    int h = (int)lroundf(b->rows * s->raster_scale);
+    if (s->smooth) {
+        w = w == 0 && b->width > 0 ? 1 : w;
+        h = h == 0 && b->rows > 0 ? 1 : h;
+    }
+    w += atlas_smear;
     if (w <= 0 || h <= 0) {
         *empty = id + 1;
         return NULL;
@@ -1001,17 +1014,20 @@ static const glyph *glyph_of(umber_text *t, sized *s, uint32_t id) {
         return NULL;
     }
     i = find_glyph(t, key);
+    float ratio = layout_scale(s);
     t->glyphs[i] = (glyph){
         .key = key,
         .x = (int16_t)x,
         .y = (int16_t)y,
         .w = (int16_t)w,
         .h = (int16_t)h,
-        .left = (int16_t)lroundf(slot->bitmap_left * s->scale),
-        .top = (int16_t)lroundf(slot->bitmap_top * s->scale),
+        .left = (int16_t)lroundf(slot->bitmap_left * ratio),
+        .top = (int16_t)lroundf(slot->bitmap_top * ratio),
+        .ink_w = s->smooth ? (int)b->width + smear : w,
+        .ink_h = s->smooth ? (int)b->rows : h,
         .tile = (uint8_t)index,
     };
-    copy_glyph_bitmap(t, b, s, x, y, w, h, smear, colour);
+    copy_glyph_bitmap(t, b, s, x, y, w, h, atlas_smear, colour);
     t->tiles[index].used = ++t->clock;
     t->tiles[index].frame = t->frame;
     if (t->tiles[index].packed_since == 0) {
@@ -1284,6 +1300,19 @@ done:
     return copied;
 }
 
+static umber_placed place_glyph(const glyph *g, float gx, float gy, float ratio, bool smooth) {
+    const float side = UMBER_ATLAS_SIDE;
+    float w = g->ink_w * ratio, h = g->ink_h * ratio;
+    float pad = smooth ? PAD : 0;
+    float pad_x = pad * w / g->w, pad_y = pad * h / g->h;
+    return (umber_placed){
+        {gx - pad_x, gy - pad_y, gx + w + pad_x, gy + h + pad_y},
+        {(g->x - pad) / side, (g->y - pad) / side, (g->x + g->w + pad) / side, (g->y + g->h + pad) / side},
+        g->tile == COLOUR_TILE,
+        w < g->w || h < g->h,
+    };
+}
+
 int umber_text_place(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
                      const float box[4], bool pen_on_edge, umber_placed **out, int *capacity, float *right) {
     if (t->error[0] != '\0') {
@@ -1309,7 +1338,6 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
     if (!scale.smooth) {
         baseline = floorf(baseline + 0.5f);
     }
-    float atlas_side = (float)UMBER_ATLAS_SIDE;
     extent e = {0, 0};
     float pen = 0;
     int placed = 0;
@@ -1355,14 +1383,7 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
             }
             float gx = x + (at + g->left * ratio);
             float gy = baseline + ((scale.smooth ? rg->y : roundf(rg->y)) - g->top) * ratio;
-            float pad = scale.smooth ? PAD : 0;
-            (*out)[placed++] = (umber_placed){
-                {gx - pad * ratio, gy - pad * ratio, gx + (g->w + pad) * ratio, gy + (g->h + pad) * ratio},
-                {(g->x - pad) / atlas_side, (g->y - pad) / atlas_side, (g->x + g->w + pad) / atlas_side,
-                 (g->y + g->h + pad) / atlas_side},
-                g->tile == COLOUR_TILE,
-                ratio < 1,
-            };
+            (*out)[placed++] = place_glyph(g, gx, gy, ratio, scale.smooth);
         }
         pen += k->advance * ratio;
     }

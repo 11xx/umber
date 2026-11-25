@@ -93,8 +93,10 @@ family's face (family 0's where that family has none), centred vertically in its
 bold adds a tenth of the face's pixels per em, floored, to each glyph's advance and smears its
 coverage that many pixels to the right. Fixed strikes, including bitmap colour emoji, use the
 nearest strike. At fractional sizes, advances, line metrics and bitmap quads scale from the
-strike's nominal pixels per em. For whole pixel sizes, oversized fallback strikes scale to
-family 0's line.
+strike's nominal pixels per em. Oversized fallback strikes are downsampled to the height of
+family 0's reference line for atlas storage. Fractional quads retain the display dimensions of
+the original strike. At whole pixel sizes, the downsampled strike also sets the glyph's
+display dimensions.
 
 The atlas is a 2048 × 2048 R8 texture. Coverage occupies eight 512 × 512 regions and one
 1024 × 1024 region. The remaining quadrant stores premultiplied colour in four 512 × 512
@@ -710,8 +712,8 @@ shaders/generate.sh --check  # the committed outputs match the sources
 ```
 
 Set `UMBER_TEST_COLOUR_FONT` to a Noto Color Emoji font file when running `make check` to
-exercise native Vulkan colour rendering, fractional bitmap-strike scaling, and a colour glyph
-entering the atlas after monochrome glyphs fill the shared index.
+exercise native Vulkan colour rendering, fractional bitmap-strike scaling and packing, and a
+colour glyph entering the atlas after monochrome glyphs fill the shared index.
 
 The shaders compile with one Slang release, which `shaders/pinned-slangc` pins by version and by
 the SHA-256 of its Linux x86_64 archive. It keeps the compiler in the directory `UMBER_TOOLS` names,

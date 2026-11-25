@@ -47,6 +47,7 @@ typedef struct mock_backend {
     uint32_t last_ops;
     uint32_t last_takes;
     float first_quad[4];
+    float first_uv[4];
     uint32_t first_flags;
 } mock_backend;
 
@@ -73,6 +74,7 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
     m->last_instances = plan->instance_count;
     if (plan->instance_count > 0) {
         memcpy(m->first_quad, plan->instances[0].quad, sizeof m->first_quad);
+        memcpy(m->first_uv, plan->instances[0].p1, sizeof m->first_uv);
         m->first_flags = plan->instances[0].meta[3];
     }
     rec->glyph_bytes = (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3];
@@ -522,6 +524,52 @@ static void test_strike_scale(const char *emoji) {
     umber_close(g);
 }
 
+static float bitmap_ink(const mock_backend *mb, int axis) {
+    float texels = (mb->first_uv[axis + 2] - mb->first_uv[axis]) * UMBER_ATLAS_SIDE;
+    return (mb->first_quad[axis + 2] - mb->first_quad[axis]) * ((texels - 2) / texels);
+}
+
+static void test_fractional_emoji_pack(const char *regular, const char *emoji) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    mock_backend native_mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face faces[] = {{.path = regular}, {.path = emoji, .family = 1}};
+    umber *g = umber_open(&mb.base, faces, 2, why, sizeof why);
+    umber_face native_face = {.path = emoji};
+    umber *native = umber_open(&native_mb.base, &native_face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 1024, 160, why, sizeof why);
+    umber_target *native_target = umber_offscreen_target(&native_mb.base, 1024, 160, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && native != NULL && t != NULL && native_target != NULL && rec != NULL);
+    const char text[] = "😀😁😂😃😄😅😆😇😈😉";
+    umber_command c = {.kind = UMBER_TEXT, .w = 1024, .h = 160, .colour = 0xffffffffu,
+                       .text = text, .length = sizeof text - 1, .p = {23.5f, 400}};
+    umber_frame frame = {.commands = &c, .count = 1};
+
+    assert(umber_draw(g, t, &frame, rec));
+    assert(rec->glyphs_drawn == 10 && rec->atlas_misses == 10 && rec->atlas_evictions == 0);
+    assert(mb.first_flags & UMBER_COLOUR_GLYPH);
+    assert((mb.first_uv[2] - mb.first_uv[0]) * UMBER_ATLAS_SIDE < 64);
+    c.length = 4;
+    const float sizes[] = {23.5f, 47.99f, 48.01f};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        c.p[0] = sizes[i];
+        umber_extent e = umber_measure(g, c.text, c.length, c.p[0], 400, 0, 0, NULL, 0);
+        umber_extent expected = umber_measure(native, c.text, c.length, c.p[0], 400, 0, 0, NULL, 0);
+        assert(e.width == expected.width && e.width > 0);
+        assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 1);
+        float width = bitmap_ink(&mb, 0), height = bitmap_ink(&mb, 1);
+        assert(umber_draw(native, native_target, &frame, rec) && rec->glyphs_drawn == 1);
+        assert(fabsf(width - bitmap_ink(&native_mb, 0)) < 0.001f);
+        assert(fabsf(height - bitmap_ink(&native_mb, 1)) < 0.001f);
+    }
+    free(rec);
+    umber_target_close(native_target);
+    umber_target_close(t);
+    umber_close(native);
+    umber_close(g);
+}
+
 static void test_sized_lru_and_long_text(const char *regular) {
     mock_backend mb = {.base = {.ops = &MOCK_OPS}};
     char why[256] = "";
@@ -615,6 +663,7 @@ int main(int argc, char **argv) {
     if (emoji != NULL) {
         test_shared_atlas_index(argv[1], emoji);
         test_strike_scale(emoji);
+        test_fractional_emoji_pack(argv[1], emoji);
     }
     printf("test_text OK\n");
     return 0;
