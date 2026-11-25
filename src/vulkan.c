@@ -295,6 +295,7 @@ typedef struct slot {
     uint64_t frame;
     VkDescriptorSet set;
     buffer instances;
+    VkBuffer instances_bound;
     buffer staging;
     VkQueryPool queries;
     uint32_t query_count;
@@ -2916,22 +2917,28 @@ static bool prepare_frame_uploads(vk *v, target *t, slot *r, int s, const umber_
                                   bool capture_presented, bool *atlas_whole_out, int32_t dirty_out[4],
                                   VkDeviceSize *ibytes_out, VkDeviceSize *abytes_out) {
     VkDeviceSize ibytes = (VkDeviceSize)plan->instance_count * sizeof(umber_instance);
+    if (r->instances.size < ibytes + 1) {
+        r->instances_bound = VK_NULL_HANDLE;
+    }
     if (!fit_buffer(v, &r->instances, ibytes + 1, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         return false;
     }
     if (ibytes != 0) {
         memcpy(r->instances.mapped, plan->instances, ibytes);
     }
-    VkDescriptorBufferInfo bi = {r->instances.buffer, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet bw = {
-        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = r->set,
-        .dstBinding = 0,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .pBufferInfo = &bi,
-    };
-    vkUpdateDescriptorSets(v->device, 1, &bw, 0, NULL);
+    if (r->instances_bound != r->instances.buffer) {
+        VkDescriptorBufferInfo bi = {r->instances.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet bw = {
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = r->set,
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &bi,
+        };
+        vkUpdateDescriptorSets(v->device, 1, &bw, 0, NULL);
+        r->instances_bound = r->instances.buffer;
+    }
     bool atlas_whole = !back && v->atlas_whole && plan->atlas != NULL;
     if (atlas_whole) {
         dirty_out[0] = 0;
@@ -3091,12 +3098,14 @@ static void record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
 
 static bool record_frame_present_and_capture(vk *v, target *t, slot *r, const umber_plan *plan, bool passes,
                                              bool window, uint32_t swap, bool capture_presented) {
-    if (passes) {
-        stamp(v, r, window ? "present" : "readback", 0);
+    if (window || t->capture || capture_presented) {
+        if (passes) {
+            stamp(v, r, window ? "present" : "readback", 0);
+        }
+        move(r->cmd, &t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+             VK_ACCESS_2_TRANSFER_READ_BIT);
     }
-    move(r->cmd, &t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
-         VK_ACCESS_2_TRANSFER_READ_BIT);
     VkDeviceSize read_bytes = (VkDeviceSize)t->w * t->h * 4;
     if ((t->capture || capture_presented) && t->readback.size < read_bytes) {
         retire_both(v, NULL, &t->readback);
@@ -3369,17 +3378,14 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
 static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan, umber_record *rec) {
     vk *v = (vk *)b;
     target *t = (target *)base;
-    unsigned char *before = malloc(offsetof(umber_record, elements));
-    if (before == NULL) {
-        return starve(v, "the frame's record");
-    }
-    memcpy(before, rec, offsetof(umber_record, elements));
+    unsigned char before[offsetof(umber_record, elements)];
+    memcpy(before, rec, sizeof before);
     bool capture = t->capture;
     bool capture_presented = t->capture_presented;
     int drawn = 0;
     for (int attempt = 0; attempt < 2 && drawn == 0; attempt++) {
         if (attempt > 0) {
-            memcpy(rec, before, offsetof(umber_record, elements));
+            memcpy(rec, before, sizeof before);
         }
         t->capture = capture;
         t->capture_presented = capture_presented;
@@ -3411,7 +3417,6 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
             break;
         }
     }
-    free(before);
     if (drawn == 0 && broken(v) && v->unproven) {
         recover(v, plan);
     }

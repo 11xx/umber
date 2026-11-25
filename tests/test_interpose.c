@@ -469,9 +469,25 @@ void vkCmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderSt
 }
 
 static unsigned writes_to_lens_slots;
+static unsigned binding0_descriptor_writes;
+static unsigned transfer_src_barriers;
+
+void vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *dep) {
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+        if (dep->pImageMemoryBarriers[i].newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            transfer_src_barriers++;
+        }
+    }
+    REAL(vkCmdPipelineBarrier2)(cmd, dep);
+}
 
 void vkUpdateDescriptorSets(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes,
                             uint32_t copy_count, const VkCopyDescriptorSet *copies) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (writes[i].dstBinding == 0 && writes[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+            binding0_descriptor_writes++;
+        }
+    }
     if (switch_to_cpu_on_loss && !lose_fence) {
         for (uint32_t i = 0; i < count; i++) {
             if (writes[i].dstBinding == 1 && writes[i].dstArrayElement > UMBER_MAX_IMAGES) {
@@ -950,6 +966,68 @@ static void test_buffer_memory_selection(void) {
     fail_rebar_alloc = false;
 }
 
+static void test_skip_redundant_frame_overhead(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 16, 16, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_recording(g, UMBER_RECORD_PASSES);
+
+    umber_command cmd = {.kind = UMBER_FILL, .w = 16, .h = 16, .colour = 0xff204080u};
+    umber_frame frame = {.commands = &cmd, .count = 1};
+
+    binding0_descriptor_writes = 0;
+    transfer_src_barriers = 0;
+    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
+    assert(binding0_descriptor_writes == 1);
+    assert(transfer_src_barriers == 0);
+    for (uint32_t p = 0; p < rec->pass_count; p++) {
+        assert(strcmp(rec->passes[p].name, "readback") != 0);
+    }
+
+    /* Second non-captured frame with same buffer capacity skips binding 0 write and TRANSFER_SRC barrier. */
+    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
+    assert(binding0_descriptor_writes == 1);
+    assert(transfer_src_barriers == 0);
+
+    /* Captured offscreen frame emits the TRANSFER_SRC barrier and readback pass, still skipping binding 0 write. */
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
+    assert(binding0_descriptor_writes == 1);
+    assert(transfer_src_barriers == 1);
+    bool saw_readback = false;
+    for (uint32_t p = 0; p < rec->pass_count; p++) {
+        saw_readback |= strcmp(rec->passes[p].name, "readback") == 0;
+    }
+    assert(saw_readback);
+    uint8_t rgba[16 * 16 * 4];
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    assert(rgba[0] == 0x80 && rgba[1] == 0x40 && rgba[2] == 0x20 && rgba[3] == 0xff);
+
+    /* Growing the instance buffer rebinds binding 0 even without capture. */
+    umber_command many[600];
+    for (size_t i = 0; i < sizeof many / sizeof *many; i++) {
+        many[i] = cmd;
+    }
+    umber_frame grown = {.commands = many, .count = (uint32_t)(sizeof many / sizeof *many)};
+    assert(umber_draw(g, t, &grown, rec) && umber_finish(g, rec));
+    assert(binding0_descriptor_writes == 2);
+    assert(transfer_src_barriers == 1);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -983,6 +1061,7 @@ int main(int argc, char **argv) {
     test_image_suballocation();
     test_reclaimed_image_cell();
     test_buffer_memory_selection();
+    test_skip_redundant_frame_overhead();
     printf("test_interpose OK\n");
     return 0;
 }
