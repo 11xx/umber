@@ -14,6 +14,13 @@
 static unsigned fail_hb_check;
 static bool fail_hb_shape;
 static bool collide_run_keys;
+static uint32_t unicode_script_calls;
+
+hb_script_t __real_hb_unicode_script(hb_unicode_funcs_t *ufuncs, hb_codepoint_t unicode);
+hb_script_t __wrap_hb_unicode_script(hb_unicode_funcs_t *ufuncs, hb_codepoint_t unicode) {
+    unicode_script_calls++;
+    return __real_hb_unicode_script(ufuncs, unicode);
+}
 
 uint64_t umber_test_run_hash(uint64_t hash);
 uint64_t umber_test_run_hash(uint64_t hash) {
@@ -634,11 +641,24 @@ static void test_run_keys(const char *regular) {
     umber_command c = {.kind = UMBER_TEXT, .w = 100, .h = 32, .colour = 0xffffffffu,
                        .length = 4, .text = bytes, .p = {16, 400}};
     umber_frame frame = {.commands = &c, .count = 1};
-    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 4);
+    unicode_script_calls = 0;
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 4 && unicode_script_calls == 4);
     memcpy(bytes, "A   ", sizeof bytes);
-    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 1);
+    unicode_script_calls = 0;
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 1 && unicode_script_calls == 4);
     memcpy(bytes, "AAAA", sizeof bytes);
+    unicode_script_calls = 0;
     assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 4 && rec->run_hits == 1);
+    assert(unicode_script_calls == 0);
+    memcpy(bytes, "A   ", sizeof bytes);
+    unicode_script_calls = 0;
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 1 && rec->run_hits == 1);
+    assert(unicode_script_calls == 0);
+    unicode_script_calls = 0;
+    umber_extent e_spaces = umber_measure(g, "A   ", 4, 16, 400, 0, 0, NULL, 0);
+    umber_extent e_full = umber_measure(g, "AAAA", 4, 16, 400, 0, 0, NULL, 0);
+    assert(unicode_script_calls == 0);
+    assert(e_spaces.width > 0 && e_full.width > 0);
     collide_run_keys = false;
     free(rec);
     umber_target_close(t);

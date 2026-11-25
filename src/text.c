@@ -666,23 +666,40 @@ static uint64_t hash_run(const char *chars, uint32_t length, uint64_t serial) {
     return h == 0 ? 1 : h;
 }
 
-static const shaped *shape(umber_text *t, sized *s, const run *r) {
-    uint64_t h = hash_run(r->chars, r->length, s->serial);
+static const shaped *find_shaped(umber_text *t, uint64_t serial, const char *chars, uint32_t length, uint64_t *hash_out,
+                                 uint32_t *slot_out) {
+    uint64_t h = hash_run(chars, length, serial);
     uint32_t i = (uint32_t)h & (RUN_SLOTS - 1);
     for (;; i = (i + 1) & (RUN_SLOTS - 1)) {
         if (t->runs[i].hash == 0) {
             break;
         }
         const shaped *cached = &t->runs[i];
-        if (cached->hash == h && cached->serial == s->serial && cached->key_length == r->length &&
-            memcmp(t->run_keys + cached->key_offset, r->chars, r->length) == 0) {
+        if (cached->hash == h && cached->serial == serial && cached->key_length == length &&
+            memcmp(t->run_keys + cached->key_offset, chars, length) == 0) {
             if (t->measuring) {
                 t->measure_hits++;
             } else {
                 t->run_hits++;
             }
-            return &t->runs[i];
+            return cached;
         }
+    }
+    if (hash_out != NULL) {
+        *hash_out = h;
+    }
+    if (slot_out != NULL) {
+        *slot_out = i;
+    }
+    return NULL;
+}
+
+static const shaped *shape(umber_text *t, sized *s, const run *r) {
+    uint64_t h = 0;
+    uint32_t i = 0;
+    const shaped *cached = find_shaped(t, s->serial, r->chars, r->length, &h, &i);
+    if (cached != NULL) {
+        return cached;
     }
     hb_buffer_clear_contents(t->buffer);
     hb_buffer_add_utf8(t->buffer, r->chars, (int)r->length, 0, (int)r->length);
@@ -1058,34 +1075,50 @@ static bool reach(umber_text *t, extent *e, double pen, double left, double widt
     return true;
 }
 
+static bool extent_of_run(umber_text *t, const sized *s, const shaped *k, text_scale scale, float *pen, extent *e) {
+    float ratio = display_scale(scale, s);
+    for (uint32_t gi = 0; gi < k->count; gi++) {
+        const run_glyph *rg = &t->pool[k->first + gi];
+        float at = *pen + rg->x * ratio;
+        if (!reach(t, e, scale.smooth ? at : floorf(at), rg->left * (double)ratio, rg->width * (double)ratio)) {
+            return false;
+        }
+    }
+    *pen += k->advance * ratio;
+    return true;
+}
+
 static bool line_extent(umber_text *t, const char *text, uint32_t length, text_scale scale, int weight, uint32_t family,
                         extent *e) {
+    *e = (extent){0};
+    if (length == 0) {
+        return reach(t, e, 0, 0, 0);
+    }
+    float pen = 0;
+    int primary = family < (uint32_t)t->family_count ? face_for(t, (int)family, weight) : -1;
+    sized *first = primary >= 0 ? sized_for(t, primary, scale.px, weight, scale.smooth) : NULL;
+    if (t->error[0] != '\0') {
+        return false;
+    }
+    const shaped *whole = first != NULL ? find_shaped(t, first->serial, text, length, NULL, NULL) : NULL;
+    if (whole != NULL) {
+        return extent_of_run(t, first, whole, scale, &pen, e) && reach(t, e, scale.smooth ? pen : floorf(pen), 0, 0);
+    }
     int n = runs_of(t, text, length, family, weight);
     if (n < 0) {
         return false;
     }
     const run *runs = t->split;
-    *e = (extent){0};
-    float pen = 0;
     for (int r = 0; r < n; r++) {
         int fi = face_for(t, runs[r].family, weight);
         if (fi < 0) {
             continue;
         }
-        sized *s = sized_for(t, fi, scale.px, weight, scale.smooth);
+        sized *s = r == 0 && fi == primary ? first : sized_for(t, fi, scale.px, weight, scale.smooth);
         const shaped *k = s != NULL && t->error[0] == '\0' ? shape(t, s, &runs[r]) : NULL;
-        if (k == NULL) {
+        if (k == NULL || !extent_of_run(t, s, k, scale, &pen, e)) {
             return false;
         }
-        float ratio = display_scale(scale, s);
-        for (uint32_t gi = 0; gi < k->count; gi++) {
-            const run_glyph *rg = &t->pool[k->first + gi];
-            float at = pen + rg->x * ratio;
-            if (!reach(t, e, scale.smooth ? at : floorf(at), rg->left * (double)ratio, rg->width * (double)ratio)) {
-                return false;
-            }
-        }
-        pen += k->advance * ratio;
     }
     return reach(t, e, scale.smooth ? pen : floorf(pen), 0, 0);
 }
@@ -1315,23 +1348,56 @@ static umber_placed place_glyph(const glyph *g, float gx, float gy, float ratio,
     };
 }
 
+static bool place_run(umber_text *t, sized *s, const shaped *k, text_scale scale, float x, float baseline, float *pen,
+                      extent *e, umber_placed **out, int *capacity, int *placed) {
+    float ratio = display_scale(scale, s);
+    for (uint32_t gi = 0; gi < k->count; gi++) {
+        const run_glyph *rg = &t->pool[k->first + gi];
+        float pen_x = *pen + rg->x * ratio;
+        float at = scale.smooth ? pen_x : floorf(pen_x);
+        if (!reach(t, e, at, rg->left * (double)ratio, rg->width * (double)ratio)) {
+            return false;
+        }
+        const glyph *g = glyph_of(t, s, rg->id);
+        if (g == NULL && (t->error[0] != '\0' || t->retry_tile != 0)) {
+            return false;
+        }
+        if (g == NULL) {
+            continue;
+        }
+        if (*placed == *capacity) {
+            int next = *placed > INT_MAX / 2 ? INT_MAX : *placed > 0 ? *placed * 2 : 256;
+            umber_placed *more = next > *placed && (size_t)next <= SIZE_MAX / sizeof *more
+                                     ? realloc(*out, (size_t)next * sizeof *more)
+                                     : NULL;
+            if (more == NULL) {
+                snprintf(t->error, sizeof t->error, "no memory for placing a text's glyphs");
+                return false;
+            }
+            *out = more;
+            *capacity = next;
+        }
+        float gx = x + (at + g->left * ratio);
+        float gy = baseline + ((scale.smooth ? rg->y : roundf(rg->y)) - g->top) * ratio;
+        (*out)[(*placed)++] = place_glyph(g, gx, gy, ratio, scale.smooth);
+    }
+    *pen += k->advance * ratio;
+    return true;
+}
+
 int umber_text_place(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
                      const float box[4], bool pen_on_edge, umber_placed **out, int *capacity, float *right) {
     if (t->error[0] != '\0') {
         return -1;
     }
     text_scale scale = scale_for(size);
-    int n = runs_of(t, text, length, family, weight);
-    if (n < 0) {
-        return -1;
-    }
-    const run *runs = t->split;
-    int main_face = line_face(t, family, weight);
+    int primary = family < (uint32_t)t->family_count ? face_for(t, (int)family, weight) : -1;
+    int main_face = primary >= 0 ? primary : face_for(t, 0, weight);
     sized *line = main_face >= 0 ? sized_for(t, main_face, scale.px, weight, scale.smooth) : NULL;
     if (t->error[0] != '\0') {
         return -1;
     }
-    if (n == 0 || line == NULL) {
+    if (length == 0 || line == NULL) {
         return 0;
     }
     float x = scale.smooth ? box[0] : floorf(box[0] + 0.5f);
@@ -1343,59 +1409,42 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
     extent e = {0, 0};
     float pen = 0;
     int placed = 0;
-    for (int r = 0; r < n; r++) {
-        int fi = face_for(t, runs[r].family, weight);
-        sized *s = fi >= 0 ? sized_for(t, fi, scale.px, weight, scale.smooth) : NULL;
-        if (s == NULL && t->error[0] != '\0') {
+    const shaped *whole = primary >= 0 ? find_shaped(t, line->serial, text, length, NULL, NULL) : NULL;
+    if (whole != NULL) {
+        if (!place_run(t, line, whole, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
             return -1;
         }
-        if (s == NULL) {
-            continue;
-        }
-        const shaped *k = shape(t, s, &runs[r]);
-        if (k == NULL) {
+    } else {
+        int n = runs_of(t, text, length, family, weight);
+        if (n < 0) {
             return -1;
         }
-        float ratio = display_scale(scale, s);
-        for (uint32_t gi = 0; gi < k->count; gi++) {
-            const run_glyph *rg = &t->pool[k->first + gi];
-            float pen_x = pen + rg->x * ratio;
-            float at = scale.smooth ? pen_x : floorf(pen_x);
-            if (!reach(t, &e, at, rg->left * (double)ratio, rg->width * (double)ratio)) {
+        const run *runs = t->split;
+        for (int r = 0; r < n; r++) {
+            int fi = face_for(t, runs[r].family, weight);
+            sized *s =
+                fi >= 0 ? (r == 0 && fi == primary ? line : sized_for(t, fi, scale.px, weight, scale.smooth)) : NULL;
+            if (s == NULL && t->error[0] != '\0') {
                 return -1;
             }
-            const glyph *g = glyph_of(t, s, rg->id);
-            if (g == NULL && (t->error[0] != '\0' || t->retry_tile != 0)) {
-                return -1;
-            }
-            if (g == NULL) {
+            if (s == NULL) {
                 continue;
             }
-            if (placed == *capacity) {
-                int next = placed > INT_MAX / 2 ? INT_MAX : placed > 0 ? placed * 2 : 256;
-                umber_placed *more = next > placed && (size_t)next <= SIZE_MAX / sizeof *more
-                                         ? realloc(*out, (size_t)next * sizeof *more)
-                                         : NULL;
-                if (more == NULL) {
-                    snprintf(t->error, sizeof t->error, "no memory for placing a text's glyphs");
-                    return -1;
-                }
-                *out = more;
-                *capacity = next;
+            const shaped *k = shape(t, s, &runs[r]);
+            if (k == NULL || !place_run(t, s, k, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
+                return -1;
             }
-            float gx = x + (at + g->left * ratio);
-            float gy = baseline + ((scale.smooth ? rg->y : roundf(rg->y)) - g->top) * ratio;
-            (*out)[placed++] = place_glyph(g, gx, gy, ratio, scale.smooth);
         }
-        pen += k->advance * ratio;
     }
     if (!reach(t, &e, scale.smooth ? pen : floorf(pen), 0, 0)) {
         return -1;
     }
     double shift = pen_on_edge ? 0 : -e.left;
-    for (int q = 0; q < placed; q++) {
-        (*out)[q].quad[0] += (float)shift;
-        (*out)[q].quad[2] += (float)shift;
+    if (shift != 0) {
+        for (int q = 0; q < placed; q++) {
+            (*out)[q].quad[0] += (float)shift;
+            (*out)[q].quad[2] += (float)shift;
+        }
     }
     *right = x + (float)(e.right + shift);
     return placed;

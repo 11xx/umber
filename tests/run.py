@@ -158,6 +158,7 @@ def main() -> int:
             str(OUT / "sanitized/libumber.a"),
             "-Wl,--wrap=hb_buffer_allocation_successful",
             "-Wl,--wrap=hb_shape_full",
+            "-Wl,--wrap=hb_unicode_script",
             *san_libs,
             "-o", str(text_bin),
         ])

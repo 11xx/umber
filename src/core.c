@@ -568,6 +568,8 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
     if (own) {
         r->texts_past_box += right > c->x + c->w + 0.5f;
     }
+    float colour[4];
+    straight(c->colour, colour);
     for (int q = 0; q < n; q++) {
         const float *gq = g->placed[q].quad;
         float x0 = fmaxf(gq[0], clip[0]);
@@ -591,8 +593,8 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
         i->box[3] = gq[3] - gq[1];
         memcpy(i->p1, g->placed[q].uv, sizeof i->p1);
         memcpy(i->clip, clip, 4 * sizeof *clip);
+        memcpy(i->c0, colour, sizeof i->c0);
         count(r, ec, i);
-        straight(c->colour, i->c0);
         i->p0[0] = g->placed[q].minified ? 1 : 0;
         i->meta[0] = UMBER_I_GLYPH;
         i->meta[1] = UMBER_ATLAS;
