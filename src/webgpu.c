@@ -498,7 +498,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     }
     uint64_t instance_bytes = (uint64_t)plan->instance_count * sizeof(umber_instance);
     uint64_t glyph_bytes =
-        plan->atlas_dirty[2] > 0 ? (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3] * 4 : 0;
+        plan->atlas_dirty[2] > 0 ? (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3] : 0;
     rec->instance_bytes = instance_bytes;
     rec->glyph_bytes = glyph_bytes;
     rec->bytes_uploaded = instance_bytes + glyph_bytes + w->image_bytes;

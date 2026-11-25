@@ -20,6 +20,13 @@ enum {
     GLYPH_SLOTS = 1 << GLYPH_SLOT_BITS,
     RUN_SLOTS = 1 << 13,
     RUN_GLYPHS = 1 << 20,
+    RUN_KEY_BYTES = 4 << 20,
+    EMPTY_GLYPHS = 8,
+    TILE_SIDE = UMBER_ATLAS_SIDE / 4,
+    SMALL_TILES = 8,
+    LARGE_TILE = SMALL_TILES,
+    COLOUR_TILE,
+    TILE_COUNT,
     BOLD = 600,
     PAD = 1, /* clear pixels around each glyph in the atlas */
 };
@@ -47,20 +54,28 @@ typedef struct sized {
     float scale; /* 1, or line scale for oversized bitmap strikes */
     bool embolden;
     int bold; /* synthetic bold horizontal smear and advance delta in px */
-    int ascent;
-    int height;
+    float ascent;
+    float height;
+    uint64_t serial;
+    uint64_t used;
+    uint64_t frame;
+    int line_face;
+    FT_Int32 flags;
+    bool smooth;
+    uint32_t empty[EMPTY_GLYPHS];
 } sized;
 
 typedef struct glyph {
-    uint64_t key; /* sized << 32 | (glyph + 1); 0 for empty */
+    uint64_t key; /* sized serial in the high bits, glyph index in the low bits */
     int16_t x, y, w, h;
     int16_t left, top;
-    bool colour;
+    uint8_t tile;
 } glyph;
 
 typedef struct shaped {
     uint64_t hash; /* 0 for empty */
-    int sized;
+    uint64_t serial;
+    uint32_t key_offset, key_length;
     uint32_t first;
     uint32_t count;
     float advance;
@@ -71,6 +86,14 @@ typedef struct run_glyph {
     float x, y;
     int16_t left, width;
 } run_glyph;
+
+typedef struct tile {
+    int x, y, side;
+    int shelf_x, shelf_y, shelf_h;
+    uint64_t used;
+    uint64_t frame;
+    uint64_t packed_since;
+} tile;
 
 struct umber_text {
     FT_Library ft;
@@ -86,17 +109,21 @@ struct umber_text {
     glyph *glyphs;
     uint32_t glyph_count;
     uint8_t *atlas;
-    int shelf_x, shelf_y, shelf_h;
+    tile tiles[TILE_COUNT];
+    uint64_t clock, serial, frame;
+    bool placing_frame, frame_full;
+    int retry_tile; /* one-based, zero for none */
     int32_t dirty[4]; /* x0, y0, x1, y1; x1 <= x0 for none */
     shaped *runs;
     uint32_t run_count;
+    char *run_keys;
+    uint32_t key_used, key_capacity;
     struct run *split;
     int split_capacity;
     run_glyph *pool;
     uint32_t pool_used;
     uint32_t pool_capacity;
     hb_buffer_t *buffer;
-    uint32_t atlas_emptied;
     char error[256];
     bool measuring;
     uint32_t hits, misses, evictions, shaped, run_hits, shaped_glyphs, drawn;
@@ -205,7 +232,12 @@ umber_text *umber_text_open(const umber_face *faces, int count, char *why, size_
     }
     index_families(t);
     t->glyphs = calloc(GLYPH_SLOTS, sizeof *t->glyphs);
-    t->atlas = calloc((size_t)UMBER_ATLAS_SIDE * UMBER_ATLAS_SIDE, 4);
+    t->atlas = calloc((size_t)UMBER_ATLAS_SIDE, UMBER_ATLAS_SIDE);
+    for (int i = 0; i < SMALL_TILES; i++) {
+        t->tiles[i] = (tile){.x = i % 4 * TILE_SIDE, .y = i / 4 * TILE_SIDE, .side = TILE_SIDE};
+    }
+    t->tiles[LARGE_TILE] = (tile){.y = 2 * TILE_SIDE, .side = 2 * TILE_SIDE};
+    t->tiles[COLOUR_TILE] = (tile){.x = 2 * TILE_SIDE, .y = 2 * TILE_SIDE, .side = TILE_SIDE};
     t->runs = calloc(RUN_SLOTS, sizeof *t->runs);
     t->pool = calloc(RUN_GLYPHS, sizeof *t->pool);
     t->pool_capacity = RUN_GLYPHS;
@@ -239,6 +271,7 @@ void umber_text_close(umber_text *t) {
     free(t->glyphs);
     free(t->atlas);
     free(t->runs);
+    free(t->run_keys);
     free(t->split);
     free(t->pool);
     free(t);
@@ -291,22 +324,51 @@ static int line_face(const umber_text *t, uint32_t family, int weight) {
     return fi >= 0 ? fi : face_for(t, 0, weight);
 }
 
-static void empty_atlas(umber_text *t);
-
 static void empty_runs(umber_text *t) {
     memset(t->runs, 0, RUN_SLOTS * sizeof *t->runs);
     t->run_count = 0;
     t->pool_used = 0;
+    t->key_used = 0;
 }
 
-static void empty_sized(umber_text *t) {
-    for (int i = 0; i < t->sized_count; i++) {
-        hb_font_destroy(t->sized[i].hb);
-        FT_Done_Face(t->sized[i].ft);
+void umber_text_begin(umber_text *t) {
+    t->frame++;
+    t->placing_frame = true;
+    t->drawn = 0;
+}
+
+void umber_text_end(umber_text *t) {
+    t->placing_frame = false;
+    if (t->frame_full) {
+        t->error[0] = '\0';
+        t->frame_full = false;
     }
-    t->sized_count = 0;
-    empty_runs(t);
-    empty_atlas(t);
+}
+
+static void frame_full(umber_text *t, const char *message) {
+    snprintf(t->error, sizeof t->error, "%s", message);
+    t->frame_full = t->placing_frame;
+}
+
+typedef struct text_scale {
+    int px;
+    float ratio;
+    bool smooth;
+} text_scale;
+
+static text_scale scale_for(float size) {
+    if (size == floorf(size)) {
+        return (text_scale){(int)size, 1, false};
+    }
+    int reference = 32;
+    if (size > 128) {
+        reference = 256;
+    } else if (size > 48) {
+        reference = 64;
+    } else if (size < 8) {
+        reference = 8;
+    }
+    return (text_scale){reference, size / (float)reference, true};
 }
 
 static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px, const char *what) {
@@ -315,8 +377,10 @@ static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px,
             return false;
         }
         FT_Size_Metrics *m = &s->ft->size->metrics;
-        s->ascent = (int)((FT_MulFix(s->ft->ascender, m->y_scale) + 63) >> 6);
-        s->height = (int)((FT_MulFix(s->ft->ascender - s->ft->descender, m->y_scale) + 63) >> 6);
+        FT_Pos ascent = FT_MulFix(s->ft->ascender, m->y_scale);
+        FT_Pos height = FT_MulFix(s->ft->ascender - s->ft->descender, m->y_scale);
+        s->ascent = s->smooth ? ascent / 64.0f : (float)((ascent + 63) >> 6);
+        s->height = s->smooth ? height / 64.0f : (float)((height + 63) >> 6);
         return true;
     }
     int best = 0;
@@ -336,21 +400,53 @@ static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px,
     return true;
 }
 
-static sized *sized_for(umber_text *t, int fi, int px, int weight) {
-    bool embolden = weight >= BOLD && t->faces[fi].weight < BOLD;
+static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) {
+    face *f = &t->faces[fi];
+    bool embolden = weight >= BOLD && f->weight < BOLD;
+    int main_face = f->family > 0 && !f->scalable ? face_for(t, 0, weight) : -1;
+    int at = -1;
     for (int i = 0; i < t->sized_count; i++) {
-        if (t->sized[i].face == fi && t->sized[i].px == px && t->sized[i].embolden == embolden) {
-            return &t->sized[i];
+        sized *s = &t->sized[i];
+        if (s->face == fi && s->px == px && s->embolden == embolden && s->smooth == smooth &&
+            s->line_face == main_face) {
+            s->used = ++t->clock;
+            if (t->placing_frame && !t->measuring) {
+                s->frame = t->frame;
+            }
+            return s;
         }
     }
-    face *f = &t->faces[fi];
-    int needs = f->family > 0 && !f->scalable ? 2 : 1; /* strikes also open family 0 for line height */
-    if (t->sized_count + needs > MAX_SIZED) {
-        empty_sized(t);
+    float line_height = 0;
+    if (main_face >= 0) {
+        sized *line = sized_for(t, main_face, px, weight, smooth);
+        if (line == NULL) {
+            return NULL;
+        }
+        line_height = line->height;
     }
-    int at = t->sized_count;
-    sized *s = &t->sized[at];
-    *s = (sized){.face = fi, .px = px, .scale = 1.0f, .embolden = embolden};
+    if (t->sized_count < MAX_SIZED) {
+        at = t->sized_count;
+    } else {
+        for (int i = 0; i < MAX_SIZED; i++) {
+            if ((!t->placing_frame || t->sized[i].frame != t->frame) &&
+                (at < 0 || t->sized[i].used < t->sized[at].used)) {
+                at = i;
+            }
+        }
+        if (at < 0) {
+            frame_full(t, "the frame needs more than 256 sized text faces");
+            return NULL;
+        }
+    }
+    sized opened = {
+        .face = fi,
+        .px = px,
+        .scale = 1,
+        .embolden = embolden,
+        .smooth = smooth,
+        .line_face = main_face,
+    };
+    sized *s = &opened;
     char what[160];
     snprintf(what, sizeof what, "face %d (%.100s) at %d pixels", fi, f->path != NULL ? f->path : "bytes", px);
     FT_Error e = f->data != NULL ? FT_New_Memory_Face(t->ft, f->data, (FT_Long)f->size, f->index, &s->ft)
@@ -371,16 +467,25 @@ static sized *sized_for(umber_text *t, int fi, int px, int weight) {
         }
         return NULL;
     }
-    hb_ft_font_set_load_flags(s->hb, FT_LOAD_TARGET_LIGHT | (f->colour ? FT_LOAD_COLOR : 0));
-    t->sized_count++;
-    if (f->family > 0 && !f->scalable) {
-        int main_face = face_for(t, 0, weight);
-        sized *line = main_face >= 0 ? sized_for(t, main_face, px, weight) : NULL;
-        if (line != NULL && s->height > 2 * line->height) {
-            s->scale = (float)line->height / (float)s->height;
-        }
+    s->flags = smooth && f->scalable ? FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP : FT_LOAD_TARGET_LIGHT;
+    if (f->colour) {
+        s->flags = (s->flags & ~FT_LOAD_NO_BITMAP) | FT_LOAD_COLOR;
     }
-    return s;
+    hb_ft_font_set_load_flags(s->hb, s->flags);
+    if (line_height > 0 && s->height > 2 * line_height) {
+        s->scale = line_height / s->height;
+    }
+    s->serial = ++t->serial;
+    s->used = ++t->clock;
+    s->frame = t->placing_frame && !t->measuring ? t->frame : 0;
+    if (at == t->sized_count) {
+        t->sized_count++;
+    } else {
+        hb_font_destroy(t->sized[at].hb);
+        FT_Done_Face(t->sized[at].ft);
+    }
+    t->sized[at] = opened;
+    return &t->sized[at];
 }
 
 static uint32_t step_utf8(const char **p, const char *end) {
@@ -501,8 +606,7 @@ static int runs_of(umber_text *t, const char *text, uint32_t length, uint32_t fi
 }
 
 static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
-    FT_Int32 flags = FT_LOAD_TARGET_LIGHT | (t->faces[s->face].colour ? FT_LOAD_COLOR : 0);
-    if (freetype_failed(t, FT_Load_Glyph(s->ft, id, flags), "loading a glyph to measure it")) {
+    if (freetype_failed(t, FT_Load_Glyph(s->ft, id, s->flags), "loading a glyph to measure it")) {
         return false;
     }
     FT_GlyphSlot slot = s->ft->glyph;
@@ -523,8 +627,8 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
     return true;
 }
 
-static uint64_t hash_run(const char *chars, uint32_t length, int sized_index) {
-    uint64_t h = 1469598103934665603ULL ^ (uint64_t)sized_index << 40;
+static uint64_t hash_run(const char *chars, uint32_t length, uint64_t serial) {
+    uint64_t h = 1469598103934665603ULL ^ serial * GOLDEN_64;
     for (uint32_t i = 0; i < length; i++) {
         h = (h ^ (uint8_t)chars[i]) * 1099511628211ULL;
     }
@@ -532,14 +636,15 @@ static uint64_t hash_run(const char *chars, uint32_t length, int sized_index) {
 }
 
 static const shaped *shape(umber_text *t, sized *s, const run *r) {
-    int si = (int)(s - t->sized);
-    uint64_t h = hash_run(r->chars, r->length, si);
+    uint64_t h = hash_run(r->chars, r->length, s->serial);
     uint32_t i = (uint32_t)h & (RUN_SLOTS - 1);
     for (;; i = (i + 1) & (RUN_SLOTS - 1)) {
         if (t->runs[i].hash == 0) {
             break;
         }
-        if (t->runs[i].hash == h && t->runs[i].sized == si) {
+        const shaped *cached = &t->runs[i];
+        if (cached->hash == h && cached->serial == s->serial && cached->key_length == r->length &&
+            memcmp(t->run_keys + cached->key_offset, r->chars, r->length) == 0) {
             if (t->measuring) {
                 t->measure_hits++;
             } else {
@@ -565,18 +670,33 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
         snprintf(t->error, sizeof t->error, "shaping a run: no memory");
         return NULL;
     }
-    if (t->run_count >= RUN_SLOTS / 2 || n > t->pool_capacity - t->pool_used) {
+    if (t->run_count >= RUN_SLOTS / 2 || n > t->pool_capacity - t->pool_used ||
+        t->key_used + (uint64_t)r->length > RUN_KEY_BYTES) {
         empty_runs(t);
         i = (uint32_t)h & (RUN_SLOTS - 1);
     }
     if (n > t->pool_capacity) {
-        run_glyph *grown = realloc(t->pool, (size_t)n * sizeof *grown);
+        run_glyph *grown = SIZE_MAX / (size_t)n >= sizeof *grown ? realloc(t->pool, (size_t)n * sizeof *grown) : NULL;
         if (grown == NULL) {
             snprintf(t->error, sizeof t->error, "no memory for a run of %u glyphs", n);
             return NULL;
         }
         t->pool = grown;
         t->pool_capacity = n;
+    }
+    uint32_t keys_needed = t->key_used + r->length;
+    if (keys_needed > t->key_capacity) {
+        uint32_t next = t->key_capacity > 0 ? 2 * t->key_capacity : 4096;
+        if (next > RUN_KEY_BYTES || next < keys_needed) {
+            next = keys_needed;
+        }
+        char *keys = realloc(t->run_keys, next);
+        if (keys == NULL) {
+            snprintf(t->error, sizeof t->error, "no memory for run cache keys");
+            return NULL;
+        }
+        t->run_keys = keys;
+        t->key_capacity = next;
     }
     shaped *k = &t->runs[i];
     float pen = 0;
@@ -592,7 +712,9 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
         }
         pen += pos[g].x_advance / 64.0f + (float)s->bold;
     }
-    *k = (shaped){h, si, t->pool_used, n, pen * s->scale};
+    memcpy(t->run_keys + t->key_used, r->chars, r->length);
+    *k = (shaped){h, s->serial, t->key_used, r->length, t->pool_used, n, pen * s->scale};
+    t->key_used = keys_needed;
     t->pool_used += n;
     t->run_count++;
     if (t->measuring) {
@@ -602,25 +724,6 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
         t->shaped_glyphs += n;
     }
     return k;
-}
-
-static void empty_atlas(umber_text *t) {
-    uint32_t live = 0;
-    for (uint32_t i = 0; i < GLYPH_SLOTS; i++) {
-        live += t->glyphs[i].key != 0;
-    }
-    t->evictions += live;
-    t->atlas_emptied++;
-    memset(t->glyphs, 0, GLYPH_SLOTS * sizeof *t->glyphs);
-    memset(t->atlas, 0, (size_t)UMBER_ATLAS_SIDE * UMBER_ATLAS_SIDE * 4);
-    t->glyph_count = 0;
-    t->shelf_x = 0;
-    t->shelf_y = 0;
-    t->shelf_h = 0;
-    t->dirty[0] = 0;
-    t->dirty[1] = 0;
-    t->dirty[2] = UMBER_ATLAS_SIDE;
-    t->dirty[3] = UMBER_ATLAS_SIDE;
 }
 
 static void mark(umber_text *t, int x, int y, int w, int h) {
@@ -645,32 +748,143 @@ static void mark(umber_text *t, int x, int y, int w, int h) {
     }
 }
 
-static bool room(umber_text *t, int w, int h, int *x, int *y) {
-    if (t->shelf_x + w + PAD > UMBER_ATLAS_SIDE) {
-        t->shelf_y += t->shelf_h + PAD;
-        t->shelf_x = 0;
-        t->shelf_h = 0;
+static uint32_t glyph_slot(uint64_t key) {
+    return (uint32_t)((key * GOLDEN_64) >> (64 - GLYPH_SLOT_BITS));
+}
+
+static uint32_t find_glyph(const umber_text *t, uint64_t key) {
+    uint32_t i = glyph_slot(key);
+    while (t->glyphs[i].key != 0 && t->glyphs[i].key != key) {
+        i = (i + 1) & (GLYPH_SLOTS - 1);
     }
-    if (t->shelf_y + h + PAD > UMBER_ATLAS_SIDE || w + PAD > UMBER_ATLAS_SIDE) {
+    return i;
+}
+
+/* Move entries whose probe would have crossed the newly vacated slot. */
+static void remove_glyph(umber_text *t, uint32_t hole) {
+    const uint32_t mask = GLYPH_SLOTS - 1;
+    for (uint32_t i = (hole + 1) & mask; t->glyphs[i].key != 0; i = (i + 1) & mask) {
+        uint32_t home = glyph_slot(t->glyphs[i].key);
+        if (((hole - home) & mask) < ((i - home) & mask)) {
+            t->glyphs[hole] = t->glyphs[i];
+            hole = i;
+        }
+    }
+    t->glyphs[hole].key = 0;
+    t->glyph_count--;
+    t->evictions++;
+}
+
+static void evict_tile(umber_text *t, int index) {
+    for (uint32_t i = 0; i < GLYPH_SLOTS;) {
+        if (t->glyphs[i].key != 0 && t->glyphs[i].tile == index) {
+            remove_glyph(t, i);
+        } else {
+            i++;
+        }
+    }
+    tile *a = &t->tiles[index];
+    a->shelf_x = 0;
+    a->shelf_y = 0;
+    a->shelf_h = 0;
+    a->packed_since = 0;
+}
+
+bool umber_text_retry(umber_text *t) {
+    if (t->retry_tile == 0) {
         return false;
     }
-    *x = t->shelf_x + PAD;
-    *y = t->shelf_y + PAD;
-    t->shelf_x += w + PAD;
-    if (h > t->shelf_h) {
-        t->shelf_h = h;
+    evict_tile(t, t->retry_tile - 1);
+    t->retry_tile = 0;
+    for (int i = 0; i < TILE_COUNT; i++) {
+        t->tiles[i].frame = 0;
     }
+    t->drawn = 0;
     return true;
+}
+
+static bool room(tile *a, int w, int h, int *x, int *y) {
+    int sx = a->shelf_x, sy = a->shelf_y, sh = a->shelf_h;
+    if (sx + w > a->side) {
+        sy += sh;
+        sx = 0;
+        sh = 0;
+    }
+    if (sy + h > a->side) {
+        return false;
+    }
+    *x = a->x + sx + PAD;
+    *y = a->y + sy + PAD;
+    a->shelf_x = sx + w;
+    a->shelf_y = sy;
+    a->shelf_h = h > sh ? h : sh;
+    return true;
+}
+
+static int allocate_glyph(umber_text *t, int w, int h, bool colour, int *x, int *y) {
+    int first = 0;
+    if (colour) {
+        first = COLOUR_TILE;
+    } else if (w > TILE_SIDE || h > TILE_SIDE) {
+        first = LARGE_TILE;
+    }
+    int end = colour ? TILE_COUNT : LARGE_TILE + 1;
+    int oldest = -1, retry = -1;
+    for (int i = first; i < end; i++) {
+        tile *a = &t->tiles[i];
+        if (w > a->side || h > a->side) {
+            continue;
+        }
+        if (t->glyph_count < GLYPH_SLOTS / 2 && room(a, w, h, x, y)) {
+            return i;
+        }
+        if (a->packed_since == 0) {
+            continue;
+        }
+        if (a->frame != t->frame) {
+            if (oldest < 0 || a->used < t->tiles[oldest].used) {
+                oldest = i;
+            }
+        } else if (a->packed_since < t->frame && (retry < 0 || a->used < t->tiles[retry].used)) {
+            retry = i;
+        }
+    }
+    if (oldest < 0) {
+        if (retry >= 0) {
+            t->retry_tile = retry + 1;
+            return -1;
+        }
+        frame_full(t, "the frame's glyphs do not fit the atlas regions");
+        return -1;
+    }
+    evict_tile(t, oldest);
+    if (t->glyph_count >= GLYPH_SLOTS / 2) {
+        frame_full(t, "the frame's glyphs exceed the atlas index capacity");
+        return -1;
+    }
+    room(&t->tiles[oldest], w, h, x, y);
+    return oldest;
+}
+
+static uint8_t *atlas_pixel(umber_text *t, int x, int y) {
+    return t->atlas + (size_t)y * UMBER_ATLAS_SIDE + (size_t)x;
 }
 
 static void copy_glyph_bitmap(umber_text *t, const FT_Bitmap *b, const sized *s, int x, int y, int w, int h, int smear,
                               bool colour) {
     int sw = (int)b->width;
     int sh = (int)b->rows;
+    int planes = colour ? 4 : 1;
+    for (int k = 0; k < planes; k++) {
+        int dx = k % 2 * TILE_SIDE, dy = k / 2 * TILE_SIDE;
+        for (int r = -PAD; r < h + PAD; r++) {
+            memset(atlas_pixel(t, x + dx - PAD, y + dy + r), 0, (size_t)(w + 2 * PAD));
+        }
+        mark(t, x + dx - PAD, y + dy - PAD, w + 2 * PAD, h + 2 * PAD);
+    }
     for (int r = 0; r < h; r++) {
-        uint8_t *row = t->atlas + ((size_t)(y + r) * UMBER_ATLAS_SIDE + (size_t)x) * 4;
+        uint8_t *row = atlas_pixel(t, x, y + r);
         for (int c = 0; c < w - smear; c++) {
-            uint8_t *out = row + (size_t)c * 4;
             int x0 = (int)(c / s->scale);
             int x1 = (int)((c + 1) / s->scale);
             int y0 = (int)(r / s->scale);
@@ -698,90 +912,88 @@ static void copy_glyph_bitmap(umber_text *t, const FT_Bitmap *b, const sized *s,
                         sum[2] += in[4 * xx];
                         sum[3] += in[4 * xx + 3];
                     } else {
-                        sum[0] += 255;
-                        sum[1] += 255;
-                        sum[2] += 255;
-                        sum[3] += in[xx];
+                        sum[0] += in[xx];
                     }
                     n++;
                 }
             }
-            for (int k = 0; k < 4; k++) {
-                out[k] = (uint8_t)(n > 0 ? (sum[k] + n / 2) / n : 0);
+            for (int k = 0; k < planes; k++) {
+                int dx = k % 2 * TILE_SIDE, dy = k / 2 * TILE_SIDE;
+                *atlas_pixel(t, x + c + dx, y + r + dy) = (uint8_t)(n > 0 ? (sum[k] + n / 2) / n : 0);
             }
         }
         /* synthetic bold smears coverage rightward one column per pass, saturating at 255 */
-        for (int c = w - smear; c < w; c++) {
-            row[4 * c] = 255;
-            row[4 * c + 1] = 255;
-            row[4 * c + 2] = 255;
-        }
         for (int pass = 0; pass < smear; pass++) {
             for (int c = w - 1; c > 0; c--) {
-                int a = row[4 * c + 3] + row[4 * (c - 1) + 3];
-                row[4 * c + 3] = (uint8_t)(a > 255 ? 255 : a);
+                int a = row[c] + row[c - 1];
+                row[c] = (uint8_t)(a > 255 ? 255 : a);
             }
         }
     }
 }
 
-static const glyph *glyph_of(umber_text *t, sized *s, uint32_t id, bool *full) {
-    uint64_t key = (uint64_t)(s - t->sized) << 32 | (uint64_t)(id + 1);
-    uint32_t i = (uint32_t)((key * GOLDEN_64) >> (64 - GLYPH_SLOT_BITS)) & (GLYPH_SLOTS - 1);
-    for (;; i = (i + 1) & (GLYPH_SLOTS - 1)) {
-        if (t->glyphs[i].key == key) {
-            t->hits++;
-            return t->glyphs[i].w > 0 ? &t->glyphs[i] : NULL;
-        }
-        if (t->glyphs[i].key == 0) {
-            break;
-        }
+static const glyph *glyph_of(umber_text *t, sized *s, uint32_t id) {
+    uint32_t *empty = &s->empty[id % EMPTY_GLYPHS];
+    if (*empty == id + 1) {
+        t->hits++;
+        return NULL;
+    }
+    uint64_t key = s->serial << 32 | id;
+    uint32_t i = find_glyph(t, key);
+    if (t->glyphs[i].key == key) {
+        glyph *g = &t->glyphs[i];
+        t->tiles[g->tile].used = ++t->clock;
+        t->tiles[g->tile].frame = t->frame;
+        t->hits++;
+        return g;
     }
     t->misses++;
-    face *f = &t->faces[s->face];
-    FT_Int32 flags = FT_LOAD_TARGET_LIGHT | (f->colour ? FT_LOAD_COLOR : 0);
-    if (freetype_failed(t, FT_Load_Glyph(s->ft, id, flags), "loading a glyph") ||
+    if (freetype_failed(t, FT_Load_Glyph(s->ft, id, s->flags), "loading a glyph") ||
         freetype_failed(t, FT_Render_Glyph(s->ft->glyph, FT_RENDER_MODE_NORMAL), "rendering a glyph")) {
         return NULL;
     }
-    FT_Bitmap *b = &s->ft->glyph->bitmap;
-    int sw = (int)b->width;
-    int sh = (int)b->rows;
-    glyph g = {
-        .key = key,
-        .left = (int16_t)lroundf(s->ft->glyph->bitmap_left * s->scale),
-        .top = (int16_t)lroundf(s->ft->glyph->bitmap_top * s->scale),
-        .colour = b->pixel_mode == FT_PIXEL_MODE_BGRA,
-    };
-    int smear = g.colour || sw == 0 ? 0 : s->bold;
-    int w = (int)lroundf(sw * s->scale) + smear;
-    int h = (int)lroundf(sh * s->scale);
-    if (w > 0 && h > 0) {
-        int x = 0;
-        int y = 0;
-        if (t->glyph_count >= GLYPH_SLOTS / 2 || !room(t, w, h, &x, &y)) {
-            empty_atlas(t);
-            *full = true;
-            return NULL;
-        }
-        g.x = (int16_t)x;
-        g.y = (int16_t)y;
-        g.w = (int16_t)w;
-        g.h = (int16_t)h;
-        copy_glyph_bitmap(t, b, s, x, y, w, h, smear, g.colour);
-        mark(t, x, y, w, h);
-        t->glyph_count++;
+    FT_GlyphSlot slot = s->ft->glyph;
+    FT_Bitmap *b = &slot->bitmap;
+    bool colour = b->pixel_mode == FT_PIXEL_MODE_BGRA;
+    int smear = colour || b->width == 0 ? 0 : s->bold;
+    int w = (int)lroundf(b->width * s->scale) + smear;
+    int h = (int)lroundf(b->rows * s->scale);
+    if (w <= 0 || h <= 0) {
+        *empty = id + 1;
+        return NULL;
     }
-    t->glyphs[i] = g;
-    return g.w > 0 ? &t->glyphs[i] : NULL;
+    int x = 0, y = 0;
+    int index = allocate_glyph(t, w + 2 * PAD, h + 2 * PAD, colour, &x, &y);
+    if (index < 0) {
+        return NULL;
+    }
+    i = find_glyph(t, key);
+    t->glyphs[i] = (glyph){
+        .key = key,
+        .x = (int16_t)x,
+        .y = (int16_t)y,
+        .w = (int16_t)w,
+        .h = (int16_t)h,
+        .left = (int16_t)lroundf(slot->bitmap_left * s->scale),
+        .top = (int16_t)lroundf(slot->bitmap_top * s->scale),
+        .tile = (uint8_t)index,
+    };
+    copy_glyph_bitmap(t, b, s, x, y, w, h, smear, colour);
+    t->tiles[index].used = ++t->clock;
+    t->tiles[index].frame = t->frame;
+    if (t->tiles[index].packed_since == 0) {
+        t->tiles[index].packed_since = t->frame;
+    }
+    t->glyph_count++;
+    return &t->glyphs[i];
 }
 
 typedef struct extent {
-    int left;
-    int right;
+    double left;
+    double right;
 } extent;
 
-static bool reach(umber_text *t, extent *e, double pen, int left, int width) {
+static bool reach(umber_text *t, extent *e, double pen, double left, double width) {
     double from = pen + left;
     double to = from + width;
     double low = from < e->left ? from : e->left;
@@ -790,12 +1002,12 @@ static bool reach(umber_text *t, extent *e, double pen, int left, int width) {
         snprintf(t->error, sizeof t->error, "text extent exceeds the supported pixel range");
         return false;
     }
-    e->left = (int)low;
-    e->right = (int)high;
+    e->left = low;
+    e->right = high;
     return true;
 }
 
-static bool line_extent(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
+static bool line_extent(umber_text *t, const char *text, uint32_t length, text_scale scale, int weight, uint32_t family,
                         extent *e) {
     int n = runs_of(t, text, length, family, weight);
     if (n < 0) {
@@ -809,20 +1021,22 @@ static bool line_extent(umber_text *t, const char *text, uint32_t length, int px
         if (fi < 0) {
             continue;
         }
-        sized *s = sized_for(t, fi, px, weight);
+        sized *s = sized_for(t, fi, scale.px, weight, scale.smooth);
         const shaped *k = s != NULL && t->error[0] == '\0' ? shape(t, s, &runs[r]) : NULL;
         if (k == NULL) {
             return false;
         }
         for (uint32_t gi = 0; gi < k->count; gi++) {
             const run_glyph *rg = &t->pool[k->first + gi];
-            if (!reach(t, e, floorf(pen + rg->x), rg->left, rg->width)) {
+            float at = scale.smooth ? pen + rg->x : floorf(pen + rg->x);
+            if (!reach(t, e, at * (double)scale.ratio, rg->left * (double)scale.ratio,
+                       rg->width * (double)scale.ratio)) {
                 return false;
             }
         }
         pen += k->advance;
     }
-    return reach(t, e, floorf(pen), 0, 0);
+    return reach(t, e, (scale.smooth ? pen : floorf(pen)) * (double)scale.ratio, 0, 0);
 }
 
 static uint32_t skip_spaces(const char *text, uint32_t i, uint32_t end) {
@@ -839,15 +1053,15 @@ static uint32_t word_end(const char *text, uint32_t i, uint32_t end) {
     return i;
 }
 
-static bool measure(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family, float wrap,
-                    uint32_t *breaks, uint32_t capacity, umber_extent *result) {
+static bool measure(umber_text *t, const char *text, uint32_t length, text_scale scale, int weight, uint32_t family,
+                    float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *result) {
     umber_extent out = {0};
     int main_face = line_face(t, family, weight);
-    sized *line = main_face >= 0 ? sized_for(t, main_face, px, weight) : NULL;
+    sized *line = main_face >= 0 ? sized_for(t, main_face, scale.px, weight, scale.smooth) : NULL;
     if (t->error[0] != '\0') {
         return false;
     }
-    out.line = line != NULL ? (float)line->height : 0;
+    out.line = line != NULL ? line->height * scale.ratio : 0;
     for (uint32_t para = 0;;) {
         uint32_t end = para;
         while (end < length && text[end] != '\n') {
@@ -856,7 +1070,7 @@ static bool measure(umber_text *t, const char *text, uint32_t length, int px, in
         for (uint32_t start = para;;) {
             uint32_t to = wrap > 0 ? word_end(text, skip_spaces(text, start, end), end) : end;
             extent e;
-            if (!line_extent(t, text + start, to - start, px, weight, family, &e)) {
+            if (!line_extent(t, text + start, to - start, scale, weight, family, &e)) {
                 return false;
             }
             while (to < end) {
@@ -865,7 +1079,7 @@ static bool measure(umber_text *t, const char *text, uint32_t length, int px, in
                     break;
                 }
                 extent f;
-                if (!line_extent(t, text + start, further - start, px, weight, family, &f)) {
+                if (!line_extent(t, text + start, further - start, scale, weight, family, &f)) {
                     return false;
                 }
                 if (wrap > 0 && (float)(f.right - f.left) > wrap) {
@@ -899,14 +1113,14 @@ static bool measure(umber_text *t, const char *text, uint32_t length, int px, in
     return true;
 }
 
-bool umber_text_measure(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
+bool umber_text_measure(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
                         float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out) {
     if (t->error[0] != '\0') {
         return false;
     }
     t->measuring = true;
     t->measured++;
-    bool measured = measure(t, text, length, px, weight, family, wrap, breaks, capacity, out);
+    bool measured = measure(t, text, length, scale_for(size), weight, family, wrap, breaks, capacity, out);
     t->measuring = false;
     return measured;
 }
@@ -1037,85 +1251,93 @@ done:
     return copied;
 }
 
-int umber_text_place(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
-                     const float box[4], bool pen_on_edge, umber_placed *out, int capacity, float *right) {
+int umber_text_place(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                     const float box[4], bool pen_on_edge, umber_placed **out, int *capacity, float *right) {
     if (t->error[0] != '\0') {
-        return UMBER_TEXT_PLACE_FAILED;
+        return -1;
     }
-    uint32_t emptied = t->atlas_emptied;
+    text_scale scale = scale_for(size);
+    float ratio = scale.ratio;
     int n = runs_of(t, text, length, family, weight);
+    if (n < 0) {
+        return -1;
+    }
     const run *runs = t->split;
     int main_face = line_face(t, family, weight);
-    sized *line = main_face >= 0 ? sized_for(t, main_face, px, weight) : NULL;
+    sized *line = main_face >= 0 ? sized_for(t, main_face, scale.px, weight, scale.smooth) : NULL;
     if (t->error[0] != '\0') {
-        return UMBER_TEXT_PLACE_FAILED;
-    }
-    if (t->atlas_emptied != emptied) {
-        return UMBER_TEXT_PLACE_ATLAS_REFILLED;
+        return -1;
     }
     if (n == 0 || line == NULL) {
         return 0;
     }
-    float x = floorf(box[0] + 0.5f);
-    float baseline = floorf(box[1] + (box[3] - (float)line->height) / 2 + (float)line->ascent + 0.5f);
+    float x = scale.smooth ? box[0] : floorf(box[0] + 0.5f);
+    float baseline = box[1] + (box[3] - line->height * ratio) / 2 + line->ascent * ratio;
+    if (!scale.smooth) {
+        baseline = floorf(baseline + 0.5f);
+    }
     float atlas_side = (float)UMBER_ATLAS_SIDE;
     extent e = {0, 0};
     float pen = 0;
     int placed = 0;
     for (int r = 0; r < n; r++) {
         int fi = face_for(t, runs[r].family, weight);
-        sized *s = fi >= 0 ? sized_for(t, fi, px, weight) : NULL;
+        sized *s = fi >= 0 ? sized_for(t, fi, scale.px, weight, scale.smooth) : NULL;
         if (s == NULL && t->error[0] != '\0') {
-            return UMBER_TEXT_PLACE_FAILED;
-        }
-        if (t->atlas_emptied != emptied) {
-            return UMBER_TEXT_PLACE_ATLAS_REFILLED;
+            return -1;
         }
         if (s == NULL) {
             continue;
         }
         const shaped *k = shape(t, s, &runs[r]);
         if (k == NULL) {
-            return UMBER_TEXT_PLACE_FAILED;
+            return -1;
         }
         for (uint32_t gi = 0; gi < k->count; gi++) {
             const run_glyph *rg = &t->pool[k->first + gi];
-            float at = floorf(pen + rg->x);
-            if (!reach(t, &e, at, rg->left, rg->width)) {
-                return UMBER_TEXT_PLACE_FAILED;
+            float at = scale.smooth ? pen + rg->x : floorf(pen + rg->x);
+            if (!reach(t, &e, at * (double)ratio, rg->left * (double)ratio, rg->width * (double)ratio)) {
+                return -1;
             }
-            if (placed == capacity) {
-                continue;
-            }
-            bool full = false;
-            const glyph *g = glyph_of(t, s, rg->id, &full);
-            if (full) {
-                return UMBER_TEXT_PLACE_ATLAS_REFILLED;
-            }
-            if (g == NULL && t->error[0] != '\0') {
-                return UMBER_TEXT_PLACE_FAILED;
+            const glyph *g = glyph_of(t, s, rg->id);
+            if (g == NULL && (t->error[0] != '\0' || t->retry_tile != 0)) {
+                return -1;
             }
             if (g == NULL) {
                 continue;
             }
-            float gx = x + at + g->left;
-            float gy = baseline + roundf(rg->y) - g->top;
-            out[placed++] = (umber_placed){
-                {gx, gy, gx + g->w, gy + g->h},
-                {(float)g->x / atlas_side, (float)g->y / atlas_side, (float)(g->x + g->w) / atlas_side,
-                 (float)(g->y + g->h) / atlas_side},
-                g->colour,
+            if (placed == *capacity) {
+                int next = placed > INT_MAX / 2 ? INT_MAX : placed > 0 ? placed * 2 : 256;
+                umber_placed *more = next > placed && (size_t)next <= SIZE_MAX / sizeof *more
+                                         ? realloc(*out, (size_t)next * sizeof *more)
+                                         : NULL;
+                if (more == NULL) {
+                    snprintf(t->error, sizeof t->error, "no memory for placing a text's glyphs");
+                    return -1;
+                }
+                *out = more;
+                *capacity = next;
+            }
+            float gx = x + (at + g->left) * ratio;
+            float gy = baseline + ((scale.smooth ? rg->y : roundf(rg->y)) - g->top) * ratio;
+            float pad = scale.smooth ? PAD : 0;
+            (*out)[placed++] = (umber_placed){
+                {gx - pad * ratio, gy - pad * ratio, gx + (g->w + pad) * ratio, gy + (g->h + pad) * ratio},
+                {(g->x - pad) / atlas_side, (g->y - pad) / atlas_side, (g->x + g->w + pad) / atlas_side,
+                 (g->y + g->h + pad) / atlas_side},
+                g->tile == COLOUR_TILE,
+                ratio < 1,
             };
         }
         pen += k->advance;
     }
-    if (!reach(t, &e, floorf(pen), 0, 0)) {
-        return UMBER_TEXT_PLACE_FAILED;
+    if (!reach(t, &e, (scale.smooth ? pen : floorf(pen)) * (double)ratio, 0, 0)) {
+        return -1;
     }
-    int shift = pen_on_edge ? 0 : -e.left;
+    double shift = pen_on_edge ? 0 : -e.left;
     for (int q = 0; q < placed; q++) {
-        out[q].quad[0] += (float)shift;
-        out[q].quad[2] += (float)shift;
+        (*out)[q].quad[0] += (float)shift;
+        (*out)[q].quad[2] += (float)shift;
     }
     *right = x + (float)(e.right + shift);
     t->drawn += (uint32_t)placed;

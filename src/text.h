@@ -6,33 +6,33 @@
 
 typedef struct umber_text umber_text;
 
-enum {
-    UMBER_TEXT_PLACE_FAILED = -2,
-    UMBER_TEXT_PLACE_ATLAS_REFILLED = -1,
-};
-
 typedef struct umber_placed {
     float quad[4];
     float uv[4];
     bool colour;
+    bool minified;
 } umber_placed;
 
 umber_text *umber_text_open(const umber_face *faces, int count, char *why, size_t why_size);
 void umber_text_close(umber_text *t);
 
-/* Places glyphs into OUT; returns count, UMBER_TEXT_PLACE_ATLAS_REFILLED, or UMBER_TEXT_PLACE_FAILED. */
-int umber_text_place(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
-                     const float box[4], bool pen_on_edge, umber_placed *out, int capacity, float *right);
+void umber_text_begin(umber_text *t);
+bool umber_text_retry(umber_text *t);
+void umber_text_end(umber_text *t);
+
+/* Grows OUT as needed and returns the number of placed glyphs, or -1 on failure. */
+int umber_text_place(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                     const float box[4], bool pen_on_edge, umber_placed **out, int *capacity, float *right);
 
 /* Returns the first sticky text error, or NULL if none. */
 const char *umber_text_error(const umber_text *t);
 
 bool umber_measure_checked(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
                            float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out);
-bool umber_text_measure(umber_text *t, const char *text, uint32_t length, int px, int weight, uint32_t family,
+bool umber_text_measure(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
                         float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out);
 
-/* Returns atlas RGBA pixels and writes the changed rectangle (x, y, w, h) into DIRTY. */
+/* Returns atlas R8 texels and writes the changed rectangle (x, y, w, h) into DIRTY. */
 const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4]);
 void umber_text_uploaded(umber_text *t);
 

@@ -289,10 +289,10 @@ export class UmberWebGPU {
       const side = LAYOUT.ATLAS_SIDE;
       const atlas = d.createTexture({
         size: [side, side],
-        format: "rgba8unorm",
+        format: "r8unorm",
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
-      this.textures.set(0, { texture: atlas, view: atlas.createView(), bytes: side * side * 4 });
+      this.textures.set(0, { texture: atlas, view: atlas.createView(), bytes: side * side });
       if (this.timestamps) {
         this.querySet = d.createQuerySet({ type: "timestamp", count: QUERIES });
         this.resolved = d.createBuffer({
@@ -598,7 +598,7 @@ export class UmberWebGPU {
       d.queue.writeTexture(
         { texture: this.textures.get(0).texture, origin: [f.dirty[0], f.dirty[1]] },
         mem,
-        { offset: f.atlas + (f.dirty[1] * side + f.dirty[0]) * 4, bytesPerRow: side * 4, rowsPerImage: f.dirty[3] },
+        { offset: f.atlas + f.dirty[1] * side + f.dirty[0], bytesPerRow: side, rowsPerImage: f.dirty[3] },
         [f.dirty[2], f.dirty[3]],
       );
     }

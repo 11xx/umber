@@ -213,6 +213,45 @@ static void test_pipeline_cache_reload_and_preserve(const char *cache_dir) {
     }
 }
 
+static void test_colour_atlas(const char *regular, const char *emoji) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_face faces[] = {{.path = regular}, {.path = emoji, .family = 1}};
+    umber *g = umber_open(b, faces, 2, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 64, 48, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    const char text[] = "A😀";
+    umber_command c = {.kind = UMBER_TEXT, .x = 4, .w = 60, .h = 48, .colour = RGBA(255, 255, 255, 128),
+                       .p = {24, 400}, .length = sizeof text - 1, .text = text};
+    umber_frame frame = {.commands = &c, .count = 1};
+    const float sizes[] = {24, 23.5f, 23.5f};
+    for (size_t k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+        c.p[0] = sizes[k];
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &frame, rec));
+        assert(umber_finish(g, rec));
+        assert(rec->glyphs_drawn == 2);
+        assert(k == 2 ? rec->glyph_bytes == 0 : rec->glyph_bytes > 0);
+        uint8_t rgba[64 * 48 * 4];
+        assert(umber_target_read(t, rgba, sizeof rgba));
+        int coloured = 0, white = 0;
+        for (size_t i = 0; i < sizeof rgba; i += 4) {
+            const uint8_t *p = rgba + i;
+            assert(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3] && p[3] <= 128);
+            coloured += p[0] > p[2] + 10 && p[1] > p[2] + 10;
+            white += p[0] == p[1] && p[1] == p[2] && p[2] > 64;
+        }
+        assert(coloured > 20 && white > 10);
+    }
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR\n", argv[0]);
@@ -220,6 +259,11 @@ int main(int argc, char **argv) {
     }
     test_render_and_inspector(argv[1], argv[2]);
     test_pipeline_cache_reload_and_preserve(argv[2]);
+    const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
+    if (emoji != NULL) {
+        test_colour_atlas(argv[1], emoji);
+        puts("test_colour_atlas OK");
+    }
     printf("test_vulkan OK\n");
     return 0;
 }

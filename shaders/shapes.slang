@@ -156,12 +156,27 @@ float4 fragment_main(Out input) : SV_Target {
         cover = 0.5 - 0.5 * erf_of(d / (i.p0.x * 0.5 * 1.41421356));
     } else if (kind == GLYPH) {
         float2 uv = (p - i.quad.xy) / (i.quad.zw - i.quad.xy);
-        float4 t = sample_texture(i.meta.y, lerp(i.p1.xy, i.p1.zw, uv));
+        float2 at = lerp(i.p1.xy, i.p1.zw, uv);
+        cover = sample_texture(i.meta.y, at).r;
         if ((i.meta.w & COLOUR_GLYPH) != 0) {
-            // a colour glyph's texture is premultiplied
-            return t * i.c0.a;
+            // Premultiplied RGBA in four planes, each one quarter of the atlas side.
+            float green = sample_texture(i.meta.y, at + float2(0.25, 0.0)).r;
+            float blue = sample_texture(i.meta.y, at + float2(0.0, 0.25)).r;
+            float alpha = sample_texture(i.meta.y, at + float2(0.25, 0.25)).r;
+            return float4(cover, green, blue, alpha) * i.c0.a;
         }
-        cover = t.a;
+        float2 step = (i.p1.zw - i.p1.xy) / (i.quad.zw - i.quad.xy);
+        if (i.p0.x > 0.0) {
+            // Take four samples over a minified pixel, staying in this glyph's padded rectangle.
+            float2 lo = i.p1.xy + 0.5 / 2048.0;
+            float2 hi = i.p1.zw - 0.5 / 2048.0;
+            float2 d = 0.25 * step;
+            cover = 0.25 * (
+                sample_texture(i.meta.y, clamp(at - d, lo, hi)).r +
+                sample_texture(i.meta.y, clamp(at + float2(d.x, -d.y), lo, hi)).r +
+                sample_texture(i.meta.y, clamp(at + float2(-d.x, d.y), lo, hi)).r +
+                sample_texture(i.meta.y, clamp(at + d, lo, hi)).r);
+        }
     } else if (kind == LENS) {
         return lens_composite(i, p);
     }

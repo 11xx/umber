@@ -1535,7 +1535,7 @@ static bool create_frame_slots(vk *v) {
             return fail_error(v, "instances");
         }
     }
-    if (!make_image(v, &v->textures[UMBER_ATLAS], UMBER_ATLAS_SIDE, UMBER_ATLAS_SIDE, VK_FORMAT_R8G8B8A8_UNORM,
+    if (!make_image(v, &v->textures[UMBER_ATLAS], UMBER_ATLAS_SIDE, UMBER_ATLAS_SIDE, VK_FORMAT_R8_UNORM,
                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         return fail_error(v, "atlas");
     }
@@ -2637,15 +2637,15 @@ static bool prepare_frame_uploads(vk *v, target *t, slot *r, int s, const umber_
     } else {
         memcpy(dirty_out, plan->atlas_dirty, 4 * sizeof *dirty_out);
     }
-    VkDeviceSize abytes = (VkDeviceSize)dirty_out[2] * dirty_out[3] * 4;
+    VkDeviceSize abytes = (VkDeviceSize)dirty_out[2] * dirty_out[3];
     if (abytes > 0) {
         if (!fit_buffer(v, &r->staging, abytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
             return false;
         }
         for (int y = 0; y < dirty_out[3]; y++) {
-            memcpy((uint8_t *)r->staging.mapped + (size_t)y * (size_t)dirty_out[2] * 4,
-                   plan->atlas + ((size_t)(dirty_out[1] + y) * UMBER_ATLAS_SIDE + (size_t)dirty_out[0]) * 4,
-                   (size_t)dirty_out[2] * 4);
+            memcpy((uint8_t *)r->staging.mapped + (size_t)y * (size_t)dirty_out[2],
+                   plan->atlas + (size_t)(dirty_out[1] + y) * UMBER_ATLAS_SIDE + (size_t)dirty_out[0],
+                   (size_t)dirty_out[2]);
         }
     }
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
@@ -2708,8 +2708,9 @@ static void record_frame_uploads(vk *v, lane *l, slot *r, bool back, bool passes
     }
     if (abytes > 0) {
         move(r->cmd, atlas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+             VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkBufferImageCopy c = {
             .bufferRowLength = (uint32_t)d[2],
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},

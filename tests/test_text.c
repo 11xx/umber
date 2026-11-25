@@ -40,6 +40,7 @@ typedef struct mock_backend {
     uint32_t last_instances;
     uint32_t last_ops;
     uint32_t last_takes;
+    float first_quad[4];
 } mock_backend;
 
 static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) { return 1; }
@@ -63,6 +64,10 @@ static void mock_close_target(umber_target *t) { free(t); }
 static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan, umber_record *rec) {
     mock_backend *m = (mock_backend *)b;
     m->last_instances = plan->instance_count;
+    if (plan->instance_count > 0) {
+        memcpy(m->first_quad, plan->instances[0].quad, sizeof m->first_quad);
+    }
+    rec->glyph_bytes = (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3];
     m->last_ops = plan->op_count;
     m->last_takes = 0;
     for (uint32_t i = 0; i < plan->op_count; i++) {
@@ -138,7 +143,7 @@ static void test_face_limit_and_measure(const char *regular, const char *bold, c
     umber_extent still_ok = umber_measure(g, sample, (uint32_t)strlen(sample), 16.0f, 400, 0, 0.0f, NULL, 0);
     assert(still_ok.width == single.width);
 
-    /* Exceeding MAX_SIZED (256) sized faces resets cleanly without OOB writes. */
+    /* Measurements can keep opening faces after the sized cache fills. */
     for (int px = 8; px < 280; px++) {
         umber_extent e = umber_measure(g, "A", 1, (float)px, 400, 0, 0.0f, NULL, 0);
         assert(e.width > 0.0f);
@@ -334,7 +339,8 @@ static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
     }
     assert(found_text);
 
-    /* Exercise atlas refill by drawing many large glyph sizes in one backend. */
+    /* Evict atlas regions under pressure without clearing or uploading the whole atlas. */
+    uint32_t evicted = 0;
     char big[64];
     for (int i = 0; i < 63; i++) {
         big[i] = (char)('!' + i);
@@ -345,8 +351,152 @@ static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
                             .colour = 0xffffffffu, .p = {(float)px, 400.0f, 0.0f}, .ref = 0, .length = 63, .text = big};
         umber_frame tf = {.commands = &tc, .count = 1};
         assert(umber_draw(g, t, &tf, rec) == 1);
+        assert(rec->glyph_bytes < (uint64_t)UMBER_ATLAS_SIDE * UMBER_ATLAS_SIDE);
+        evicted += rec->atlas_evictions;
+    }
+    assert(evicted > 0);
+
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
+static void test_atlas_pinned_region_retry(const char *regular) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face face = {.path = regular};
+    umber *g = umber_open(&mb.base, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    /* These glyphs need the large region, which fits two at a time. */
+    umber_command c = {.kind = UMBER_TEXT, .w = 2000, .h = 1200, .colour = 0xffffffffu,
+                       .text = "HM", .length = 2, .p = {800, 400}};
+    umber_frame frame = {.commands = &c, .count = 1};
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 2);
+    c.text = "MA";
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 2 && rec->atlas_evictions == 2);
+    assert(rec->glyph_bytes < (uint64_t)UMBER_ATLAS_SIDE * UMBER_ATLAS_SIDE);
+    c.text = "MAW";
+    c.length = 3;
+    assert(!umber_draw(g, t, &frame, rec));
+    assert(strstr(umber_error(g), "do not fit the atlas regions") != NULL);
+    c.length = 2;
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 2);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
+static void test_fractional_scale(const char *regular) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face face = {.path = regular};
+    umber *g = umber_open(&mb.base, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_command c = {.kind = UMBER_TEXT, .x = 10.25f, .y = 10.25f, .h = 40,
+                       .colour = 0xffffffffu, .length = 4, .text = "MMMM", .p = {12, 400}};
+    umber_frame frame = {.commands = &c, .count = 1};
+    umber_extent prior = {0};
+    float prior_width = 0;
+    for (int step = 0; step < 120; step++) {
+        c.p[0] = 12.05f + 0.1f * step;
+        umber_extent e = umber_measure(g, c.text, c.length, c.p[0], 400, 0, 0, NULL, 0);
+        assert(e.line > prior.line && e.width > prior.width);
+        if (step > 0) {
+            assert(e.line - prior.line < 0.2f && e.width - prior.width < 0.3f);
+        }
+        prior = e;
+        c.w = e.width;
+        char fit[5];
+        umber_extent fitted;
+        assert(umber_ellipsize(g, c.text, c.length, c.p[0], 400, 0, c.w, UMBER_ELLIPSIZE_END,
+                               fit, sizeof fit, &fitted));
+        assert(strcmp(fit, c.text) == 0 && fitted.width == c.w && fitted.line == e.line);
+        assert(umber_draw(g, t, &frame, rec));
+        assert(rec->texts_past_box == 0 && rec->glyphs_drawn == 4 && rec->atlas_evictions == 0);
+        assert(rec->atlas_misses == (step == 0 ? 1u : 0u));
+        assert(step == 0 ? rec->glyph_bytes > 0 && rec->glyph_bytes < 4096 : rec->glyph_bytes == 0);
+        assert(rec->measure_runs_shaped == (step == 0 ? 1u : 0u));
+        float width = mb.first_quad[2] - mb.first_quad[0];
+        assert(width > prior_width && (step == 0 || width - prior_width < 0.2f));
+        prior_width = width;
     }
 
+    c.p[0] = 16;
+    c.w = 256;
+    assert(umber_draw(g, t, &frame, rec));
+    for (int i = 0; i < 4; i++) {
+        assert(mb.first_quad[i] == floorf(mb.first_quad[i]));
+    }
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
+static void test_sized_lru_and_long_text(const char *regular) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face face = {.path = regular};
+    umber *g = umber_open(&mb.base, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+
+    char line[5000];
+    memset(line, 'A', sizeof line);
+    umber_command c = {.kind = UMBER_TEXT, .w = 100000, .h = 32, .colour = 0xffffffffu,
+                       .length = sizeof line, .text = line, .p = {16, 400}};
+    umber_frame frame = {.commands = &c, .count = 1};
+    assert(umber_draw(g, t, &frame, rec));
+    assert(rec->glyphs_drawn == sizeof line && mb.last_instances == sizeof line && rec->atlas_misses == 1);
+    c.text = "A";
+    c.length = 1;
+    assert(umber_draw(g, t, &frame, rec) && rec->atlas_hits == 1);
+    umber_command pair[] = {c, c};
+    pair[1].text = " ";
+    umber_frame churn = {.commands = pair, .count = 2};
+    for (int size = 17; size < 290; size++) {
+        pair[1].p[0] = (float)size;
+        assert(umber_draw(g, t, &churn, rec));
+        assert(rec->glyphs_drawn == 1 && rec->atlas_hits == 1);
+        assert(rec->atlas_evictions == 0 && rec->glyph_bytes == 0);
+    }
+
+    umber_command many[257];
+    for (int i = 0; i < 257; i++) {
+        many[i] = c;
+        many[i].text = " ";
+        many[i].p[0] = (float)(i + 8);
+    }
+    umber_frame overflow = {.commands = many, .count = 257};
+    assert(!umber_draw(g, t, &overflow, rec));
+    assert(strstr(umber_error(g), "more than 256 sized text faces") != NULL);
+    assert(umber_draw(g, t, &frame, rec));
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
+static void test_run_keys(const char *regular) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face face = {.path = regular};
+    umber *g = umber_open(&mb.base, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    char bytes[] = "AAAA";
+    umber_command c = {.kind = UMBER_TEXT, .w = 100, .h = 32, .colour = 0xffffffffu,
+                       .length = 4, .text = bytes, .p = {16, 400}};
+    umber_frame frame = {.commands = &c, .count = 1};
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 4);
+    memcpy(bytes, "A   ", sizeof bytes);
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 1);
+    memcpy(bytes, "AAAA", sizeof bytes);
+    assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 4 && rec->run_hits == 1);
     free(rec);
     umber_target_close(t);
     umber_close(g);
@@ -362,6 +512,10 @@ int main(int argc, char **argv) {
     test_ellipsize_shaping_failures(argv[1]);
     test_text_numeric_domain(argv[1], argv[2]);
     test_mock_lenses_and_clipped_glyph_pixels(argv[1]);
+    test_atlas_pinned_region_retry(argv[1]);
+    test_fractional_scale(argv[1]);
+    test_sized_lru_and_long_text(argv[1]);
+    test_run_keys(argv[1]);
     printf("test_text OK\n");
     return 0;
 }

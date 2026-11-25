@@ -14,7 +14,6 @@
 enum {
     LARGEST_FACTOR = 16,
     LENS_BUDGET = 64 << 20, /* blur textures a frame's lenses may hold together */
-    GLYPHS_PER_TEXT = 4096,
     PREPARED_MOST = 4096, /* max side for umber_prepare's offscreen target */
     KEPT_RECORDS = 4, /* ring of recent frame records kept for overlays */
     OVER_TEXT_BLOCK = 64 << 10,
@@ -22,7 +21,6 @@ enum {
 
 typedef enum intake_status {
     INTAKE_FAILED = -1,
-    INTAKE_ATLAS_REFILLED = 0,
     INTAKE_DONE = 1,
 } intake_status;
 
@@ -77,6 +75,7 @@ struct umber {
     uint32_t op_capacity;
     uint32_t op_count;
     umber_placed *placed;
+    int placed_capacity;
     bool images[UMBER_IMAGES + 1];
     uint64_t image_bytes; /* uploaded since the last visible frame */
     uint64_t frame;
@@ -104,11 +103,7 @@ umber *umber_open(umber_backend *backend, const umber_face *faces, int face_coun
     }
     g->backend = backend;
     g->text = umber_text_open(faces, face_count, why, why_size);
-    g->placed = g->text != NULL ? malloc(GLYPHS_PER_TEXT * sizeof *g->placed) : NULL;
-    if (g->text == NULL || g->placed == NULL) {
-        if (g->text != NULL) {
-            snprintf(why, why_size, "no memory for placing glyphs");
-        }
+    if (g->text == NULL) {
         umber_close(g);
         return NULL;
     }
@@ -234,22 +229,17 @@ void umber_image_drop(umber *g, uint32_t ref) {
     g->images[ref] = false;
 }
 
-static bool text_size(float size, int *px) {
-    if (!(size > 0) || (double)size > INT_MAX) {
-        return false;
-    }
-    *px = (int)lroundf(size);
-    return true;
+static bool text_size(float size) {
+    return size > 0 && (double)size <= INT_MAX;
 }
 
 bool umber_measure_checked(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
                            float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out) {
-    int px;
-    if (g == NULL || !text_size(size, &px) || !isfinite(wrap) || length > INT_MAX || (text == NULL && length != 0) ||
+    if (g == NULL || !text_size(size) || !isfinite(wrap) || length > INT_MAX || (text == NULL && length != 0) ||
         (breaks == NULL && capacity != 0)) {
         return false;
     }
-    if (!umber_text_measure(g->text, text != NULL ? text : "", length, px, weight, family, wrap, breaks, capacity,
+    if (!umber_text_measure(g->text, text != NULL ? text : "", length, size, weight, family, wrap, breaks, capacity,
                             out)) {
         snprintf(g->error, sizeof g->error, "%s", umber_text_error(g->text));
         return false;
@@ -486,22 +476,21 @@ static void clip_of(const int32_t *clips, uint32_t count, uint16_t n, float out[
 
 static intake_status take_in_text(umber *g, const umber_command *c, const float clip[4], umber_element_cost *ec,
                                   umber_record *r, bool own) {
-    int px;
     double weight = c->p[1];
-    if (!text_size(c->p[0], &px) || !isfinite(weight) || weight < INT_MIN || weight > INT_MAX || c->length > INT_MAX) {
+    if (!text_size(c->p[0]) || !isfinite(weight) || weight < INT_MIN || weight > INT_MAX || c->length > INT_MAX) {
         snprintf(g->error, sizeof g->error, "text size, weight or length is out of range");
         return INTAKE_FAILED;
     }
     float box[4] = {c->x, c->y, c->w, c->h};
     float right = 0;
-    int n = umber_text_place(g->text, c->text, c->length, px, (int)weight, c->ref, box, c->p[2] != 0, g->placed,
-                             GLYPHS_PER_TEXT, &right);
-    if (n == UMBER_TEXT_PLACE_FAILED) {
-        snprintf(g->error, sizeof g->error, "%s", umber_text_error(g->text));
+    int n = umber_text_place(g->text, c->text, c->length, c->p[0], (int)weight, c->ref, box, c->p[2] != 0, &g->placed,
+                             &g->placed_capacity, &right);
+    if (n < 0) {
+        const char *error = umber_text_error(g->text);
+        if (error != NULL) {
+            snprintf(g->error, sizeof g->error, "%s", error);
+        }
         return INTAKE_FAILED;
-    }
-    if (n == UMBER_TEXT_PLACE_ATLAS_REFILLED) {
-        return INTAKE_ATLAS_REFILLED;
     }
     if (own) {
         r->texts_past_box += right > c->x + c->w + 0.5f;
@@ -522,6 +511,7 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
         memcpy(i->p1, g->placed[q].uv, sizeof i->p1);
         memcpy(i->clip, clip, 4 * sizeof *clip);
         straight(c->colour, i->c0);
+        i->p0[0] = g->placed[q].minified ? 1 : 0;
         i->meta[0] = UMBER_I_GLYPH;
         i->meta[1] = UMBER_ATLAS;
         i->meta[2] = c->element;
@@ -876,15 +866,13 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
 }
 
 static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, const umber_overlay_view *view) {
-    intake_status taken = intake(g, frame, r, view);
-    if (taken == INTAKE_ATLAS_REFILLED) {
+    umber_text_begin(g->text);
+    intake_status taken;
+    do {
         taken = intake(g, frame, r, view);
-    }
-    if (taken != INTAKE_ATLAS_REFILLED) {
-        return taken == INTAKE_DONE;
-    }
-    snprintf(g->error, sizeof g->error, "the frame's text does not fit the glyph atlas");
-    return 0;
+    } while (taken == INTAKE_FAILED && umber_text_retry(g->text));
+    umber_text_end(g->text);
+    return taken == INTAKE_DONE;
 }
 
 static void overlay_keep(umber *g, const umber_record *r);

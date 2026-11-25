@@ -73,25 +73,45 @@ distance, whose level sets are the outline grown and shrunk with each corner's r
 shrunk with it.
 
 A shadow is the rounded box blurred analytically: its alpha at a point is the Gaussian's integral
-past the point's distance from the box, the deviation half the blur. Text is shaped by HarfBuzz
-with FreeType's light hinting (vertical alone), each glyph placed at the floor of its pen position
-plus its bitmap's left bearing, the pen carried unrounded from one face's run to the next, so a
-glyph lies where it would were every glyph before it in its own face. A line's extent runs from its
-first pixel, the leftmost of the pen's start and any glyph's ink, to its last, the rightmost of the
-pen's end floored and any glyph's ink; the line is drawn with its first pixel on the box's left
-edge, rounded, or, where the command's `p[2]` is not 0, with its pen's start there, so each glyph
-keeps the column its pen gives it whatever ink a first glyph has left of its pen (a monospaced
-text's `_` does), and its baseline from the face of the family the text names (family 0's where that
-family has none), centred in the box, on a whole pixel, so a text in a family of its own sits on its
-own line whatever the faces before it hold. A weight
-a family has no face for is a synthetic bold, as SDL_ttf makes one: each glyph's advance grows by a
-tenth of its pixels per em, floored, and its coverage is smeared rightward that many pixels, each
-pass adding a column's coverage to the next, held to full. Glyphs are rasterised once into a
-2048-pixel RGBA atlas; when it fills it is emptied and the frame placed again. A core keeps 256
-faces opened at a size (a face, a size in pixels, and whether it is emboldened); opening one more
-closes them all, empties the atlas and the kept runs keyed by them, and the frame is placed again, so
-a frame needs at most 255 of them. A face of fixed strikes, as colour emoji are, is scaled to family
-0's line.
+past the point's distance from the box, the deviation half the blur. Text at whole pixel sizes is
+shaped by HarfBuzz with FreeType's light vertical hinting. The origin and baseline sit on whole
+pixels, and each bitmap's left bearing is added to the floor of its pen position. The pen carries
+its fractional advance from one glyph and run to the next.
+
+Fractional sizes shape and rasterise scalable outlines without hinting at reference sizes of 8, 32,
+64 or 256 pixels. The size bands are below 8, through 48, through 128, and above 128 pixels.
+Within a band, the requested size scales line metrics, advances, positions and glyph quads by the
+same ratio. The origin, baseline and pen preserve their fractional coordinates. The shader
+filters minified coverage over a pixel and interpolates magnified coverage. At an exact whole
+pixel size the hinted metrics and rasterisation apply, so a sweep crossing a whole pixel can
+show a change in metrics or coverage at that size.
+
+A line extends from the leftmost of the initial pen and glyph ink to the rightmost of the final
+pen and glyph ink. The final pen is floored for whole pixel sizes. The line starts at the box's
+left edge, or with its initial pen there when `p[2]` is nonzero. The baseline uses the command
+family's face (family 0's where that family has none), centred vertically in its box. A synthetic
+bold adds a tenth of the face's pixels per em, floored, to each glyph's advance and smears its
+coverage that many pixels to the right. Fixed strikes, including bitmap colour emoji, use the
+nearest strike and scale oversized fallback strikes to family 0's line.
+
+The atlas is a 2048 × 2048 R8 texture. Coverage occupies eight 512 × 512 regions and one
+1024 × 1024 region. The remaining quadrant stores premultiplied colour in four 512 × 512
+planes. Vulkan and WebGPU sample the same layout. The CPU buffer and GPU texture each carry
+4,194,304 bytes of texels, 8 MiB total excluding device alignment and upload staging. RGBA8
+storage of the same dimensions would carry 32 MiB total. A one-texel clear border separates
+each glyph from its neighbours. The largest padded bitmap fits a 1024 × 1024 coverage region or
+a 512 × 512 colour plane.
+
+Each region packs glyphs in shelves. On pressure, the atlas reclaims the least recently used
+eligible region that the current placement pass has yet to reference. If every fitting region is
+in use, placement can restart after reclaiming one region that contains glyphs from earlier
+frames. Each region can trigger at most one restart per frame. Only written rectangles and their
+padding become dirty, and adjacent writes can share an upload. The frame's atlas eviction count
+is the number of indexed bitmaps reclaimed. The core keeps up to 256 opened sized faces.
+Opening a face at capacity closes the least recently used face that the frame has yet to use.
+The cache keys include the sized face's lifetime, and shaped runs compare their owned UTF-8
+bytes. If a frame exhausts its sized faces or atlas regions, intake returns an error and a
+subsequent frame can try again.
 
 A text's characters fall back from the family it names to the families after it, each the first
 that holds the character, but only to families in the same group (`umber_face.group`, 0 unless
@@ -128,8 +148,8 @@ and, where `wrap` is above 0, after the spaces before the first word that would 
 pixels, a line holding a word at least; each line after the first has its first byte written into
 `breaks`, as many as `capacity`, and `breaks` says how many there are. It needs no backend, so
 layout can measure, as a Clay measure callback does, on a core opened with none before anything
-draws. For a text in one face its width is SDL_ttf's (`TTF_GetStringSize`); a text in several faces
-can measure a pixel wider than SDL_ttf measures it, where SDL_ttf starts each face's run on a whole
+draws. At whole pixel sizes, a text in one face has SDL_ttf's width (`TTF_GetStringSize`). A text
+in several faces can measure a pixel wider than SDL_ttf measures it, where SDL_ttf starts each face's run on a whole
 pixel past the last. Measuring keeps the runs it shapes in the kept-run table drawing uses, and
 counts them apart in the record. The kept runs' glyphs share one pool of 1,048,576; a run that does
 not fit what is left empties the table, and a run longer than the pool grows it to hold that run.
@@ -683,6 +703,9 @@ make OUT=build sanitized             # build/sanitized/libumber.a, under Address
 shaders/generate.sh          # after editing a shader
 shaders/generate.sh --check  # the committed outputs match the sources
 ```
+
+Set `UMBER_TEST_COLOUR_FONT` to a Noto Color Emoji font file when running `make check` to
+exercise the Vulkan atlas with a native premultiplied colour strike alongside monochrome text.
 
 The shaders compile with one Slang release, which `shaders/pinned-slangc` pins by version and by
 the SHA-256 of its Linux x86_64 archive. It keeps the compiler in the directory `UMBER_TOOLS` names,

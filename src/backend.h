@@ -72,7 +72,7 @@ typedef struct umber_plan {
     const umber_op *ops;
     uint32_t op_count;
     float clear[4]; /* premultiplied RGBA */
-    const uint8_t *atlas;
+    const uint8_t *atlas; /* R8, UMBER_ATLAS_SIDE bytes per row */
     int32_t atlas_dirty[4];
 } umber_plan;
 
