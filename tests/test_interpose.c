@@ -1,5 +1,5 @@
-/* Interposed Vulkan tests (linked with -rdynamic): device ranking and per-call error clearing.
- * Usage: test_interpose FONT.ttf */
+/* Interposed Vulkan tests (linked with -rdynamic).
+ * Usage: test_interpose FONT.ttf [LAVAPIPE_LIBRARY] */
 #include "interpose.h"
 #include "umber.h"
 #include "umber_vulkan.h"
@@ -37,6 +37,7 @@ static const list *active_list = NULL;
 static VkPhysicalDevice real_device = VK_NULL_HANDLE;
 static char fake_handles[4];
 static VkResult fail_create_image = VK_SUCCESS;
+static uint32_t image_side_limit;
 
 static const listed *lookup_device(VkPhysicalDevice d) {
     if (active_list == NULL) {
@@ -77,6 +78,9 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         REAL(vkGetPhysicalDeviceProperties)(d, p);
     } else {
         *p = (VkPhysicalDeviceProperties){.apiVersion = l->api};
+    }
+    if (image_side_limit != 0) {
+        p->limits.maxImageDimension2D = image_side_limit;
     }
     if (l == NULL) {
         return;
@@ -136,7 +140,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 static void test_lazy_pipelines(bool fail_first_blur) {
     lens_pipelines = 0;
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber *g = umber_open(b, NULL, 0, why, sizeof why);
@@ -365,6 +369,161 @@ static void test_reclaimed_image_cell(void) {
     count_memory = false;
 }
 
+static bool lose_fence;
+static uint32_t lens_passes;
+static unsigned blur_samples;
+
+VkResult vkGetFenceStatus(VkDevice device, VkFence fence) {
+    if (!lose_fence) {
+        return REAL(vkGetFenceStatus)(device, fence);
+    }
+    lose_fence = false;
+    assert(REAL(vkWaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+    return VK_ERROR_DEVICE_LOST;
+}
+
+void vkCmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
+                        uint32_t size, const void *values) {
+    if (size == 8 * sizeof(float)) {
+        const float *constants = values;
+        unsigned radius = (unsigned)constants[7];
+        lens_passes++;
+        if (radius != 0) {
+            blur_samples += 1 + 2 * ((radius + 1) / 2);
+        }
+    }
+    REAL(vkCmdPushConstants)(cmd, layout, stages, offset, size, values);
+}
+
+static void test_cpu_glass(bool opt_in, bool lose_gpu) {
+    active_list = lose_gpu ? &LISTS[0] : NULL;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_lenses = opt_in};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    assert(g != NULL);
+    umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(t != NULL);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+    umber_lens lens = {.opacity = 1, .deviation = 4, .fallbacks = 1};
+    umber_command commands[] = {
+        {.kind = UMBER_LENS, .w = 32, .h = 32},
+        {.kind = UMBER_FILL, .w = 32, .h = 32, .colour = 0xff102030},
+    };
+    umber_frame frame = {.commands = commands, .count = 2, .lenses = &lens, .lens_count = 1, .clear = 0xff000000};
+    if (lose_gpu) {
+        lens_passes = 0;
+        assert(umber_draw(g, t, &frame, rec) && lens_passes == 3);
+        active_list = NULL;
+        lose_fence = true;
+        (void)umber_target_ready(t);
+        assert(!lose_fence);
+    }
+    lens_passes = blur_samples = 0;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec));
+    assert(rec->lens_row_count == 1);
+    assert(rec->recovered_devices == (lose_gpu ? 1u : 0u));
+    uint8_t rgba[32 * 32 * 4];
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    if (opt_in) {
+        assert(rec->lens_rows[0].outcome == UMBER_LENS_GLASS && lens_passes == 3);
+        unsigned full_samples = blur_samples;
+        lens_passes = blur_samples = 0;
+        umber_glass_mode(g, UMBER_GLASS_REDUCED);
+        assert(umber_draw(g, t, &frame, rec));
+        assert(rec->lens_rows[0].outcome == UMBER_LENS_GLASS && lens_passes == 3);
+        assert(blur_samples > 0 && blur_samples < full_samples);
+        printf("Vulkan blur samples per texel across both passes: full=%u reduced=%u\n", full_samples, blur_samples);
+    } else {
+        assert(rec->lens_rows[0].outcome == UMBER_LENS_NO_BACKDROPS && lens_passes == 0);
+        assert(memcmp(rgba + (16 * 32 + 16) * 4, (uint8_t[]){48, 32, 16, 255}, 4) == 0);
+    }
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+enum atlas_change { ATLAS_UNCHANGED, ATLAS_REPLACED, ATLAS_EVICTED, ATLAS_CLOSED };
+
+static void test_capture_after_loss(const char *font_path, enum atlas_change change) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_face face = {.path = font_path, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    assert(g != NULL);
+    umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(t != NULL);
+    umber_command text = {.kind = UMBER_TEXT, .w = 32, .h = 32, .text = "M", .length = 1,
+                          .p = {18, 400}, .colour = 0xffffffff};
+    umber_frame frame = {.commands = &text, .count = 1};
+    uint8_t original[32 * 32 * 4] = {0};
+    uint8_t rgba[sizeof original] = {0};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, NULL) && umber_target_read(t, original, sizeof original));
+    assert(memcmp(original, rgba, sizeof rgba) != 0);
+
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, NULL));
+    if (change == ATLAS_REPLACED) {
+        assert(umber_faces(g, &face, 1));
+    } else if (change == ATLAS_EVICTED) {
+        umber_target *pressure = umber_offscreen_target(b, 32, 32, why, sizeof why);
+        umber_record *rec = calloc(1, sizeof *rec);
+        assert(pressure != NULL && rec != NULL);
+        umber_command large = {.kind = UMBER_TEXT, .w = 2000, .h = 1200, .colour = 0xffffffff,
+                               .p = {800, 400}, .length = 2, .text = "HM"};
+        umber_frame more = {.commands = &large, .count = 1};
+        assert(umber_draw(g, pressure, &more, rec));
+        large.text = "MA";
+        assert(umber_draw(g, pressure, &more, rec));
+        assert(rec->atlas_evictions > 0);
+        lose_fence = true;
+        (void)umber_target_ready(pressure);
+        assert(!lose_fence);
+        free(rec);
+        umber_target_close(pressure);
+    } else if (change == ATLAS_CLOSED) {
+        umber_close(g);
+        g = NULL;
+    }
+    lose_fence = change != ATLAS_EVICTED;
+    int done = umber_target_done(t);
+    assert(!lose_fence && !umber_backend_lost(b));
+    if (change == ATLAS_UNCHANGED) {
+        assert(umber_target_read(t, rgba, sizeof rgba));
+        assert(memcmp(original, rgba, sizeof rgba) == 0);
+    } else {
+        int w, h;
+        assert(!done && !umber_target_captured(t, &w, &h));
+        assert(!umber_target_read(t, rgba, sizeof rgba));
+    }
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_instance_extensions(void) {
+    /* The loader must reject the unoffered 19th name. A truncated list opens. */
+    const char *extensions[19];
+    for (int i = 0; i < 18; i++) {
+        extensions[i] = VK_KHR_SURFACE_EXTENSION_NAME;
+    }
+    extensions[18] = "VK_UMBER_unoffered";
+    umber_vulkan_options opts = {
+        .instance_extensions = extensions, .instance_extension_count = 19, .cpu = true,
+    };
+    char why[512] = "";
+    assert(umber_vulkan_open(&opts, why, sizeof why) == NULL);
+    assert(strstr(why, "vkCreateInstance") != NULL && strstr(why, "VkResult -7") != NULL);
+}
+
 static void test_device_ranking(void) {
     for (size_t i = 0; i < sizeof LISTS / sizeof *LISTS; i++) {
         active_list = &LISTS[i];
@@ -381,12 +540,24 @@ static void test_device_ranking(void) {
 static void test_per_call_error_clearing(const char *font_path) {
     char why[512] = "";
     umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true};
+    image_side_limit = 2048;
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    image_side_limit = 0;
     assert(b != NULL);
     umber_face face = {.path = font_path, .family = 0, .weight = 400};
     umber *g = umber_open(b, &face, 1, why, sizeof why);
     umber_target *t = g != NULL ? umber_offscreen_target(b, 32, 32, why, sizeof why) : NULL;
     assert(t != NULL);
+
+    assert(umber_open(b, &face, 1, why, sizeof why) == NULL);
+    assert(strstr(why, "attached core") != NULL);
+    uint8_t long_image[2049 * 4] = {0};
+    fail_create_image = VK_ERROR_UNKNOWN;
+    assert(!umber_image(g, 1, 2049, 1, long_image));
+    assert(strstr(umber_error(g), "maxImageDimension2D") != NULL);
+    assert(!umber_image(g, 1, 1, 2049, long_image));
+    assert(strstr(umber_error(g), "maxImageDimension2D") != NULL);
+    assert(fail_create_image == VK_ERROR_UNKNOWN);
 
     fail_create_image = VK_ERROR_UNKNOWN;
     assert(umber_target_resize(t, 64, 64) == 0);
@@ -398,6 +569,9 @@ static void test_per_call_error_clearing(const char *font_path) {
     assert(strstr(umber_error(g), "VkResult -13") == NULL);
 
     umber_target_close(t);
+    umber_close(g);
+    g = umber_open(b, &face, 1, why, sizeof why);
+    assert(g != NULL);
     umber_close(g);
     umber_backend_close(b);
 }
@@ -437,15 +611,27 @@ static void test_validation_registration(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s FONT.ttf | --validation-registration\n", argv[0]);
+    if (argc != 2 && argc != 3) {
+        fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
         return 2;
+    }
+    if (argc == 3) {
+        /* Keep driver globals reachable across loader dlclose calls. */
+        void *icd = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        assert(icd != NULL && dlclose(icd) == 0);
     }
     if (strcmp(argv[1], "--validation-registration") == 0) {
         test_validation_registration();
         return 0;
     }
     test_device_ranking();
+    test_cpu_glass(false, false);
+    test_cpu_glass(true, false);
+    test_cpu_glass(false, true);
+    test_instance_extensions();
+    for (enum atlas_change change = ATLAS_UNCHANGED; change <= ATLAS_CLOSED; change++) {
+        test_capture_after_loss(argv[1], change);
+    }
     test_per_call_error_clearing(argv[1]);
     test_lazy_pipelines(false);
     test_lazy_pipelines(true);

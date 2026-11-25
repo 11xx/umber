@@ -132,6 +132,7 @@ typedef enum umber_lens_outcome {
     UMBER_LENS_BACKDROP_AFTER,
     UMBER_LENS_UNNAMED,
     UMBER_LENS_UNSEEN,
+    UMBER_LENS_DISABLED,
 } umber_lens_outcome;
 
 typedef struct umber_lens_row {
@@ -167,7 +168,18 @@ typedef struct umber_record {
     umber_element_cost elements[UMBER_MAX_ELEMENTS];
 } umber_record;
 
+typedef enum umber_glass {
+    UMBER_GLASS_FULL = 0, /* full Gaussian kernel and refraction */
+    UMBER_GLASS_REDUCED, /* shorter Gaussian kernel, with refraction */
+    UMBER_GLASS_FALLBACK, /* draw the caller's fallbacks without sampling the backdrop */
+} umber_glass;
+
+/* Selects glass quality for subsequent frames. Defaults to FULL. Invalid values are ignored.
+ * Backends without glass support always draw the caller's fallbacks. */
+void umber_glass_mode(umber *g, umber_glass mode);
+
 /* Opens one core on BACKEND (or NULL to measure only), copying FACES.
+ * A backend accepts one live core at a time.
  * Returns NULL and writes WHY (non-NULL when why_size > 0) on failure. */
 umber *umber_open(umber_backend *backend, const umber_face *faces, int face_count, char *why, size_t why_size);
 /* Frees G; close before closing its backend. Safe on NULL. */
@@ -208,6 +220,7 @@ int umber_target_read(umber_target *target, uint8_t *rgba, size_t capacity);
 void umber_target_close(umber_target *target);
 
 /* Uploads straight RGBA pixels to slot REF (1..UMBER_MAX_IMAGES), copying RGBA.
+ * W and H must fit the backend's texture limit and the pixel bytes must fit in size_t.
  * Returns 0 on failure (reason in umber_error), leaving REF without an image. */
 int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba);
 /* Returns non-zero if slot REF currently holds an image. */

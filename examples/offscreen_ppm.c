@@ -18,7 +18,7 @@ int main(int argc, char **argv) {
     const int height = 180;
     char why[512] = "";
 
-    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true};
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true};
     umber_backend *backend = umber_vulkan_open(&opts, why, sizeof why);
     if (backend == NULL) {
         fprintf(stderr, "open backend: %s\n", why);

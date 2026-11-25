@@ -113,6 +113,7 @@ struct umber_text {
     uint8_t *atlas;
     tile tiles[TILE_COUNT];
     uint64_t clock, serial, frame;
+    uint64_t atlas_generation;
     bool placing_frame, frame_full;
     int retry_tile; /* one-based, zero for none */
     int32_t dirty[4]; /* x0, y0, x1, y1; x1 <= x0 for none */
@@ -806,6 +807,7 @@ static void remove_glyph(umber_text *t, uint32_t hole) {
 }
 
 static void evict_tile(umber_text *t, int index) {
+    t->atlas_generation++;
     for (uint32_t i = 0; i < GLYPH_SLOTS;) {
         if (t->glyphs[i].key != 0 && t->glyphs[i].tile == index) {
             remove_glyph(t, i);
@@ -1402,6 +1404,10 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
 
 const char *umber_text_error(const umber_text *t) {
     return t->error[0] != '\0' ? t->error : NULL;
+}
+
+uint64_t umber_text_atlas_generation(const umber_text *t) {
+    return t->atlas_generation;
 }
 
 const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4]) {

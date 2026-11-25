@@ -29,11 +29,11 @@ _Static_assert(offsetof(umber_record, elements) + sizeof(((umber_record *)0)->el
 
 static const char *const SPAN_NAMES[] = {"intake", "batch", "upload", "record", "submit", "present", "wait"};
 static const char *const LENS_OUTCOMES[] = {
-    "glass", "no-backdrops", "too-many", "past-budget", "backdrop-after", "unnamed", "unseen",
+    "glass", "no-backdrops", "too-many", "past-budget", "backdrop-after", "unnamed", "unseen", "disabled",
 };
 
 _Static_assert(sizeof SPAN_NAMES / sizeof *SPAN_NAMES == UMBER_SPANS, "SPAN_NAMES must match UMBER_SPANS");
-_Static_assert(sizeof LENS_OUTCOMES / sizeof *LENS_OUTCOMES == UMBER_LENS_UNSEEN + 1,
+_Static_assert(sizeof LENS_OUTCOMES / sizeof *LENS_OUTCOMES == UMBER_LENS_DISABLED + 1,
                "LENS_OUTCOMES must cover umber_lens_outcome");
 
 typedef struct over_text {
@@ -78,7 +78,8 @@ struct umber {
     int placed_capacity;
     bool images[UMBER_IMAGES + 1];
     uint64_t image_bytes; /* uploaded since the last visible frame */
-    uint64_t frame;
+    uint64_t atlas_generation;
+    umber_glass glass;
     uint32_t recording;
     uint32_t faults;
     umber_record *last; /* last visible draw's record, for umber_finish(g, NULL) */
@@ -96,16 +97,23 @@ static uint64_t now_ns(void) {
 static void overlay_free(overlay *o);
 
 umber *umber_open(umber_backend *backend, const umber_face *faces, int face_count, char *why, size_t why_size) {
+    if (backend != NULL && backend->core != NULL) {
+        snprintf(why, why_size, "the backend already has an attached core");
+        return NULL;
+    }
     umber *g = calloc(1, sizeof *g);
     if (g == NULL) {
         snprintf(why, why_size, "no memory for umber");
         return NULL;
     }
-    g->backend = backend;
     g->text = umber_text_open(faces, face_count, why, why_size);
     if (g->text == NULL) {
         umber_close(g);
         return NULL;
+    }
+    g->backend = backend;
+    if (backend != NULL) {
+        backend->core = g;
     }
     return g;
 }
@@ -119,7 +127,32 @@ int umber_faces(umber *g, const umber_face *faces, int face_count) {
     }
     umber_text_close(g->text);
     g->text = t;
+    g->atlas_generation = umber_text_atlas_generation(t);
+    if (g->backend != NULL) {
+        g->backend->atlas_generation++;
+    }
     return 1;
+}
+
+uint64_t umber_atlas_generation(umber_backend *b) {
+    if (b->core != NULL) {
+        uint64_t generation = umber_text_atlas_generation(b->core->text);
+        if (generation != b->core->atlas_generation) {
+            b->core->atlas_generation = generation;
+            b->atlas_generation++;
+        }
+    }
+    return b->atlas_generation;
+}
+
+const uint8_t *umber_atlas_pixels(umber_backend *b, int32_t dirty[4]) {
+    return b->core != NULL ? umber_text_atlas(b->core->text, dirty) : NULL;
+}
+
+void umber_glass_mode(umber *g, umber_glass mode) {
+    if (mode == UMBER_GLASS_FULL || mode == UMBER_GLASS_REDUCED || mode == UMBER_GLASS_FALLBACK) {
+        g->glass = mode;
+    }
 }
 
 void umber_recording(umber *g, uint32_t what) {
@@ -133,6 +166,10 @@ void umber_faults(umber *g, uint32_t faults) {
 void umber_close(umber *g) {
     if (g == NULL) {
         return;
+    }
+    if (g->backend != NULL) {
+        g->backend->core = NULL;
+        g->backend->atlas_generation++;
     }
     overlay_free(&g->over);
     umber_text_close(g->text);
@@ -204,7 +241,13 @@ void umber_target_close(umber_target *t) {
 }
 
 int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
-    if (ref < 1 || ref > UMBER_IMAGES || w < 1 || h < 1) {
+    if (ref < 1 || ref > UMBER_IMAGES || g->backend == NULL) {
+        snprintf(g->error, sizeof g->error, "image %u: a backend and a valid image slot are required", ref);
+        return 0;
+    }
+    if (w < 1 || h < 1 || (size_t)w > SIZE_MAX / 4 / (size_t)h) {
+        snprintf(g->error, sizeof g->error, "image %u: invalid RGBA dimensions %dx%d", ref, w, h);
+        umber_image_drop(g, ref);
         return 0;
     }
     if (!g->backend->ops->image(g->backend, ref, w, h, rgba)) {
@@ -405,7 +448,8 @@ static float rim_reads(const umber_lens *lens, float thick) {
     return ceilf(most);
 }
 
-static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32_t faults, umber_take *t) {
+static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32_t faults, umber_glass glass,
+                          umber_take *t) {
     double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0 : lens->deviation;
     int f = 1;
     while (f * 2 <= LARGEST_FACTOR && f * 2 <= deviation / 3) {
@@ -419,7 +463,7 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32
     double left = deviation * deviation / ((double)f * f) - (f > 1 ? 1.0 / 3.0 : 0.0);
     t->factor = f;
     t->sigma = (float)sqrt(fmax(left, 0.25));
-    t->radius = ceilf(4 * t->sigma);
+    t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2 : 4) * t->sigma);
     float margin = rim_reads(lens, fminf(c->w, c->h)) + (t->radius + 2) * (float)f;
     int x0 = (int)floorf((c->x - margin) / (float)f) * f;
     int y0 = (int)floorf((c->y - margin) / (float)f) * f;
@@ -695,13 +739,18 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             lens_row(r, k, c, lens == NULL ? UMBER_LENS_UNNAMED : UMBER_LENS_UNSEEN, NULL);
             continue;
         }
+        if (g->glass == UMBER_GLASS_FALLBACK || no_lenses) {
+            uint32_t outcome = g->glass == UMBER_GLASS_FALLBACK ? UMBER_LENS_DISABLED : UMBER_LENS_NO_BACKDROPS;
+            lens_row(r, k, c, outcome, NULL);
+            r->lens_fallbacks++;
+            continue;
+        }
         umber_take t = {.lens = lenses->count, .element = c->element};
-        uint64_t cost = plan_lens(c, lens, g->faults, &t);
-        uint32_t outcome = no_lenses                           ? UMBER_LENS_NO_BACKDROPS
-                           : lenses->count == UMBER_MAX_LENSES ? UMBER_LENS_TOO_MANY
-                           : bytes + cost > LENS_BUDGET        ? UMBER_LENS_PAST_BUDGET
-                           : lens->backdrop > k                ? UMBER_LENS_BACKDROP_AFTER
-                                                               : UMBER_LENS_GLASS;
+        uint64_t cost = plan_lens(c, lens, g->faults, g->glass, &t);
+        uint32_t outcome = lenses->count == UMBER_MAX_LENSES ? UMBER_LENS_TOO_MANY
+                           : bytes + cost > LENS_BUDGET      ? UMBER_LENS_PAST_BUDGET
+                           : lens->backdrop > k              ? UMBER_LENS_BACKDROP_AFTER
+                                                             : UMBER_LENS_GLASS;
         lens_row(r, k, c, outcome, &t);
         if (outcome != UMBER_LENS_GLASS) {
             r->lens_fallbacks++;
@@ -879,10 +928,10 @@ static void overlay_keep(umber *g, const umber_record *r);
 static const umber_record *overlay_finished(umber *g);
 static uint64_t overlay_before_frame(umber *g, umber_target *target, uint64_t *polled);
 
-static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *r, bool preparing) {
+static int draw_once(umber *g, umber_target *target, const umber_frame *frame, umber_record *r, bool preparing) {
     bool background = target->background != 0;
     memset(r, 0, offsetof(umber_record, elements));
-    r->frame = g->frame++;
+    r->frame = g->backend->next_frame++;
     r->recorded = r != &g->scratch[background] ? g->recording : 0;
     r->commands = frame->count;
     const char *text_failed = umber_text_error(g->text);
@@ -933,12 +982,6 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     plan.clear[3] = clear[3];
     if (!background) {
         plan.atlas = umber_text_atlas(g->text, plan.atlas_dirty);
-        umber_text_take(g->text, r);
-        if (!preparing) {
-            umber_text_take_measuring(g->text, r);
-        }
-        r->image_bytes = g->image_bytes;
-        g->image_bytes = 0;
     }
     uint64_t t2 = now_ns();
     r->cpu_ns[UMBER_SPAN_INTAKE] = t1 - t0 - r->overlay_ns;
@@ -946,6 +989,17 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     uint64_t waited = viewing != NULL ? overlay_before_frame(g, target, &polled) : 0;
     r->overlay_ns += polled;
     int drawn = g->backend->ops->frame(g->backend, target, &plan, r);
+    if (drawn == UMBER_FRAME_REPLAN) {
+        return drawn;
+    }
+    if (!background) {
+        umber_text_take(g->text, r);
+        if (!preparing) {
+            umber_text_take_measuring(g->text, r);
+        }
+        r->image_bytes = g->image_bytes;
+        g->image_bytes = 0;
+    }
     if (!drawn) {
         snprintf(g->error, sizeof g->error, "%s", g->backend->ops->error(g->backend));
         return 0;
@@ -964,6 +1018,18 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     r->memory_allocated = g->backend->ops->memory(g->backend);
     if (viewing != NULL && drawn == UMBER_FRAME_DRAWN) {
         overlay_keep(g, r);
+    }
+    return drawn;
+}
+
+static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *r, bool preparing) {
+    if (g->backend != target->backend) {
+        snprintf(g->error, sizeof g->error, "the core and target must share a backend");
+        return 0;
+    }
+    int drawn = draw_once(g, target, frame, r, preparing);
+    if (drawn == UMBER_FRAME_REPLAN) {
+        drawn = draw_once(g, target, frame, r, preparing);
     }
     return drawn;
 }

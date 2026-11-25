@@ -77,10 +77,10 @@ struct umber_inspector {
 };
 
 static const char *const OUTCOMES[] = {
-    "glass", "no-backdrops", "too-many", "past-budget", "backdrop-after", "unnamed", "unseen",
+    "glass", "no-backdrops", "too-many", "past-budget", "backdrop-after", "unnamed", "unseen", "disabled",
 };
 
-_Static_assert(sizeof OUTCOMES / sizeof *OUTCOMES == UMBER_LENS_UNSEEN + 1, "OUTCOMES must cover umber_lens_outcome");
+_Static_assert(sizeof OUTCOMES / sizeof *OUTCOMES == UMBER_LENS_DISABLED + 1, "OUTCOMES must cover umber_lens_outcome");
 
 static const char *outcome_name(uint32_t o) {
     return o < sizeof OUTCOMES / sizeof *OUTCOMES ? OUTCOMES[o] : "unknown";

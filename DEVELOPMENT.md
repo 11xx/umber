@@ -190,6 +190,16 @@ that is positive; read inward, at a depth `d` inside the edge, it reads `-reach 
 further in, `k = 1 - d / band`, which passes the lens's far side only where the lens is thinner than
 that and `d` together. Each lens's region takes its own such reach; a lens drawn in at a fold, whose
 outline is no box, takes the whole of its reach and scatter.
+The host chooses a tier with `umber_glass_mode` for subsequent Vulkan and WebGPU frames. Full
+is the default and samples out to four Gaussian standard deviations on each axis. Reduced
+keeps the same downsampling and refraction, and truncates the Gaussian at two standard
+deviations. It uses fewer blur samples and a smaller backdrop region. Fallback draws the
+caller's fallback commands with no backdrop capture, downsampling or blur. A visible lens
+using that tier has outcome `UMBER_LENS_DISABLED` (`disabled` in JSON). A backend without
+glass support uses the fallback commands in either glass tier and reports
+`UMBER_LENS_NO_BACKDROPS` (`no-backdrops`). Frame timing and resource pressure do not change
+the host's selection.
+
 A lens's outline is its command's rounded box, or, where its `waist` is above 0, that box drawn in at
 a fold, as a timeline's range draws in around a stretch it folds away: at the target's row
 `fold` each side lies `waist` pixels inside the box, easing back to it over `span` pixels above and
@@ -367,7 +377,11 @@ region and outcome, the finished frame's totals, and recoveries and fallbacks.
 
 ## The backend contract
 
-The core needs no GPU. It hands a backend a plan (`src/backend.h`): the instance stream, the ops
+The core needs no GPU. Each backend accepts one live core and retains its frame numbering
+across core attachments. Close the core before closing its backend. Image dimensions must fit
+the backend's two-dimensional texture limit and the RGBA byte count must fit in `size_t`.
+
+The core hands a backend a plan (`src/backend.h`): the instance stream, the ops
 (draw a range of instances; take a lens's backdrop), the clear colour and the atlas rectangle that
 changed since it last went up; the backend says whether it drew the plan or skipped it for want of
 area, and only a frame drawn takes the atlas's changes as uploaded. A backend gives a frame's GPU
@@ -388,6 +402,11 @@ still draw in order. The lens passes' WGSL takes its constants from a uniform bl
 place (group 0, binding 2) and its source as a texture and a sampler (bindings 0 and 1).
 
 ## The Vulkan backend
+
+Vulkan forwards every caller-supplied instance extension to the loader. A CPU physical device
+uses compatibility rendering by default, omitting the lens pipelines, push descriptors and
+per-lens textures. Set `umber_vulkan_options.cpu_lenses` to opt into glass on any selected CPU
+device, including one selected by recovery. `umber_vulkan_options.cpu` requires a CPU device.
 
 A backend draws on the device the instance offers that it wants most: one offering Vulkan 1.3 before
 any that does not, and among those a discrete GPU, then an integrated, a virtual, then a CPU one, the
@@ -475,8 +494,11 @@ made outside umber's core: a backend of the application's own through the backen
   whole with the next frame that draws text; lens textures are made again as frames need them. The
   frame that met the loss is drawn again on the new device. A frame kept for reading that was lost
   with its device is drawn again before `umber_target_read` or `umber_target_done` answers, so
-  what is read is what was asked for; one that draws an image given again or dropped since it was
-  kept cannot be, so the capture is lost: the read fails and the target holds no captured frame.
+  what is read is what was asked for. A capture is lost if it draws an image given again or
+  dropped since it was kept, if it draws glyphs and an atlas tile was evicted or its text state
+  replaced or closed, or if its lens backdrops are unavailable on the recovered device. A lost
+  capture fails readback and the target reports no captured frame. The Vulkan backend borrows
+  atlas pixels only while recording uploads from the attached core.
   Where no device opens, or the one opened cannot present to a
   window target's surface, the backend is lost for good (`umber_backend_lost`): every frame fails
   at once, its error giving the loss and why no device opened.
@@ -500,8 +522,8 @@ made outside umber's core: a backend of the application's own through the backen
   open that runs out of memory is tried once more. Glyphs live in one atlas, all of which a frame
   may name, so the atlas is never freed.
 - **A GPU that does not open, or cannot present to a window**: with `cpu_retry`, the backend opens
-  the device on the CPU in its place, as llvmpipe is, says so once on standard error, and draws
-  everything there, lenses included; `umber_vulkan_retried` gives why. Without a device on the CPU,
+  a CPU device in its place, reports the switch on standard error, and renders according to
+  `cpu_lenses`. `umber_vulkan_retried` gives the reason. Without a device on the CPU,
   the open or the window target fails with both reasons.
 - **A lost surface**: where the window target was given `make_surface`, the swapchain on the lost
   surface and the surface go once the device is idle and their presents have signalled, the maker
@@ -717,7 +739,7 @@ says `timestamps=none` and the record's GPU time stays 0.
 A program using umber links FreeType, HarfBuzz, libm and threads (`make libs` prints them), and
 needs the Vulkan headers to build; it links no Vulkan library. A program linking the sanitized
 library links the sanitizers' runtimes too (`make sanitized-libs` prints them with the rest); the
-text and Wayland lifecycle tests run against it. The Wayland check needs the client and server
+text, Vulkan interposition and Wayland lifecycle tests run against it. The Wayland check needs the client and server
 development libraries (`wayland-client` and `wayland-server`), Mesa lavapipe with swapchain
 maintenance, and the Khronos validation layer. It runs against a private shared-memory
 compositor, checking real Vulkan Wayland swapchain presentation, resize, premultiplied pixels,

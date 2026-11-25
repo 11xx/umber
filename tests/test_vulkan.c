@@ -17,7 +17,7 @@ static const uint8_t *px(const uint8_t *buf, int w, int x, int y) { return buf +
 
 static void test_render_and_inspector(const char *font_path, const char *cache_dir) {
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .pipeline_cache_dir = cache_dir};
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .cpu_lenses = true, .pipeline_cache_dir = cache_dir};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     if (b == NULL) {
         fprintf(stderr, "umber_vulkan_open failed: %s\n", why);
@@ -135,6 +135,31 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
     }
     assert(text_lit > 10);
 
+    /* Both glass tiers read the gradient, with a tighter footprint in Reduced. */
+    assert(rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+    int32_t full_width = rec->lens_rows[0].region[2];
+    assert(memcmp(px(rgba, cw, 140, 25), (uint8_t[]){255, 0, 255, 255}, 4) != 0);
+    umber_glass_mode(g, UMBER_GLASS_REDUCED);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+    assert(rec->lens_rows[0].region[2] < full_width);
+    assert(umber_target_read(t, rgba, (size_t)cw * (size_t)ch * 4));
+    assert(memcmp(px(rgba, cw, 140, 25), (uint8_t[]){255, 0, 255, 255}, 4) != 0);
+
+    umber_glass_mode(g, UMBER_GLASS_FALLBACK);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 0 && rec->lens_fallbacks == 1);
+    assert(rec->lens_rows[0].outcome == UMBER_LENS_DISABLED);
+    for (uint32_t i = 0; i < rec->pass_count; i++) {
+        assert(strcmp(rec->passes[i].name, "lens") != 0);
+    }
+    assert(umber_target_read(t, rgba, (size_t)cw * (size_t)ch * 4));
+    assert(memcmp(px(rgba, cw, 140, 25), (uint8_t[]){255, 0, 255, 255}, 4) == 0);
+    assert(umber_record_json(rec, json, sizeof json) < sizeof json && strstr(json, "\"disabled\"") != NULL);
+    umber_glass_mode(g, UMBER_GLASS_FULL);
+
     /* Inspector overlay integration. */
     umber_inspector *ins = umber_inspector_open(g, 0, 1.0f);
     assert(ins != NULL);
@@ -184,7 +209,7 @@ static void test_pipeline_cache_reload_and_preserve(const char *cache_dir) {
     closedir(d);
 
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .pipeline_cache_dir = cache_dir};
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .pipeline_cache_dir = cache_dir};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     if (cache_file[0] != '\0') {

@@ -80,6 +80,7 @@ enum {
     UMBER_FRAME_DRAWN = 1,
     UMBER_FRAME_SKIPPED,
     UMBER_FRAME_PRESENT_OUT_OF_DATE,
+    UMBER_FRAME_REPLAN, /* device recovery changed the lens capability */
 };
 
 static inline bool umber_frame_submitted(int result) {
@@ -111,8 +112,14 @@ typedef struct umber_backend_ops {
 
 struct umber_backend {
     const umber_backend_ops *ops;
+    umber *core;
+    uint64_t next_frame;
+    uint64_t atlas_generation;
     bool no_lenses; /* skips UMBER_OP_TAKE and draws lens fallbacks */
 };
+
+uint64_t umber_atlas_generation(umber_backend *b);
+const uint8_t *umber_atlas_pixels(umber_backend *b, int32_t dirty[4]);
 
 struct umber_target {
     umber_backend *backend;

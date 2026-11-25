@@ -242,6 +242,8 @@ typedef struct kept_frame {
     uint64_t frame;
     bool presented;
     uint64_t images_given;
+    uint64_t atlas_generation;
+    bool draws_glyphs;
 } kept_frame;
 
 typedef struct target {
@@ -368,6 +370,8 @@ struct vk {
     int last;
     bool cpu;
     bool cpu_retry;
+    bool cpu_lenses;
+    uint32_t max_image_side;
     bool validation;
     bool surfaces;
     const char *surface_maintenance;
@@ -388,7 +392,6 @@ struct vk {
     uint32_t evicted_count;
     uint64_t images_given;
     uint64_t given_at[UMBER_IMAGES + 1];
-    const uint8_t *atlas;
     bool atlas_whole;
     bool starved;
     bool reclaiming;
@@ -1447,6 +1450,8 @@ static bool choose_physical_device(vk *v, bool cpu, VkPhysicalDeviceProperties *
     if (props->apiVersion < VK_API_VERSION_1_3) {
         return fail_error(v, "%s offers Vulkan below 1.3", props->deviceName);
     }
+    v->base.no_lenses = props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !v->cpu_lenses;
+    v->max_image_side = props->limits.maxImageDimension2D;
     v->period = props->limits.timestampPeriod;
     vkGetPhysicalDeviceMemoryProperties(v->physical, &v->memory_types);
     uint32_t qn = 16;
@@ -1505,8 +1510,14 @@ static bool create_logical_device(vk *v, uint32_t queue_count) {
     const char *const names[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, swapchain_maintenance};
     uint32_t mask = v->surfaces ? offered(v, v->physical, names, swapchain_maintenance != NULL ? 2 : 1) : 0;
     v->presents = (mask & 1) != 0;
-    const char *device_extensions[3] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    uint32_t device_extension_count = v->presents ? 2 : 1;
+    const char *device_extensions[3];
+    uint32_t device_extension_count = 0;
+    if (!v->base.no_lenses) {
+        device_extensions[device_extension_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+    }
+    if (v->presents) {
+        device_extensions[device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    }
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maintenance = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
     };
@@ -1545,9 +1556,11 @@ static bool create_logical_device(vk *v, uint32_t queue_count) {
             return fail_error(v, "timeline");
         }
     }
-    v->push_descriptor = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(v->device, "vkCmdPushDescriptorSetKHR");
-    if (v->push_descriptor == NULL) {
-        return fail_error(v, "no vkCmdPushDescriptorSetKHR");
+    if (!v->base.no_lenses) {
+        v->push_descriptor = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(v->device, "vkCmdPushDescriptorSetKHR");
+        if (v->push_descriptor == NULL) {
+            return fail_error(v, "no vkCmdPushDescriptorSetKHR");
+        }
     }
     v->release_images = NULL;
     if (v->present_fences) {
@@ -1571,9 +1584,10 @@ static bool create_device_layouts(vk *v) {
     if (!check(v, vkCreateSampler(v->device, &si, NULL, &v->sampler), "vkCreateSampler")) {
         return fail_error(v, "sampler");
     }
+    uint32_t texture_count = v->base.no_lenses ? LENS_SLOTS : TEXTURES;
     VkDescriptorSetLayoutBinding bindings[2] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TEXTURES, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
     };
     VkDescriptorBindingFlags binding_flags[2] = {
         0,
@@ -1604,12 +1618,9 @@ static bool create_device_layouts(vk *v) {
         .bindingCount = 1,
         .pBindings = &lens_binding,
     };
-    if (!check(v, vkCreateDescriptorSetLayout(v->device, &lli, NULL, &v->lens_layout), "lens layout")) {
-        return fail_error(v, "lens layout");
-    }
     VkDescriptorPoolSize sizes[2] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SLOTS},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SLOTS * TEXTURES},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SLOTS * texture_count},
     };
     VkDescriptorPoolCreateInfo pi = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1631,6 +1642,12 @@ static bool create_device_layouts(vk *v) {
     };
     if (!check(v, vkCreatePipelineLayout(v->device, &pli, NULL, &v->shapes_layout), "layout")) {
         return fail_error(v, "layout");
+    }
+    if (v->base.no_lenses) {
+        return true;
+    }
+    if (!check(v, vkCreateDescriptorSetLayout(v->device, &lli, NULL, &v->lens_layout), "lens layout")) {
+        return fail_error(v, "lens layout");
     }
     VkPushConstantRange lens_push = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
     VkPipelineLayoutCreateInfo lpli = {
@@ -1780,12 +1797,30 @@ static void on_the_cpu(vk *v, const char *why) {
     fprintf(stderr, "umber: the GPU could not draw (%s), so umber draws on the CPU, on %s\n", why, props.deviceName);
 }
 
-static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
-    const char *extensions[24];
-    uint32_t extension_count = 0;
-    for (uint32_t i = 0; i < o->instance_extension_count && extension_count < 18; i++) {
-        extensions[extension_count++] = o->instance_extensions[i];
+static const char **instance_extension_list(vk *v, const umber_vulkan_options *o) {
+    enum { EXTRA_EXTENSIONS = 4 };
+    uint32_t count = o->instance_extension_count;
+    if (count != 0 && o->instance_extensions == NULL) {
+        fail_error(v, "instance extension names are required");
+        return NULL;
     }
+    if (count > UINT32_MAX - EXTRA_EXTENSIONS || (uint64_t)count + EXTRA_EXTENSIONS > SIZE_MAX / sizeof(const char *)) {
+        starve(v, "instance extensions");
+        return NULL;
+    }
+    const char **extensions = malloc(((size_t)count + EXTRA_EXTENSIONS) * sizeof *extensions);
+    if (extensions == NULL) {
+        starve(v, "instance extensions");
+        return NULL;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        extensions[i] = o->instance_extensions[i];
+    }
+    return extensions;
+}
+
+static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
+    uint32_t extension_count = o->instance_extension_count;
     const char *const names[] = {
         VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
         VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
@@ -1796,6 +1831,10 @@ static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
     bool capabilities_2 = surface_maintenance != NULL && (mask & 4) != 0;
     if (v->error[0] != '\0') {
         return fail_error(v, "instance extensions");
+    }
+    const char **extensions = instance_extension_list(v, o);
+    if (extensions == NULL) {
+        return false;
     }
     if (capabilities_2) {
         bool listed = false;
@@ -1847,7 +1886,9 @@ static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
         .enabledExtensionCount = extension_count,
         .ppEnabledExtensionNames = extensions,
     };
-    if (!check(v, vkCreateInstance(&ii, NULL, &v->instance), "vkCreateInstance")) {
+    VkResult created = vkCreateInstance(&ii, NULL, &v->instance);
+    free(extensions);
+    if (!check(v, created, "vkCreateInstance")) {
         return fail_error(v, "instance");
     }
     if (!load_instance(v->instance, o->instance_extension_count > 0, v->error, sizeof v->error)) {
@@ -1909,6 +1950,7 @@ umber_backend *umber_vulkan_open(const umber_vulkan_options *o, char *why, size_
     v->drawing = -1;
     v->fitting = -1;
     v->cpu_retry = o->cpu_retry;
+    v->cpu_lenses = o->cpu_lenses;
     v->validation = o->validation;
     v->surfaces = o->instance_extension_count > 0;
     if (o->pipeline_cache_dir != NULL && o->pipeline_cache_dir[0] != '\0') {
@@ -2011,6 +2053,20 @@ static bool presentable(vk *v, VkSurfaceKHR surface) {
     return present;
 }
 
+static bool takes_backdrops(const umber_op *ops, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (ops[i].kind == UMBER_OP_TAKE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool warm_recovered_frame(vk *v, const umber_plan *plan) {
+    return plan == NULL || (v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
+           frame_pipelines(v, plan);
+}
+
 static bool recover(vk *v, const umber_plan *plan) {
     if (v->unrecoverable) {
         return false;
@@ -2030,9 +2086,9 @@ static bool recover(vk *v, const umber_plan *plan) {
     for (target *t = v->targets; t != NULL; t = t->next) {
         release_target(v, t);
     }
-    bool opened = reopen(v, v->cpu) && (plan == NULL || frame_pipelines(v, plan));
+    bool opened = reopen(v, v->cpu) && warm_recovered_frame(v, plan);
     if (!opened && v->cpu_retry && !v->cpu) {
-        opened = reopen(v, true) && (plan == NULL || frame_pipelines(v, plan));
+        opened = reopen(v, true) && warm_recovered_frame(v, plan);
         if (opened) {
             on_the_cpu(v, why);
         }
@@ -2782,7 +2838,7 @@ static bool restore(vk *v, const umber_plan *plan);
 
 static void keep_frame(target *t, const umber_plan *plan, bool capture_presented) {
     kept_frame *k = &t->kept;
-    if (plan->instances == k->instances) {
+    if (k->instances != NULL && plan->instances == k->instances) {
         return;
     }
     umber_instance *instances = realloc(k->instances, (plan->instance_count + 1) * sizeof *instances);
@@ -2799,14 +2855,23 @@ static void keep_frame(target *t, const umber_plan *plan, bool capture_presented
         *k = (kept_frame){0};
         return;
     }
-    memcpy(k->instances, plan->instances, plan->instance_count * sizeof *instances);
-    memcpy(k->ops, plan->ops, plan->op_count * sizeof *ops);
+    if (plan->instance_count != 0) {
+        memcpy(k->instances, plan->instances, plan->instance_count * sizeof *instances);
+    }
+    if (plan->op_count != 0) {
+        memcpy(k->ops, plan->ops, plan->op_count * sizeof *ops);
+    }
     k->instance_count = plan->instance_count;
     k->op_count = plan->op_count;
     memcpy(k->clear, plan->clear, sizeof k->clear);
     k->frame = plan->frame;
     k->presented = capture_presented;
     k->images_given = t->v->images_given;
+    k->draws_glyphs = false;
+    for (uint32_t i = 0; i < k->instance_count && !k->draws_glyphs; i++) {
+        k->draws_glyphs = k->instances[i].meta[0] == UMBER_I_GLYPH;
+    }
+    k->atlas_generation = k->draws_glyphs ? umber_atlas_generation(&t->v->base) : 0;
 }
 
 static bool prepare_frame_uploads(vk *v, target *t, slot *r, int s, const umber_plan *plan, bool back,
@@ -2816,7 +2881,9 @@ static bool prepare_frame_uploads(vk *v, target *t, slot *r, int s, const umber_
     if (!fit_buffer(v, &r->instances, ibytes + 1, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         return false;
     }
-    memcpy(r->instances.mapped, plan->instances, ibytes);
+    if (ibytes != 0) {
+        memcpy(r->instances.mapped, plan->instances, ibytes);
+    }
     VkDescriptorBufferInfo bi = {r->instances.buffer, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet bw = {
         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -2827,9 +2894,6 @@ static bool prepare_frame_uploads(vk *v, target *t, slot *r, int s, const umber_
         .pBufferInfo = &bi,
     };
     vkUpdateDescriptorSets(v->device, 1, &bw, 0, NULL);
-    if (!back && plan->atlas != NULL) {
-        v->atlas = plan->atlas;
-    }
     bool atlas_whole = !back && v->atlas_whole && plan->atlas != NULL;
     if (atlas_whole) {
         dirty_out[0] = 0;
@@ -3297,6 +3361,10 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
             snprintf(v->error, sizeof v->error, "the window's surface was lost, and no new one draws: %.400s", why);
             break;
         }
+        if (b->no_lenses && takes_backdrops(plan->ops, plan->op_count)) {
+            drawn = UMBER_FRAME_REPLAN;
+            break;
+        }
         v->error[0] = '\0';
         drawn = frame_once(v, t, plan, rec);
         v->drawing = -1;
@@ -3327,14 +3395,22 @@ static uint32_t replaced_since_kept(const vk *v, const target *t) {
     return 0;
 }
 
+static bool lose_capture(vk *v, target *t, const char *why) {
+    snprintf(v->error, sizeof v->error, "the captured frame was lost with its device, and %s", why);
+    t->captured = false;
+    t->redraw = false;
+    return false;
+}
+
 static bool redraw(vk *v, target *t) {
     uint32_t replaced = replaced_since_kept(v, t);
     if (replaced != 0) {
-        snprintf(v->error, sizeof v->error,
-                 "the captured frame was lost with its device, and image %u it drew has been replaced since", replaced);
-        t->captured = false;
-        t->redraw = false;
-        return false;
+        char why[72];
+        snprintf(why, sizeof why, "image %u it drew has changed", replaced);
+        return lose_capture(v, t, why);
+    }
+    if (t->kept.draws_glyphs && t->kept.atlas_generation != umber_atlas_generation(&v->base)) {
+        return lose_capture(v, t, "its glyph atlas has changed");
     }
     umber_record *rec = calloc(1, sizeof *rec);
     if (rec == NULL) {
@@ -3346,9 +3422,13 @@ static bool redraw(vk *v, target *t) {
         .instance_count = t->kept.instance_count,
         .ops = t->kept.ops,
         .op_count = t->kept.op_count,
-        .atlas = t->lane == FRONT ? v->atlas : NULL,
     };
+    if (t->kept.draws_glyphs) {
+        plan.atlas = umber_atlas_pixels(&v->base, plan.atlas_dirty);
+    }
     memcpy(plan.clear, t->kept.clear, sizeof plan.clear);
+    bool capture = t->capture;
+    bool capture_presented = t->capture_presented;
     if (t->kept.presented) {
         t->capture_presented = true;
     } else {
@@ -3356,6 +3436,11 @@ static bool redraw(vk *v, target *t) {
     }
     int drawn = op_frame(&v->base, &t->base, &plan, rec);
     free(rec);
+    if (drawn == UMBER_FRAME_REPLAN) {
+        t->capture = capture;
+        t->capture_presented = capture_presented;
+        return lose_capture(v, t, "its lens backdrops are unavailable");
+    }
     return umber_frame_submitted(drawn);
 }
 
@@ -3553,6 +3638,11 @@ static void evict(vk *v, uint32_t slot_number) {
     v->taken_back[slot_number] = 0;
 }
 
+static bool image_fits(vk *v, int w, int h) {
+    return ((uint32_t)w <= v->max_image_side && (uint32_t)h <= v->max_image_side) ||
+           fail_error(v, "%dx%d exceeds maxImageDimension2D (%u)", w, h, v->max_image_side);
+}
+
 static bool made_upload(vk *v, uint32_t slot_number);
 
 static bool upload(vk *v, uint32_t slot_number) {
@@ -3567,7 +3657,8 @@ static bool made_upload(vk *v, uint32_t slot_number) {
     image *im = &v->textures[slot_number];
     int w = v->kept[slot_number].w;
     int h = v->kept[slot_number].h;
-    if (!make_image_with_memory(v, im, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+    if (!image_fits(v, w, h) ||
+        !make_image_with_memory(v, im, w, h, VK_FORMAT_R8G8B8A8_UNORM,
                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, true)) {
         return false;
     }
@@ -3630,8 +3721,9 @@ static int op_image(umber_backend *b, uint32_t slot_number, int w, int h, const 
     retire(v, im);
     v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
     v->taken_back[slot_number] = 0;
-    if ((size_t)w > SIZE_MAX / 4 / (size_t)h) {
-        return starve(v, "the image's pixels");
+    if (!image_fits(v, w, h)) {
+        forget_kept(v, slot_number);
+        return 0;
     }
     size_t pixels = (size_t)w * (size_t)h;
     size_t bytes = pixels * 4;

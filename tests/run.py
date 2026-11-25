@@ -187,16 +187,17 @@ def main() -> int:
 
         interpose_bin = scratch / "test_interpose"
         run([
-            CC, "-std=c11", "-O2", "-g", "-rdynamic", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+            CC, "-std=c11", "-O0", "-g", "-rdynamic", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
             *vk_cflags,
             f"-I{ROOT / 'include'}", f"-I{ROOT / 'tests'}",
             str(ROOT / "tests/test_interpose.c"),
-            str(OUT / "libumber.a"),
-            *libs,
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
             "-o", str(interpose_bin),
         ])
-        run([str(interpose_bin), str(REGULAR)], env=vk_env)
-        run([str(interpose_bin), "--validation-registration"], env=vk_env)
+        driver_args = [icd[1]] if icd is not None else []
+        run([str(interpose_bin), str(REGULAR), *driver_args], env=vk_env)
+        run([str(interpose_bin), "--validation-registration", *driver_args], env=vk_env)
 
         example_bin = scratch / "offscreen_ppm"
         ppm_out = scratch / "example.ppm"

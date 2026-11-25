@@ -32,6 +32,7 @@ bool umber_measure_checked(umber *g, const char *text, uint32_t length, float si
 bool umber_text_measure(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
                         float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out);
 
+uint64_t umber_text_atlas_generation(const umber_text *t);
 /* Returns atlas R8 texels and writes the changed rectangle (x, y, w, h) into DIRTY. */
 const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4]);
 void umber_text_uploaded(umber_text *t);

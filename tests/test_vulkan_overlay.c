@@ -524,6 +524,7 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
         .frames_in_flight = 2,
         .validation = validation,
         .cpu = true,
+        .cpu_lenses = true,
         .instance_extensions = extensions,
         .instance_extension_count = sizeof extensions / sizeof *extensions,
         .pipeline_cache_dir = cache,

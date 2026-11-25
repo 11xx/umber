@@ -21,6 +21,7 @@ typedef struct umber_vulkan_options {
     bool cpu; /* require VK_PHYSICAL_DEVICE_TYPE_CPU */
     bool cpu_retry; /* fall back to a CPU device if GPU open/present fails */
     PFN_vkGetInstanceProcAddr get_instance_proc_addr; /* optional caller loader */
+    bool cpu_lenses; /* enable glass on CPU devices, which default to drawing lens fallbacks */
 } umber_vulkan_options;
 
 /* Loads libvulkan.so.1 globally for the process; returns false and writes WHY on failure. */
