@@ -90,12 +90,61 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
     snprintf(p->deviceName, sizeof p->deviceName, "%s", l->real ? "ranked-real-device" : "ranked-fake-device");
 }
 
+static bool fake_memory_types;
+static bool fail_rebar_alloc;
+static VkBufferUsageFlags last_buffer_usage;
+static uint32_t storage_mem_type;
+static uint32_t transfer_src_mem_type;
+static uint32_t transfer_dst_mem_type;
+static uint32_t rebar_oom_hits;
+
 void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMemoryProperties *m) {
+    if (fake_memory_types) {
+        *m = (VkPhysicalDeviceMemoryProperties){
+            .memoryTypeCount = 4,
+            .memoryTypes = {
+                {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
+                {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1},
+                {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                 1},
+                {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                 0},
+            },
+            .memoryHeapCount = 2,
+            .memoryHeaps = {{256ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}, {1024ull << 20, 0}},
+        };
+        return;
+    }
     const listed *l = lookup_device(d);
     if (l == NULL || l->real) {
         REAL(vkGetPhysicalDeviceMemoryProperties)(d, m);
     } else {
         *m = (VkPhysicalDeviceMemoryProperties){0};
+    }
+}
+
+VkResult vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info, const VkAllocationCallbacks *allocator,
+                        VkBuffer *out) {
+    if (fake_memory_types) {
+        last_buffer_usage = info->usage;
+    }
+    return REAL(vkCreateBuffer)(device, info, allocator, out);
+}
+
+void vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements *reqs) {
+    REAL(vkGetBufferMemoryRequirements)(device, buffer, reqs);
+    if (fake_memory_types) {
+        reqs->memoryTypeBits = 0xFu;
+    }
+}
+
+void vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 *info,
+                                   VkMemoryRequirements2 *reqs) {
+    REAL(vkGetImageMemoryRequirements2)(device, info, reqs);
+    if (fake_memory_types) {
+        reqs->memoryRequirements.memoryTypeBits = 0x1u;
     }
 }
 
@@ -195,6 +244,25 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
     }
     if (deny_allocations) {
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    VkMemoryAllocateInfo forwarded = *info;
+    if (fake_memory_types) {
+        if (last_buffer_usage != 0) {
+            if (fail_rebar_alloc && info->memoryTypeIndex == 3) {
+                rebar_oom_hits++;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+            if (last_buffer_usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {
+                storage_mem_type = info->memoryTypeIndex;
+            } else if (last_buffer_usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {
+                transfer_src_mem_type = info->memoryTypeIndex;
+            } else if (last_buffer_usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
+                transfer_dst_mem_type = info->memoryTypeIndex;
+            }
+            last_buffer_usage = 0;
+        }
+        forwarded.memoryTypeIndex = 0;
+        info = &forwarded;
     }
     VkResult result = REAL(vkAllocateMemory)(device, info, allocator, out);
     if (count_memory && result == VK_SUCCESS) {
@@ -831,6 +899,57 @@ static void test_validation_registration(void) {
     puts("test_interpose validation registration OK");
 }
 
+static void test_buffer_memory_selection(void) {
+    fake_memory_types = true;
+    fail_rebar_alloc = false;
+    last_buffer_usage = 0;
+    storage_mem_type = transfer_src_mem_type = transfer_dst_mem_type = UINT32_MAX;
+    rebar_oom_hits = 0;
+
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 8, 8, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    uint8_t img[4 * 4 * 4];
+    memset(img, 0x80, sizeof img);
+    assert(umber_image(g, 1, 4, 4, img));
+    assert(transfer_src_mem_type == 3);
+
+    umber_command cmd = {.kind = UMBER_FILL, .w = 8, .h = 8, .colour = 0xff306090u};
+    umber_frame frame = {.commands = &cmd, .count = 1};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, NULL));
+    assert(storage_mem_type == 3);
+    assert(transfer_dst_mem_type == 2);
+    uint8_t rgba[8 * 8 * 4];
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    assert(rgba[0] == 0x90 && rgba[1] == 0x60 && rgba[2] == 0x30 && rgba[3] == 0xff);
+
+    /* When ReBAR allocation fails with OOM, fall back cleanly to HOST_VISIBLE|HOST_COHERENT. */
+    fail_rebar_alloc = true;
+    umber_command many[600];
+    for (size_t i = 0; i < sizeof many / sizeof *many; i++) {
+        many[i] = cmd;
+    }
+    umber_frame grown = {.commands = many, .count = (uint32_t)(sizeof many / sizeof *many)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &grown, NULL));
+    assert(rebar_oom_hits >= 1);
+    assert(storage_mem_type == 1);
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    assert(rgba[0] == 0x90 && rgba[1] == 0x60 && rgba[2] == 0x30 && rgba[3] == 0xff);
+
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    fake_memory_types = false;
+    fail_rebar_alloc = false;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -863,6 +982,7 @@ int main(int argc, char **argv) {
     test_lazy_pipelines(true);
     test_image_suballocation();
     test_reclaimed_image_cell();
+    test_buffer_memory_selection();
     printf("test_interpose OK\n");
     return 0;
 }

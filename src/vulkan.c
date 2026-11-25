@@ -507,14 +507,21 @@ static VkResult tried_again(vk *v, VkResult r) {
     return r;
 }
 
-static uint32_t memory_type(vk *v, uint32_t bits, VkMemoryPropertyFlags flags) {
+static uint32_t find_memory_type(const vk *v, uint32_t bits, VkMemoryPropertyFlags flags) {
     for (uint32_t i = 0; i < v->memory_types.memoryTypeCount; i++) {
         if ((bits & (1u << i)) && (v->memory_types.memoryTypes[i].propertyFlags & flags) == flags) {
             return i;
         }
     }
-    snprintf(v->error, sizeof v->error, "no memory type for %#x", flags);
     return VK_MAX_MEMORY_TYPES;
+}
+
+static uint32_t memory_type(vk *v, uint32_t bits, VkMemoryPropertyFlags flags) {
+    uint32_t type = find_memory_type(v, bits, flags);
+    if (type == VK_MAX_MEMORY_TYPES) {
+        snprintf(v->error, sizeof v->error, "no memory type for %#x", flags);
+    }
+    return type;
 }
 
 static bool allocate(vk *v, const VkMemoryAllocateInfo *info, VkDeviceMemory *out, bool retry) {
@@ -527,6 +534,31 @@ static bool allocate(vk *v, const VkMemoryAllocateInfo *info, VkDeviceMemory *ou
     }
     v->memory += info->allocationSize;
     return true;
+}
+
+static bool allocate_buffer_memory(vk *v, VkMemoryRequirements need, VkBufferUsageFlags usage, VkDeviceMemory *out) {
+    VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryPropertyFlags preferred = (usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                                          ? (required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                                          : (required | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    uint32_t pref = find_memory_type(v, need.memoryTypeBits, preferred);
+    uint32_t fallback = memory_type(v, need.memoryTypeBits, required);
+    if (fallback == VK_MAX_MEMORY_TYPES) {
+        return false;
+    }
+    if (pref != VK_MAX_MEMORY_TYPES && pref != fallback) {
+        VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, pref};
+        VkResult r = vkAllocateMemory(v->device, &info, NULL, out);
+        if (r == VK_SUCCESS) {
+            v->memory += info.allocationSize;
+            return true;
+        }
+        if (!out_of_memory(r)) {
+            return check(v, r, "vkAllocateMemory");
+        }
+    }
+    VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, fallback};
+    return allocate(v, &info, out, true);
 }
 
 static void free_buffer(vk *v, buffer *b);
@@ -557,10 +589,7 @@ static bool made_buffer(vk *v, buffer *b, VkDeviceSize size, VkBufferUsageFlags 
     }
     VkMemoryRequirements need;
     vkGetBufferMemoryRequirements(v->device, b->buffer, &need);
-    uint32_t type =
-        memory_type(v, need.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VkMemoryAllocateInfo allocation = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, type};
-    if (type == VK_MAX_MEMORY_TYPES || !allocate(v, &allocation, &b->memory, true)) {
+    if (!allocate_buffer_memory(v, need, usage, &b->memory)) {
         vkDestroyBuffer(v->device, b->buffer, NULL);
         memset(b, 0, sizeof *b);
         return false;
