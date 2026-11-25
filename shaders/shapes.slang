@@ -4,10 +4,10 @@
 #include "common.slang"
 
 struct Instance {
-    float4 quad;   // x0, y0, x1, y1 of the pixels it may touch
-    float4 box;    // the shape's x, y, width, height
+    float4 quad;   // x0, y0, x1, y1 of the pixels it may touch (clipped on CPU)
+    float4 box;    // the shape's or glyph's unclipped x, y, width, height
     float4 radii;  // top left, top right, bottom right, bottom left
-    float4 clip;   // x0, y0, x1, y1: a pixel draws where its centre lies within
+    float4 clip;   // x0, y0, x1, y1 clip bounds applied to quad on CPU
     float4 c0;     // colour, straight; a lens's fold: its row, waist and span
     float4 c1;     // a gradient's end; a lens's tint
     float4 p0;     // by kind
@@ -118,9 +118,6 @@ float4 sample_texture(uint t, float2 uv) {
 float4 fragment_main(Out input) : SV_Target {
     Instance i = instances[input.index];
     float2 p = input.position.xy;
-    if (p.x < i.clip.x || p.y < i.clip.y || p.x >= i.clip.z || p.y >= i.clip.w) {
-        discard;
-    }
     if ((i.meta.w & TURNED) != 0) {
         // the pixel turned back about the turn's centre, into the shape's own frame
         p = input.turned;
@@ -155,7 +152,9 @@ float4 fragment_main(Out input) : SV_Target {
         float d = rounded_box(p - centre, half_size, float4(i.p0.y));
         cover = 0.5 - 0.5 * erf_of(d / (i.p0.x * 0.5 * 1.41421356));
     } else if (kind == GLYPH) {
-        float2 uv = (p - i.quad.xy) / (i.quad.zw - i.quad.xy);
+        float2 origin = i.box.z > 0.0 ? i.box.xy : i.quad.xy;
+        float2 extent = i.box.z > 0.0 ? i.box.zw : (i.quad.zw - i.quad.xy);
+        float2 uv = (p - origin) / extent;
         float2 at = lerp(i.p1.xy, i.p1.zw, uv);
         float2 lo = i.p1.xy + 0.5 / 2048.0;
         float2 hi = i.p1.zw - 0.5 / 2048.0;
@@ -168,7 +167,7 @@ float4 fragment_main(Out input) : SV_Target {
             float alpha = sample_texture(i.meta.y, centre_uv + float2(0.25, 0.25)).r;
             return float4(cover, green, blue, alpha) * i.c0.a;
         }
-        float2 step = (i.p1.zw - i.p1.xy) / (i.quad.zw - i.quad.xy);
+        float2 step = (i.p1.zw - i.p1.xy) / extent;
         if (i.p0.x > 0.0) {
             // Take four samples over a minified pixel, staying in this glyph's padded rectangle.
             float2 d = 0.25 * step;

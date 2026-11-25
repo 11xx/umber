@@ -547,20 +547,29 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
         r->texts_past_box += right > c->x + c->w + 0.5f;
     }
     for (int q = 0; q < n; q++) {
+        const float *gq = g->placed[q].quad;
+        float x0 = fmaxf(gq[0], clip[0]);
+        float y0 = fmaxf(gq[1], clip[1]);
+        float x1 = fminf(gq[2], clip[2]);
+        float y1 = fminf(gq[3], clip[3]);
+        if (x1 <= x0 || y1 <= y0) {
+            continue;
+        }
         umber_instance *i = instance(g);
         if (i == NULL) {
             return starved(g, "glyphs");
         }
-        memcpy(i->clip, clip, 4 * sizeof *clip);
-        if (!place(i, g->placed[q].quad[0], g->placed[q].quad[1], g->placed[q].quad[2], g->placed[q].quad[3])) {
-            g->instance_count--;
-            continue;
-        }
-        count(r, ec, i);
-        /* keep the full glyph quad so UV interpolation matches the clipped fragment */
-        memcpy(i->quad, g->placed[q].quad, sizeof i->quad);
+        i->quad[0] = x0;
+        i->quad[1] = y0;
+        i->quad[2] = x1;
+        i->quad[3] = y1;
+        i->box[0] = gq[0];
+        i->box[1] = gq[1];
+        i->box[2] = gq[2] - gq[0];
+        i->box[3] = gq[3] - gq[1];
         memcpy(i->p1, g->placed[q].uv, sizeof i->p1);
         memcpy(i->clip, clip, 4 * sizeof *clip);
+        count(r, ec, i);
         straight(c->colour, i->c0);
         i->p0[0] = g->placed[q].minified ? 1 : 0;
         i->meta[0] = UMBER_I_GLYPH;

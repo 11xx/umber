@@ -2,6 +2,7 @@
  * Usage: test_vulkan FONT.ttf CACHE_DIR */
 #include "backend.h"
 #include "inspector.h"
+#include "shaders.h"
 #include "umber.h"
 #include "umber_vulkan.h"
 
@@ -332,6 +333,144 @@ static void test_reused_atlas_padding(void) {
     umber_backend_close(b);
 }
 
+static void test_clipped_glyph_parity_and_no_opkill(const char *font_path) {
+    /* Verify compiled shapes SPIR-V has no OpKill (252) or OpDemoteToHelperInvocation (238). */
+    const size_t words = sizeof umber_shapes_spv / sizeof *umber_shapes_spv;
+    assert(words > 5 && umber_shapes_spv[0] == 0x07230203u);
+    for (size_t i = 5; i < words;) {
+        uint32_t word = umber_shapes_spv[i];
+        uint32_t wc = word >> 16;
+        uint32_t op = word & 0xffffu;
+        assert(wc >= 1 && i + wc <= words);
+        assert(op != 252u && op != 238u);
+        i += wc;
+    }
+
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_face face = {.path = font_path, .family = 0, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    const int W = 128, H = 96;
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    const uint32_t clear_rgba = RGBA(12, 24, 36, 255);
+    const uint8_t clear_px[4] = {12, 24, 36, 255};
+    const int32_t clip[4] = {21, 17, 43, 39};
+    const char *word = "MWQg8";
+    const float sizes[] = {24.0f, 13.5f, 23.5f};
+
+    uint8_t *full_buf = calloc((size_t)W * H * 4, 1);
+    uint8_t *clip_buf = calloc((size_t)W * H * 4, 1);
+    assert(full_buf != NULL && clip_buf != NULL);
+
+    for (size_t s = 0; s < sizeof sizes / sizeof *sizes; s++) {
+        umber_command cmds[] = {
+            {.kind = UMBER_TURN, .x = 12, .y = 10, .w = 80, .h = 60, .p = {27.0f}, .ref = 1},
+            {.kind = UMBER_FILL, .x = 12, .y = 10, .w = 80, .h = 60, .radii = {8, 8, 8, 8},
+             .colour = RGBA(40, 120, 200, 220)},
+            {.kind = UMBER_TEXT, .x = 14, .y = 14, .w = 100, .h = 50, .colour = RGBA(255, 240, 220, 255),
+             .p = {sizes[s], 400.0f, 0.0f}, .ref = 0, .length = (uint32_t)strlen(word), .text = word},
+        };
+        umber_frame unclipped = {.commands = cmds, .count = 3, .clear = clear_rgba};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &unclipped, NULL) && umber_target_read(t, full_buf, (size_t)W * H * 4));
+
+        cmds[1].clip = 1;
+        cmds[2].clip = 1;
+        umber_frame clipped = {.commands = cmds, .count = 3, .clips = clip, .clip_count = 1, .clear = clear_rgba};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &clipped, NULL) && umber_target_read(t, clip_buf, (size_t)W * H * 4));
+
+        int lit_inside = 0;
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                bool inside = x >= clip[0] && x < clip[0] + clip[2] && y >= clip[1] && y < clip[1] + clip[3];
+                const uint8_t *got = px(clip_buf, W, x, y);
+                const uint8_t *want = inside ? px(full_buf, W, x, y) : clear_px;
+                assert(memcmp(got, want, 4) == 0);
+                if (inside && memcmp(got, clear_px, 4) != 0) {
+                    lit_inside++;
+                }
+            }
+        }
+        assert(lit_inside > 100);
+    }
+
+    /* Clipped 4-plane colour glyph parity: clipped quad with full box/p1 matches unclipped inside clip. */
+    enum { SIDE = UMBER_ATLAS_SIDE, PLANE = SIDE / 4 };
+    uint8_t *atlas = calloc(SIDE, SIDE);
+    assert(atlas != NULL);
+    int gx = 2 * PLANE + 4, gy = 2 * PLANE + 4;
+    for (int r = 0; r < 12; r++) {
+        for (int c = 0; c < 12; c++) {
+            atlas[(size_t)(gy + r) * SIDE + (gx + c)] = (uint8_t)(40 + c * 15);
+            atlas[(size_t)(gy + r) * SIDE + (gx + PLANE + c)] = (uint8_t)(40 + r * 15);
+            atlas[(size_t)(gy + PLANE + r) * SIDE + (gx + c)] = 160;
+            atlas[(size_t)(gy + PLANE + r) * SIDE + (gx + PLANE + c)] = 255;
+        }
+    }
+    float uv[4] = {(float)gx / SIDE, (float)gy / SIDE, (float)(gx + 12) / SIDE, (float)(gy + 12) / SIDE};
+    umber_instance full_emoji = {
+        .quad = {10.25f, 10.25f, 34.25f, 34.25f},
+        .box = {10.25f, 10.25f, 24.0f, 24.0f},
+        .clip = {0, 0, (float)W, (float)H},
+        .c0 = {1, 1, 1, 1},
+        .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 0, UMBER_COLOUR_GLYPH},
+    };
+    memcpy(full_emoji.p1, uv, sizeof uv);
+    umber_op draw_op = {.kind = UMBER_OP_DRAW, .count = 1};
+    umber_plan plan = {
+        .frame = 100,
+        .no_lenses = b->no_lenses,
+        .instances = &full_emoji,
+        .instance_count = 1,
+        .ops = &draw_op,
+        .op_count = 1,
+        .atlas = atlas,
+        .atlas_dirty = {gx - 1, gy - 1, PLANE + 14, PLANE + 14},
+    };
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_target_capture(t);
+    assert(b->ops->frame(b, t, &plan, rec) == UMBER_FRAME_DRAWN && b->ops->finish(b, rec));
+    assert(umber_target_read(t, full_buf, (size_t)W * H * 4));
+
+    umber_instance clipped_emoji = full_emoji;
+    clipped_emoji.quad[0] = 16.0f;
+    clipped_emoji.quad[1] = 15.0f;
+    clipped_emoji.quad[2] = 28.0f;
+    clipped_emoji.quad[3] = 27.0f;
+    plan.frame = 101;
+    plan.instances = &clipped_emoji;
+    memset(plan.atlas_dirty, 0, sizeof plan.atlas_dirty);
+    umber_target_capture(t);
+    assert(b->ops->frame(b, t, &plan, rec) == UMBER_FRAME_DRAWN && b->ops->finish(b, rec));
+    assert(umber_target_read(t, clip_buf, (size_t)W * H * 4));
+
+    const uint8_t zero_px[4] = {0, 0, 0, 0};
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            bool inside = x >= 16 && x < 28 && y >= 15 && y < 27;
+            assert(memcmp(px(clip_buf, W, x, y), inside ? px(full_buf, W, x, y) : zero_px, 4) == 0);
+        }
+    }
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+
+    free(rec);
+    free(atlas);
+    free(full_buf);
+    free(clip_buf);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR\n", argv[0]);
@@ -340,6 +479,7 @@ int main(int argc, char **argv) {
     test_render_and_inspector(argv[1], argv[2]);
     test_pipeline_cache_reload_and_preserve(argv[2]);
     test_reused_atlas_padding();
+    test_clipped_glyph_parity_and_no_opkill(argv[1]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);

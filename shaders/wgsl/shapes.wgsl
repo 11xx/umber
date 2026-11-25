@@ -462,91 +462,62 @@ fn lens_composite_0( _S18 : u32,  _S19 : vec2<f32>) -> vec4<f32>
 fn fragment_main( _S37 : pixelInput_0, @builtin(position) position_1 : vec4<f32>) -> pixelOutput_0
 {
     var _S38 : u32 = _S37.index_2;
-    var p_2 : vec2<f32> = position_1.xy;
-    var _S39 : f32 = p_2.x;
-    var _S40 : vec4<f32> = instances_0[_S38].clip_0;
-    var _S41 : bool;
-    if((_S39 < (instances_0[_S38].clip_0.x)))
+    var _S39 : vec2<f32> = position_1.xy;
+    var _S40 : vec4<u32> = instances_0[_S38].meta_0;
+    var _S41 : u32 = instances_0[_S38].meta_0.w;
+    var p_2 : vec2<f32>;
+    if(((_S41 & (u32(4)))) != u32(0))
     {
-        _S41 = true;
+        p_2 = _S37.turned_1;
     }
     else
     {
-        _S41 = ((p_2.y) < (_S40.y));
+        p_2 = _S39;
     }
-    if(_S41)
-    {
-        _S41 = true;
-    }
-    else
-    {
-        _S41 = (_S39 >= (_S40.z));
-    }
-    if(_S41)
-    {
-        _S41 = true;
-    }
-    else
-    {
-        _S41 = ((p_2.y) >= (_S40.w));
-    }
-    if(_S41)
-    {
-        discard;
-    }
-    var _S42 : vec4<u32> = instances_0[_S38].meta_0;
-    var _S43 : u32 = instances_0[_S38].meta_0.w;
-    var p_3 : vec2<f32>;
-    if(((_S43 & (u32(4)))) != u32(0))
-    {
-        p_3 = _S37.turned_1;
-    }
-    else
-    {
-        p_3 = p_2;
-    }
-    var kind_0 : u32 = _S42.x;
-    var _S44 : vec2<f32> = instances_0[_S38].box_0.xy;
-    var _S45 : vec2<f32> = instances_0[_S38].box_0.zw;
-    var _S46 : vec2<f32> = vec2<f32>(0.5f) * _S45;
-    var centre_1 : vec2<f32> = _S44 + _S46;
-    var _S47 : f32 = min(instances_0[_S38].box_0.z, instances_0[_S38].box_0.w);
-    var _S48 : vec4<f32> = instances_0[_S38].c0_0;
+    var kind_0 : u32 = _S40.x;
+    var _S42 : vec2<f32> = instances_0[_S38].box_0.xy;
+    var _S43 : vec2<f32> = instances_0[_S38].box_0.zw;
+    var _S44 : vec2<f32> = vec2<f32>(0.5f) * _S43;
+    var centre_1 : vec2<f32> = _S42 + _S44;
+    var _S45 : f32 = instances_0[_S38].box_0.z;
+    var _S46 : f32 = min(_S45, instances_0[_S38].box_0.w);
+    var _S47 : vec4<f32> = instances_0[_S38].c0_0;
+    var _S48 : bool;
     if(kind_0 == u32(1))
     {
-        _S41 = true;
+        _S48 = true;
     }
     else
     {
-        _S41 = kind_0 == u32(2);
+        _S48 = kind_0 == u32(2);
     }
-    if(_S41)
+    if(_S48)
     {
-        _S41 = true;
+        _S48 = true;
     }
     else
     {
-        _S41 = kind_0 == u32(6);
+        _S48 = kind_0 == u32(6);
     }
     var cover_0 : f32;
     var colour_0 : vec4<f32>;
-    if(_S41)
+    if(_S48)
     {
-        var _S49 : vec2<f32> = p_3 - centre_1;
-        var _S50 : f32 = band_cover_0(- rounded_box_0(_S49, _S46, instances_0[_S38].radii_0), _S47, 1.0e+09f);
+        var _S49 : vec2<f32> = p_2 - centre_1;
+        var _S50 : f32 = band_cover_0(- rounded_box_0(_S49, _S44, instances_0[_S38].radii_0), _S46, 1.0e+09f);
         if(kind_0 == u32(2))
         {
-            colour_0 = mix(_S48, instances_0[_S38].c1_0, vec4<f32>(clamp(dot(_S49, instances_0[_S38].p0_0.xy) + 0.5f, 0.0f, 1.0f)));
+            colour_0 = mix(_S47, instances_0[_S38].c1_0, vec4<f32>(clamp(dot(_S49, instances_0[_S38].p0_0.xy) + 0.5f, 0.0f, 1.0f)));
         }
         else
         {
             if(kind_0 == u32(6))
             {
-                colour_0 = _S48 * sample_texture_0(_S42.y, mix(instances_0[_S38].p1_0.xy, instances_0[_S38].p1_0.zw, (p_3 - _S44) / _S45));
+                colour_0 = _S47 * sample_texture_0(_S40.y, mix(instances_0[_S38].p1_0.xy, instances_0[_S38].p1_0.zw, (p_2 - _S42) / _S43));
             }
             else
             {
-                colour_0 = _S48;
+                colour_0 = _S47;
             }
         }
         cover_0 = _S50;
@@ -555,14 +526,14 @@ fn fragment_main( _S37 : pixelInput_0, @builtin(position) position_1 : vec4<f32>
     {
         if(kind_0 == u32(3))
         {
-            cover_0 = band_cover_0(- rounded_box_0(p_3 - centre_1, _S46, instances_0[_S38].radii_0), _S47, instances_0[_S38].p0_0.x);
+            cover_0 = band_cover_0(- rounded_box_0(p_2 - centre_1, _S44, instances_0[_S38].radii_0), _S46, instances_0[_S38].p0_0.x);
         }
         else
         {
             if(kind_0 == u32(4))
             {
-                var radius_0 : f32 = _S47 * 0.5f;
-                var d_4 : vec2<f32> = p_3 - centre_1;
+                var radius_0 : f32 = _S46 * 0.5f;
+                var d_4 : vec2<f32> = p_2 - centre_1;
                 var _S51 : vec4<f32> = instances_0[_S38].p0_0;
                 var cover_1 : f32 = band_cover_0(radius_0 - length(d_4), 2.0f * radius_0, instances_0[_S38].p0_0.x);
                 var _S52 : f32 = instances_0[_S38].p0_0.z;
@@ -586,35 +557,52 @@ fn fragment_main( _S37 : pixelInput_0, @builtin(position) position_1 : vec4<f32>
             {
                 if(kind_0 == u32(5))
                 {
-                    cover_0 = 0.5f - 0.5f * erf_of_0(rounded_box_0(p_3 - centre_1, _S46, vec4<f32>(instances_0[_S38].p0_0.y)) / (instances_0[_S38].p0_0.x * 0.5f * 1.4142135381698608f));
+                    cover_0 = 0.5f - 0.5f * erf_of_0(rounded_box_0(p_2 - centre_1, _S44, vec4<f32>(instances_0[_S38].p0_0.y)) / (instances_0[_S38].p0_0.x * 0.5f * 1.4142135381698608f));
                 }
                 else
                 {
                     if(kind_0 == u32(7))
                     {
-                        var _S53 : vec2<f32> = instances_0[_S38].quad_0.xy;
-                        var _S54 : vec2<f32> = instances_0[_S38].quad_0.zw - _S53;
-                        var _S55 : vec2<f32> = instances_0[_S38].p1_0.xy;
-                        var _S56 : vec2<f32> = instances_0[_S38].p1_0.zw;
-                        var at_0 : vec2<f32> = mix(_S55, _S56, (p_3 - _S53) / _S54);
-                        var _S57 : vec2<f32> = vec2<f32>(0.000244140625f);
-                        var lo_1 : vec2<f32> = _S55 + _S57;
-                        var hi_1 : vec2<f32> = _S56 - _S57;
-                        var centre_uv_0 : vec2<f32> = clamp(at_0, lo_1, hi_1);
-                        var _S58 : u32 = _S42.y;
-                        var cover_2 : f32 = sample_texture_0(_S58, centre_uv_0).x;
-                        if(((_S43 & (u32(1)))) != u32(0))
+                        var _S53 : bool = (_S45 > 0.0f);
+                        var origin_0 : vec2<f32>;
+                        if(_S53)
                         {
-                            var _S59 : pixelOutput_0 = pixelOutput_0( vec4<f32>(cover_2, sample_texture_0(_S58, centre_uv_0 + vec2<f32>(0.25f, 0.0f)).x, sample_texture_0(_S58, centre_uv_0 + vec2<f32>(0.0f, 0.25f)).x, sample_texture_0(_S58, centre_uv_0 + vec2<f32>(0.25f, 0.25f)).x) * vec4<f32>(_S48.w) );
-                            return _S59;
+                            origin_0 = _S42;
                         }
-                        var step_0 : vec2<f32> = (_S56 - _S55) / _S54;
+                        else
+                        {
+                            origin_0 = instances_0[_S38].quad_0.xy;
+                        }
+                        var extent_0 : vec2<f32>;
+                        if(_S53)
+                        {
+                            extent_0 = _S43;
+                        }
+                        else
+                        {
+                            extent_0 = instances_0[_S38].quad_0.zw - instances_0[_S38].quad_0.xy;
+                        }
+                        var _S54 : vec2<f32> = instances_0[_S38].p1_0.xy;
+                        var _S55 : vec2<f32> = instances_0[_S38].p1_0.zw;
+                        var at_0 : vec2<f32> = mix(_S54, _S55, (p_2 - origin_0) / extent_0);
+                        var _S56 : vec2<f32> = vec2<f32>(0.000244140625f);
+                        var lo_1 : vec2<f32> = _S54 + _S56;
+                        var hi_1 : vec2<f32> = _S55 - _S56;
+                        var centre_uv_0 : vec2<f32> = clamp(at_0, lo_1, hi_1);
+                        var _S57 : u32 = _S40.y;
+                        var cover_2 : f32 = sample_texture_0(_S57, centre_uv_0).x;
+                        if(((_S41 & (u32(1)))) != u32(0))
+                        {
+                            var _S58 : pixelOutput_0 = pixelOutput_0( vec4<f32>(cover_2, sample_texture_0(_S57, centre_uv_0 + vec2<f32>(0.25f, 0.0f)).x, sample_texture_0(_S57, centre_uv_0 + vec2<f32>(0.0f, 0.25f)).x, sample_texture_0(_S57, centre_uv_0 + vec2<f32>(0.25f, 0.25f)).x) * vec4<f32>(_S47.w) );
+                            return _S58;
+                        }
+                        var step_0 : vec2<f32> = (_S55 - _S54) / extent_0;
                         if(((instances_0[_S38].p0_0.x) > 0.0f))
                         {
                             var d_5 : vec2<f32> = vec2<f32>(0.25f) * step_0;
-                            var _S60 : f32 = d_5.x;
-                            var _S61 : f32 = d_5.y;
-                            cover_0 = 0.25f * (sample_texture_0(_S58, clamp(at_0 - d_5, lo_1, hi_1)).x + sample_texture_0(_S58, clamp(at_0 + vec2<f32>(_S60, - _S61), lo_1, hi_1)).x + sample_texture_0(_S58, clamp(at_0 + vec2<f32>(- _S60, _S61), lo_1, hi_1)).x + sample_texture_0(_S58, clamp(at_0 + d_5, lo_1, hi_1)).x);
+                            var _S59 : f32 = d_5.x;
+                            var _S60 : f32 = d_5.y;
+                            cover_0 = 0.25f * (sample_texture_0(_S57, clamp(at_0 - d_5, lo_1, hi_1)).x + sample_texture_0(_S57, clamp(at_0 + vec2<f32>(_S59, - _S60), lo_1, hi_1)).x + sample_texture_0(_S57, clamp(at_0 + vec2<f32>(- _S59, _S60), lo_1, hi_1)).x + sample_texture_0(_S57, clamp(at_0 + d_5, lo_1, hi_1)).x);
                         }
                         else
                         {
@@ -625,17 +613,17 @@ fn fragment_main( _S37 : pixelInput_0, @builtin(position) position_1 : vec4<f32>
                     {
                         if(kind_0 == u32(8))
                         {
-                            var _S62 : pixelOutput_0 = pixelOutput_0( lens_composite_0(_S37.index_2, p_3) );
-                            return _S62;
+                            var _S61 : pixelOutput_0 = pixelOutput_0( lens_composite_0(_S37.index_2, p_2) );
+                            return _S61;
                         }
                         cover_0 = 1.0f;
                     }
                 }
             }
         }
-        colour_0 = _S48;
+        colour_0 = _S47;
     }
     var a_0 : f32 = colour_0.w * clamp(cover_0, 0.0f, 1.0f);
-    var _S63 : pixelOutput_0 = pixelOutput_0( vec4<f32>(colour_0.xyz * vec3<f32>(a_0), a_0) );
-    return _S63;
+    var _S62 : pixelOutput_0 = pixelOutput_0( vec4<f32>(colour_0.xyz * vec3<f32>(a_0), a_0) );
+    return _S62;
 }
