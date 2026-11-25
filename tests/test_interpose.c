@@ -90,7 +90,7 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
     snprintf(p->deviceName, sizeof p->deviceName, "%s", l->real ? "ranked-real-device" : "ranked-fake-device");
 }
 
-static bool fake_memory_types;
+static int fake_memory_mode; /* 0: off, 1: rebar last (idx 3), 2: rebar first (idx 1) */
 static bool fail_rebar_alloc;
 static VkBufferUsageFlags last_buffer_usage;
 static uint32_t storage_mem_type;
@@ -99,7 +99,7 @@ static uint32_t transfer_dst_mem_type;
 static uint32_t rebar_oom_hits;
 
 void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMemoryProperties *m) {
-    if (fake_memory_types) {
+    if (fake_memory_mode == 1) {
         *m = (VkPhysicalDeviceMemoryProperties){
             .memoryTypeCount = 4,
             .memoryTypes = {
@@ -117,6 +117,24 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMem
         };
         return;
     }
+    if (fake_memory_mode == 2) {
+        *m = (VkPhysicalDeviceMemoryProperties){
+            .memoryTypeCount = 4,
+            .memoryTypes = {
+                {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
+                {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                 0},
+                {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                 1},
+                {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1},
+            },
+            .memoryHeapCount = 2,
+            .memoryHeaps = {{256ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}, {1024ull << 20, 0}},
+        };
+        return;
+    }
     const listed *l = lookup_device(d);
     if (l == NULL || l->real) {
         REAL(vkGetPhysicalDeviceMemoryProperties)(d, m);
@@ -127,7 +145,7 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMem
 
 VkResult vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info, const VkAllocationCallbacks *allocator,
                         VkBuffer *out) {
-    if (fake_memory_types) {
+    if (fake_memory_mode != 0) {
         last_buffer_usage = info->usage;
     }
     return REAL(vkCreateBuffer)(device, info, allocator, out);
@@ -135,7 +153,7 @@ VkResult vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info, const V
 
 void vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements *reqs) {
     REAL(vkGetBufferMemoryRequirements)(device, buffer, reqs);
-    if (fake_memory_types) {
+    if (fake_memory_mode != 0) {
         reqs->memoryTypeBits = 0xFu;
     }
 }
@@ -143,7 +161,7 @@ void vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryReq
 void vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2 *info,
                                    VkMemoryRequirements2 *reqs) {
     REAL(vkGetImageMemoryRequirements2)(device, info, reqs);
-    if (fake_memory_types) {
+    if (fake_memory_mode != 0) {
         reqs->memoryRequirements.memoryTypeBits = 0x1u;
     }
 }
@@ -246,9 +264,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     VkMemoryAllocateInfo forwarded = *info;
-    if (fake_memory_types) {
+    if (fake_memory_mode != 0) {
+        uint32_t rebar_index = fake_memory_mode == 1 ? 3u : 1u;
         if (last_buffer_usage != 0) {
-            if (fail_rebar_alloc && info->memoryTypeIndex == 3) {
+            if (fail_rebar_alloc && info->memoryTypeIndex == rebar_index) {
                 rebar_oom_hits++;
                 return VK_ERROR_OUT_OF_DEVICE_MEMORY;
             }
@@ -915,8 +934,11 @@ static void test_validation_registration(void) {
     puts("test_interpose validation registration OK");
 }
 
-static void test_buffer_memory_selection(void) {
-    fake_memory_types = true;
+static void test_buffer_memory_selection(int mode) {
+    const uint32_t expected_rebar = mode == 1 ? 3u : 1u;
+    const uint32_t expected_cached = 2u;
+    const uint32_t expected_fallback = mode == 1 ? 1u : 2u;
+    fake_memory_mode = mode;
     fail_rebar_alloc = false;
     last_buffer_usage = 0;
     storage_mem_type = transfer_src_mem_type = transfer_dst_mem_type = UINT32_MAX;
@@ -933,19 +955,19 @@ static void test_buffer_memory_selection(void) {
     uint8_t img[4 * 4 * 4];
     memset(img, 0x80, sizeof img);
     assert(umber_image(g, 1, 4, 4, img));
-    assert(transfer_src_mem_type == 3);
+    assert(transfer_src_mem_type == expected_rebar);
 
     umber_command cmd = {.kind = UMBER_FILL, .w = 8, .h = 8, .colour = 0xff306090u};
     umber_frame frame = {.commands = &cmd, .count = 1};
     umber_target_capture(t);
     assert(umber_draw(g, t, &frame, NULL));
-    assert(storage_mem_type == 3);
-    assert(transfer_dst_mem_type == 2);
+    assert(storage_mem_type == expected_rebar);
+    assert(transfer_dst_mem_type == expected_cached);
     uint8_t rgba[8 * 8 * 4];
     assert(umber_target_read(t, rgba, sizeof rgba));
     assert(rgba[0] == 0x90 && rgba[1] == 0x60 && rgba[2] == 0x30 && rgba[3] == 0xff);
 
-    /* When ReBAR allocation fails with OOM, fall back cleanly to HOST_VISIBLE|HOST_COHERENT. */
+    /* When ReBAR allocation fails with OOM, fall back cleanly to another compatible host-visible type. */
     fail_rebar_alloc = true;
     umber_command many[600];
     for (size_t i = 0; i < sizeof many / sizeof *many; i++) {
@@ -955,14 +977,14 @@ static void test_buffer_memory_selection(void) {
     umber_target_capture(t);
     assert(umber_draw(g, t, &grown, NULL));
     assert(rebar_oom_hits >= 1);
-    assert(storage_mem_type == 1);
+    assert(storage_mem_type == expected_fallback);
     assert(umber_target_read(t, rgba, sizeof rgba));
     assert(rgba[0] == 0x90 && rgba[1] == 0x60 && rgba[2] == 0x30 && rgba[3] == 0xff);
 
     umber_target_close(t);
     umber_close(g);
     umber_backend_close(b);
-    fake_memory_types = false;
+    fake_memory_mode = 0;
     fail_rebar_alloc = false;
 }
 
@@ -1022,6 +1044,22 @@ static void test_skip_redundant_frame_overhead(void) {
     umber_vulkan_validation(b, &errors, &warnings);
     assert(errors == 0 && warnings == 0);
 
+    /* Two back-to-back uncaptured frames in flight on the same target must satisfy WAW sync validation. */
+    umber_vulkan_options opts2 = {.frames_in_flight = 2, .cpu = true, .validation = true};
+    umber_backend *b2 = umber_vulkan_open(&opts2, why, sizeof why);
+    assert(b2 != NULL);
+    umber *g2 = umber_open(b2, NULL, 0, why, sizeof why);
+    umber_target *t2 = umber_offscreen_target(b2, 16, 16, why, sizeof why);
+    assert(g2 != NULL && t2 != NULL);
+    assert(umber_draw(g2, t2, &frame, NULL));
+    assert(umber_draw(g2, t2, &frame, NULL));
+    assert(umber_finish(g2, NULL));
+    umber_vulkan_validation(b2, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t2);
+    umber_close(g2);
+    umber_backend_close(b2);
+
     free(rec);
     umber_target_close(t);
     umber_close(g);
@@ -1060,7 +1098,8 @@ int main(int argc, char **argv) {
     test_lazy_pipelines(true);
     test_image_suballocation();
     test_reclaimed_image_cell();
-    test_buffer_memory_selection();
+    test_buffer_memory_selection(1);
+    test_buffer_memory_selection(2);
     test_skip_redundant_frame_overhead();
     printf("test_interpose OK\n");
     return 0;

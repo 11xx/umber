@@ -537,29 +537,46 @@ static bool allocate(vk *v, const VkMemoryAllocateInfo *info, VkDeviceMemory *ou
     return true;
 }
 
+static VkResult try_buffer_memory_types(vk *v, VkMemoryRequirements need, VkMemoryPropertyFlags required,
+                                        uint32_t preferred, VkDeviceMemory *out) {
+    uint32_t tried = 0;
+    VkResult last = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    for (uint32_t pass = 0; pass < v->memory_types.memoryTypeCount; pass++) {
+        uint32_t type = (pass == 0 && preferred != VK_MAX_MEMORY_TYPES)
+                            ? preferred
+                            : find_memory_type(v, need.memoryTypeBits & ~tried, required);
+        if (type == VK_MAX_MEMORY_TYPES) {
+            break;
+        }
+        tried |= 1u << type;
+        VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, type};
+        last = vkAllocateMemory(v->device, &info, NULL, out);
+        if (last == VK_SUCCESS) {
+            v->memory += info.allocationSize;
+            return VK_SUCCESS;
+        }
+        if (!out_of_memory(last)) {
+            return last;
+        }
+    }
+    return last;
+}
+
 static bool allocate_buffer_memory(vk *v, VkMemoryRequirements need, VkBufferUsageFlags usage, VkDeviceMemory *out) {
     VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    VkMemoryPropertyFlags preferred = (usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-                                          ? (required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
-                                          : (required | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    uint32_t pref = find_memory_type(v, need.memoryTypeBits, preferred);
-    uint32_t fallback = memory_type(v, need.memoryTypeBits, required);
-    if (fallback == VK_MAX_MEMORY_TYPES) {
+    VkMemoryPropertyFlags preferred_flags = (usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+                                                ? (required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                                                : (required | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    uint32_t preferred = find_memory_type(v, need.memoryTypeBits, preferred_flags);
+    if (find_memory_type(v, need.memoryTypeBits, required) == VK_MAX_MEMORY_TYPES) {
+        snprintf(v->error, sizeof v->error, "no memory type for %#x", required);
         return false;
     }
-    if (pref != VK_MAX_MEMORY_TYPES && pref != fallback) {
-        VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, pref};
-        VkResult r = vkAllocateMemory(v->device, &info, NULL, out);
-        if (r == VK_SUCCESS) {
-            v->memory += info.allocationSize;
-            return true;
-        }
-        if (!out_of_memory(r)) {
-            return check(v, r, "vkAllocateMemory");
-        }
+    VkResult r = try_buffer_memory_types(v, need, required, preferred, out);
+    if (freed_for(v, r)) {
+        r = tried_again(v, try_buffer_memory_types(v, need, required, preferred, out));
     }
-    VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, fallback};
-    return allocate(v, &info, out, true);
+    return check(v, r, "vkAllocateMemory");
 }
 
 static void free_buffer(vk *v, buffer *b);
@@ -3041,7 +3058,7 @@ static void record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
     move(r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
          VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-         0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
     if (passes) {
         stamp(v, r, "main", 0);
