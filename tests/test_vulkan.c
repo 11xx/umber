@@ -334,7 +334,7 @@ static void test_reused_atlas_padding(void) {
 }
 
 static void test_clipped_glyph_parity_and_no_opkill(const char *font_path) {
-    /* Verify compiled shapes SPIR-V has no OpKill (252) or OpDemoteToHelperInvocation (238). */
+    /* Verify compiled shapes SPIR-V has no OpKill (252), OpTerminateInvocation (4416), or OpDemoteToHelperInvocation (5380). */
     const size_t words = sizeof umber_shapes_spv / sizeof *umber_shapes_spv;
     assert(words > 5 && umber_shapes_spv[0] == 0x07230203u);
     for (size_t i = 5; i < words;) {
@@ -342,7 +342,7 @@ static void test_clipped_glyph_parity_and_no_opkill(const char *font_path) {
         uint32_t wc = word >> 16;
         uint32_t op = word & 0xffffu;
         assert(wc >= 1 && i + wc <= words);
-        assert(op != 252u && op != 238u);
+        assert(op != 252u && op != 4416u && op != 5380u);
         i += wc;
     }
 
@@ -471,90 +471,110 @@ static void test_clipped_glyph_parity_and_no_opkill(const char *font_path) {
     umber_backend_close(b);
 }
 
-static void test_coalesced_takes_and_clipped_lens_bounds(void) {
+static void test_coalesced_takes_and_lens_parity(void) {
     char why[512] = "";
     umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .cpu_lenses = true, .validation = true};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber *g = umber_open(b, NULL, 0, why, sizeof why);
-    const int W = 128, H = 96;
+    const int W = 127, H = 96;
     umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && t != NULL && rec != NULL);
     umber_recording(g, UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_ELEMENTS);
 
-    umber_lens lenses[] = {
+    /* Overlapping lenses sharing backdrop=1 (one active rim, one inactive rim) vs non-coalesced reference. */
+    umber_lens coal_lenses[] = {
         {.deviation = 8.0f, .reach = 4.0f, .band = 8.0f, .scatter = 1.0f, .vivid = 0.1f, .opacity = 1.0f,
          .tint = {1.0f, 1.0f, 1.0f, 0.2f}, .backdrop = 1, .fallbacks = 1},
         {.deviation = 8.0f, .reach = 0.0f, .band = 0.0f, .scatter = 0.0f, .vivid = 0.0f, .opacity = 1.0f,
          .tint = {0.2f, 0.6f, 1.0f, 0.25f}, .backdrop = 1, .fallbacks = 1},
-        {.deviation = 4.0f, .reach = 2.0f, .band = 4.0f, .scatter = 0.0f, .opacity = 1.0f,
-         .backdrop = 1, .fallbacks = 1},
     };
-    umber_command cmds[] = {
+    umber_command coal_cmds[] = {
         {.kind = UMBER_GRADIENT, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H,
          .colour = RGBA(220, 40, 40, 255), .colour2 = RGBA(40, 120, 240, 255), .p = {0.0f}},
-        {.kind = UMBER_LENS, .element = 10, .x = 0, .y = 0, .w = 48, .h = 40, .radii = {8, 8, 8, 8}, .ref = 0},
-        {.kind = UMBER_FILL, .element = 10, .x = 0, .y = 0, .w = 48, .h = 40, .colour = RGBA(255, 0, 255, 255)},
-        {.kind = UMBER_LENS, .element = 20, .x = 80, .y = 56, .w = 48, .h = 40, .radii = {8, 8, 8, 8}, .ref = 1},
-        {.kind = UMBER_FILL, .element = 20, .x = 80, .y = 56, .w = 48, .h = 40, .colour = RGBA(0, 255, 0, 255)},
-        {.kind = UMBER_LENS, .element = 30, .x = 500, .y = 500, .w = 24, .h = 24, .ref = 2},
-        {.kind = UMBER_FILL, .element = 30, .x = 500, .y = 500, .w = 24, .h = 24, .colour = RGBA(255, 255, 0, 255)},
+        {.kind = UMBER_LENS, .element = 10, .x = 0, .y = 0, .w = 64, .h = 56, .radii = {8, 8, 8, 8}, .ref = 0},
+        {.kind = UMBER_FILL, .element = 10, .x = 0, .y = 0, .w = 64, .h = 56, .colour = RGBA(255, 0, 255, 255)},
+        {.kind = UMBER_LENS, .element = 20, .x = 40, .y = 32, .w = 87, .h = 64, .radii = {8, 8, 8, 8}, .ref = 1},
+        {.kind = UMBER_FILL, .element = 20, .x = 40, .y = 32, .w = 87, .h = 64, .colour = RGBA(0, 255, 0, 255)},
     };
-    umber_frame frame = {
-        .commands = cmds,
-        .count = (uint32_t)(sizeof cmds / sizeof *cmds),
-        .lenses = lenses,
-        .lens_count = (uint32_t)(sizeof lenses / sizeof *lenses),
+    umber_frame coal_frame = {
+        .commands = coal_cmds,
+        .count = (uint32_t)(sizeof coal_cmds / sizeof *coal_cmds),
+        .lenses = coal_lenses,
+        .lens_count = 2,
         .clear = RGBA(10, 20, 30, 255),
     };
 
-    uint8_t *rgba = calloc((size_t)W * H * 4, 1);
-    assert(rgba != NULL);
-    umber_target_capture(t);
-    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
-    assert(rec->lenses == 3 && rec->lens_fallbacks == 0);
-    assert(rec->pass_breaks == 1);
-    assert(rec->lens_row_count == 3);
-    int32_t full_w0 = rec->lens_rows[0].region[2];
-    int32_t full_w1 = rec->lens_rows[1].region[2];
-    for (uint32_t i = 0; i < 3; i++) {
-        const int32_t *reg = rec->lens_rows[i].region;
-        assert(rec->lens_rows[i].outcome == UMBER_LENS_GLASS);
-        assert(reg[0] >= 0 && reg[1] >= 0);
-        assert(reg[2] > 0 && reg[3] > 0);
-        assert(reg[0] + reg[2] <= W && reg[1] + reg[3] <= H);
-    }
-    bool saw_10 = false, saw_20 = false, saw_30 = false;
-    for (uint32_t p = 0; p < rec->pass_count; p++) {
-        if (strcmp(rec->passes[p].name, "lens") == 0) {
-            saw_10 |= rec->passes[p].element == 10;
-            saw_20 |= rec->passes[p].element == 20;
-            saw_30 |= rec->passes[p].element == 30;
-        }
-    }
-    assert(saw_10 && saw_20 && saw_30);
-    assert(umber_target_read(t, rgba, (size_t)W * H * 4));
-    assert(memcmp(px(rgba, W, 24, 20), (uint8_t[]){255, 0, 255, 255}, 4) != 0);
-    assert(memcmp(px(rgba, W, 104, 76), (uint8_t[]){0, 255, 0, 255}, 4) != 0);
+    /* Separate the two backdrop takes with a transparent no-op fill to produce a non-coalesced reference. */
+    umber_lens ref_lenses[] = {coal_lenses[0], coal_lenses[1]};
+    ref_lenses[0].backdrop = 1;
+    ref_lenses[1].backdrop = 2;
+    umber_command ref_cmds[] = {
+        coal_cmds[0],
+        {.kind = UMBER_FILL, .element = 2, .x = 0, .y = 0, .w = 1, .h = 1, .colour = RGBA(0, 0, 0, 0)},
+        coal_cmds[1],
+        coal_cmds[2],
+        coal_cmds[3],
+        coal_cmds[4],
+    };
+    umber_frame ref_frame = {
+        .commands = ref_cmds,
+        .count = (uint32_t)(sizeof ref_cmds / sizeof *ref_cmds),
+        .lenses = ref_lenses,
+        .lens_count = 2,
+        .clear = RGBA(10, 20, 30, 255),
+    };
 
-    /* Reduced glass keeps coalescing and target-clipped tighter regions. */
-    umber_glass_mode(g, UMBER_GLASS_REDUCED);
-    umber_target_capture(t);
-    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
-    assert(rec->lenses == 3 && rec->pass_breaks == 1);
-    assert(rec->lens_rows[0].region[2] < full_w0 && rec->lens_rows[1].region[2] < full_w1);
-    for (uint32_t i = 0; i < 3; i++) {
-        const int32_t *reg = rec->lens_rows[i].region;
-        assert(reg[0] >= 0 && reg[1] >= 0 && reg[2] > 0 && reg[3] > 0);
-        assert(reg[0] + reg[2] <= W && reg[1] + reg[3] <= H);
+    size_t bytes = (size_t)W * H * 4;
+    uint8_t *coal_rgba = calloc(bytes, 1);
+    uint8_t *ref_rgba = calloc(bytes, 1);
+    assert(coal_rgba != NULL && ref_rgba != NULL);
+
+    const umber_glass modes[] = {UMBER_GLASS_FULL, UMBER_GLASS_REDUCED};
+    for (size_t m = 0; m < sizeof modes / sizeof *modes; m++) {
+        umber_glass_mode(g, modes[m]);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &coal_frame, rec) && umber_finish(g, rec));
+        assert(rec->lenses == 2 && rec->lens_fallbacks == 0 && rec->pass_breaks == 1);
+        /* Edge-anchored lens keeps its full unclamped blur margin past target edges for bit-exact blur. */
+        assert(rec->lens_rows[0].region[0] < 0 && rec->lens_rows[0].region[1] < 0);
+        assert(rec->lens_rows[1].region[0] + rec->lens_rows[1].region[2] > W);
+        bool saw_10 = false, saw_20 = false;
+        for (uint32_t p = 0; p < rec->pass_count; p++) {
+            if (strcmp(rec->passes[p].name, "lens") == 0) {
+                saw_10 |= rec->passes[p].element == 10;
+                saw_20 |= rec->passes[p].element == 20;
+            }
+        }
+        assert(saw_10 && saw_20);
+        assert(umber_target_read(t, coal_rgba, bytes));
+
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &ref_frame, rec) && umber_finish(g, rec));
+        assert(rec->lenses == 2 && rec->pass_breaks == 2);
+        assert(umber_target_read(t, ref_rgba, bytes));
+        assert(memcmp(coal_rgba, ref_rgba, bytes) == 0);
     }
+    umber_glass_mode(g, UMBER_GLASS_FULL);
+
+    /* umber_prepare plans the same lens region regardless of target size, avoiding first-frame texture churn. */
+    assert(umber_prepare(g, &coal_frame) == 1);
+    int32_t prepared_region[4];
+    assert(umber_draw(g, t, &coal_frame, rec) && umber_finish(g, rec));
+    memcpy(prepared_region, rec->lens_rows[0].region, sizeof prepared_region);
+    umber_target *larger = umber_offscreen_target(b, 256, 200, why, sizeof why);
+    assert(larger != NULL);
+    assert(umber_draw(g, larger, &coal_frame, rec) && umber_finish(g, rec));
+    assert(memcmp(prepared_region, rec->lens_rows[0].region, sizeof prepared_region) == 0);
+    umber_target_close(larger);
 
     uint32_t errors = 0, warnings = 0;
     umber_vulkan_validation(b, &errors, &warnings);
     assert(errors == 0 && warnings == 0);
 
-    free(rgba);
+    free(coal_rgba);
+    free(ref_rgba);
     free(rec);
     umber_target_close(t);
     umber_close(g);
@@ -570,7 +590,7 @@ int main(int argc, char **argv) {
     test_pipeline_cache_reload_and_preserve(argv[2]);
     test_reused_atlas_padding();
     test_clipped_glyph_parity_and_no_opkill(argv[1]);
-    test_coalesced_takes_and_clipped_lens_bounds();
+    test_coalesced_takes_and_lens_parity();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);

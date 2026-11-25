@@ -432,7 +432,7 @@ static void count(umber_record *r, umber_element_cost *c, const umber_instance *
     r->instances++;
     if (c != NULL) {
         c->instances++;
-        c->pixels += (uint64_t)((i->quad[2] - i->quad[0]) * (i->quad[3] - i->quad[1]));
+        c->pixels += (uint64_t)((ceilf(i->quad[2]) - floorf(i->quad[0])) * (ceilf(i->quad[3]) - floorf(i->quad[1])));
     }
 }
 
@@ -454,28 +454,8 @@ static float rim_reads(const umber_lens *lens, float thick) {
     return ceilf(most);
 }
 
-static void clamp_lens_axis(int *lo, int *hi, int limit, int factor) {
-    if (limit <= 0) {
-        return;
-    }
-    int bound = ((limit + factor - 1) / factor) * factor;
-    if (*lo < 0) {
-        *lo = 0;
-    }
-    if (*hi > bound) {
-        *hi = bound;
-    }
-    if (*hi <= *lo) {
-        *lo = *lo >= bound ? bound - factor : *lo;
-        if (*lo < 0) {
-            *lo = 0;
-        }
-        *hi = *lo + factor;
-    }
-}
-
 static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32_t faults, umber_glass glass,
-                          int target_w, int target_h, umber_take *t) {
+                          umber_take *t) {
     double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0 : lens->deviation;
     int f = 1;
     while (f * 2 <= LARGEST_FACTOR && f * 2 <= deviation / 3) {
@@ -495,8 +475,6 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32
     int y0 = (int)floorf((c->y - margin) / (float)f) * f;
     int x1 = (int)ceilf((c->x + c->w + margin) / (float)f) * f;
     int y1 = (int)ceilf((c->y + c->h + margin) / (float)f) * f;
-    clamp_lens_axis(&x0, &x1, target_w, f);
-    clamp_lens_axis(&y0, &y1, target_h, f);
     t->region[0] = x0;
     t->region[1] = y0;
     t->region[2] = x1 - x0;
@@ -766,8 +744,7 @@ static bool end_draw(umber *g, uint32_t *first, bool punching) {
 
 static intake_status overlay_made(umber *g, const umber_overlay_view *view);
 
-static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *r, int target_w, int target_h,
-                              planned *lenses) {
+static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *r, planned *lenses) {
     uint64_t bytes = 0;
     bool no_lenses = g->backend != NULL && g->backend->no_lenses;
     for (uint32_t k = 0; k < frame->count; k++) {
@@ -787,7 +764,7 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             continue;
         }
         umber_take t = {.lens = lenses->count, .element = c->element};
-        uint64_t cost = plan_lens(c, lens, g->faults, g->glass, target_w, target_h, &t);
+        uint64_t cost = plan_lens(c, lens, g->faults, g->glass, &t);
         uint32_t outcome = lenses->count == UMBER_MAX_LENSES ? UMBER_LENS_TOO_MANY
                            : bytes + cost > LENS_BUDGET      ? UMBER_LENS_PAST_BUDGET
                            : lens->backdrop > k              ? UMBER_LENS_BACKDROP_AFTER
@@ -923,8 +900,7 @@ static intake_status intake_overlay_commands(umber *g, const umber_frame *frame,
     return INTAKE_DONE;
 }
 
-static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over, int target_w,
-                            int target_h) {
+static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over) {
     g->instance_count = 0;
     g->op_count = 0;
     r->instances = 0;
@@ -941,7 +917,7 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
         over->intake_ns = 0;
     }
     planned lenses = {0};
-    plan_frame_lenses(g, frame, r, target_w, target_h, &lenses);
+    plan_frame_lenses(g, frame, r, &lenses);
     uint32_t first = 0;
     bool punching = false;
     intake_status status = intake_frame_commands(g, frame, r, &lenses, &first, &punching);
@@ -960,12 +936,12 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     return INTAKE_DONE;
 }
 
-static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over, int target_w,
-                        int target_h, bool reset_text_counters) {
+static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over,
+                        bool reset_text_counters) {
     umber_text_begin(g->text, reset_text_counters);
     intake_status taken;
     do {
-        taken = intake(g, frame, r, over, target_w, target_h);
+        taken = intake(g, frame, r, over);
     } while (taken == INTAKE_FAILED && umber_text_retry(g->text));
     umber_text_end(g->text);
     return taken == INTAKE_DONE;
@@ -1000,14 +976,10 @@ static umber_plan frame_plan(umber *g, const umber_frame *frame, const umber_rec
 
 static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *frame, umber_record *r,
                              frame_overlay *over, bool preparing) {
-    int target_w = 0, target_h = 0;
-    if (target->backend->ops->size != NULL) {
-        target->backend->ops->size(target, &target_w, &target_h);
-    }
     for (int attempt = 0; attempt < 2; attempt++) {
         bool no_lenses = g->backend->no_lenses;
         uint64_t t0 = now_ns();
-        if (!intake_whole(g, frame, r, over, target_w, target_h, attempt == 0)) {
+        if (!intake_whole(g, frame, r, over, attempt == 0)) {
             return 0;
         }
         uint64_t t1 = now_ns();
@@ -1108,7 +1080,7 @@ int umber_prepare(umber *g, const umber_frame *frame) {
         return 0;
     }
     if (g->backend == NULL || g->backend->ops->prepare == NULL) {
-        int made = intake_whole(g, frame, scratch, NULL, 0, 0, true);
+        int made = intake_whole(g, frame, scratch, NULL, true);
         umber_text_take(g->text, scratch);
         g->instance_count = 0;
         g->op_count = 0;

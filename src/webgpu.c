@@ -435,6 +435,16 @@ static void fill_uniforms(wg *w, const target *t, const umber_plan *plan, uint32
     }
 }
 
+static uint32_t count_pass_breaks(const wg *w, uint32_t steps) {
+    uint32_t breaks = 0;
+    for (uint32_t s = 0; s < steps; s++) {
+        if ((w->steps[s] & TAKE_STEP) && (s == 0 || !(w->steps[s - 1] & TAKE_STEP))) {
+            breaks++;
+        }
+    }
+    return breaks;
+}
+
 static uint32_t count_pipeline_binds(const wg *w, uint32_t steps, uint32_t takes) {
     uint32_t binds = TAKE_PASSES * takes;
     bool bound = false;
@@ -504,7 +514,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     rec->bytes_uploaded = instance_bytes + glyph_bytes + w->image_bytes;
     w->image_bytes = 0;
     rec->draws = count + TAKE_PASSES * takes;
-    rec->pass_breaks = takes;
+    rec->pass_breaks = count_pass_breaks(w, steps);
     rec->descriptor_binds = 2 * count + TAKE_PASSES * takes;
     rec->pipeline_binds = count_pipeline_binds(w, steps, takes);
     rec->cpu_ns[UMBER_SPAN_UPLOAD] = (uint64_t)(a.spans_ms[0] * 1e6);
@@ -528,7 +538,7 @@ static int op_finish(umber_backend *b, umber_record *rec) {
             rec->pass_count = 0;
             for (int p = 0; p < n && p < UMBER_MAX_PASSES; p++) {
                 umber_pass_time *into = &rec->passes[rec->pass_count++];
-                bool lens = p % 2 == 1;
+                bool lens = passes[3 * p + 2] >= 0;
                 snprintf(into->name, sizeof into->name, "%s", lens ? "lens" : "main");
                 into->element = lens ? (uint32_t)passes[3 * p + 2] : 0;
                 double end = p + 1 < n ? passes[3 * (p + 1)] : passes[3 * p + 1];
