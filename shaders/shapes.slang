@@ -157,19 +157,20 @@ float4 fragment_main(Out input) : SV_Target {
     } else if (kind == GLYPH) {
         float2 uv = (p - i.quad.xy) / (i.quad.zw - i.quad.xy);
         float2 at = lerp(i.p1.xy, i.p1.zw, uv);
-        cover = sample_texture(i.meta.y, at).r;
+        float2 lo = i.p1.xy + 0.5 / 2048.0;
+        float2 hi = i.p1.zw - 0.5 / 2048.0;
+        float2 centre_uv = clamp(at, lo, hi);
+        cover = sample_texture(i.meta.y, centre_uv).r;
         if ((i.meta.w & COLOUR_GLYPH) != 0) {
             // Premultiplied RGBA in four planes, each one quarter of the atlas side.
-            float green = sample_texture(i.meta.y, at + float2(0.25, 0.0)).r;
-            float blue = sample_texture(i.meta.y, at + float2(0.0, 0.25)).r;
-            float alpha = sample_texture(i.meta.y, at + float2(0.25, 0.25)).r;
+            float green = sample_texture(i.meta.y, centre_uv + float2(0.25, 0.0)).r;
+            float blue = sample_texture(i.meta.y, centre_uv + float2(0.0, 0.25)).r;
+            float alpha = sample_texture(i.meta.y, centre_uv + float2(0.25, 0.25)).r;
             return float4(cover, green, blue, alpha) * i.c0.a;
         }
         float2 step = (i.p1.zw - i.p1.xy) / (i.quad.zw - i.quad.xy);
         if (i.p0.x > 0.0) {
             // Take four samples over a minified pixel, staying in this glyph's padded rectangle.
-            float2 lo = i.p1.xy + 0.5 / 2048.0;
-            float2 hi = i.p1.zw - 0.5 / 2048.0;
             float2 d = 0.25 * step;
             cover = 0.25 * (
                 sample_texture(i.meta.y, clamp(at - d, lo, hi)).r +

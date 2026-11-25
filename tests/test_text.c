@@ -13,6 +13,12 @@
 
 static unsigned fail_hb_check;
 static bool fail_hb_shape;
+static bool collide_run_keys;
+
+uint64_t umber_test_run_hash(uint64_t hash);
+uint64_t umber_test_run_hash(uint64_t hash) {
+    return collide_run_keys ? 1 : hash;
+}
 
 hb_bool_t __real_hb_buffer_allocation_successful(hb_buffer_t *buffer);
 hb_bool_t __wrap_hb_buffer_allocation_successful(hb_buffer_t *buffer) {
@@ -41,6 +47,7 @@ typedef struct mock_backend {
     uint32_t last_ops;
     uint32_t last_takes;
     float first_quad[4];
+    uint32_t first_flags;
 } mock_backend;
 
 static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) { return 1; }
@@ -66,6 +73,7 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
     m->last_instances = plan->instance_count;
     if (plan->instance_count > 0) {
         memcpy(m->first_quad, plan->instances[0].quad, sizeof m->first_quad);
+        m->first_flags = plan->instances[0].meta[3];
     }
     rec->glyph_bytes = (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3];
     m->last_ops = plan->op_count;
@@ -436,6 +444,84 @@ static void test_fractional_scale(const char *regular) {
     umber_close(g);
 }
 
+static void test_shared_atlas_index(const char *regular, const char *emoji) {
+    enum { FAMILIES = 88, MONO_GLYPHS = 94, INDEX_LIMIT = 16384 };
+    umber_face faces[FAMILIES + 1];
+    for (int i = 0; i < FAMILIES; i++) {
+        faces[i] = (umber_face){.path = regular, .family = i};
+    }
+    faces[FAMILIES] = (umber_face){.path = emoji, .family = FAMILIES};
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber *g = umber_open(&mb.base, faces, FAMILIES + 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 1024, 64, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    char mono[MONO_GLYPHS];
+    for (int i = 0; i < MONO_GLYPHS; i++) {
+        mono[i] = (char)('!' + i);
+    }
+    umber_command c = {.kind = UMBER_TEXT, .w = 1024, .h = 32, .colour = 0xffffffffu,
+                       .text = mono, .p = {9, 400}};
+    umber_frame frame = {.commands = &c, .count = 1};
+    uint32_t filled = 0;
+    for (uint32_t k = 0; filled < INDEX_LIMIT; k++) {
+        c.ref = k % FAMILIES;
+        c.p[0] = (float)(9 + k / FAMILIES);
+        c.length = INDEX_LIMIT - filled < MONO_GLYPHS ? INDEX_LIMIT - filled : MONO_GLYPHS;
+        assert(umber_draw(g, t, &frame, rec));
+        assert(rec->glyphs_drawn == c.length && rec->atlas_misses == c.length && rec->atlas_evictions == 0);
+        filled += c.length;
+    }
+    c.ref = FAMILIES;
+    c.text = "😀";
+    c.length = 4;
+    c.p[0] = 24;
+    assert(umber_draw(g, t, &frame, rec));
+    assert(rec->glyphs_drawn == 1 && rec->atlas_misses == 1 && rec->atlas_evictions > 0);
+    assert(mb.first_flags & UMBER_COLOUR_GLYPH);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
+static void test_strike_scale(const char *emoji) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face face = {.path = emoji};
+    umber *g = umber_open(&mb.base, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_command c = {.kind = UMBER_TEXT, .w = 200, .h = 120, .colour = 0xffffffffu,
+                       .text = "😀", .length = 4, .p = {47.99f, 400}};
+    umber_frame frame = {.commands = &c, .count = 1};
+    umber_extent prior = {0};
+    float width = 0, height = 0;
+    for (int i = 0; i < 2; i++) {
+        c.p[0] = i == 0 ? 47.99f : 48.01f;
+        umber_extent e = umber_measure(g, c.text, c.length, c.p[0], 400, 0, 0, NULL, 0);
+        assert(e.width > prior.width && e.line > prior.line);
+        assert(i == 0 || (e.width - prior.width < 0.1f && e.line - prior.line < 0.1f));
+        prior = e;
+        c.w = e.width;
+        char fit[5];
+        umber_extent fitted;
+        assert(umber_ellipsize(g, c.text, c.length, c.p[0], 400, 0, c.w, UMBER_ELLIPSIZE_END,
+                               fit, sizeof fit, &fitted));
+        assert(strcmp(fit, c.text) == 0 && fitted.width == c.w && fitted.line == e.line);
+        assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 1 && rec->texts_past_box == 0);
+        float w = mb.first_quad[2] - mb.first_quad[0], h = mb.first_quad[3] - mb.first_quad[1];
+        assert(w > width && h > height);
+        assert(i == 0 || (w - width < 0.1f && h - height < 0.1f));
+        width = w;
+        height = h;
+    }
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
 static void test_sized_lru_and_long_text(const char *regular) {
     mock_backend mb = {.base = {.ops = &MOCK_OPS}};
     char why[256] = "";
@@ -471,10 +557,17 @@ static void test_sized_lru_and_long_text(const char *regular) {
         many[i].text = " ";
         many[i].p[0] = (float)(i + 8);
     }
+    /* Keep the recovery glyph pinned while the failed frame incurs cold misses. */
+    many[0] = c;
+    many[8].p[0] = 300;
+    many[8].text = "A";
     umber_frame overflow = {.commands = many, .count = 257};
     assert(!umber_draw(g, t, &overflow, rec));
     assert(strstr(umber_error(g), "more than 256 sized text faces") != NULL);
     assert(umber_draw(g, t, &frame, rec));
+    assert(rec->atlas_hits == 1 && rec->atlas_misses == 0 && rec->atlas_evictions == 0);
+    assert(rec->runs_shaped == 0 && rec->run_hits == 1 && rec->glyphs_shaped == 0 && rec->glyphs_drawn == 1);
+    assert(rec->glyph_bytes > 0); /* Pending texels from the failed frame still upload. */
     free(rec);
     umber_target_close(t);
     umber_close(g);
@@ -488,6 +581,7 @@ static void test_run_keys(const char *regular) {
     umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && t != NULL && rec != NULL);
+    collide_run_keys = true;
     char bytes[] = "AAAA";
     umber_command c = {.kind = UMBER_TEXT, .w = 100, .h = 32, .colour = 0xffffffffu,
                        .length = 4, .text = bytes, .p = {16, 400}};
@@ -497,6 +591,7 @@ static void test_run_keys(const char *regular) {
     assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 1);
     memcpy(bytes, "AAAA", sizeof bytes);
     assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 4 && rec->run_hits == 1);
+    collide_run_keys = false;
     free(rec);
     umber_target_close(t);
     umber_close(g);
@@ -516,6 +611,11 @@ int main(int argc, char **argv) {
     test_fractional_scale(argv[1]);
     test_sized_lru_and_long_text(argv[1]);
     test_run_keys(argv[1]);
+    const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
+    if (emoji != NULL) {
+        test_shared_atlas_index(argv[1], emoji);
+        test_strike_scale(emoji);
+    }
     printf("test_text OK\n");
     return 0;
 }

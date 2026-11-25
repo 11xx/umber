@@ -51,7 +51,8 @@ typedef struct sized {
     int px;
     FT_Face ft;
     hb_font_t *hb;
-    float scale; /* 1, or line scale for oversized bitmap strikes */
+    float scale; /* raster scale for oversized integer-size bitmap strikes */
+    float strike_px; /* nominal ppem for fixed strikes */
     bool embolden;
     int bold; /* synthetic bold horizontal smear and advance delta in px */
     float ascent;
@@ -334,6 +335,12 @@ static void empty_runs(umber_text *t) {
 void umber_text_begin(umber_text *t) {
     t->frame++;
     t->placing_frame = true;
+    t->hits = 0;
+    t->misses = 0;
+    t->evictions = 0;
+    t->shaped = 0;
+    t->run_hits = 0;
+    t->shaped_glyphs = 0;
     t->drawn = 0;
 }
 
@@ -352,13 +359,13 @@ static void frame_full(umber_text *t, const char *message) {
 
 typedef struct text_scale {
     int px;
-    float ratio;
+    float size;
     bool smooth;
 } text_scale;
 
 static text_scale scale_for(float size) {
     if (size == floorf(size)) {
-        return (text_scale){(int)size, 1, false};
+        return (text_scale){(int)size, size, false};
     }
     int reference = 32;
     if (size > 128) {
@@ -368,7 +375,15 @@ static text_scale scale_for(float size) {
     } else if (size < 8) {
         reference = 8;
     }
-    return (text_scale){reference, size / (float)reference, true};
+    return (text_scale){reference, size, true};
+}
+
+static float display_scale(text_scale scale, const sized *s) {
+    if (!scale.smooth) {
+        return 1;
+    }
+    float reference = s->strike_px > 0 ? s->strike_px : (float)scale.px;
+    return scale.size / reference;
 }
 
 static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px, const char *what) {
@@ -395,6 +410,10 @@ static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px,
         }
         return false;
     }
+    s->strike_px = s->ft->available_sizes[best].y_ppem / 64.0f;
+    if (s->strike_px <= 0) {
+        s->strike_px = (float)s->ft->available_sizes[best].height;
+    }
     s->ascent = (int)((s->ft->size->metrics.ascender + 63) >> 6);
     s->height = (int)((s->ft->size->metrics.ascender - s->ft->size->metrics.descender + 63) >> 6);
     return true;
@@ -403,7 +422,7 @@ static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px,
 static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) {
     face *f = &t->faces[fi];
     bool embolden = weight >= BOLD && f->weight < BOLD;
-    int main_face = f->family > 0 && !f->scalable ? face_for(t, 0, weight) : -1;
+    int main_face = !smooth && f->family > 0 && !f->scalable ? face_for(t, 0, weight) : -1;
     int at = -1;
     for (int i = 0; i < t->sized_count; i++) {
         sized *s = &t->sized[i];
@@ -632,6 +651,10 @@ static uint64_t hash_run(const char *chars, uint32_t length, uint64_t serial) {
     for (uint32_t i = 0; i < length; i++) {
         h = (h ^ (uint8_t)chars[i]) * 1099511628211ULL;
     }
+#ifdef UMBER_TEST_RUN_HASH
+    extern uint64_t umber_test_run_hash(uint64_t hash);
+    h = umber_test_run_hash(h);
+#endif
     return h == 0 ? 1 : h;
 }
 
@@ -804,6 +827,9 @@ bool umber_text_retry(umber_text *t) {
 }
 
 static bool room(tile *a, int w, int h, int *x, int *y) {
+    if (w > a->side) {
+        return false;
+    }
     int sx = a->shelf_x, sy = a->shelf_y, sh = a->shelf_h;
     if (sx + w > a->side) {
         sy += sh;
@@ -821,24 +847,11 @@ static bool room(tile *a, int w, int h, int *x, int *y) {
     return true;
 }
 
-static int allocate_glyph(umber_text *t, int w, int h, bool colour, int *x, int *y) {
-    int first = 0;
-    if (colour) {
-        first = COLOUR_TILE;
-    } else if (w > TILE_SIDE || h > TILE_SIDE) {
-        first = LARGE_TILE;
-    }
-    int end = colour ? TILE_COUNT : LARGE_TILE + 1;
+static int reclaim_tile(umber_text *t, int first, int end, int w, int h) {
     int oldest = -1, retry = -1;
     for (int i = first; i < end; i++) {
-        tile *a = &t->tiles[i];
-        if (w > a->side || h > a->side) {
-            continue;
-        }
-        if (t->glyph_count < GLYPH_SLOTS / 2 && room(a, w, h, x, y)) {
-            return i;
-        }
-        if (a->packed_since == 0) {
+        const tile *a = &t->tiles[i];
+        if (a->packed_since == 0 || w > a->side || h > a->side) {
             continue;
         }
         if (a->frame != t->frame) {
@@ -849,21 +862,41 @@ static int allocate_glyph(umber_text *t, int w, int h, bool colour, int *x, int 
             retry = i;
         }
     }
-    if (oldest < 0) {
-        if (retry >= 0) {
-            t->retry_tile = retry + 1;
-            return -1;
-        }
+    if (oldest >= 0) {
+        evict_tile(t, oldest);
+    } else if (retry >= 0) {
+        t->retry_tile = retry + 1;
+    }
+    return oldest;
+}
+
+static int allocate_glyph(umber_text *t, int w, int h, bool colour, int *x, int *y) {
+    int end = colour ? TILE_COUNT : LARGE_TILE + 1;
+    int limit = t->tiles[end - 1].side;
+    if (w > limit || h > limit) {
         frame_full(t, "the frame's glyphs do not fit the atlas regions");
         return -1;
     }
-    evict_tile(t, oldest);
-    if (t->glyph_count >= GLYPH_SLOTS / 2) {
-        frame_full(t, "the frame's glyphs exceed the atlas index capacity");
+    if (t->glyph_count >= GLYPH_SLOTS / 2 && reclaim_tile(t, 0, TILE_COUNT, 0, 0) < 0) {
+        if (t->retry_tile == 0) {
+            frame_full(t, "the frame's glyphs exceed the atlas index capacity");
+        }
         return -1;
     }
-    room(&t->tiles[oldest], w, h, x, y);
-    return oldest;
+
+    int first = colour ? COLOUR_TILE : 0;
+    for (int i = first; i < end; i++) {
+        if (room(&t->tiles[i], w, h, x, y)) {
+            return i;
+        }
+    }
+    int index = reclaim_tile(t, first, end, w, h);
+    if (index >= 0) {
+        room(&t->tiles[index], w, h, x, y);
+    } else if (t->retry_tile == 0) {
+        frame_full(t, "the frame's glyphs do not fit the atlas regions");
+    }
+    return index;
 }
 
 static uint8_t *atlas_pixel(umber_text *t, int x, int y) {
@@ -1026,17 +1059,17 @@ static bool line_extent(umber_text *t, const char *text, uint32_t length, text_s
         if (k == NULL) {
             return false;
         }
+        float ratio = display_scale(scale, s);
         for (uint32_t gi = 0; gi < k->count; gi++) {
             const run_glyph *rg = &t->pool[k->first + gi];
-            float at = scale.smooth ? pen + rg->x : floorf(pen + rg->x);
-            if (!reach(t, e, at * (double)scale.ratio, rg->left * (double)scale.ratio,
-                       rg->width * (double)scale.ratio)) {
+            float at = pen + rg->x * ratio;
+            if (!reach(t, e, scale.smooth ? at : floorf(at), rg->left * (double)ratio, rg->width * (double)ratio)) {
                 return false;
             }
         }
-        pen += k->advance;
+        pen += k->advance * ratio;
     }
-    return reach(t, e, (scale.smooth ? pen : floorf(pen)) * (double)scale.ratio, 0, 0);
+    return reach(t, e, scale.smooth ? pen : floorf(pen), 0, 0);
 }
 
 static uint32_t skip_spaces(const char *text, uint32_t i, uint32_t end) {
@@ -1061,7 +1094,7 @@ static bool measure(umber_text *t, const char *text, uint32_t length, text_scale
     if (t->error[0] != '\0') {
         return false;
     }
-    out.line = line != NULL ? line->height * scale.ratio : 0;
+    out.line = line != NULL ? line->height * display_scale(scale, line) : 0;
     for (uint32_t para = 0;;) {
         uint32_t end = para;
         while (end < length && text[end] != '\n') {
@@ -1257,7 +1290,6 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
         return -1;
     }
     text_scale scale = scale_for(size);
-    float ratio = scale.ratio;
     int n = runs_of(t, text, length, family, weight);
     if (n < 0) {
         return -1;
@@ -1272,7 +1304,8 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
         return 0;
     }
     float x = scale.smooth ? box[0] : floorf(box[0] + 0.5f);
-    float baseline = box[1] + (box[3] - line->height * ratio) / 2 + line->ascent * ratio;
+    float line_ratio = display_scale(scale, line);
+    float baseline = box[1] + (box[3] - line->height * line_ratio) / 2 + line->ascent * line_ratio;
     if (!scale.smooth) {
         baseline = floorf(baseline + 0.5f);
     }
@@ -1293,10 +1326,12 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
         if (k == NULL) {
             return -1;
         }
+        float ratio = display_scale(scale, s);
         for (uint32_t gi = 0; gi < k->count; gi++) {
             const run_glyph *rg = &t->pool[k->first + gi];
-            float at = scale.smooth ? pen + rg->x : floorf(pen + rg->x);
-            if (!reach(t, &e, at * (double)ratio, rg->left * (double)ratio, rg->width * (double)ratio)) {
+            float pen_x = pen + rg->x * ratio;
+            float at = scale.smooth ? pen_x : floorf(pen_x);
+            if (!reach(t, &e, at, rg->left * (double)ratio, rg->width * (double)ratio)) {
                 return -1;
             }
             const glyph *g = glyph_of(t, s, rg->id);
@@ -1318,7 +1353,7 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
                 *out = more;
                 *capacity = next;
             }
-            float gx = x + (at + g->left) * ratio;
+            float gx = x + (at + g->left * ratio);
             float gy = baseline + ((scale.smooth ? rg->y : roundf(rg->y)) - g->top) * ratio;
             float pad = scale.smooth ? PAD : 0;
             (*out)[placed++] = (umber_placed){
@@ -1329,9 +1364,9 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
                 ratio < 1,
             };
         }
-        pen += k->advance;
+        pen += k->advance * ratio;
     }
-    if (!reach(t, &e, (scale.smooth ? pen : floorf(pen)) * (double)ratio, 0, 0)) {
+    if (!reach(t, &e, scale.smooth ? pen : floorf(pen), 0, 0)) {
         return -1;
     }
     double shift = pen_on_edge ? 0 : -e.left;
@@ -1378,13 +1413,6 @@ void umber_text_take(umber_text *t, umber_record *r) {
     r->run_hits = t->run_hits;
     r->glyphs_shaped = t->shaped_glyphs;
     r->glyphs_drawn = t->drawn;
-    t->hits = 0;
-    t->misses = 0;
-    t->evictions = 0;
-    t->shaped = 0;
-    t->run_hits = 0;
-    t->shaped_glyphs = 0;
-    t->drawn = 0;
 }
 
 void umber_text_take_measuring(umber_text *t, umber_record *r) {

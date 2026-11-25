@@ -1,5 +1,6 @@
 /* Standalone Vulkan rendering, inspector, background target and pipeline cache tests.
  * Usage: test_vulkan FONT.ttf CACHE_DIR */
+#include "backend.h"
 #include "inspector.h"
 #include "umber.h"
 #include "umber_vulkan.h"
@@ -252,6 +253,60 @@ static void test_colour_atlas(const char *regular, const char *emoji) {
     umber_backend_close(b);
 }
 
+static void test_reused_atlas_padding(void) {
+    enum { SIDE = UMBER_ATLAS_SIDE, PLANE = SIDE / 4, IMAGE = 8 };
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_target *t = umber_offscreen_target(b, IMAGE, IMAGE, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    uint8_t *atlas = calloc(SIDE, SIDE);
+    assert(t != NULL && rec != NULL && atlas != NULL);
+
+    umber_instance glyph = {.quad = {0.75f, 0.75f, 6.75f, 6.75f}, .clip = {0, 0, IMAGE, IMAGE},
+                            .c0 = {1, 1, 1, 1}, .meta = {UMBER_I_GLYPH, UMBER_ATLAS}};
+    umber_op op = {.kind = UMBER_OP_DRAW, .count = 1};
+    umber_plan plan = {.instances = &glyph, .instance_count = 1, .ops = &op, .op_count = 1, .atlas = atlas};
+    for (int colour = 0; colour <= 1; colour++) {
+        int x = colour ? 2 * PLANE : 0, y = x;
+        int planes = colour ? 4 : 1;
+        glyph.meta[3] = colour ? UMBER_COLOUR_GLYPH : 0;
+        for (int side = 6; side >= 3; side -= 3) {
+            for (int k = 0; k < planes; k++) {
+                int dx = k % 2 * PLANE, dy = k / 2 * PLANE;
+                uint8_t *start = atlas + (size_t)(y + dy) * SIDE + x + dx;
+                for (int row = 0; row < side; row++) {
+                    memset(start + row * SIDE, side == 6 ? 255 : 0, (size_t)side);
+                }
+                start[SIDE + 1] = 255;
+            }
+            // The smaller glyph reuses the tile origin, overwriting only its padded rectangle.
+            float uv[4] = {(float)x / SIDE, (float)y / SIDE, (float)(x + side) / SIDE,
+                           (float)(y + side) / SIDE};
+            memcpy(glyph.p1, uv, sizeof uv);
+            int span = colour ? PLANE + side : side;
+            int32_t dirty[4] = {x, y, span, span};
+            memcpy(plan.atlas_dirty, dirty, sizeof dirty);
+            plan.frame++;
+            umber_target_capture(t);
+            assert(b->ops->frame(b, t, &plan, rec) == UMBER_FRAME_DRAWN);
+            assert(b->ops->finish(b, rec));
+            uint8_t rgba[IMAGE * IMAGE * 4];
+            assert(umber_target_read(t, rgba, sizeof rgba));
+            assert(px(rgba, IMAGE, 3, 3)[3] > 0);
+            if (side == 3) {
+                assert(px(rgba, IMAGE, 6, 3)[3] == 0);
+            }
+        }
+    }
+
+    free(atlas);
+    free(rec);
+    umber_target_close(t);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR\n", argv[0]);
@@ -259,6 +314,7 @@ int main(int argc, char **argv) {
     }
     test_render_and_inspector(argv[1], argv[2]);
     test_pipeline_cache_reload_and_preserve(argv[2]);
+    test_reused_atlas_padding();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);

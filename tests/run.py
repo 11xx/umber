@@ -144,7 +144,7 @@ def main() -> int:
     libs = shlex.split(subprocess.check_output(["make", "-s", "-C", str(ROOT), "libs"], text=True))
     san_libs = shlex.split(subprocess.check_output(["make", "-s", "-C", str(ROOT), "sanitized-libs"], text=True))
     vk_cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "vulkan"], text=True))
-    hb_cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "harfbuzz"], text=True))
+    text_cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "harfbuzz", "freetype2"], text=True))
 
     with tempfile.TemporaryDirectory(prefix="umber-tests-") as tmp:
         scratch = Path(tmp)
@@ -153,8 +153,8 @@ def main() -> int:
         text_bin = scratch / "test_text"
         run([
             CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
-            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}", *hb_cflags,
-            str(ROOT / "tests/test_text.c"),
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}", *text_cflags,
+            "-DUMBER_TEST_RUN_HASH", str(ROOT / "src/text.c"), str(ROOT / "tests/test_text.c"),
             str(OUT / "sanitized/libumber.a"),
             "-Wl,--wrap=hb_buffer_allocation_successful",
             "-Wl,--wrap=hb_shape_full",
@@ -173,7 +173,7 @@ def main() -> int:
         run([
             CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
             *vk_cflags,
-            f"-I{ROOT / 'include'}", f"-I{ROOT / 'extensions/inspector'}",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}", f"-I{ROOT / 'extensions/inspector'}",
             str(ROOT / "tests/test_vulkan.c"),
             str(OUT / "libumber_inspector.a"),
             str(OUT / "libumber.a"),

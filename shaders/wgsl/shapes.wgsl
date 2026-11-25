@@ -597,23 +597,24 @@ fn fragment_main( _S37 : pixelInput_0, @builtin(position) position_1 : vec4<f32>
                         var _S55 : vec2<f32> = instances_0[_S38].p1_0.xy;
                         var _S56 : vec2<f32> = instances_0[_S38].p1_0.zw;
                         var at_0 : vec2<f32> = mix(_S55, _S56, (p_3 - _S53) / _S54);
-                        var _S57 : u32 = _S42.y;
-                        var cover_2 : f32 = sample_texture_0(_S57, at_0).x;
+                        var _S57 : vec2<f32> = vec2<f32>(0.000244140625f);
+                        var lo_1 : vec2<f32> = _S55 + _S57;
+                        var hi_1 : vec2<f32> = _S56 - _S57;
+                        var centre_uv_0 : vec2<f32> = clamp(at_0, lo_1, hi_1);
+                        var _S58 : u32 = _S42.y;
+                        var cover_2 : f32 = sample_texture_0(_S58, centre_uv_0).x;
                         if(((_S43 & (u32(1)))) != u32(0))
                         {
-                            var _S58 : pixelOutput_0 = pixelOutput_0( vec4<f32>(cover_2, sample_texture_0(_S57, at_0 + vec2<f32>(0.25f, 0.0f)).x, sample_texture_0(_S57, at_0 + vec2<f32>(0.0f, 0.25f)).x, sample_texture_0(_S57, at_0 + vec2<f32>(0.25f, 0.25f)).x) * vec4<f32>(_S48.w) );
-                            return _S58;
+                            var _S59 : pixelOutput_0 = pixelOutput_0( vec4<f32>(cover_2, sample_texture_0(_S58, centre_uv_0 + vec2<f32>(0.25f, 0.0f)).x, sample_texture_0(_S58, centre_uv_0 + vec2<f32>(0.0f, 0.25f)).x, sample_texture_0(_S58, centre_uv_0 + vec2<f32>(0.25f, 0.25f)).x) * vec4<f32>(_S48.w) );
+                            return _S59;
                         }
                         var step_0 : vec2<f32> = (_S56 - _S55) / _S54;
                         if(((instances_0[_S38].p0_0.x) > 0.0f))
                         {
-                            var _S59 : vec2<f32> = vec2<f32>(0.000244140625f);
-                            var lo_1 : vec2<f32> = _S55 + _S59;
-                            var hi_1 : vec2<f32> = _S56 - _S59;
                             var d_5 : vec2<f32> = vec2<f32>(0.25f) * step_0;
                             var _S60 : f32 = d_5.x;
                             var _S61 : f32 = d_5.y;
-                            cover_0 = 0.25f * (sample_texture_0(_S57, clamp(at_0 - d_5, lo_1, hi_1)).x + sample_texture_0(_S57, clamp(at_0 + vec2<f32>(_S60, - _S61), lo_1, hi_1)).x + sample_texture_0(_S57, clamp(at_0 + vec2<f32>(- _S60, _S61), lo_1, hi_1)).x + sample_texture_0(_S57, clamp(at_0 + d_5, lo_1, hi_1)).x);
+                            cover_0 = 0.25f * (sample_texture_0(_S58, clamp(at_0 - d_5, lo_1, hi_1)).x + sample_texture_0(_S58, clamp(at_0 + vec2<f32>(_S60, - _S61), lo_1, hi_1)).x + sample_texture_0(_S58, clamp(at_0 + vec2<f32>(- _S60, _S61), lo_1, hi_1)).x + sample_texture_0(_S58, clamp(at_0 + d_5, lo_1, hi_1)).x);
                         }
                         else
                         {

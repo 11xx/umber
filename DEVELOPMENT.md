@@ -92,21 +92,26 @@ left edge, or with its initial pen there when `p[2]` is nonzero. The baseline us
 family's face (family 0's where that family has none), centred vertically in its box. A synthetic
 bold adds a tenth of the face's pixels per em, floored, to each glyph's advance and smears its
 coverage that many pixels to the right. Fixed strikes, including bitmap colour emoji, use the
-nearest strike and scale oversized fallback strikes to family 0's line.
+nearest strike. At fractional sizes, advances, line metrics and bitmap quads scale from the
+strike's nominal pixels per em. For whole pixel sizes, oversized fallback strikes scale to
+family 0's line.
 
 The atlas is a 2048 × 2048 R8 texture. Coverage occupies eight 512 × 512 regions and one
 1024 × 1024 region. The remaining quadrant stores premultiplied colour in four 512 × 512
 planes. Vulkan and WebGPU sample the same layout. The CPU buffer and GPU texture each carry
 4,194,304 bytes of texels, 8 MiB total excluding device alignment and upload staging. RGBA8
 storage of the same dimensions would carry 32 MiB total. A one-texel clear border separates
-each glyph from its neighbours. The largest padded bitmap fits a 1024 × 1024 coverage region or
+each glyph from its neighbours. Sampling stays within the centres of the outer texels of that
+rectangle. The largest padded bitmap fits a 1024 × 1024 coverage region or
 a 512 × 512 colour plane.
 
 Each region packs glyphs in shelves. On pressure, the atlas reclaims the least recently used
 eligible region that the current placement pass has yet to reference. If every fitting region is
 in use, placement can restart after reclaiming one region that contains glyphs from earlier
 frames. Each region can trigger at most one restart per frame. Only written rectangles and their
-padding become dirty, and adjacent writes can share an upload. The frame's atlas eviction count
+padding become dirty. The backend uploads one bounding rectangle, which spans all four planes
+when a colour glyph changes. When the shared glyph index fills, any cold region can release index
+entries, independently of the region receiving the next glyph. The frame's atlas eviction count
 is the number of indexed bitmaps reclaimed. The core keeps up to 256 opened sized faces.
 Opening a face at capacity closes the least recently used face that the frame has yet to use.
 The cache keys include the sized face's lifetime, and shaped runs compare their owned UTF-8
@@ -705,7 +710,8 @@ shaders/generate.sh --check  # the committed outputs match the sources
 ```
 
 Set `UMBER_TEST_COLOUR_FONT` to a Noto Color Emoji font file when running `make check` to
-exercise the Vulkan atlas with a native premultiplied colour strike alongside monochrome text.
+exercise native Vulkan colour rendering, fractional bitmap-strike scaling, and a colour glyph
+entering the atlas after monochrome glyphs fill the shared index.
 
 The shaders compile with one Slang release, which `shaders/pinned-slangc` pins by version and by
 the SHA-256 of its Linux x86_64 archive. It keeps the compiler in the directory `UMBER_TOOLS` names,
