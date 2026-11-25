@@ -113,6 +113,7 @@ VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAlloca
 }
 
 static atomic_uint lens_pipelines;
+static atomic_bool fail_blur;
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                                                         const VkGraphicsPipelineCreateInfo *infos,
@@ -122,13 +123,17 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
             const char *entry = infos[i].pStages[j].pName;
             if (strcmp(entry, "down_main") == 0 || strcmp(entry, "blur_main") == 0) {
                 lens_pipelines++;
+                if (strcmp(entry, "blur_main") == 0 && atomic_exchange(&fail_blur, false)) {
+                    out[i] = VK_NULL_HANDLE;
+                    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                }
             }
         }
     }
     return REAL(vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, out);
 }
 
-static void test_lazy_pipelines(void) {
+static void test_lazy_pipelines(bool fail_first_blur) {
     lens_pipelines = 0;
     char why[512] = "";
     umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
@@ -146,10 +151,16 @@ static void test_lazy_pipelines(void) {
     assert(umber_draw(g, t, &frame, NULL));
     assert(lens_pipelines == 0);
     frame.count = 2;
+    fail_blur = fail_first_blur;
+    umber_record *record = calloc(1, sizeof *record);
+    assert(record != NULL);
+    assert(umber_draw(g, t, &frame, record));
+    assert(!fail_blur && record->recovered_devices == (uint32_t)fail_first_blur);
+    unsigned builds = fail_first_blur ? 4 : 2;
+    assert(lens_pipelines == builds);
     assert(umber_draw(g, t, &frame, NULL));
-    assert(lens_pipelines == 2);
-    assert(umber_draw(g, t, &frame, NULL));
-    assert(lens_pipelines == 2);
+    assert(lens_pipelines == builds);
+    free(record);
     uint32_t errors = 0, warnings = 0;
     umber_vulkan_validation(b, &errors, &warnings);
     assert(errors == 0 && warnings == 0);
@@ -163,6 +174,7 @@ static struct {
     VkDeviceSize size;
 } allocations[2048];
 static bool count_memory;
+static bool deny_allocations;
 static uint32_t memory_calls;
 static uint32_t dedicated_calls;
 static VkDeviceSize live_bytes;
@@ -175,6 +187,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
         if (next != NULL && next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
             dedicated_calls++;
         }
+    }
+    if (deny_allocations) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     VkResult result = REAL(vkAllocateMemory)(device, info, allocator, out);
     if (count_memory && result == VK_SUCCESS) {
@@ -288,6 +303,68 @@ static void test_image_suballocation(void) {
     count_memory = false;
 }
 
+static void test_reclaimed_image_cell(void) {
+    count_memory = true;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 2, 1, why, sizeof why);
+    umber_record *record = calloc(1, sizeof *record);
+    assert(g != NULL && t != NULL && record != NULL);
+
+    enum { BLOCK_CELLS = 64, RESTORED = BLOCK_CELLS + 1, PRESSURE = RESTORED + 1 };
+    const umber_command draws[] = {
+        {.kind = UMBER_IMAGE, .w = 1, .h = 1, .colour = UINT32_MAX, .ref = 1},
+        {.kind = UMBER_IMAGE, .x = 1, .w = 1, .h = 1, .colour = UINT32_MAX, .ref = RESTORED},
+    };
+    umber_frame frame = {.commands = draws};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, NULL));
+    uint8_t captured[8];
+    assert(umber_target_read(t, captured, sizeof captured));
+
+    /* Evict RESTORED from the device while retaining its pixels for frame-time upload. */
+    put_image(g, RESTORED - 1, 200);
+    uint8_t *oversize = calloc(1024 * 512, 4);
+    assert(oversize != NULL);
+    deny_allocations = true;
+    assert(!umber_image(g, PRESSURE, 1024, 512, oversize));
+    deny_allocations = false;
+    free(oversize);
+    assert(umber_has_image(g, RESTORED));
+
+    uint32_t before_fill = memory_calls;
+    for (uint32_t i = 0; i < BLOCK_CELLS; i++) {
+        put_image(g, i, 100);
+    }
+    assert(memory_calls == before_fill + 2); /* A full image block and one staging page. */
+
+    /* The current frame pins the first cell and its pending staging upload. */
+    VkDeviceSize held = live_bytes;
+    uint32_t before_restore = memory_calls;
+    deny_allocations = true;
+    frame.count = sizeof draws / sizeof *draws;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, record));
+    deny_allocations = false;
+    assert(memory_calls == before_restore + 1 && live_bytes == held);
+    assert(record->memory_allocated == held && record->recovered_memory == 1 && record->recovered_devices == 0);
+    assert(umber_target_read(t, captured, sizeof captured));
+    assert(captured[0] == 100 && captured[3] == 255 && captured[4] == 200 && captured[7] == 255);
+
+    free(record);
+    umber_target_close(t);
+    umber_close(g);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_backend_close(b);
+    assert(live_bytes == 0);
+    count_memory = false;
+}
+
 static void test_device_ranking(void) {
     for (size_t i = 0; i < sizeof LISTS / sizeof *LISTS; i++) {
         active_list = &LISTS[i];
@@ -370,8 +447,10 @@ int main(int argc, char **argv) {
     }
     test_device_ranking();
     test_per_call_error_clearing(argv[1]);
-    test_lazy_pipelines();
+    test_lazy_pipelines(false);
+    test_lazy_pipelines(true);
     test_image_suballocation();
+    test_reclaimed_image_cell();
     printf("test_interpose OK\n");
     return 0;
 }

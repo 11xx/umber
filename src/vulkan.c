@@ -489,8 +489,12 @@ static bool starve(vk *v, const char *what) {
 
 static bool reclaim(vk *v);
 
+static bool out_of_memory(VkResult r) {
+    return r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
 static bool freed_for(vk *v, VkResult r) {
-    return (r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY) && reclaim(v);
+    return out_of_memory(r) && reclaim(v);
 }
 
 static VkResult tried_again(vk *v, VkResult r) {
@@ -510,9 +514,9 @@ static uint32_t memory_type(vk *v, uint32_t bits, VkMemoryPropertyFlags flags) {
     return VK_MAX_MEMORY_TYPES;
 }
 
-static bool allocate(vk *v, const VkMemoryAllocateInfo *info, VkDeviceMemory *out) {
+static bool allocate(vk *v, const VkMemoryAllocateInfo *info, VkDeviceMemory *out, bool retry) {
     VkResult r = vkAllocateMemory(v->device, info, NULL, out);
-    if (freed_for(v, r)) {
+    if (retry && freed_for(v, r)) {
         r = tried_again(v, vkAllocateMemory(v->device, info, NULL, out));
     }
     if (!check(v, r, "vkAllocateMemory")) {
@@ -553,7 +557,7 @@ static bool made_buffer(vk *v, buffer *b, VkDeviceSize size, VkBufferUsageFlags 
     uint32_t type =
         memory_type(v, need.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkMemoryAllocateInfo allocation = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, type};
-    if (type == VK_MAX_MEMORY_TYPES || !allocate(v, &allocation, &b->memory)) {
+    if (type == VK_MAX_MEMORY_TYPES || !allocate(v, &allocation, &b->memory, true)) {
         vkDestroyBuffer(v->device, b->buffer, NULL);
         memset(b, 0, sizeof *b);
         return false;
@@ -657,10 +661,10 @@ static image_block *find_image_block(vk *v, uint32_t type, VkDeviceSize stride) 
     return NULL;
 }
 
-static image_block *new_image_block(vk *v, uint32_t type, VkDeviceSize stride) {
+static VkResult new_image_block(vk *v, uint32_t type, VkDeviceSize stride, image_block **out) {
     image_block *block = calloc(1, sizeof *block);
     if (block == NULL) {
-        return NULL;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     uint32_t cells = IMAGE_BLOCK_MAX / stride;
     if (cells > 64) {
@@ -670,10 +674,7 @@ static image_block *new_image_block(vk *v, uint32_t type, VkDeviceSize stride) {
     VkResult made = vkAllocateMemory(v->device, &info, NULL, &block->memory);
     if (made != VK_SUCCESS) {
         free(block);
-        if (made != VK_ERROR_OUT_OF_HOST_MEMORY && made != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
-            check(v, made, "vkAllocateMemory");
-        }
-        return NULL;
+        return made;
     }
     block->stride = stride;
     block->cells = cells;
@@ -681,7 +682,8 @@ static image_block *new_image_block(vk *v, uint32_t type, VkDeviceSize stride) {
     block->next = v->image_blocks[type];
     v->image_blocks[type] = block;
     v->memory += info.allocationSize;
-    return block;
+    *out = block;
+    return VK_SUCCESS;
 }
 
 static bool allocate_image(vk *v, image *im, bool pooled) {
@@ -694,6 +696,8 @@ static bool allocate_image(vk *v, image *im, bool pooled) {
     if (type == VK_MAX_MEMORY_TYPES) {
         return false;
     }
+    bool pooled_oom = false;
+    bool reclaimed = false;
     if (pooled && !dedicated.requiresDedicatedAllocation && need.size <= IMAGE_CELL_MAX &&
         need.alignment <= IMAGE_CELL_MAX) {
         VkDeviceSize stride = IMAGE_CELL_MIN;
@@ -702,7 +706,17 @@ static bool allocate_image(vk *v, image *im, bool pooled) {
         }
         image_block *block = find_image_block(v, type, stride);
         if (block == NULL) {
-            block = new_image_block(v, type, stride);
+            VkResult made = new_image_block(v, type, stride, &block);
+            pooled_oom = out_of_memory(made);
+            if (pooled_oom) {
+                reclaimed = reclaim(v);
+                if (v->lost) {
+                    return false;
+                }
+                block = find_image_block(v, type, stride);
+            } else if (!check(v, made, "vkAllocateMemory")) {
+                return false;
+            }
         }
         if (block != NULL) {
             uint32_t cell = (uint32_t)__builtin_ctzll(block->available);
@@ -711,10 +725,10 @@ static bool allocate_image(vk *v, image *im, bool pooled) {
             im->memory = block->memory;
             im->memory_type = type;
             im->cell = cell;
+            if (reclaimed) {
+                v->recovered[RECOVERED_MEMORY]++;
+            }
             return true;
-        }
-        if (v->lost || v->error[0] != '\0') {
-            return false;
         }
     }
     VkMemoryDedicatedAllocateInfo alone = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, im->image};
@@ -724,8 +738,11 @@ static bool allocate_image(vk *v, image *im, bool pooled) {
         need.size,
         type,
     };
-    if (!allocate(v, &info, &im->memory)) {
+    if (!allocate(v, &info, &im->memory, !pooled_oom)) {
         return false;
+    }
+    if (reclaimed) {
+        v->recovered[RECOVERED_MEMORY]++;
     }
     im->allocation_size = need.size;
     return true;
@@ -1346,6 +1363,7 @@ static char *cache_name(const char *dir, const VkPhysicalDeviceProperties *props
 static void load_cache(vk *v, const VkPhysicalDeviceProperties *props);
 static int make_on_thread(void *data);
 static bool pipelines_ready(vk *v);
+static bool frame_pipelines(vk *v, const umber_plan *plan);
 
 static uint32_t offered(vk *v, VkPhysicalDevice physical, const char *const *names, uint32_t count) {
     uint32_t n = 0;
@@ -1993,7 +2011,7 @@ static bool presentable(vk *v, VkSurfaceKHR surface) {
     return present;
 }
 
-static bool recover(vk *v) {
+static bool recover(vk *v, const umber_plan *plan) {
     if (v->unrecoverable) {
         return false;
     }
@@ -2012,9 +2030,9 @@ static bool recover(vk *v) {
     for (target *t = v->targets; t != NULL; t = t->next) {
         release_target(v, t);
     }
-    bool opened = reopen(v, v->cpu);
+    bool opened = reopen(v, v->cpu) && (plan == NULL || frame_pipelines(v, plan));
     if (!opened && v->cpu_retry && !v->cpu) {
-        opened = reopen(v, true);
+        opened = reopen(v, true) && (plan == NULL || frame_pipelines(v, plan));
         if (opened) {
             on_the_cpu(v, why);
         }
@@ -2067,7 +2085,7 @@ static bool remake_surface(vk *v, target *t) {
 static umber_target *op_offscreen(umber_backend *b, int w, int h, int background, char *why, size_t why_size) {
     vk *v = (vk *)b;
     v->error[0] = '\0';
-    if (broken(v) && !recover(v)) {
+    if (broken(v) && !recover(v, NULL)) {
         snprintf(why, why_size, "the target: %s", v->error);
         return NULL;
     }
@@ -2115,7 +2133,7 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
                                   size_t why_size) {
     vk *v = (vk *)b;
     v->error[0] = '\0';
-    bool present = (!broken(v) || recover(v)) && presentable(v, surface);
+    bool present = (!broken(v) || recover(v, NULL)) && presentable(v, surface);
     if (!present && !v->unrecoverable && v->cpu_retry && !v->cpu) {
         char gpu[sizeof v->error];
         snprintf(gpu, sizeof gpu, "%s", v->error);
@@ -2179,7 +2197,7 @@ static int op_resize(umber_target *base, int w, int h) {
     if (w == t->w && h == t->h && !t->stale) {
         return 1;
     }
-    if (broken(v) && !recover(v)) {
+    if (broken(v) && !recover(v, NULL)) {
         return 0;
     }
     if (!make_target_image(v, t, w, h)) {
@@ -2508,13 +2526,29 @@ static bool make_lens(vk *v) {
     return v->blur != VK_NULL_HANDLE;
 }
 
+static bool make_optional_pipeline(vk *v, bool (*make)(vk *)) {
+    if (make(v)) {
+        return true;
+    }
+    if (!v->lost && v->starved && reclaim(v)) {
+        v->error[0] = '\0';
+        if (make(v)) {
+            v->recovered[RECOVERED_MEMORY]++;
+            return true;
+        }
+    }
+    v->pipelines_made = false;
+    return false;
+}
+
 static bool frame_pipelines(vk *v, const umber_plan *plan) {
     for (uint32_t i = 0; i < plan->op_count; i++) {
         const umber_op *o = &plan->ops[i];
-        if (o->kind == UMBER_OP_TAKE && v->blur == VK_NULL_HANDLE && !make_lens(v)) {
+        if (o->kind == UMBER_OP_TAKE && v->blur == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lens)) {
             return false;
         }
-        if (o->kind == UMBER_OP_DRAW && o->punch && v->punch == VK_NULL_HANDLE && !make_punch(v)) {
+        if (o->kind == UMBER_OP_DRAW && o->punch && v->punch == VK_NULL_HANDLE &&
+            !make_optional_pipeline(v, make_punch)) {
             return false;
         }
     }
@@ -3142,7 +3176,11 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     bool back = t->lane == BACKGROUND;
     bool passes = (plan->recording & UMBER_RECORD_PASSES) != 0;
     uint64_t t0 = now_ns();
-    if (v->lost || !pipelines_ready(v) || !frame_pipelines(v, plan)) {
+    if (v->lost || !pipelines_ready(v)) {
+        return 0;
+    }
+    v->plan = plan;
+    if (!frame_pipelines(v, plan)) {
         return 0;
     }
     if (!back) {
@@ -3159,7 +3197,6 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
         return 0;
     }
     v->drawing = s;
-    v->plan = plan;
     if (!restore(v, plan)) {
         return 0;
     }
@@ -3244,7 +3281,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         }
         t->capture = capture;
         t->capture_presented = capture_presented;
-        if (broken(v) && !recover(v)) {
+        if (broken(v) && !recover(v, plan)) {
             break;
         }
         if (t->surface_lost && t->make_surface == NULL) {
@@ -3270,7 +3307,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     }
     free(before);
     if (drawn == 0 && broken(v) && v->unproven) {
-        recover(v);
+        recover(v, plan);
     }
     rec->recovered_devices = v->recovered[RECOVERED_DEVICES];
     rec->recovered_memory = v->recovered[RECOVERED_MEMORY];
@@ -3324,7 +3361,7 @@ static bool redraw(vk *v, target *t) {
 
 static bool kept_ready(vk *v, target *t, bool wait) {
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (broken(v) && !recover(v)) {
+        if (broken(v) && !recover(v, NULL)) {
             return false;
         }
         if (t->redraw && !redraw(v, t)) {
@@ -3638,11 +3675,13 @@ static bool reclaim(vk *v) {
     }
     v->reclaiming = true;
     uint64_t held = v->memory;
+    uint32_t retired_before = v->retired_count;
+    uint32_t evicted = v->evicted_count;
     VkResult idle = vkDeviceWaitIdle(v->device);
     if (idle == VK_ERROR_DEVICE_LOST) {
         check(v, idle, "vkDeviceWaitIdle");
     }
-    if (!v->lost) {
+    if (idle == VK_SUCCESS && !v->lost) {
         memset(v->reclaim_kept, 0, sizeof v->reclaim_kept);
         if (v->plan != NULL) {
             for (uint32_t i = 0; i < v->plan->instance_count; i++) {
@@ -3686,7 +3725,7 @@ static bool reclaim(vk *v) {
         }
     }
     v->reclaiming = false;
-    return v->memory < held;
+    return !v->lost && (v->memory < held || v->retired_count < retired_before || v->evicted_count > evicted);
 }
 
 const char *umber_vulkan_retried(umber_backend *b) {
@@ -3697,7 +3736,7 @@ const char *umber_vulkan_retried(umber_backend *b) {
 static int op_prepare(umber_backend *b, const umber_plan *plan) {
     vk *v = (vk *)b;
     entered(v);
-    if (broken(v) && !recover(v)) {
+    if (broken(v) && !recover(v, NULL)) {
         return 0;
     }
     for (int s = 0; s < v->frames; s++) {
@@ -3725,7 +3764,7 @@ static void destroy_device_objects(vk *v) {
     if (v->device == VK_NULL_HANDLE) {
         return;
     }
-    vkDeviceWaitIdle(v->device);
+    VkResult idle = vkDeviceWaitIdle(v->device);
     for (int s = 0; s < SLOTS; s++) {
         slot *r = &v->slots[s];
         free(r->done);
@@ -3764,7 +3803,7 @@ static void destroy_device_objects(vk *v) {
             vkDestroySemaphore(v->device, v->lanes[l].timeline, NULL);
         }
     }
-    if (!v->lost && v->pipelines_made && v->cache_path != NULL) {
+    if (idle == VK_SUCCESS && !v->lost && v->pipelines_made && v->cache_path != NULL) {
         keep_cache(v);
     }
     vkDestroyPipeline(v->device, v->shapes, NULL);

@@ -468,8 +468,9 @@ made outside umber's core: a backend of the application's own through the backen
 - **A lost device**, found by any call, the pipeline maker's on its own thread included, and **a
   device whose pipelines cannot be made**: the backend waits for the device to idle, lets go
   everything made on it, and opens a device again, of the same kind, else on the CPU where
-  `cpu_retry` asks, with its pipelines made through the same cache. Every target is made again on
-  it at its size, a window's swapchain on the same surface. Each image goes up again from the pixels
+  `cpu_retry` asks, with its pipelines made through the same cache. Recovery during a draw
+  checks the pipelines required by that frame on each candidate device. Every target is made
+  again on it at its size, a window's swapchain on the same surface. Each image goes up again from the pixels
   the backend keeps of every image it was given, as a frame first draws it, and the glyph atlas
   whole with the next frame that draws text; lens textures are made again as frames need them. The
   frame that met the loss is drawn again on the new device. A frame kept for reading that was lost
@@ -479,9 +480,11 @@ made outside umber's core: a backend of the application's own through the backen
   Where no device opens, or the one opened cannot present to a
   window target's surface, the backend is lost for good (`umber_backend_lost`): every frame fails
   at once, its error giving the loss and why no device opened.
-- **Out of memory**, host or device, from an allocation, an image or buffer made, or a
-  submission: the backend waits for the device to idle and frees what it can make again, then tries
-  the call once more. It frees each image whose pixels it keeps that the frame being made neither
+- **Out of memory**, host or device, from an allocation, image, buffer, first-use pipeline,
+  or submission: the backend waits for the device to idle and frees what it can make again, then tries
+  the call once more. A pooled image looks for a reclaimed cell before it attempts an
+  individual allocation. A pipeline that still cannot be made enters device recovery.
+  The backend frees each image whose pixels it keeps that the frame being made neither
   draws nor carries up (it goes up again with the next frame that draws it), the staging pages no
   upload holds, what was let go and is waiting for its frames, and the lens textures of every slot
   but the frame's own. What is being made as the call runs out is never freed under it: the image
