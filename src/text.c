@@ -129,7 +129,7 @@ struct umber_text {
     hb_buffer_t *buffer;
     char error[256];
     bool measuring;
-    uint32_t hits, misses, evictions, shaped, run_hits, shaped_glyphs, drawn;
+    uint32_t hits, misses, evictions, shaped, run_hits, shaped_glyphs;
     uint32_t measured, measure_shaped, measure_hits;
 };
 
@@ -343,7 +343,6 @@ void umber_text_begin(umber_text *t) {
     t->shaped = 0;
     t->run_hits = 0;
     t->shaped_glyphs = 0;
-    t->drawn = 0;
 }
 
 void umber_text_end(umber_text *t) {
@@ -831,7 +830,6 @@ bool umber_text_retry(umber_text *t) {
     for (int i = 0; i < TILE_COUNT; i++) {
         t->tiles[i].frame = 0;
     }
-    t->drawn = 0;
     return true;
 }
 
@@ -1398,7 +1396,6 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
         (*out)[q].quad[2] += (float)shift;
     }
     *right = x + (float)(e.right + shift);
-    t->drawn += (uint32_t)placed;
     return placed;
 }
 
@@ -1439,7 +1436,6 @@ void umber_text_take(umber_text *t, umber_record *r) {
     r->runs_shaped = t->shaped;
     r->run_hits = t->run_hits;
     r->glyphs_shaped = t->shaped_glyphs;
-    r->glyphs_drawn = t->drawn;
 }
 
 void umber_text_take_measuring(umber_text *t, umber_record *r) {

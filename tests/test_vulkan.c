@@ -292,7 +292,7 @@ static void test_reused_atlas_padding(void) {
     umber_instance glyph = {.quad = {0.75f, 0.75f, 6.75f, 6.75f}, .clip = {0, 0, IMAGE, IMAGE},
                             .c0 = {1, 1, 1, 1}, .meta = {UMBER_I_GLYPH, UMBER_ATLAS}};
     umber_op op = {.kind = UMBER_OP_DRAW, .count = 1};
-    umber_plan plan = {.instances = &glyph, .instance_count = 1, .ops = &op, .op_count = 1, .atlas = atlas};
+    umber_plan plan = {.instances = &glyph, .instance_count = 1, .ops = &op, .op_count = 1, .atlas = atlas, .no_lenses = b->no_lenses};
     for (int colour = 0; colour <= 1; colour++) {
         int x = colour ? 2 * PLANE : 0, y = x;
         int planes = colour ? 4 : 1;

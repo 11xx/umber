@@ -1814,6 +1814,11 @@ static const char **instance_extension_list(vk *v, const umber_vulkan_options *o
         return NULL;
     }
     for (uint32_t i = 0; i < count; i++) {
+        if (o->instance_extensions[i] == NULL) {
+            free(extensions);
+            fail_error(v, "instance_extensions[%u] is NULL", i);
+            return NULL;
+        }
         extensions[i] = o->instance_extensions[i];
     }
     return extensions;
@@ -2062,9 +2067,13 @@ static bool takes_backdrops(const umber_op *ops, uint32_t count) {
     return false;
 }
 
+static bool plan_needs_rebuild(const vk *v, const umber_plan *plan) {
+    return plan->replay ? v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)
+                        : v->base.no_lenses != plan->no_lenses;
+}
+
 static bool warm_recovered_frame(vk *v, const umber_plan *plan) {
-    return plan == NULL || (v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
-           frame_pipelines(v, plan);
+    return plan == NULL || plan_needs_rebuild(v, plan) || frame_pipelines(v, plan);
 }
 
 static bool recover(vk *v, const umber_plan *plan) {
@@ -3361,7 +3370,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
             snprintf(v->error, sizeof v->error, "the window's surface was lost, and no new one draws: %.400s", why);
             break;
         }
-        if (b->no_lenses && takes_backdrops(plan->ops, plan->op_count)) {
+        if (plan_needs_rebuild(v, plan)) {
             drawn = UMBER_FRAME_REPLAN;
             break;
         }
@@ -3418,6 +3427,7 @@ static bool redraw(vk *v, target *t) {
     }
     umber_plan plan = {
         .frame = t->kept.frame,
+        .replay = true,
         .instances = t->kept.instances,
         .instance_count = t->kept.instance_count,
         .ops = t->kept.ops,
@@ -3429,16 +3439,13 @@ static bool redraw(vk *v, target *t) {
     memcpy(plan.clear, t->kept.clear, sizeof plan.clear);
     bool capture = t->capture;
     bool capture_presented = t->capture_presented;
-    if (t->kept.presented) {
-        t->capture_presented = true;
-    } else {
-        t->capture = true;
-    }
+    t->capture = !t->kept.presented;
+    t->capture_presented = t->kept.presented;
     int drawn = op_frame(&v->base, &t->base, &plan, rec);
+    t->capture = capture;
+    t->capture_presented = capture_presented;
     free(rec);
     if (drawn == UMBER_FRAME_REPLAN) {
-        t->capture = capture;
-        t->capture_presented = capture_presented;
         return lose_capture(v, t, "its lens backdrops are unavailable");
     }
     return umber_frame_submitted(drawn);
@@ -3831,8 +3838,15 @@ static int op_prepare(umber_backend *b, const umber_plan *plan) {
     if (broken(v) && !recover(v, NULL)) {
         return 0;
     }
+    if (b->no_lenses) {
+        return 1;
+    }
     for (int s = 0; s < v->frames; s++) {
-        if (!finished(v, s)) {
+        bool ready = finished(v, s);
+        if (broken(v)) {
+            return recover(v, NULL);
+        }
+        if (!ready) {
             continue;
         }
         for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {

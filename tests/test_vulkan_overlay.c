@@ -68,6 +68,22 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) 
     return VK_ERROR_DEVICE_LOST;
 }
 
+static VkImage blit_destination;
+static bool read_from_swapchain;
+
+VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout,
+                                         VkImage dst, VkImageLayout dst_layout, uint32_t count,
+                                         const VkImageBlit *regions, VkFilter filter) {
+    blit_destination = dst;
+    REAL(vkCmdBlitImage)(cmd, src, src_layout, dst, dst_layout, count, regions, filter);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer cmd, VkImage src, VkImageLayout layout,
+                                                 VkBuffer dst, uint32_t count, const VkBufferImageCopy *regions) {
+    read_from_swapchain = src == blit_destination;
+    REAL(vkCmdCopyImageToBuffer)(cmd, src, layout, dst, count, regions);
+}
+
 typedef struct {
     struct wl_display *server;
     struct wl_listener disconnect;
@@ -431,6 +447,19 @@ static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
     assert(umber_target_read(t, recovered, sizeof recovered));
     assert(!lose_device_on_fence_status && !present_out_of_date && !umber_vulkan_window_presented(t));
     assert(memcmp(recovered, expected, sizeof recovered) == 0);
+
+    umber_target_capture(t);
+    present_out_of_date = true;
+    assert(umber_draw(g, t, &frame, record));
+    assert(!read_from_swapchain);
+    assert(umber_vulkan_capture_presented(t));
+    lose_device_on_fence_status = true;
+    present_out_of_date = true;
+    assert(umber_target_read(t, recovered, sizeof recovered) && !lose_device_on_fence_status);
+    assert(!read_from_swapchain);
+    present_out_of_date = true;
+    assert(umber_draw(g, t, &frame, record));
+    assert(umber_target_read(t, recovered, sizeof recovered) && read_from_swapchain);
 
     umber_image_drop(g, 1);
     free(record);

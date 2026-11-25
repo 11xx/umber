@@ -67,6 +67,8 @@ typedef struct umber_op {
 typedef struct umber_plan {
     uint64_t frame;
     uint32_t recording;
+    bool no_lenses; /* capability used when planning a live frame */
+    bool replay; /* uses the kept frame's original ops */
     const umber_instance *instances;
     uint32_t instance_count;
     const umber_op *ops;

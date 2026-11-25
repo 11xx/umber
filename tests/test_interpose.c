@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct listed {
     bool real;
@@ -370,6 +371,7 @@ static void test_reclaimed_image_cell(void) {
 }
 
 static bool lose_fence;
+static bool switch_to_cpu_on_loss;
 static uint32_t lens_passes;
 static unsigned blur_samples;
 
@@ -378,6 +380,9 @@ VkResult vkGetFenceStatus(VkDevice device, VkFence fence) {
         return REAL(vkGetFenceStatus)(device, fence);
     }
     lose_fence = false;
+    if (switch_to_cpu_on_loss) {
+        active_list = NULL;
+    }
     assert(REAL(vkWaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     return VK_ERROR_DEVICE_LOST;
 }
@@ -393,6 +398,160 @@ void vkCmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderSt
         }
     }
     REAL(vkCmdPushConstants)(cmd, layout, stages, offset, size, values);
+}
+
+static unsigned writes_to_lens_slots;
+
+void vkUpdateDescriptorSets(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes,
+                            uint32_t copy_count, const VkCopyDescriptorSet *copies) {
+    if (switch_to_cpu_on_loss && !lose_fence) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (writes[i].dstBinding == 1 && writes[i].dstArrayElement > UMBER_MAX_IMAGES) {
+                writes_to_lens_slots++;
+                return; /* A faulty prepare must never send the invalid write to the driver. */
+            }
+        }
+    }
+    REAL(vkUpdateDescriptorSets)(device, count, writes, copy_count, copies);
+}
+
+static void test_prepare_after_loss(void) {
+    active_list = &LISTS[0];
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    assert(g != NULL);
+    umber_lens lens = {.opacity = 1, .deviation = 4, .fallbacks = 1};
+    umber_command commands[] = {
+        {.kind = UMBER_LENS, .w = 32, .h = 32},
+        {.kind = UMBER_FILL, .w = 32, .h = 32, .colour = 0xff102030},
+    };
+    umber_frame frame = {.commands = commands, .count = 2, .lenses = &lens, .lens_count = 1, .clear = 0xff000000};
+    switch_to_cpu_on_loss = true;
+    lose_fence = true;
+    lens_passes = 0;
+    assert(umber_prepare(g, &frame));
+    assert(!lose_fence && lens_passes == 3);
+    assert(strstr(umber_vulkan_describe(b), "device=ranked-real-device ") == NULL);
+    assert(writes_to_lens_slots == 0);
+    uint32_t errors, warnings;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    switch_to_cpu_on_loss = false;
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+typedef struct overlay_probe {
+    uint32_t calls;
+    uint64_t frame;
+    uint64_t elapsed_ns;
+} overlay_probe;
+
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    assert(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static void record_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    uint64_t start = monotonic_ns();
+    overlay_probe *probe = data;
+    probe->calls++;
+    probe->frame = view->record->frame;
+    umber_command *fill = umber_overlay_command(sink);
+    assert(fill != NULL);
+    *fill = (umber_command){.kind = UMBER_FILL, .w = 4, .h = 4, .colour = 0xff00ff00};
+    probe->elapsed_ns = monotonic_ns() - start;
+}
+
+static void test_live_replan(const char *font_path, bool from_cpu) {
+    active_list = from_cpu ? NULL : &LISTS[0];
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_face face = {.path = font_path, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+    umber_lens lens = {.opacity = 1, .deviation = 4, .fallbacks = 1};
+    umber_command commands[] = {
+        {.kind = UMBER_LENS, .w = 32, .h = 32},
+        {.kind = UMBER_FILL, .w = 32, .h = 32, .colour = 0xff102030},
+        {.kind = UMBER_TEXT, .x = 8, .w = 22, .h = 30, .text = "M", .length = 1,
+         .p = {18, 400}, .colour = 0xffffffff},
+    };
+    umber_frame frame = {.commands = commands, .count = 3, .lenses = &lens, .lens_count = 1, .clear = 0xff000000};
+    assert(umber_draw(g, t, &frame, rec));
+    assert(rec->lens_rows[0].outcome == (from_cpu ? UMBER_LENS_NO_BACKDROPS : UMBER_LENS_GLASS));
+    uint64_t expected_frame = rec->frame + 1;
+    active_list = from_cpu ? &LISTS[0] : NULL;
+    overlay_probe probe = {0};
+    assert(umber_overlay(g, record_overlay, &probe));
+    lose_fence = true;
+    (void)umber_target_ready(t);
+    assert(!lose_fence);
+    lens_passes = 0;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec));
+    assert(rec->recovered_devices == 1 && rec->lens_row_count == 1);
+    assert(rec->lens_rows[0].outcome == (from_cpu ? UMBER_LENS_GLASS : UMBER_LENS_NO_BACKDROPS));
+    assert(lens_passes == (from_cpu ? 3u : 0u));
+    assert(probe.calls == 1 && probe.frame == expected_frame && rec->frame == expected_frame);
+    assert(rec->glyphs_drawn == 1);
+    assert(rec->overlay_commands == 1 && rec->overlay_instances == 1);
+    assert(rec->overlay_ns > 0 && rec->overlay_ns >= probe.elapsed_ns);
+    uint8_t rgba[32 * 32 * 4];
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    assert(memcmp(rgba + (2 * 32 + 2) * 4, (uint8_t[]){0, 255, 0, 255}, 4) == 0);
+    const uint8_t *background = rgba + (28 * 32 + 28) * 4;
+    const uint8_t fallback[] = {48, 32, 16, 255};
+    assert((memcmp(background, fallback, 4) == 0) == !from_cpu);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    active_list = NULL;
+}
+
+static void test_pending_capture_after_loss(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 8, 8, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_lens lens = {.opacity = 1, .deviation = 4, .fallbacks = 1};
+    umber_command commands[] = {
+        {.kind = UMBER_LENS, .w = 8, .h = 8},
+        {.kind = UMBER_FILL, .w = 8, .h = 8, .colour = 0xff0000ff},
+    };
+    umber_frame a = {.commands = commands, .count = 2, .lenses = &lens, .lens_count = 1};
+    umber_frame next = {.commands = &commands[1], .count = 1};
+    uint8_t rgba[8 * 8 * 4];
+    umber_target_capture(t);
+    lens_passes = 0;
+    assert(umber_draw(g, t, &a, NULL));
+    umber_target_capture(t);
+    active_list = &LISTS[0];
+    lose_fence = true;
+    assert(umber_target_read(t, rgba, sizeof rgba) && !lose_fence);
+    assert(strstr(umber_vulkan_describe(b), "device=ranked-real-device ") != NULL);
+    assert(lens_passes == 0 && memcmp(rgba, (uint8_t[]){255, 0, 0, 255}, 4) == 0);
+    commands[1].colour = 0xffff0000;
+    assert(umber_draw(g, t, &next, NULL));
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    assert(memcmp(rgba, (uint8_t[]){0, 0, 255, 255}, 4) == 0);
+    active_list = NULL;
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
 }
 
 static void test_cpu_glass(bool opt_in, bool lose_gpu) {
@@ -522,6 +681,9 @@ static void test_instance_extensions(void) {
     char why[512] = "";
     assert(umber_vulkan_open(&opts, why, sizeof why) == NULL);
     assert(strstr(why, "vkCreateInstance") != NULL && strstr(why, "VkResult -7") != NULL);
+    extensions[7] = NULL;
+    assert(umber_vulkan_open(&opts, why, sizeof why) == NULL);
+    assert(strstr(why, "instance_extensions[7] is NULL") != NULL);
 }
 
 static void test_device_ranking(void) {
@@ -628,6 +790,10 @@ int main(int argc, char **argv) {
     test_cpu_glass(false, false);
     test_cpu_glass(true, false);
     test_cpu_glass(false, true);
+    test_prepare_after_loss();
+    test_live_replan(argv[1], false);
+    test_live_replan(argv[1], true);
+    test_pending_capture_after_loss();
     test_instance_extensions();
     for (enum atlas_change change = ATLAS_UNCHANGED; change <= ATLAS_CLOSED; change++) {
         test_capture_after_loss(argv[1], change);

@@ -195,9 +195,15 @@ def main() -> int:
             *san_libs,
             "-o", str(interpose_bin),
         ])
-        driver_args = [icd[1]] if icd is not None else []
-        run([str(interpose_bin), str(REGULAR), *driver_args], env=vk_env)
-        run([str(interpose_bin), "--validation-registration", *driver_args], env=vk_env)
+        interpose_env = dict(vk_env)
+        interpose_env.pop("VK_ADD_DRIVER_FILES", None)
+        driver_args = []
+        if icd is not None:
+            manifest, driver = icd
+            interpose_env.update(VK_DRIVER_FILES=str(manifest), VK_ICD_FILENAMES=str(manifest))
+            driver_args.append(driver)
+        run([str(interpose_bin), str(REGULAR), *driver_args], env=interpose_env)
+        run([str(interpose_bin), "--validation-registration", *driver_args], env=interpose_env)
 
         example_bin = scratch / "offscreen_ppm"
         ppm_out = scratch / "example.ppm"

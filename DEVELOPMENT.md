@@ -492,15 +492,18 @@ made outside umber's core: a backend of the application's own through the backen
   again on it at its size, a window's swapchain on the same surface. Each image goes up again from the pixels
   the backend keeps of every image it was given, as a frame first draws it, and the glyph atlas
   whole with the next frame that draws text; lens textures are made again as frames need them. The
-  frame that met the loss is drawn again on the new device. A frame kept for reading that was lost
-  with its device is drawn again before `umber_target_read` or `umber_target_done` answers, so
-  what is read is what was asked for. A capture is lost if it draws an image given again or
+  frame that met the loss is drawn again on the new device. When glass capability changes, the
+  core rebuilds the live plan under the same frame number. It reuses the overlay command stream
+  from that frame's single callback, and counts glyph placements from the plan it submits.
+  Preparation warms lens slots only on devices that support glass. A capture lost with its device
+  is drawn again before `umber_target_read` or `umber_target_done` answers. A capture is lost if it draws an image given again or
   dropped since it was kept, if it draws glyphs and an atlas tile was evicted or its text state
   replaced or closed, or if its lens backdrops are unavailable on the recovered device. A lost
-  capture fails readback and the target reports no captured frame. The Vulkan backend borrows
-  atlas pixels only while recording uploads from the attached core.
-  Where no device opens, or the one opened cannot present to a
-  window target's surface, the backend is lost for good (`umber_backend_lost`): every frame fails
+  capture fails readback and the target reports no captured frame. A replay uses the capture mode
+  and commands of the original frame and preserves requests armed for the next draw. The Vulkan
+  backend borrows atlas pixels only while recording uploads from the attached core. If no device
+  opens, or the recovered device cannot present to a window target's surface, the backend is lost
+  for good (`umber_backend_lost`): every frame fails
   at once, its error giving the loss and why no device opened.
 - **Out of memory**, host or device, from an allocation, image, buffer, first-use pipeline,
   or submission: the backend waits for the device to idle and frees what it can make again, then tries
