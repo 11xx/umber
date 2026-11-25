@@ -41,10 +41,11 @@ const LAYOUT = Object.freeze({
   ARGS_STEP_COUNT: 108,
   ARGS_TAKES: 112,
   ARGS_TAKE_COUNT: 116,
+  ARGS_RECORD_PASSES: 120,
 });
 
 const LENS_FORMAT = "rgba16float";
-const QUERIES = 2 * (2 * LAYOUT.MAX_LENSES + 1);
+const QUERIES = 2 * (4 * LAYOUT.MAX_LENSES + 1);
 
 /** Requests a WebGPU adapter and device, enabling timestamp-query when available. */
 export async function umberDevice(gpu = navigator.gpu, options = {}) {
@@ -578,6 +579,7 @@ export class UmberWebGPU {
       stepCount: u32(LAYOUT.ARGS_STEP_COUNT),
       takes: u32(LAYOUT.ARGS_TAKES),
       takeCount: u32(LAYOUT.ARGS_TAKE_COUNT),
+      recordPasses: u32(LAYOUT.ARGS_RECORD_PASSES) !== 0,
     };
   }
 
@@ -648,7 +650,9 @@ export class UmberWebGPU {
     const v = this.view();
     const encoder = d.createCommandEncoder();
     const timed = [];
-    const timing = (element) => (this.timestamps ? 2 * timed.push(element) - 2 : null);
+    const passStamps = this.timestamps && f.recordPasses;
+    let takesLeft = f.takeCount;
+    const timing = (element) => (passStamps ? 2 * timed.push(element) - 2 : null);
     const writes = (begin, end) => (begin === null && end === null ? {} : {
       timestampWrites: {
         querySet: this.querySet,
@@ -656,25 +660,28 @@ export class UmberWebGPU {
         ...(end !== null ? { endOfPassWriteIndex: end } : {}),
       },
     });
-    const drawing = (loadOp) => {
-      const k = timing(-1);
-      return encoder.beginRenderPass({
-        colorAttachments: [{ view: target.view, clearValue: f.clear, loadOp, storeOp: "store" }],
-        ...writes(k, k === null ? null : k + 1),
-      });
-    };
-    let pass = drawing("clear");
+    const drawing = (loadOp, stamp) => encoder.beginRenderPass({
+      colorAttachments: [{ view: target.view, clearValue: f.clear, loadOp, storeOp: "store" }],
+      ...stamp,
+    });
+    const frameStamp = (begin, end) => (passStamps ? (() => { const k = timing(-1); return writes(k, k + 1); })()
+      : this.timestamps ? writes(begin, end) : {});
+    if (this.timestamps && !f.recordPasses) timed.push(-1);
+    let pass = drawing("clear", frameStamp(0, takesLeft === 0 ? 1 : null));
     let bound = null;
     for (let s = 0; s < f.stepCount; s++) {
       let step = v.getUint32(f.steps + 4 * s, true);
       if (step >= LAYOUT.TAKE_STEP) {
         pass.end();
         for (;;) {
+          takesLeft--;
           const { lens, uniform, element } = taken[step - LAYOUT.TAKE_STEP];
-          const k = timing(element);
-          this.lensPass(encoder, this.down, target.view, lens.lowView, uniform, writes(k, null));
-          this.lensPass(encoder, this.blur, lens.lowView, lens.otherView, uniform + 1, {});
-          this.lensPass(encoder, this.blur, lens.otherView, lens.lowView, uniform + 2, writes(null, k === null ? null : k + 1));
+          const k0 = timing(element);
+          this.lensPass(encoder, this.down, target.view, lens.lowView, uniform, writes(k0, k0 === null ? null : k0 + 1));
+          const k1 = timing(element);
+          this.lensPass(encoder, this.blur, lens.lowView, lens.otherView, uniform + 1, writes(k1, k1 === null ? null : k1 + 1));
+          const k2 = timing(element);
+          this.lensPass(encoder, this.blur, lens.otherView, lens.lowView, uniform + 2, writes(k2, k2 === null ? null : k2 + 1));
           if (s + 1 < f.stepCount && v.getUint32(f.steps + 4 * (s + 1), true) >= LAYOUT.TAKE_STEP) {
             s++;
             step = v.getUint32(f.steps + 4 * s, true);
@@ -682,7 +689,7 @@ export class UmberWebGPU {
           }
           break;
         }
-        pass = drawing("load");
+        pass = drawing("load", frameStamp(null, takesLeft === 0 ? 1 : null));
         bound = null;
         continue;
       }

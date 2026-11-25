@@ -147,14 +147,38 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
 
     assert(umber_prepare(g, &frame) == 1);
 
-    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS);
     umber_record *rec = calloc(1, sizeof *rec);
     assert(rec != NULL);
     umber_target_capture(t);
     assert(umber_draw(g, t, &frame, rec) == 1);
     assert(umber_finish(g, rec) == 1);
+    assert((rec->flags & UMBER_RECORD_GPU_TIMED) != 0);
     assert(rec->lenses == 1 && rec->lens_fallbacks == 0);
     assert(rec->pass_count > 0);
+    bool saw_down = false, saw_bx = false, saw_by = false;
+    for (uint32_t i = 0; i < rec->pass_count; i++) {
+        if (rec->passes[i].element == 4) {
+            saw_down |= strcmp(rec->passes[i].name, "lens-down") == 0;
+            saw_bx |= strcmp(rec->passes[i].name, "lens-blur-x") == 0;
+            saw_by |= strcmp(rec->passes[i].name, "lens-blur-y") == 0;
+        }
+    }
+    assert(saw_down && saw_bx && saw_by);
+    assert(rec->kind_instances[UMBER_STAT_FILL] == 1 && rec->kind_pixels[UMBER_STAT_FILL] > 0);
+    assert(rec->kind_instances[UMBER_STAT_GRADIENT] == 1 && rec->kind_pixels[UMBER_STAT_GRADIENT] > 0);
+    assert(rec->kind_instances[UMBER_STAT_BORDER] == 1 && rec->kind_pixels[UMBER_STAT_BORDER] > 0);
+    assert(rec->kind_instances[UMBER_STAT_ARC] == 1 && rec->kind_pixels[UMBER_STAT_ARC] > 0);
+    assert(rec->kind_instances[UMBER_STAT_SHADOW] == 1 && rec->kind_pixels[UMBER_STAT_SHADOW] > 0);
+    assert(rec->kind_instances[UMBER_STAT_IMAGE] == 1 + IMAGES && rec->kind_pixels[UMBER_STAT_IMAGE] > 0);
+    assert(rec->kind_instances[UMBER_STAT_GLYPH] == 2 && rec->kind_pixels[UMBER_STAT_GLYPH] > 0);
+    assert(rec->kind_instances[UMBER_STAT_LENS] == 1 && rec->kind_pixels[UMBER_STAT_LENS] > 0);
+    assert(rec->kind_instances[UMBER_STAT_PUNCH] == 1 && rec->kind_pixels[UMBER_STAT_PUNCH] > 0);
+    uint32_t kind_sum = 0;
+    for (int k = 0; k < UMBER_STAT_KINDS; k++) {
+        kind_sum += rec->kind_instances[k];
+    }
+    assert(kind_sum == rec->instances);
 
     /* Calling umber_finish a second time must be idempotent for element gpu_ns. */
     uint64_t lens_gpu_first = 0;
@@ -173,6 +197,10 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
     char json[16384];
     size_t jlen = umber_record_json(rec, json, sizeof json);
     assert(jlen > 50 && jlen < sizeof json && json[0] == '{' && json[jlen - 1] == '}');
+    assert(strstr(json, "\"kinds\":{\"fill\":") != NULL);
+    assert(strstr(json, "\"lens-down\"") != NULL);
+    assert(strstr(json, "\"lens-blur-x\"") != NULL);
+    assert(strstr(json, "\"lens-blur-y\"") != NULL);
 
     int cw = 0;
     int ch = 0;
@@ -240,7 +268,7 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
     assert(rec->lenses == 0 && rec->lens_fallbacks == 1);
     assert(rec->lens_rows[0].outcome == UMBER_LENS_DISABLED);
     for (uint32_t i = 0; i < rec->pass_count; i++) {
-        assert(strcmp(rec->passes[i].name, "lens") != 0);
+        assert(strcmp(rec->passes[i].name, "lens") != 0 && strncmp(rec->passes[i].name, "lens-", 5) != 0);
     }
     assert(umber_target_read(t, rgba, (size_t)cw * (size_t)ch * 4));
     compare_reference(reference[2], rgba, sizeof reference[2]);
@@ -646,14 +674,19 @@ static void test_coalesced_takes_and_lens_parity(void) {
         /* Edge-anchored lens keeps its full unclamped blur margin past target edges for bit-exact blur. */
         assert(rec->lens_rows[0].region[0] < 0 && rec->lens_rows[0].region[1] < 0);
         assert(rec->lens_rows[1].region[0] + rec->lens_rows[1].region[2] > W);
-        bool saw_10 = false, saw_20 = false;
+        unsigned mask_10 = 0, mask_20 = 0;
         for (uint32_t p = 0; p < rec->pass_count; p++) {
-            if (strcmp(rec->passes[p].name, "lens") == 0) {
-                saw_10 |= rec->passes[p].element == 10;
-                saw_20 |= rec->passes[p].element == 20;
+            unsigned bit = strcmp(rec->passes[p].name, "lens-down") == 0     ? 1u
+                           : strcmp(rec->passes[p].name, "lens-blur-x") == 0 ? 2u
+                           : strcmp(rec->passes[p].name, "lens-blur-y") == 0 ? 4u
+                                                                             : 0u;
+            if (rec->passes[p].element == 10) {
+                mask_10 |= bit;
+            } else if (rec->passes[p].element == 20) {
+                mask_20 |= bit;
             }
         }
-        assert(saw_10 && saw_20);
+        assert(mask_10 == 7u && mask_20 == 7u);
         assert(umber_target_read(t, coal_rgba, bytes));
 
         umber_target_capture(t);

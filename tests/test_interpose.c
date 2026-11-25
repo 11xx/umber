@@ -39,6 +39,8 @@ static VkPhysicalDevice real_device = VK_NULL_HANDLE;
 static char fake_handles[4];
 static VkResult fail_create_image = VK_SUCCESS;
 static uint32_t image_side_limit;
+static bool fake_timestamp_wrap;
+static uint32_t wrapped_queries_seen;
 
 static const listed *lookup_device(VkPhysicalDevice d) {
     if (active_list == NULL) {
@@ -82,6 +84,9 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
     }
     if (image_side_limit != 0) {
         p->limits.maxImageDimension2D = image_side_limit;
+    }
+    if (fake_timestamp_wrap) {
+        p->limits.timestampPeriod = 10.0f;
     }
     if (l == NULL) {
         return;
@@ -170,9 +175,34 @@ void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *coun
     const listed *l = lookup_device(d);
     if (l == NULL || l->real) {
         REAL(vkGetPhysicalDeviceQueueFamilyProperties)(d, count, out);
+        if (fake_timestamp_wrap && out != NULL) {
+            for (uint32_t i = 0; i < *count; i++) {
+                if (out[i].timestampValidBits > 0) {
+                    out[i].timestampValidBits = 36;
+                }
+            }
+        }
     } else {
         *count = 0;
     }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
+                                                     uint32_t queryCount, size_t dataSize, void *pData,
+                                                     VkDeviceSize stride, VkQueryResultFlags flags) {
+    VkResult r =
+        REAL(vkGetQueryPoolResults)(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
+    if (fake_timestamp_wrap && r == VK_SUCCESS && (flags & VK_QUERY_RESULT_64_BIT) != 0 && pData != NULL &&
+        stride >= sizeof(uint64_t)) {
+        uint64_t mask = (UINT64_C(1) << 36) - 1u;
+        uint64_t base = (UINT64_C(1) << 36) - 4u;
+        for (uint32_t i = 0; i < queryCount; i++) {
+            uint64_t v = (base + 4u * (uint64_t)(firstQuery + i)) & mask;
+            memcpy((uint8_t *)pData + (size_t)i * (size_t)stride, &v, sizeof v);
+        }
+        wrapped_queries_seen = queryCount;
+    }
+    return r;
 }
 
 VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAllocationCallbacks *a, VkImage *image) {
@@ -1066,6 +1096,50 @@ static void test_skip_redundant_frame_overhead(void) {
     umber_backend_close(b);
 }
 
+static void test_timestamp_wraparound(void) {
+    fake_timestamp_wrap = true;
+    wrapped_queries_seen = 0;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 16, 16, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+
+    umber_command cmd = {.kind = UMBER_FILL, .w = 16, .h = 16, .colour = 0xff204080u};
+    umber_frame frame = {.commands = &cmd, .count = 1};
+
+    /* Captured frame with per-pass timestamps wraps across a 36-bit boundary: 4 ticks/pass, 8 ticks total. */
+    umber_recording(g, UMBER_RECORD_PASSES);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
+    assert((rec->flags & UMBER_RECORD_GPU_TIMED) != 0);
+    assert(wrapped_queries_seen >= 3 && rec->pass_count == wrapped_queries_seen - 1);
+    assert(rec->gpu_ns == (uint64_t)(wrapped_queries_seen - 1) * 40u);
+    for (uint32_t p = 0; p < rec->pass_count; p++) {
+        assert(rec->passes[p].gpu_ns == 40u);
+    }
+
+    /* Recording off (2 queries) also wraps cleanly across the 36-bit counter boundary. */
+    umber_recording(g, 0);
+    wrapped_queries_seen = 0;
+    assert(umber_draw(g, t, &frame, rec) && umber_finish(g, rec));
+    assert((rec->flags & UMBER_RECORD_GPU_TIMED) != 0);
+    assert(wrapped_queries_seen == 2 && rec->gpu_ns == 40u && rec->pass_count == 0);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    fake_timestamp_wrap = false;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -1101,6 +1175,7 @@ int main(int argc, char **argv) {
     test_buffer_memory_selection(1);
     test_buffer_memory_selection(2);
     test_skip_redundant_frame_overhead();
+    test_timestamp_wraparound();
     printf("test_interpose OK\n");
     return 0;
 }

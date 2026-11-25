@@ -224,6 +224,130 @@ def main() -> int:
             raise SystemExit(f"example PPM size mismatch: {len(ppm)} bytes")
         print("example_offscreen_ppm OK")
 
+        # 3. Autopsy extension (sanitized) and standalone CLI tool checks.
+        autopsy_bin = scratch / "test_autopsy"
+        run([
+            CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+            *vk_cflags,
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}", f"-I{ROOT / 'extensions/autopsy'}",
+            str(ROOT / "tests/test_autopsy.c"),
+            str(OUT / "sanitized/libumber_autopsy.a"),
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
+            "-o", str(autopsy_bin),
+        ])
+        autopsy_dir = scratch / "autopsy-scratch"
+        autopsy_dir.mkdir()
+        vulkan_phase("Autopsy capture, compat profiles and ablation",
+                     [str(autopsy_bin), str(REGULAR), str(autopsy_dir), driver],
+                     vk_env, 180, capture_validation=True)
+
+        autopsy_oom_bin = scratch / "test_autopsy_oom"
+        run([
+            CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+            *vk_cflags,
+            "-DUMBER_TEST_WRAP_CALLOC",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}", f"-I{ROOT / 'extensions/autopsy'}",
+            str(ROOT / "tests/test_autopsy.c"),
+            str(OUT / "libumber_autopsy.a"),
+            str(OUT / "libumber.a"),
+            "-Wl,--wrap=calloc", "-Wl,--wrap=realloc",
+            *libs,
+            "-o", str(autopsy_oom_bin),
+        ])
+        run([str(autopsy_oom_bin), "--test-overflow-oom"])
+
+        cli = OUT / "umber-autopsy"
+        # Invalid --width must exit 2 without treating its value as a positional output path.
+        bad_dir = autopsy_dir / "bad-cli"
+        bad_dir.mkdir()
+        bad_res = subprocess.run([str(cli), "synth", "--width", "12"], cwd=str(bad_dir),
+                                 capture_output=True, text=True)
+        if bad_res.returncode != 2 or (bad_dir / "12").exists():
+            raise SystemExit(f"synth --width 12 returned {bad_res.returncode}, exists={(bad_dir / '12').exists()}")
+
+        synth_cap = autopsy_dir / "synth.umbf"
+        run([str(cli), "synth", str(synth_cap), "--width", "240", "--height", "160", "--font", str(REGULAR)])
+        tiny_cap = autopsy_dir / "tiny64.umbf"
+        run([str(cli), "synth", str(tiny_cap), "--width", "64", "--height", "64", "--font", str(REGULAR)])
+        run([
+            str(cli), "run", "--cpu", "--rounds", "1", "--warmup", "0",
+            "--no-elements", "--no-primitives", str(tiny_cap),
+        ], env=vk_env)
+
+        # Strict per-subcommand flags and --compat-flags without 'custom' must exit 2.
+        invalid_cli_cases = [
+            [str(cli), "compare", "--profiles", "vk13,vk11", "--compat-flags", "0x5", str(synth_cap)],
+            [str(cli), "run", "--profiles", "vk11", str(synth_cap)],
+            [str(cli), "run", "--glasses", "full,fallback", str(synth_cap)],
+            [str(cli), "compare", "--profile", "vk11", str(synth_cap)],
+            [str(cli), "compare", "--glass", "fallback", str(synth_cap)],
+        ]
+        for bad_cmd in invalid_cli_cases:
+            bad_cmp = subprocess.run(bad_cmd, capture_output=True, text=True)
+            if bad_cmp.returncode != 2:
+                raise SystemExit(f"{bad_cmd} returned {bad_cmp.returncode}, expected 2")
+
+        vk13_json = autopsy_dir / "vk13.json"
+        vk11_json = autopsy_dir / "vk11.json"
+        cmp_json = autopsy_dir / "compare.json"
+        custom_cmp_json = autopsy_dir / "compare-custom.json"
+        diff_json = autopsy_dir / "diff.json"
+        run([
+            str(cli), "run", "--cpu", "--cpu-lenses", "--validation",
+            "--profile", "vk13", "--rounds", "3", "--warmup", "1",
+            "--top-elements", "4", "--json", str(vk13_json), str(synth_cap),
+        ], env=vk_env)
+        run([
+            str(cli), "run", "--cpu", "--cpu-lenses", "--validation",
+            "--profile", "vk11", "--rounds", "3", "--warmup", "1",
+            "--top-elements", "4", "--json", str(vk11_json), str(synth_cap),
+        ], env=vk_env)
+        run([
+            str(cli), "compare", "--cpu", "--cpu-lenses", "--validation",
+            "--profiles", "vk13,vk11", "--rounds", "3", "--warmup", "1",
+            "--no-elements", "--json", str(cmp_json), str(synth_cap),
+        ], env=vk_env)
+        run([
+            str(cli), "compare", "--cpu", "--cpu-lenses", "--validation",
+            "--profiles", "vk13,custom", "--compat-flags", "0x5", "--rounds", "2", "--warmup", "1",
+            "--no-elements", "--no-primitives", "--json", str(custom_cmp_json), str(synth_cap),
+        ], env=vk_env)
+        run([str(cli), "diff", str(vk13_json), str(vk11_json), "--json", str(diff_json)])
+
+        # A failed JSON write must never unlink a caller-owned path or symlink.
+        if Path("/dev/full").exists():
+            full_link = autopsy_dir / "keep-symlink.json"
+            full_link.symlink_to("/dev/full")
+            fail_wr = subprocess.run([str(cli), "diff", str(vk13_json), str(vk11_json), "--json", str(full_link)],
+                                     capture_output=True, text=True)
+            if fail_wr.returncode == 0 or not full_link.is_symlink():
+                raise SystemExit(
+                    f"failed JSON write broke symlink invariant: rc={fail_wr.returncode}, symlink={full_link.is_symlink()}"
+                )
+
+        d13 = json.loads(vk13_json.read_text())
+        d11 = json.loads(vk11_json.read_text())
+        dcmp = json.loads(cmp_json.read_text())
+        dcust = json.loads(custom_cmp_json.read_text())
+        ddiff = json.loads(diff_json.read_text())
+        assert d13["format"] == "umber-autopsy/2" and d13["gpu_available"] is True and d13["gpu_samples"] == 3
+        assert "rendering=dynamic" in d13["backend"] and "textures=bindless" in d13["backend"]
+        assert d13["full"]["passes"]["lens-down"]["p50_ns"] > 0 and len(d13["elements"]) == 4
+        assert d11["format"] == "umber-autopsy/2" and d11["gpu_available"] is True
+        assert "rendering=renderpass" in d11["backend"] and "textures=paged" in d11["backend"]
+        assert "sync=legacy" in d11["backend"] and "lens_descriptors=sets" in d11["backend"]
+        assert dcmp["format"] == "umber-autopsy-compare/2" and len(dcmp["runs"]) == 2 and len(dcmp["diffs"]) == 1
+        assert dcust["format"] == "umber-autopsy-compare/2" and dcust["runs"][1]["profile"] == "custom/full"
+        assert "rendering=renderpass" in dcust["runs"][1]["backend"]
+        assert "textures=paged" in dcust["runs"][1]["backend"]
+        assert "sync=sync2" in dcust["runs"][1]["backend"]
+        assert ddiff["format"] == "umber-autopsy-diff/2" and ddiff["gpu_available"] is True
+        assert ddiff["base_gpu_available"] is True and ddiff["candidate_gpu_available"] is True
+        assert ddiff["full_gpu"]["comparable"] is True and isinstance(ddiff["counts_delta"]["draws"], int)
+        assert all("in_base" in p and "in_candidate" in p and "comparable" in p for p in ddiff["primitives"])
+        print("umber-autopsy CLI OK")
+
     print("ALL TESTS OK")
     return 0
 

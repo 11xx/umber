@@ -1,0 +1,1213 @@
+/* Standalone CLI for umber autopsy: run, compare, diff and synth .umbf captures. */
+#include "autopsy.h"
+#include "umber.h"
+#include "umber_vulkan.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RGBA(r, g, b, a) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | (uint32_t)(a) << 24)
+
+enum {
+    MAX_FILTER_IDS = 128,
+    MAX_PROFILES = 8,
+    MAX_GLASSES = 3,
+};
+
+typedef struct profile_spec {
+    char name[32];
+    uint32_t compat_flags;
+} profile_spec;
+
+typedef struct cli_opts {
+    uint32_t rounds;
+    uint32_t warmup;
+    bool warmup_set;
+    uint64_t seed;
+    uint32_t top_elements;
+    bool all_elements;
+    bool no_elements;
+    bool no_primitives;
+    umber_glass glass;
+    bool glass_set;
+    profile_spec profile;
+    bool profile_set;
+    bool compat_set;
+    uint32_t compat_flags;
+    bool cpu;
+    bool cpu_lenses;
+    bool validation;
+    uint32_t without_kinds;
+    uint32_t only_kinds;
+    uint32_t without_elems[MAX_FILTER_IDS];
+    uint32_t without_elem_count;
+    uint32_t only_elems[MAX_FILTER_IDS];
+    uint32_t only_elem_count;
+    const char *json_out;
+    profile_spec profiles[MAX_PROFILES];
+    uint32_t profile_count;
+    umber_glass glasses[MAX_GLASSES];
+    uint32_t glass_count;
+} cli_opts;
+
+static void print_usage(FILE *fp) {
+    fprintf(fp, "usage:\n"
+                "  umber-autopsy run [options] CAPTURE.umbf\n"
+                "  umber-autopsy compare [options] CAPTURE.umbf\n"
+                "  umber-autopsy diff BASE.json CANDIDATE.json [--json OUT.json]\n"
+                "  umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N]\n"
+                "\noptions (run / compare):\n"
+                "  --rounds N                 measurement rounds (default 7)\n"
+                "  --warmup N                 warmup iterations (default 3; 0 disables)\n"
+                "  --seed U64                 deterministic PRNG seed\n"
+                "  --top-elements N           top tagged elements to ablate (default 16; 0 = all)\n"
+                "  --no-elements              skip element ablations\n"
+                "  --no-primitives            skip primitive-kind ablations\n"
+                "  --glass full|reduced|fallback  (run only)\n"
+                "  --profile vk13|vk11|custom Vulkan capability profile (run only)\n"
+                "  --compat-flags MASK        override Vulkan compat flags (decimal or 0xHEX)\n"
+                "  --profiles P1,P2,...       compare profiles (compare only, e.g. vk13,vk11)\n"
+                "  --glasses G1,G2,...        compare glass tiers (compare only, e.g. full,reduced,fallback)\n"
+                "  --cpu                      require a CPU Vulkan device\n"
+                "  --cpu-lenses               enable glass on CPU Vulkan devices\n"
+                "  --validation               enable Khronos validation layer\n"
+                "  --without prim=KIND|element=ID  exclude primitive kind or element (repeatable)\n"
+                "  --only prim=KIND|element=ID     include only primitive kind or element (repeatable)\n"
+                "  --json OUT.json            write JSON report ('-' for stdout)\n");
+}
+
+static bool parse_u64(const char *s, uint64_t *out) {
+    if (s == NULL || s[0] == '\0' || s[0] == '-' || s[0] == '+' || isspace((unsigned char)s[0])) {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (errno != 0 || end == s || *end != '\0') {
+        return false;
+    }
+    *out = (uint64_t)v;
+    return true;
+}
+
+static bool parse_u64_opt(int argc, char **argv, int *i, const char *opt, uint64_t lo, uint64_t hi, uint64_t *out) {
+    if (*i + 1 >= argc) {
+        fprintf(stderr, "error: %s requires a value\n", opt);
+        return false;
+    }
+    uint64_t v = 0;
+    if (!parse_u64(argv[++(*i)], &v) || v < lo || v > hi) {
+        fprintf(stderr, "error: invalid value '%s' for %s\n", argv[*i], opt);
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool flush_stdout_ok(void) {
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fprintf(stderr, "error: write to stdout failed\n");
+        return false;
+    }
+    return true;
+}
+
+static bool parse_profile_token(const char *tok, profile_spec *out) {
+    memset(out, 0, sizeof *out);
+    if (strcmp(tok, "vk13") == 0) {
+        snprintf(out->name, sizeof out->name, "vk13");
+        out->compat_flags = 0;
+        return true;
+    }
+    if (strcmp(tok, "vk11") == 0) {
+        snprintf(out->name, sizeof out->name, "vk11");
+        out->compat_flags = UMBER_VULKAN_COMPAT_VK11;
+        return true;
+    }
+    if (strcmp(tok, "custom") == 0) {
+        snprintf(out->name, sizeof out->name, "custom");
+        out->compat_flags = 0;
+        return true;
+    }
+    uint64_t mask = 0;
+    if (parse_u64(tok, &mask) && mask <= UMBER_VULKAN_COMPAT_VK11) {
+        snprintf(out->name, sizeof out->name, "compat-0x%x", (unsigned)mask);
+        out->compat_flags = (uint32_t)mask;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_filter_arg(const char *arg, bool only, cli_opts *o) {
+    if (strncmp(arg, "prim=", 5) == 0) {
+        uint16_t k = 0;
+        if (!umber_autopsy_parse_kind(arg + 5, &k)) {
+            fprintf(stderr, "error: unknown primitive kind '%s'\n", arg + 5);
+            return false;
+        }
+        if (only) {
+            o->only_kinds |= 1u << k;
+        } else {
+            o->without_kinds |= 1u << k;
+        }
+        return true;
+    }
+    if (strncmp(arg, "element=", 8) == 0) {
+        uint64_t id = 0;
+        if (!parse_u64(arg + 8, &id) || id > UINT32_MAX) {
+            fprintf(stderr, "error: invalid element id '%s'\n", arg + 8);
+            return false;
+        }
+        uint32_t *arr = only ? o->only_elems : o->without_elems;
+        uint32_t *cnt = only ? &o->only_elem_count : &o->without_elem_count;
+        if (*cnt >= MAX_FILTER_IDS) {
+            fprintf(stderr, "error: too many element filters (max %d)\n", MAX_FILTER_IDS);
+            return false;
+        }
+        arr[(*cnt)++] = (uint32_t)id;
+        return true;
+    }
+    fprintf(stderr, "error: filter must be prim=KIND or element=ID (got '%s')\n", arg);
+    return false;
+}
+
+static bool parse_csv_profiles(const char *csv, cli_opts *o) {
+    const char *p = csv;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+        char tok[32];
+        if (len == 0 || len >= sizeof tok || o->profile_count >= MAX_PROFILES) {
+            return false;
+        }
+        memcpy(tok, p, len);
+        tok[len] = '\0';
+        if (!parse_profile_token(tok, &o->profiles[o->profile_count])) {
+            return false;
+        }
+        o->profile_count++;
+        p = comma != NULL ? comma + 1 : p + len;
+    }
+    return o->profile_count > 0;
+}
+
+static bool parse_csv_glasses(const char *csv, cli_opts *o) {
+    const char *p = csv;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+        char tok[32];
+        if (len == 0 || len >= sizeof tok || o->glass_count >= MAX_GLASSES) {
+            return false;
+        }
+        memcpy(tok, p, len);
+        tok[len] = '\0';
+        if (!umber_autopsy_parse_glass(tok, &o->glasses[o->glass_count])) {
+            return false;
+        }
+        o->glass_count++;
+        p = comma != NULL ? comma + 1 : p + len;
+    }
+    return o->glass_count > 0;
+}
+
+static bool parse_common_opt_item(int argc, char **argv, int *i, cli_opts *o, const char **pos_arg) {
+    const char *a = argv[*i];
+    uint64_t v = 0;
+    if (strcmp(a, "--rounds") == 0) {
+        if (!parse_u64_opt(argc, argv, i, a, 1, 10000, &v)) {
+            return false;
+        }
+        o->rounds = (uint32_t)v;
+    } else if (strcmp(a, "--warmup") == 0) {
+        if (!parse_u64_opt(argc, argv, i, a, 0, 10000, &v)) {
+            return false;
+        }
+        o->warmup = (uint32_t)v;
+        o->warmup_set = true;
+    } else if (strcmp(a, "--seed") == 0) {
+        if (!parse_u64_opt(argc, argv, i, a, 0, UINT64_MAX, &v)) {
+            return false;
+        }
+        o->seed = v;
+    } else if (strcmp(a, "--top-elements") == 0) {
+        if (!parse_u64_opt(argc, argv, i, a, 0, 65536, &v)) {
+            return false;
+        }
+        o->top_elements = (uint32_t)v;
+        o->all_elements = v == 0;
+    } else if (strcmp(a, "--no-elements") == 0) {
+        o->no_elements = true;
+    } else if (strcmp(a, "--no-primitives") == 0) {
+        o->no_primitives = true;
+    } else if (strcmp(a, "--glass") == 0) {
+        if (*i + 1 >= argc || !umber_autopsy_parse_glass(argv[++(*i)], &o->glass)) {
+            fprintf(stderr, "error: invalid or missing --glass value\n");
+            return false;
+        }
+        o->glass_set = true;
+    } else if (strcmp(a, "--profile") == 0) {
+        if (*i + 1 >= argc || !parse_profile_token(argv[++(*i)], &o->profile)) {
+            fprintf(stderr, "error: invalid or missing --profile value\n");
+            return false;
+        }
+        o->profile_set = true;
+    } else if (strcmp(a, "--compat-flags") == 0) {
+        if (!parse_u64_opt(argc, argv, i, a, 0, UMBER_VULKAN_COMPAT_VK11, &v)) {
+            return false;
+        }
+        o->compat_flags = (uint32_t)v;
+        o->compat_set = true;
+    } else if (strcmp(a, "--profiles") == 0) {
+        if (*i + 1 >= argc || !parse_csv_profiles(argv[++(*i)], o)) {
+            fprintf(stderr, "error: invalid or missing --profiles value\n");
+            return false;
+        }
+    } else if (strcmp(a, "--glasses") == 0) {
+        if (*i + 1 >= argc || !parse_csv_glasses(argv[++(*i)], o)) {
+            fprintf(stderr, "error: invalid or missing --glasses value\n");
+            return false;
+        }
+    } else if (strcmp(a, "--cpu") == 0) {
+        o->cpu = true;
+    } else if (strcmp(a, "--cpu-lenses") == 0) {
+        o->cpu_lenses = true;
+    } else if (strcmp(a, "--validation") == 0) {
+        o->validation = true;
+    } else if (strcmp(a, "--without") == 0) {
+        if (*i + 1 >= argc || !parse_filter_arg(argv[++(*i)], false, o)) {
+            return false;
+        }
+    } else if (strcmp(a, "--only") == 0) {
+        if (*i + 1 >= argc || !parse_filter_arg(argv[++(*i)], true, o)) {
+            return false;
+        }
+    } else if (strcmp(a, "--json") == 0) {
+        if (*i + 1 >= argc) {
+            fprintf(stderr, "error: --json requires an output path\n");
+            return false;
+        }
+        o->json_out = argv[++(*i)];
+    } else if (a[0] != '-' && *pos_arg == NULL) {
+        *pos_arg = a;
+    } else {
+        fprintf(stderr, "error: unrecognized or unexpected argument '%s'\n", a);
+        return false;
+    }
+    return true;
+}
+
+static bool parse_common_opts(int argc, char **argv, int start, cli_opts *o, const char **pos_arg) {
+    *pos_arg = NULL;
+    snprintf(o->profile.name, sizeof o->profile.name, "vk13");
+    for (int i = start; i < argc; i++) {
+        if (!parse_common_opt_item(argc, argv, &i, o, pos_arg)) {
+            return false;
+        }
+    }
+    if (o->compat_set) {
+        if (o->profile_set && strcmp(o->profile.name, "custom") != 0) {
+            fprintf(stderr, "error: --compat-flags cannot be combined with fixed --profile '%s'\n", o->profile.name);
+            return false;
+        }
+        o->profile.compat_flags = o->compat_flags;
+        if (!o->profile_set) {
+            snprintf(o->profile.name, sizeof o->profile.name, "custom");
+        }
+    }
+    return *pos_arg != NULL;
+}
+
+static bool write_text_file(const char *path, const char *data, size_t len) {
+    if (strcmp(path, "-") == 0) {
+        bool ok = fwrite(data, 1, len, stdout) == len && fputc('\n', stdout) != EOF && flush_stdout_ok();
+        return ok;
+    }
+    FILE *fp = fopen(path, "wb");
+    if (fp == NULL) {
+        fprintf(stderr, "error: open %s: %s\n", path, strerror(errno));
+        return false;
+    }
+    bool wrote = fwrite(data, 1, len, fp) == len && fputc('\n', fp) != EOF;
+    bool closed = fclose(fp) == 0;
+    if (!wrote || !closed) {
+        fprintf(stderr, "error: write %s failed\n", path);
+        return false;
+    }
+    return true;
+}
+
+static double us(double ns) {
+    return ns / 1000.0;
+}
+
+static void print_report_summary(const umber_autopsy_report *r) {
+    printf("umber-autopsy  profile=%s  glass=%s  viewport=%dx%d  frames=%u  rounds=%u  warmup=%u\n", r->profile,
+           umber_autopsy_glass_name(r->glass), r->width, r->height, r->frame_count, r->rounds, r->warmup);
+    if (r->backend[0] != '\0') {
+        printf("backend: %s\n", r->backend);
+    }
+    printf("\nBaseline (per frame):\n");
+    if (r->gpu_available) {
+        printf("  full   GPU %8.1f us (p95 %7.1f  IQR %6.1f  MAD %6.1f)  CPU %7.1f us\n", us(r->full.gpu.p50_ns),
+               us(r->full.gpu.p95_ns), us(r->full.gpu.iqr_ns), us(r->full.gpu.mad_ns), us(r->full.cpu.p50_ns));
+        printf("  floor  GPU %8.1f us (p95 %7.1f  IQR %6.1f  MAD %6.1f)  CPU %7.1f us\n", us(r->floor.gpu.p50_ns),
+               us(r->floor.gpu.p95_ns), us(r->floor.gpu.iqr_ns), us(r->floor.gpu.mad_ns), us(r->floor.cpu.p50_ns));
+        printf("  scene  GPU %8.1f us                                      CPU %7.1f us\n", us(r->audit.scene_gpu_ns),
+               us(r->audit.scene_cpu_ns));
+    } else {
+        printf("  full   GPU      n/a (timestamps unavailable)               CPU %7.1f us\n", us(r->full.cpu.p50_ns));
+        printf("  floor  GPU      n/a                                        CPU %7.1f us\n", us(r->floor.cpu.p50_ns));
+        printf("  scene  GPU      n/a                                        CPU %7.1f us\n",
+               us(r->audit.scene_cpu_ns));
+    }
+    printf("  counts cmds=%u inst=%u draws=%u pipe=%u desc=%u breaks=%u lenses=%u fb=%u px=%llu up=%lluB\n",
+           r->full.commands, r->full.instances, r->full.draws, r->full.pipeline_binds, r->full.descriptor_binds,
+           r->full.pass_breaks, r->full.lenses, r->full.lens_fallbacks, (unsigned long long)r->full.total_pixels,
+           (unsigned long long)r->full.bytes_uploaded);
+    if (r->gpu_available) {
+        printf("\nGPU Passes (p50 / p95 us):\n");
+        for (int p = 0; p < UMBER_AUTOPSY_PASS_COUNT; p++) {
+            if (r->full.passes[p].p50_ns > 0.0 || r->full.passes[p].max_ns > 0.0) {
+                printf("  %-12s %8.1f / %8.1f us  (MAD %5.1f)\n", umber_autopsy_pass_name((umber_autopsy_pass_kind)p),
+                       us(r->full.passes[p].p50_ns), us(r->full.passes[p].p95_ns), us(r->full.passes[p].mad_ns));
+            }
+        }
+    }
+    static const char *const SPANS[UMBER_SPANS] = {"intake", "batch", "upload", "record", "submit", "present", "wait"};
+    printf("\nCPU Spans (p50 us):\n ");
+    for (int s = 0; s < UMBER_SPANS; s++) {
+        printf(" %s=%.1f", SPANS[s], us(r->full.cpu_spans[s].p50_ns));
+    }
+    printf("\n");
+}
+
+static void print_report_ablations(const umber_autopsy_report *r) {
+    double scene_g = r->audit.scene_gpu_ns;
+    if (r->primitive_count > 0) {
+        printf("\nPrimitive-Kind Leave-One-Out Ablation:\n");
+        printf("  %-10s %6s %10s %10s %7s %7s %10s %6s\n", "kind", "inst", "pixels", "dGPU(us)", "MAD", "%scene",
+               "dCPU(us)", "dDraw");
+        for (uint32_t i = 0; i < r->primitive_count; i++) {
+            const umber_autopsy_primitive *p = &r->primitives[i];
+            if (r->gpu_available) {
+                double pct = scene_g > 0.0 ? 100.0 * p->delta_gpu_ns / scene_g : 0.0;
+                printf("  %-10s %6u %10llu %10.1f %7.1f %6.1f%% %10.1f %+6d\n", umber_autopsy_kind_name(p->kind),
+                       p->instances, (unsigned long long)p->pixels, us(p->delta_gpu_ns), us(p->delta_gpu_mad_ns), pct,
+                       us(p->delta_cpu_ns), p->draws_delta);
+            } else {
+                printf("  %-10s %6u %10llu %10s %7s %7s %10.1f %+6d\n", umber_autopsy_kind_name(p->kind), p->instances,
+                       (unsigned long long)p->pixels, "n/a", "n/a", "n/a", us(p->delta_cpu_ns), p->draws_delta);
+            }
+        }
+    }
+    if (r->element_count > 0) {
+        printf("\nElement Leave-One-Out Ablation (top %u%s):\n", r->element_count,
+               r->elements_truncated ? ", overflow scanned" : "");
+        printf("  %-6s %-18s %6s %10s %10s %7s %7s %10s\n", "id", "name", "inst", "pixels", "dGPU(us)", "MAD", "%scene",
+               "dCPU(us)");
+        for (uint32_t i = 0; i < r->element_count; i++) {
+            const umber_autopsy_element *e = &r->elements[i];
+            if (r->gpu_available) {
+                double pct = scene_g > 0.0 ? 100.0 * e->delta_gpu_ns / scene_g : 0.0;
+                printf("  #%-5u %-18.18s %6u %10llu %10.1f %7.1f %6.1f%% %10.1f\n", e->element,
+                       e->name[0] != '\0' ? e->name : "-", e->instances, (unsigned long long)e->pixels,
+                       us(e->delta_gpu_ns), us(e->delta_gpu_mad_ns), pct, us(e->delta_cpu_ns));
+            } else {
+                printf("  #%-5u %-18.18s %6u %10llu %10s %7s %7s %10.1f\n", e->element,
+                       e->name[0] != '\0' ? e->name : "-", e->instances, (unsigned long long)e->pixels, "n/a", "n/a",
+                       "n/a", us(e->delta_cpu_ns));
+            }
+        }
+    }
+    printf("\nAudit: prim_gpu=%.1f%% prim_cpu=%.1f%% elem_gpu=%.1f%% elem_cpu=%.1f%% rel_mad=%.1f%% noisy=%s\n",
+           100.0 * r->audit.prim_accounted_gpu, 100.0 * r->audit.prim_accounted_cpu,
+           100.0 * r->audit.elem_accounted_gpu, 100.0 * r->audit.elem_accounted_cpu,
+           100.0 * (r->gpu_available ? r->audit.median_rel_mad_gpu : r->audit.median_rel_mad_cpu),
+           r->audit.noisy ? "yes" : "no");
+}
+
+static void print_diff_row(const char *label, const umber_autopsy_delta *d, bool in_base, bool in_cand, bool base_avail,
+                           bool cand_avail) {
+    char bcol[16], ccol[16];
+    if (!in_base) {
+        snprintf(bcol, sizeof bcol, "-");
+    } else if (!base_avail) {
+        snprintf(bcol, sizeof bcol, "n/a");
+    } else {
+        snprintf(bcol, sizeof bcol, "%.1f", us(d->base_ns));
+    }
+    if (!in_cand) {
+        snprintf(ccol, sizeof ccol, "-");
+    } else if (!cand_avail) {
+        snprintf(ccol, sizeof ccol, "n/a");
+    } else {
+        snprintf(ccol, sizeof ccol, "%.1f", us(d->candidate_ns));
+    }
+    if (in_base && in_cand && base_avail && cand_avail) {
+        if (d->has_pct) {
+            printf("  %-18s %10s %10s %+10.1f %+8.1f%%\n", label, bcol, ccol, us(d->delta_ns), d->delta_pct);
+        } else {
+            printf("  %-18s %10s %10s %+10.1f %9s\n", label, bcol, ccol, us(d->delta_ns), "n/a");
+        }
+    } else if (in_base && !in_cand) {
+        printf("  %-18s %10s %10s %10s %9s\n", label, bcol, ccol, "base-only", "-");
+    } else if (!in_base && in_cand) {
+        printf("  %-18s %10s %10s %10s %9s\n", label, bcol, ccol, "cand-only", "-");
+    } else {
+        printf("  %-18s %10s %10s %10s %9s\n", label, bcol, ccol, "n/a", "n/a");
+    }
+}
+
+static void print_diff_table(const umber_autopsy_diff_report *d) {
+    bool bg = d->base_gpu_available;
+    bool cg = d->candidate_gpu_available;
+    bool gpu = d->gpu_available;
+    printf("Diff: %s -> %s\n", d->base_profile, d->candidate_profile);
+    printf("  %-18s %10s %10s %10s %9s\n", "metric", "base(us)", "cand(us)", "delta(us)", "delta%");
+    print_diff_row("full GPU", &d->full_gpu, true, true, bg, cg);
+    print_diff_row("floor GPU", &d->floor_gpu, true, true, bg, cg);
+    print_diff_row("scene GPU", &d->scene_gpu, true, true, bg, cg);
+    print_diff_row("full CPU", &d->full_cpu, true, true, true, true);
+    print_diff_row("floor CPU", &d->floor_cpu, true, true, true, true);
+    print_diff_row("scene CPU", &d->scene_cpu, true, true, true, true);
+    printf("  counts delta: draws=%+lld pipe=%+lld desc=%+lld breaks=%+lld\n", (long long)d->draws_delta,
+           (long long)d->pipeline_binds_delta, (long long)d->descriptor_binds_delta, (long long)d->pass_breaks_delta);
+    if (bg || cg) {
+        printf("\nPasses:\n");
+        for (int p = 0; p < UMBER_AUTOPSY_PASS_COUNT; p++) {
+            if ((bg && d->passes[p].base_ns > 0.0) || (cg && d->passes[p].candidate_ns > 0.0)) {
+                print_diff_row(umber_autopsy_pass_name((umber_autopsy_pass_kind)p), &d->passes[p], true, true, bg, cg);
+            }
+        }
+    }
+    if (d->primitive_count > 0) {
+        printf("\nPrimitives (%s delta):\n", gpu ? "GPU" : "CPU");
+        for (uint32_t i = 0; i < d->primitive_count; i++) {
+            const umber_autopsy_prim_diff *pd = &d->primitives[i];
+            print_diff_row(umber_autopsy_kind_name(pd->kind), gpu ? &pd->gpu : &pd->cpu, pd->in_base, pd->in_candidate,
+                           true, true);
+        }
+    }
+    if (d->element_count > 0) {
+        printf("\nElements (%s delta):\n", gpu ? "GPU" : "CPU");
+        for (uint32_t i = 0; i < d->element_count; i++) {
+            const umber_autopsy_elem_diff *ed = &d->elements[i];
+            char label[48];
+            snprintf(label, sizeof label, "#%u %.18s", ed->element, ed->name);
+            print_diff_row(label, gpu ? &ed->gpu : &ed->cpu, ed->in_base, ed->in_candidate, true, true);
+        }
+    }
+}
+
+static bool run_single_profile(const umber_capture *cap, const cli_opts *o, const profile_spec *prof, umber_glass glass,
+                               umber_autopsy_report *out) {
+    char why[512] = "";
+    umber_vulkan_options vopts = {
+        .frames_in_flight = 2,
+        .validation = o->validation,
+        .cpu = o->cpu,
+        .cpu_lenses = o->cpu_lenses,
+        .compat_flags = prof->compat_flags,
+    };
+    umber_backend *b = umber_vulkan_open(&vopts, why, sizeof why);
+    if (b == NULL) {
+        fprintf(stderr, "error: umber_vulkan_open (%s): %s\n", prof->name, why);
+        return false;
+    }
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = g != NULL ? umber_offscreen_target(b, cap->width, cap->height, why, sizeof why) : NULL;
+    if (g == NULL || t == NULL) {
+        fprintf(stderr, "error: core/target open: %s\n", why);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+        return false;
+    }
+    char label[64];
+    snprintf(label, sizeof label, "%s/%s", prof->name, umber_autopsy_glass_name(glass));
+    umber_autopsy_options aopts = {
+        .rounds = o->rounds,
+        .warmup = o->warmup,
+        .warmup_disabled = o->warmup_set && o->warmup == 0,
+        .top_elements = o->top_elements,
+        .all_elements = o->all_elements,
+        .no_primitives = o->no_primitives,
+        .no_elements = o->no_elements,
+        .seed = o->seed,
+        .glass = glass,
+        .filter =
+            {
+                .without_kinds = o->without_kinds,
+                .only_kinds = o->only_kinds,
+                .without_elements = o->without_elems,
+                .without_element_count = o->without_elem_count,
+                .only_elements = o->only_elems,
+                .only_element_count = o->only_elem_count,
+            },
+        .profile_name = label,
+        .backend_desc = umber_vulkan_describe(b),
+    };
+    bool ok = umber_autopsy_run(g, t, cap, &aopts, out, why, sizeof why) == 1;
+    if (!ok) {
+        fprintf(stderr, "error: autopsy run (%s): %s\n", label, why);
+    }
+    umber_target_close(t);
+    umber_close(g);
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    umber_backend_close(b);
+    if (o->validation && (errs > 0 || warns > 0)) {
+        fprintf(stderr, "error: Vulkan validation reported %u errors, %u warnings\n", errs, warns);
+        umber_autopsy_free(out);
+        return false;
+    }
+    return ok;
+}
+
+static bool write_report_json(const char *path, const umber_autopsy_report *r) {
+    size_t need = umber_autopsy_json(r, NULL, 0);
+    char *buf = malloc(need + 1);
+    if (buf == NULL) {
+        fprintf(stderr, "error: out of memory formatting JSON\n");
+        return false;
+    }
+    umber_autopsy_json(r, buf, need + 1);
+    bool ok = write_text_file(path, buf, need);
+    free(buf);
+    return ok;
+}
+
+static int cmd_run(int argc, char **argv) {
+    cli_opts o = {0};
+    const char *path = NULL;
+    if (!parse_common_opts(argc, argv, 2, &o, &path)) {
+        print_usage(stderr);
+        return 2;
+    }
+    if (o.profile_count > 0 || o.glass_count > 0) {
+        fprintf(stderr, "error: --profiles and --glasses are only valid with 'compare'\n");
+        print_usage(stderr);
+        return 2;
+    }
+    umber_capture cap = {0};
+    char why[512] = "";
+    if (!umber_capture_read(path, &cap, why, sizeof why)) {
+        fprintf(stderr, "error: %s\n", why);
+        return 1;
+    }
+    umber_autopsy_report rep = {0};
+    bool ok = run_single_profile(&cap, &o, &o.profile, o.glass, &rep);
+    umber_capture_free(&cap);
+    if (!ok) {
+        return 1;
+    }
+    if (o.json_out == NULL || strcmp(o.json_out, "-") != 0) {
+        print_report_summary(&rep);
+        print_report_ablations(&rep);
+        if (!flush_stdout_ok()) {
+            umber_autopsy_free(&rep);
+            return 1;
+        }
+    }
+    if (o.json_out != NULL && !write_report_json(o.json_out, &rep)) {
+        umber_autopsy_free(&rep);
+        return 1;
+    }
+    umber_autopsy_free(&rep);
+    return 0;
+}
+
+static bool write_compare_json(const char *path, const umber_autopsy_report *runs, uint32_t count,
+                               const umber_autopsy_diff_report *diffs) {
+    size_t total = 64;
+    for (uint32_t i = 0; i < count; i++) {
+        total += umber_autopsy_json(&runs[i], NULL, 0) + 2;
+    }
+    for (uint32_t i = 1; i < count; i++) {
+        total += umber_autopsy_diff_json(&diffs[i - 1], NULL, 0) + 2;
+    }
+    char *buf = malloc(total + 1);
+    if (buf == NULL) {
+        return false;
+    }
+    size_t pos = (size_t)snprintf(buf, total + 1, "{\"format\":\"umber-autopsy-compare/2\",\"runs\":[");
+    for (uint32_t i = 0; i < count; i++) {
+        if (i > 0) {
+            buf[pos++] = ',';
+        }
+        pos += umber_autopsy_json(&runs[i], buf + pos, total + 1 - pos);
+    }
+    pos += (size_t)snprintf(buf + pos, total + 1 - pos, "],\"diffs\":[");
+    for (uint32_t i = 1; i < count; i++) {
+        if (i > 1) {
+            buf[pos++] = ',';
+        }
+        pos += umber_autopsy_diff_json(&diffs[i - 1], buf + pos, total + 1 - pos);
+    }
+    pos += (size_t)snprintf(buf + pos, total + 1 - pos, "]}");
+    bool ok = write_text_file(path, buf, pos);
+    free(buf);
+    return ok;
+}
+
+static bool resolve_compare_matrix(cli_opts *o) {
+    if (o->profile_set || o->glass_set) {
+        fprintf(stderr, "error: --profile and --glass are only valid with 'run' (use --profiles / --glasses)\n");
+        return false;
+    }
+    if (o->profile_count == 0 && o->glass_count == 0) {
+        parse_csv_profiles(o->compat_set ? "vk13,custom" : "vk13,vk11", o);
+    } else if (o->profile_count == 0) {
+        o->profiles[0] = o->profile;
+        o->profile_count = 1;
+    }
+    if (o->compat_set) {
+        uint32_t applied = 0;
+        for (uint32_t i = 0; i < o->profile_count; i++) {
+            if (strcmp(o->profiles[i].name, "custom") == 0) {
+                o->profiles[i].compat_flags = o->compat_flags;
+                applied++;
+            }
+        }
+        if (applied == 0) {
+            fprintf(stderr, "error: --compat-flags requires a 'custom' profile in --profiles\n");
+            return false;
+        }
+    }
+    if (o->glass_count == 0) {
+        o->glasses[0] = o->glass;
+        o->glass_count = 1;
+    }
+    return true;
+}
+
+static int cmd_compare(int argc, char **argv) {
+    cli_opts o = {0};
+    const char *path = NULL;
+    if (!parse_common_opts(argc, argv, 2, &o, &path) || !resolve_compare_matrix(&o)) {
+        print_usage(stderr);
+        return 2;
+    }
+    umber_capture cap = {0};
+    char why[512] = "";
+    if (!umber_capture_read(path, &cap, why, sizeof why)) {
+        fprintf(stderr, "error: %s\n", why);
+        return 1;
+    }
+    uint32_t total = o.profile_count * o.glass_count;
+    umber_autopsy_report *runs = calloc(total, sizeof *runs);
+    umber_autopsy_diff_report *diffs = total > 1 ? calloc(total - 1, sizeof *diffs) : NULL;
+    if (runs == NULL || (total > 1 && diffs == NULL)) {
+        free(runs);
+        free(diffs);
+        umber_capture_free(&cap);
+        return 1;
+    }
+    uint32_t done = 0;
+    bool ok = true;
+    for (uint32_t pi = 0; ok && pi < o.profile_count; pi++) {
+        for (uint32_t gi = 0; ok && gi < o.glass_count; gi++) {
+            ok = run_single_profile(&cap, &o, &o.profiles[pi], o.glasses[gi], &runs[done]);
+            if (ok) {
+                done++;
+            }
+        }
+    }
+    umber_capture_free(&cap);
+    for (uint32_t i = 1; ok && i < done; i++) {
+        ok = umber_autopsy_diff(&runs[0], &runs[i], &diffs[i - 1], why, sizeof why) == 1;
+    }
+    if (ok && (o.json_out == NULL || strcmp(o.json_out, "-") != 0)) {
+        printf("Comparison (%u profiles):\n", done);
+        printf("  %-18s %9s %9s %9s %9s %6s %6s %6s\n", "profile", "fullGPU", "floorGPU", "sceneGPU", "fullCPU",
+               "draws", "desc", "breaks");
+        for (uint32_t i = 0; i < done; i++) {
+            if (runs[i].gpu_available) {
+                printf("  %-18s %9.1f %9.1f %9.1f %9.1f %6u %6u %6u\n", runs[i].profile, us(runs[i].full.gpu.p50_ns),
+                       us(runs[i].floor.gpu.p50_ns), us(runs[i].audit.scene_gpu_ns), us(runs[i].full.cpu.p50_ns),
+                       runs[i].full.draws, runs[i].full.descriptor_binds, runs[i].full.pass_breaks);
+            } else {
+                printf("  %-18s %9s %9s %9s %9.1f %6u %6u %6u\n", runs[i].profile, "n/a", "n/a", "n/a",
+                       us(runs[i].full.cpu.p50_ns), runs[i].full.draws, runs[i].full.descriptor_binds,
+                       runs[i].full.pass_breaks);
+            }
+        }
+        for (uint32_t i = 1; i < done; i++) {
+            printf("\n");
+            print_diff_table(&diffs[i - 1]);
+        }
+        ok = flush_stdout_ok();
+    }
+    if (ok && o.json_out != NULL) {
+        ok = write_compare_json(o.json_out, runs, done, diffs);
+    }
+    for (uint32_t i = 0; i < done; i++) {
+        umber_autopsy_free(&runs[i]);
+    }
+    for (uint32_t i = 1; i < done; i++) {
+        umber_autopsy_diff_free(&diffs[i - 1]);
+    }
+    free(runs);
+    free(diffs);
+    return ok ? 0 : 1;
+}
+
+static char *read_text_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        fprintf(stderr, "error: open %s: %s\n", path, strerror(errno));
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    long sz = ftell(fp);
+    if (sz < 0 || sz > (64l << 20)) {
+        fclose(fp);
+        return NULL;
+    }
+    rewind(fp);
+    char *buf = malloc((size_t)sz + 1);
+    if (buf == NULL || (sz > 0 && fread(buf, 1, (size_t)sz, fp) != (size_t)sz)) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    buf[sz] = '\0';
+    fclose(fp);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+static int cmd_diff(int argc, char **argv) {
+    const char *base_path = NULL, *cand_path = NULL, *json_out = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --json requires an output path\n");
+                return 2;
+            }
+            json_out = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "error: unrecognized option '%s'\n", argv[i]);
+            return 2;
+        } else if (base_path == NULL) {
+            base_path = argv[i];
+        } else if (cand_path == NULL) {
+            cand_path = argv[i];
+        } else {
+            print_usage(stderr);
+            return 2;
+        }
+    }
+    if (base_path == NULL || cand_path == NULL) {
+        print_usage(stderr);
+        return 2;
+    }
+    size_t blen = 0, clen = 0;
+    char *btxt = read_text_file(base_path, &blen);
+    char *ctxt = btxt != NULL ? read_text_file(cand_path, &clen) : NULL;
+    if (btxt == NULL || ctxt == NULL) {
+        free(btxt);
+        free(ctxt);
+        return 1;
+    }
+    umber_autopsy_report base = {0}, cand = {0};
+    umber_autopsy_diff_report diff = {0};
+    char why[512] = "";
+    bool ok = umber_autopsy_parse_json(btxt, blen, &base, why, sizeof why) &&
+              umber_autopsy_parse_json(ctxt, clen, &cand, why, sizeof why) &&
+              umber_autopsy_diff(&base, &cand, &diff, why, sizeof why);
+    free(btxt);
+    free(ctxt);
+    if (!ok) {
+        fprintf(stderr, "error: %s\n", why);
+        umber_autopsy_free(&base);
+        umber_autopsy_free(&cand);
+        return 1;
+    }
+    if (json_out == NULL || strcmp(json_out, "-") != 0) {
+        print_diff_table(&diff);
+        ok = flush_stdout_ok();
+    }
+    if (ok && json_out != NULL) {
+        size_t need = umber_autopsy_diff_json(&diff, NULL, 0);
+        char *out = malloc(need + 1);
+        if (out == NULL) {
+            ok = false;
+        } else {
+            umber_autopsy_diff_json(&diff, out, need + 1);
+            ok = write_text_file(json_out, out, need);
+            free(out);
+        }
+    }
+    umber_autopsy_diff_free(&diff);
+    umber_autopsy_free(&base);
+    umber_autopsy_free(&cand);
+    return ok ? 0 : 1;
+}
+
+static void fill_synth_image(uint8_t *rgba, int side, uint32_t seed) {
+    for (int y = 0; y < side; y++) {
+        for (int x = 0; x < side; x++) {
+            uint8_t *p = rgba + ((size_t)y * (size_t)side + (size_t)x) * 4;
+            p[0] = (uint8_t)((x * 4 + seed * 53) & 0xffu);
+            p[1] = (uint8_t)((y * 4 + seed * 97) & 0xffu);
+            p[2] = (uint8_t)(((x ^ y) * 3 + seed * 29) & 0xffu);
+            p[3] = 255;
+        }
+    }
+}
+
+static uint32_t add_synth_hero(umber_command *cmds, uint32_t n, float fw, float fh, bool has_font) {
+    cmds[n++] = (umber_command){.kind = UMBER_GRADIENT,
+                                .element = 1,
+                                .w = fw,
+                                .h = fh,
+                                .colour = RGBA(24, 34, 62, 255),
+                                .colour2 = RGBA(66, 36, 84, 255),
+                                .p = {135.0f}};
+    cmds[n++] = (umber_command){.kind = UMBER_SHADOW,
+                                .element = 2,
+                                .x = 24,
+                                .y = 24,
+                                .w = fw - 48,
+                                .h = 120,
+                                .radii = {18, 18, 18, 18},
+                                .colour = RGBA(0, 0, 0, 140),
+                                .p = {20.0f}};
+    cmds[n++] = (umber_command){.kind = UMBER_FILL,
+                                .element = 3,
+                                .x = 24,
+                                .y = 24,
+                                .w = fw - 48,
+                                .h = 120,
+                                .radii = {18, 18, 18, 18},
+                                .colour = RGBA(36, 46, 72, 235)};
+    cmds[n++] = (umber_command){.kind = UMBER_BORDER,
+                                .element = 3,
+                                .x = 24,
+                                .y = 24,
+                                .w = fw - 48,
+                                .h = 120,
+                                .radii = {18, 18, 18, 18},
+                                .colour = RGBA(255, 255, 255, 50),
+                                .p = {1.5f}};
+    if (has_font && fw > 56.0f) {
+        const char *title = "Umber Autopsy Benchmark Scene";
+        float tx = fw > 112.0f ? 48.0f : 8.0f;
+        cmds[n++] = (umber_command){.kind = UMBER_TEXT,
+                                    .element = 4,
+                                    .x = tx,
+                                    .y = 58,
+                                    .w = fw - 2.0f * tx,
+                                    .h = 44,
+                                    .colour = RGBA(244, 248, 255, 255),
+                                    .p = {26.0f, 700.0f, 0.0f},
+                                    .length = (uint32_t)strlen(title),
+                                    .text = title};
+    }
+    return n;
+}
+
+static uint32_t add_synth_rows(umber_command *cmds, uint32_t n, float fw, float scroll, bool has_font) {
+    for (int i = 0; i < 6; i++) {
+        float cy = 168.0f + (float)i * 96.0f - scroll;
+        uint32_t el = (uint32_t)(10 + i);
+        cmds[n++] = (umber_command){.kind = UMBER_SHADOW,
+                                    .clip = 1,
+                                    .element = el,
+                                    .x = 28,
+                                    .y = cy,
+                                    .w = fw - 56,
+                                    .h = 80,
+                                    .radii = {14, 14, 14, 14},
+                                    .colour = RGBA(0, 0, 0, 110),
+                                    .p = {14.0f}};
+        cmds[n++] = (umber_command){.kind = UMBER_FILL,
+                                    .clip = 1,
+                                    .element = el,
+                                    .x = 28,
+                                    .y = cy,
+                                    .w = fw - 56,
+                                    .h = 80,
+                                    .radii = {14, 14, 14, 14},
+                                    .colour = RGBA(44, 52, 74, 240)};
+        cmds[n++] = (umber_command){.kind = UMBER_BORDER,
+                                    .clip = 1,
+                                    .element = el,
+                                    .x = 28,
+                                    .y = cy,
+                                    .w = fw - 56,
+                                    .h = 80,
+                                    .radii = {14, 14, 14, 14},
+                                    .colour = RGBA(180, 200, 240, 48),
+                                    .p = {1.0f}};
+        cmds[n++] = (umber_command){.kind = UMBER_IMAGE,
+                                    .clip = 1,
+                                    .element = el,
+                                    .x = 42,
+                                    .y = cy + 12,
+                                    .w = 56,
+                                    .h = 56,
+                                    .radii = {10, 10, 10, 10},
+                                    .colour = RGBA(255, 255, 255, 255),
+                                    .ref = (uint32_t)(1 + (i % 4))};
+        cmds[n++] = (umber_command){.kind = UMBER_ARC,
+                                    .clip = 1,
+                                    .element = el,
+                                    .x = fw - 92,
+                                    .y = cy + 20,
+                                    .w = 40,
+                                    .h = 40,
+                                    .colour = RGBA(80, 220, 160, 255),
+                                    .p = {5.0f, 0.0f, 0.72f}};
+        if (has_font && fw > 232.0f) {
+            const char *row = "Card item telemetry row 0123456789";
+            cmds[n++] = (umber_command){.kind = UMBER_TEXT,
+                                        .clip = 1,
+                                        .element = el,
+                                        .x = 114,
+                                        .y = cy + 24,
+                                        .w = fw - 224,
+                                        .h = 32,
+                                        .colour = RGBA(230, 236, 246, 255),
+                                        .p = {16.0f, 400.0f, 0.0f},
+                                        .length = (uint32_t)strlen(row),
+                                        .text = row};
+        }
+    }
+    return n;
+}
+
+static uint32_t add_synth_chrome(umber_command *cmds, umber_lens *lenses, uint32_t n, float fw, float fh) {
+    cmds[n++] = (umber_command){
+        .kind = UMBER_TURN, .element = 20, .x = fw - 160, .y = 180, .w = 96, .h = 96, .p = {12.0f}, .ref = 2};
+    cmds[n++] = (umber_command){.kind = UMBER_IMAGE,
+                                .element = 20,
+                                .x = fw - 160,
+                                .y = 180,
+                                .w = 96,
+                                .h = 96,
+                                .radii = {12, 12, 12, 12},
+                                .colour = RGBA(255, 255, 255, 255),
+                                .ref = 1};
+    cmds[n++] = (umber_command){.kind = UMBER_BORDER,
+                                .element = 20,
+                                .x = fw - 160,
+                                .y = 180,
+                                .w = 96,
+                                .h = 96,
+                                .radii = {12, 12, 12, 12},
+                                .colour = RGBA(255, 255, 255, 160),
+                                .p = {2.0f}};
+    uint32_t bd = n;
+    lenses[0] = (umber_lens){.deviation = 10.0f,
+                             .reach = 10.0f,
+                             .band = 18.0f,
+                             .scatter = 2.0f,
+                             .vivid = 0.2f,
+                             .opacity = 1.0f,
+                             .tint = {0.95f, 0.97f, 1.0f, 0.20f},
+                             .backdrop = bd,
+                             .fallbacks = 1};
+    lenses[1] = (umber_lens){.deviation = 8.0f,
+                             .reach = 8.0f,
+                             .band = 14.0f,
+                             .scatter = 1.5f,
+                             .vivid = 0.15f,
+                             .opacity = 1.0f,
+                             .tint = {0.92f, 0.96f, 1.0f, 0.24f},
+                             .backdrop = bd,
+                             .fallbacks = 1};
+    cmds[n++] = (umber_command){.kind = UMBER_LENS,
+                                .element = 30,
+                                .x = 24,
+                                .y = fh - 84,
+                                .w = fw - 48,
+                                .h = 64,
+                                .radii = {24, 24, 24, 24},
+                                .ref = 0};
+    cmds[n++] = (umber_command){.kind = UMBER_FILL,
+                                .element = 30,
+                                .x = 24,
+                                .y = fh - 84,
+                                .w = fw - 48,
+                                .h = 64,
+                                .radii = {24, 24, 24, 24},
+                                .colour = RGBA(36, 44, 62, 220)};
+    cmds[n++] = (umber_command){.kind = UMBER_LENS,
+                                .element = 31,
+                                .x = fw * 0.5f - 110,
+                                .y = fh - 148,
+                                .w = 220,
+                                .h = 48,
+                                .radii = {24, 24, 24, 24},
+                                .ref = 1};
+    cmds[n++] = (umber_command){.kind = UMBER_FILL,
+                                .element = 31,
+                                .x = fw * 0.5f - 110,
+                                .y = fh - 148,
+                                .w = 220,
+                                .h = 48,
+                                .radii = {24, 24, 24, 24},
+                                .colour = RGBA(46, 54, 74, 220)};
+    cmds[n++] = (umber_command){
+        .kind = UMBER_PUNCH, .element = 40, .x = fw - 36, .y = 8, .w = 24, .h = 24, .radii = {12, 12, 12, 12}};
+    return n;
+}
+
+static uint32_t build_synth_commands(umber_command *cmds, umber_lens *lenses, int w, int h, float scroll,
+                                     bool has_font) {
+    float fw = (float)w, fh = (float)h;
+    uint32_t n = add_synth_hero(cmds, 0, fw, fh, has_font);
+    n = add_synth_rows(cmds, n, fw, scroll, has_font);
+    return add_synth_chrome(cmds, lenses, n, fw, fh);
+}
+
+static bool parse_synth_opts(int argc, char **argv, const char **out_path, const char **font_path, int *width,
+                             int *height, uint32_t *frame_count) {
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        uint64_t v = 0;
+        if (strcmp(a, "--width") == 0) {
+            if (!parse_u64_opt(argc, argv, &i, a, 64, 8192, &v)) {
+                return false;
+            }
+            *width = (int)v;
+        } else if (strcmp(a, "--height") == 0) {
+            if (!parse_u64_opt(argc, argv, &i, a, 64, 8192, &v)) {
+                return false;
+            }
+            *height = (int)v;
+        } else if (strcmp(a, "--font") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --font requires a path\n");
+                return false;
+            }
+            *font_path = argv[++i];
+        } else if (strcmp(a, "--frames") == 0) {
+            if (!parse_u64_opt(argc, argv, &i, a, 1, 120, &v)) {
+                return false;
+            }
+            *frame_count = (uint32_t)v;
+        } else if (a[0] == '-') {
+            fprintf(stderr, "error: unrecognized option '%s'\n", a);
+            return false;
+        } else if (*out_path == NULL) {
+            *out_path = a;
+        } else {
+            fprintf(stderr, "error: unexpected argument '%s'\n", a);
+            return false;
+        }
+    }
+    return *out_path != NULL;
+}
+
+static int cmd_synth(int argc, char **argv) {
+    const char *out_path = NULL;
+    const char *font_path = NULL;
+    int width = 1280, height = 800;
+    uint32_t frame_count = 1;
+    if (!parse_synth_opts(argc, argv, &out_path, &font_path, &width, &height, &frame_count)) {
+        print_usage(stderr);
+        return 2;
+    }
+    enum { IMG_SIDE = 64, MAX_SYNTH_CMDS = 64 };
+    uint8_t *pixels = malloc(4u * IMG_SIDE * IMG_SIDE * 4u);
+    umber_frame *frames = calloc(frame_count, sizeof *frames);
+    umber_command *all_cmds = calloc((size_t)frame_count * MAX_SYNTH_CMDS, sizeof *all_cmds);
+    umber_lens *all_lenses = calloc((size_t)frame_count * 2, sizeof *all_lenses);
+    if (pixels == NULL || frames == NULL || all_cmds == NULL || all_lenses == NULL) {
+        free(pixels);
+        free(frames);
+        free(all_cmds);
+        free(all_lenses);
+        return 1;
+    }
+    umber_capture_image images[4];
+    for (int i = 0; i < 4; i++) {
+        uint8_t *buf = pixels + (size_t)i * IMG_SIDE * IMG_SIDE * 4;
+        fill_synth_image(buf, IMG_SIDE, (uint32_t)(i + 1));
+        images[i] = (umber_capture_image){.ref = (uint32_t)(i + 1), .width = IMG_SIDE, .height = IMG_SIDE, .rgba = buf};
+    }
+    int32_t clip[4] = {16, 156, width - 32, height - 252};
+    if (clip[3] < 32) {
+        clip[3] = height;
+    }
+    for (uint32_t f = 0; f < frame_count; f++) {
+        umber_command *cmds = all_cmds + (size_t)f * MAX_SYNTH_CMDS;
+        umber_lens *lns = all_lenses + (size_t)f * 2;
+        uint32_t cnt = build_synth_commands(cmds, lns, width, height, (float)f * 12.0f, font_path != NULL);
+        frames[f] = (umber_frame){
+            .commands = cmds,
+            .count = cnt,
+            .clips = clip,
+            .clip_count = 1,
+            .lenses = lns,
+            .lens_count = 2,
+            .clear = RGBA(14, 18, 28, 255),
+        };
+    }
+    static const umber_capture_name NAMES[] = {
+        {1, "bg-gradient"}, {2, "hero-shadow"}, {3, "hero-card"},   {4, "hero-title"}, {10, "row-0"},
+        {11, "row-1"},      {12, "row-2"},      {13, "row-3"},      {14, "row-4"},     {15, "row-5"},
+        {20, "tilted-art"}, {30, "glass-nav"},  {31, "glass-pill"}, {40, "punch-dot"},
+    };
+    umber_face face = {.path = font_path, .weight = 400, .family = 0};
+    umber_capture cap = {
+        .width = width,
+        .height = height,
+        .faces = font_path != NULL ? &face : NULL,
+        .face_count = font_path != NULL ? 1 : 0,
+        .images = images,
+        .image_count = 4,
+        .names = NAMES,
+        .name_count = (uint32_t)(sizeof NAMES / sizeof *NAMES),
+        .frames = frames,
+        .frame_count = frame_count,
+    };
+    char why[512] = "";
+    int ok = umber_capture_write(out_path, &cap, why, sizeof why);
+    free(pixels);
+    free(frames);
+    free(all_cmds);
+    free(all_lenses);
+    if (!ok) {
+        fprintf(stderr, "error: synth write %s: %s\n", out_path, why);
+        return 1;
+    }
+    printf("wrote %s (%dx%d, %u frame%s%s)\n", out_path, width, height, frame_count, frame_count == 1 ? "" : "s",
+           font_path != NULL ? ", with font" : "");
+    return flush_stdout_ok() ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
+        print_usage(argc < 2 ? stderr : stdout);
+        return argc < 2 ? 2 : 0;
+    }
+    if (strcmp(argv[1], "run") == 0) {
+        return cmd_run(argc, argv);
+    }
+    if (strcmp(argv[1], "compare") == 0) {
+        return cmd_compare(argc, argv);
+    }
+    if (strcmp(argv[1], "diff") == 0) {
+        return cmd_diff(argc, argv);
+    }
+    if (strcmp(argv[1], "synth") == 0) {
+        return cmd_synth(argc, argv);
+    }
+    fprintf(stderr, "error: unknown subcommand '%s'\n", argv[1]);
+    print_usage(stderr);
+    return 2;
+}

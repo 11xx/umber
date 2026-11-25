@@ -12,6 +12,14 @@
 extern "C" {
 #endif
 
+typedef enum umber_vulkan_compat {
+    UMBER_VULKAN_COMPAT_RENDERPASS = 1, /* force VkRenderPass over dynamic rendering */
+    UMBER_VULKAN_COMPAT_LEGACY_SYNC = 2, /* force legacy barriers, submits and timestamps over sync2 */
+    UMBER_VULKAN_COMPAT_PAGED_TEXTURES = 4, /* force 16-texture pages over bindless indexing */
+    UMBER_VULKAN_COMPAT_LENS_SETS = 8, /* force allocated lens descriptor sets over push descriptors */
+    UMBER_VULKAN_COMPAT_VK11 = 15, /* force all four Vulkan 1.1 compatibility paths */
+} umber_vulkan_compat;
+
 typedef struct umber_vulkan_options {
     int frames_in_flight; /* 1 to 3 */
     bool validation; /* enables Khronos validation with sync checks */
@@ -22,6 +30,7 @@ typedef struct umber_vulkan_options {
     bool cpu_retry; /* fall back to a CPU device if GPU open/present fails */
     PFN_vkGetInstanceProcAddr get_instance_proc_addr; /* optional caller loader */
     bool cpu_lenses; /* enable glass on CPU devices, which default to drawing lens fallbacks */
+    uint32_t compat_flags; /* umber_vulkan_compat mask; 0 selects automatic best path */
 } umber_vulkan_options;
 
 /* Loads libvulkan.so.1 globally for the process; returns false and writes WHY on failure. */

@@ -25,6 +25,8 @@ browser on WebGPU, compiled to WebAssembly. It is released into the public domai
 | `web/build.sh` | Builds the core, FreeType and HarfBuzz for WebAssembly ([Building for the web](#building-for-the-web)). |
 | `web/pinned` | Prints the path of a pinned tool or source the web build and its browser use, fetching it first. |
 | `extensions/inspector/` | The inspector, an overlay extension: the frame's record drawn over the frame ([Overlays](#overlays)). |
+| `extensions/autopsy/` | Autopsy extension: `.umbf` frame captures, leave-one-out ablation profiler and report diffing. |
+| `tools/umber-autopsy.c` | Standalone CLI for running, comparing, diffing and synthesizing `.umbf` captures. |
 
 ## Terms
 
@@ -310,19 +312,28 @@ two, at the lower priority (`umber_background_apart` says whether it has one, an
 
 `umber_draw` fills a `umber_record` and `umber_finish` waits for the frame that record was drawn
 with and adds its GPU times, whatever frames were drawn after it, as long as its lane's ring still
-holds its timestamps; finishing a record again leaves the same times in it. It always holds CPU spans (intake, batching, upload, recording, submit, presenting), the
-frame's whole GPU time and counts (instances, draws, pipeline and descriptor binds, pass breaks,
-lenses drawn and drawn as their fallbacks, bytes uploaded by kind, atlas hits, misses and
-evictions, runs shaped and kept, glyphs drawn, texts whose last pixel lies past their box's right
-edge by more than half a pixel, texts measured since the frame before with the runs measuring shaped
-and found kept, those measured before a `umber_prepare` among them, device memory, and what the
-backend recovered from since it opened). `umber_recording` asks for more:
-GPU timestamps per pass (upload, each stretch of the frame, each lens backdrop, readback or
-present, `UMBER_RECORD_PASSES`), and a row per element (`UMBER_RECORD_ELEMENTS`): its commands,
+holds its timestamps; finishing a record again leaves the same times in it. A non-NULL `record`
+passed to a visible `umber_draw` stays tracked for `umber_finish(umber, NULL)` (preserving retries
+for deferred timestamps or repeated failure checks) until `umber_forget_record(umber, record)`
+detaches it or a subsequent visible `umber_draw` replaces it. It always holds CPU spans (intake, batching, upload, recording, submit, presenting), the
+frame's whole GPU time (`UMBER_RECORD_GPU_TIMED` in `flags` when backend timestamps arrived, and
+`UMBER_RECORD_SKIPPED` when the backend skipped drawing) and counts (instances, draws, pipeline and
+descriptor binds, pass breaks, lenses drawn and drawn as their fallbacks, bytes uploaded by kind,
+atlas hits, misses and evictions, runs shaped and kept, glyphs drawn, texts whose last pixel lies
+past their box's right edge by more than half a pixel, texts measured since the frame before with
+the runs measuring shaped and found kept, those measured before a `umber_prepare` among them, device
+memory, and what the backend recovered from since it opened). `umber_recording` asks for more:
+per-kind instance and clipped quad pixel counts (`kind_instances`/`kind_pixels`, `UMBER_RECORD_KINDS`),
+GPU timestamps per pass (`upload`, each `main` stretch, each lens backdrop's `lens-down`,
+`lens-blur-x` and `lens-blur-y` passes, `readback` or `present`, `UMBER_RECORD_PASSES`), and a row per element (`UMBER_RECORD_ELEMENTS`): its commands,
 instances, glyphs, the pixels its quads cover within their clips (a glyph its clip cuts counted by
 the part it leaves), the GPU time of passes of its own, the CPU time
 taking its commands in, counted from the first of a run of its commands to the next element's,
-and its box, the boxes of its commands each cut to its clip, together. With the rows comes one for
+and its box, the boxes of its commands each cut to its clip, together. When a frame exceeds
+`UMBER_MAX_ELEMENTS` during command intake or pass GPU attribution, `UMBER_RECORD_ELEMENTS_OVERFLOW`
+is set in `flags` and `umber_overflow_elements(umber, record, &ids, &count)` reports the distinct
+non-zero element IDs dropped for that lane's latest submitted draw and its finish (returning 1 when
+complete, or 0 if allocation failed or the record is no longer current). With the rows comes one for
 each lens command, as many as 64, which `UMBER_RECORD_LENSES` asks for without the element rows:
 its element, its command, its box, its backdrop's region where one was planned, and its outcome,
 `glass` or why its fallbacks drew in its place (`no-backdrops`, `too-many`, `past-budget`,
@@ -423,7 +434,11 @@ own words on Vulkan 1.2 and later (`VkPhysicalDeviceDriverProperties`).
 The primary Vulkan 1.3 path uses dynamic rendering, synchronization2, a bindless texture array
 with update-after-bind, and push descriptors for lens passes. The backend requests up to Vulkan
 1.3 from the loader and selects each operation from the effective API version, device extensions,
-features and descriptor limits. Vulkan 1.1 requires shader draw parameters and timeline semaphores
+features and descriptor limits. `umber_vulkan_options.compat_flags` can force any subset of the
+four Vulkan 1.1 compatibility paths (`UMBER_VULKAN_COMPAT_RENDERPASS`,
+`UMBER_VULKAN_COMPAT_LEGACY_SYNC`, `UMBER_VULKAN_COMPAT_PAGED_TEXTURES`,
+`UMBER_VULKAN_COMPAT_LENS_SETS`, or `UMBER_VULKAN_COMPAT_VK11` for all four) on capable devices
+for direct parity checks and profiling; `0` selects the automatic best path. Vulkan 1.1 requires shader draw parameters and timeline semaphores
 (`VK_KHR_timeline_semaphore`). Host query reset uses `VK_EXT_host_query_reset` when available on
 1.1, with command-buffer query reset as the fallback.
 
@@ -747,10 +762,10 @@ fallbacks, counted in the record's `lens_fallbacks`; `umber_webgpu_describe` say
 (else `lenses=glass`), and `umber_webgpu_declined` gives the reason, WebGPU's own where it gave one.
 
 Where the adapter offers `timestamp-query`, each frame's passes write timestamps: each stretch of
-drawing at its start and end, and each backdrop at the start of its first pass and the end of its
-last. The record's GPU time runs from the first to the last; with `UMBER_RECORD_PASSES` its passes
-are `main` and `lens` in turn, as the Vulkan backend names them, each lasting until the next
-begins, a lens's counted to its element. Browsers quantise these times (Chrome to 100 µs unless its
+drawing and each lens sub-pass (`lens-down`, `lens-blur-x`, `lens-blur-y`) at its start and end.
+The record's GPU time runs from the first to the last; with `UMBER_RECORD_PASSES` its passes are
+`main` and the lens sub-passes in turn, as the Vulkan backend names them, each lasting until the
+next begins, a lens's counted to its element. Browsers quantise these times (Chrome to 100 µs unless its
 WebGPU developer features are on). Where the adapter withholds the feature, `umber_webgpu_describe`
 says `timestamps=none` and the record's GPU time stays 0.
 

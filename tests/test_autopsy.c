@@ -1,0 +1,2756 @@
+/* Tests for .umbf capture round-trip/validation, Vulkan compat_flags parity,
+ * finer lens pass timestamps, per-kind telemetry, autopsy ablation, JSON and diff.
+ * Usage: test_autopsy FONT.ttf SCRATCH_DIR [ICD_LIBRARY] */
+#include "autopsy.h"
+#include "backend.h"
+#include "umber.h"
+#include "umber_vulkan.h"
+
+#include <assert.h>
+#include <dlfcn.h>
+#include <limits.h>
+#include <locale.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RGBA(r, g, b, a) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | (uint32_t)(a) << 24)
+
+_Static_assert(offsetof(umber_record, passes) < 512,
+               "umber_record scalar prefix must remain compact when recording is off");
+
+static void fill_img(uint8_t *buf, int w, int h, uint8_t r, uint8_t g, uint8_t b) {
+    for (int i = 0; i < w * h; i++) {
+        buf[4 * i + 0] = r;
+        buf[4 * i + 1] = g;
+        buf[4 * i + 2] = b;
+        buf[4 * i + 3] = 255;
+    }
+}
+
+static uint64_t test_fnv1a64(const uint8_t *data, size_t n) {
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ data[i]) * UINT64_C(0x100000001b3);
+    }
+    return h;
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void write_rehashed_umbf(const char *path, uint8_t *buf, size_t len) {
+    assert(len >= 48);
+    uint64_t hash = test_fnv1a64(buf + 48, len - 48);
+    for (int i = 0; i < 8; i++) {
+        buf[40 + i] = (uint8_t)((hash >> (8 * i)) & 0xffu);
+    }
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL && fwrite(buf, 1, len, fp) == len && fclose(fp) == 0);
+}
+
+static bool valid_utf8(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != '\0') {
+        if (*p < 0x80u) {
+            p++;
+        } else if ((*p & 0xe0u) == 0xc0u) {
+            if ((p[1] & 0xc0u) != 0x80u) {
+                return false;
+            }
+            p += 2;
+        } else if ((*p & 0xf0u) == 0xe0u) {
+            if ((p[1] & 0xc0u) != 0x80u || (p[2] & 0xc0u) != 0x80u) {
+                return false;
+            }
+            p += 3;
+        } else if ((*p & 0xf8u) == 0xf0u) {
+            if ((p[1] & 0xc0u) != 0x80u || (p[2] & 0xc0u) != 0x80u || (p[3] & 0xc0u) != 0x80u) {
+                return false;
+            }
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_capture_roundtrip_and_validation(const char *font_path, const char *dir) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/roundtrip.umbf", dir);
+    char bad_path[512];
+    snprintf(bad_path, sizeof bad_path, "%s/bad.umbf", dir);
+    char why[256] = "";
+
+    uint8_t img1[4 * 4 * 4], img2[8 * 8 * 4];
+    fill_img(img1, 4, 4, 20, 180, 240);
+    fill_img(img2, 8, 8, 240, 90, 40);
+    umber_capture_image imgs[] = {
+        {.ref = 1, .width = 4, .height = 4, .rgba = img1},
+        {.ref = 2, .width = 8, .height = 8, .rgba = img2},
+    };
+    umber_capture_name names[] = {
+        {1, "bg"},
+        {2, "turned-card"},
+        {3, "glass-bar"},
+        {4, "label"},
+    };
+    int32_t clips[] = {8, 8, 280, 180};
+    umber_lens lens = {
+        .deviation = 8.0f,
+        .reach = 6.0f,
+        .band = 12.0f,
+        .scatter = 1.5f,
+        .vivid = 0.2f,
+        .opacity = 1.0f,
+        .tint = {1.0f, 1.0f, 1.0f, 0.25f},
+        .backdrop = 5,
+        .fallbacks = 1,
+    };
+    const char *hello = "Autopsy UTF-8 ok";
+    umber_command cmds[] = {
+        {.kind = UMBER_GRADIENT,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = 320,
+         .h = 200,
+         .colour = RGBA(20, 40, 90, 255),
+         .colour2 = RGBA(90, 30, 70, 255),
+         .p = {45.0f}},
+        {.kind = UMBER_TURN, .element = 2, .x = 20, .y = 20, .w = 80, .h = 60, .p = {15.0f}, .ref = 2},
+        {.kind = UMBER_FILL,
+         .clip = 1,
+         .element = 2,
+         .x = 20,
+         .y = 20,
+         .w = 80,
+         .h = 60,
+         .radii = {8, 8, 8, 8},
+         .colour = RGBA(210, 60, 60, 255)},
+        {.kind = UMBER_BORDER,
+         .clip = 1,
+         .element = 2,
+         .x = 20,
+         .y = 20,
+         .w = 80,
+         .h = 60,
+         .radii = {8, 8, 8, 8},
+         .colour = RGBA(255, 255, 255, 220),
+         .p = {2.0f}},
+        {.kind = UMBER_IMAGE,
+         .element = 2,
+         .x = 120,
+         .y = 20,
+         .w = 40,
+         .h = 40,
+         .colour = RGBA(255, 255, 255, 255),
+         .ref = 1},
+        {.kind = UMBER_LENS, .element = 3, .x = 20, .y = 110, .w = 260, .h = 60, .radii = {12, 12, 12, 12}, .ref = 0},
+        {.kind = UMBER_FILL,
+         .element = 3,
+         .x = 20,
+         .y = 110,
+         .w = 260,
+         .h = 60,
+         .radii = {12, 12, 12, 12},
+         .colour = RGBA(40, 50, 70, 220)},
+        {.kind = UMBER_TEXT,
+         .element = 4,
+         .x = 32,
+         .y = 126,
+         .w = 220,
+         .h = 28,
+         .colour = RGBA(255, 255, 255, 255),
+         .p = {18.0f, 400.0f, 0.0f},
+         .ref = 0,
+         .length = (uint32_t)strlen(hello),
+         .text = hello},
+        {.kind = UMBER_PUNCH, .element = 4, .x = 290, .y = 170, .w = 20, .h = 20},
+    };
+    umber_frame frames[2] = {
+        {.commands = cmds,
+         .count = (uint32_t)(sizeof cmds / sizeof *cmds),
+         .clips = clips,
+         .clip_count = 1,
+         .lenses = &lens,
+         .lens_count = 1,
+         .clear = RGBA(10, 14, 22, 255)},
+        {.commands = cmds,
+         .count = (uint32_t)(sizeof cmds / sizeof *cmds),
+         .clips = clips,
+         .clip_count = 1,
+         .lenses = &lens,
+         .lens_count = 1,
+         .clear = RGBA(12, 16, 24, 255)},
+    };
+    umber_face face = {.path = font_path, .weight = 400, .family = 0, .group = 0};
+    umber_capture src = {
+        .width = 320,
+        .height = 200,
+        .faces = &face,
+        .face_count = 1,
+        .images = imgs,
+        .image_count = 2,
+        .names = names,
+        .name_count = 4,
+        .frames = frames,
+        .frame_count = 2,
+    };
+
+    assert(umber_capture_write(path, &src, why, sizeof why) == 1);
+
+    umber_capture loaded = {0};
+    assert(umber_capture_read(path, &loaded, why, sizeof why) == 1);
+    assert(loaded.width == 320 && loaded.height == 200);
+    assert(loaded.face_count == 1 && loaded.faces[0].data != NULL && loaded.faces[0].size > 1000);
+    assert(loaded.image_count == 2 && memcmp(loaded.images[0].rgba, img1, sizeof img1) == 0);
+    assert(loaded.name_count == 4 && strcmp(loaded.names[2].name, "glass-bar") == 0);
+    assert(loaded.frame_count == 2 && loaded.frames[0].count == frames[0].count);
+    assert(memcmp(loaded.frames[0].commands[7].text, hello, strlen(hello)) == 0);
+    umber_capture_free(&loaded);
+    assert(loaded.owned == NULL && loaded.frame_count == 0);
+
+    /* Writer validation: NULL arrays with nonzero counts and >512 MiB image rejected before alloc. */
+    umber_capture null_arr = src;
+    null_arr.faces = NULL;
+    assert(umber_capture_write(bad_path, &null_arr, why, sizeof why) == 0);
+    umber_capture null_img = src;
+    null_img.images = NULL;
+    assert(umber_capture_write(bad_path, &null_img, why, sizeof why) == 0);
+    umber_frame null_cmds_fr = {.commands = NULL, .count = 1};
+    umber_capture null_cmds = {.width = 64, .height = 64, .frames = &null_cmds_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &null_cmds, why, sizeof why) == 0);
+    umber_capture_image huge_img = {.ref = 1, .width = 16384, .height = 16384, .rgba = img1};
+    umber_frame empty_fr = {.clear = 0};
+    umber_capture huge_cap = {
+        .width = 64, .height = 64, .images = &huge_img, .image_count = 1, .frames = &empty_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &huge_cap, why, sizeof why) == 0 && strstr(why, "limit") != NULL);
+
+    /* Writer rejects invalid command kinds (including 0), bad face metadata, lens/image/NaN/clip/span bugs. */
+    umber_command bad_cmd = {.kind = 0, .w = 10, .h = 10};
+    umber_frame bad_fr = {.commands = &bad_cmd, .count = 1};
+    umber_capture bad_cap = {.width = 64, .height = 64, .frames = &bad_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &bad_cap, why, sizeof why) == 0);
+
+    bad_cmd = (umber_command){.kind = 99, .w = 10, .h = 10};
+    assert(umber_capture_write(bad_path, &bad_cap, why, sizeof why) == 0);
+
+    umber_face bad_face = {.path = font_path, .weight = 400, .family = INT_MAX};
+    umber_capture bad_face_cap = {
+        .width = 64, .height = 64, .faces = &bad_face, .face_count = 1, .frames = &empty_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &bad_face_cap, why, sizeof why) == 0);
+    bad_face.family = -1;
+    assert(umber_capture_write(bad_path, &bad_face_cap, why, sizeof why) == 0);
+
+    /* Path-backed font whose disk bytes push an otherwise-preflight-passing capture past 512 MiB is rejected. */
+    umber_face path_face = {.path = font_path, .weight = 400, .family = 0};
+    umber_capture_image near_limit_img = {.ref = 1, .width = 16384, .height = 8191, .rgba = img1};
+    umber_capture over_path_cap = {
+        .width = 64,
+        .height = 64,
+        .faces = &path_face,
+        .face_count = 1,
+        .images = &near_limit_img,
+        .image_count = 1,
+        .frames = &empty_fr,
+        .frame_count = 1,
+    };
+    assert(umber_capture_write(bad_path, &over_path_cap, why, sizeof why) == 0 && strstr(why, "limit") != NULL);
+
+    bad_cmd = (umber_command){.kind = UMBER_LENS, .w = 10, .h = 10, .ref = 0};
+    assert(umber_capture_write(bad_path, &bad_cap, why, sizeof why) == 0);
+
+    bad_cmd = (umber_command){.kind = UMBER_IMAGE, .w = 10, .h = 10, .ref = 7};
+    assert(umber_capture_write(bad_path, &bad_cap, why, sizeof why) == 0);
+
+    bad_cmd = (umber_command){.kind = UMBER_FILL, .x = NAN, .w = 10, .h = 10};
+    assert(umber_capture_write(bad_path, &bad_cap, why, sizeof why) == 0);
+
+    bad_cmd = (umber_command){.kind = UMBER_TURN, .w = 10, .h = 10, .ref = 5};
+    assert(umber_capture_write(bad_path, &bad_cap, why, sizeof why) == 0);
+
+    int32_t ov_clip[4] = {INT32_MAX - 2, 0, 100, 10};
+    bad_cmd = (umber_command){.kind = UMBER_FILL, .clip = 1, .w = 10, .h = 10};
+    bad_fr = (umber_frame){.commands = &bad_cmd, .count = 1, .clips = ov_clip, .clip_count = 1};
+    assert(umber_capture_write(bad_path, &bad_cap, why, sizeof why) == 0);
+
+    /* Checksum-valid reader negative fixtures (actually exercise structural & preflight validators). */
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long sz = ftell(fp);
+    assert(sz > 64);
+    rewind(fp);
+    uint8_t *raw = malloc((size_t)sz + 1);
+    assert(raw != NULL && fread(raw, 1, (size_t)sz, fp) == (size_t)sz);
+    fclose(fp);
+
+    /* 1. Flipped bit fails checksum. */
+    raw[sz - 5] ^= 0x40u;
+    fp = fopen(bad_path, "wb");
+    assert(fp != NULL && fwrite(raw, 1, (size_t)sz, fp) == (size_t)sz && fclose(fp) == 0);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "checksum") != NULL);
+    raw[sz - 5] ^= 0x40u;
+
+    /* 2. Checksum-valid truncated payload hits structural truncation (NOT checksum). */
+    uint8_t *trunc = malloc((size_t)sz);
+    assert(trunc != NULL);
+    memcpy(trunc, raw, (size_t)(sz - 10));
+    write_rehashed_umbf(bad_path, trunc, (size_t)(sz - 10));
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "checksum") == NULL);
+    free(trunc);
+
+    /* 3. Checksum-valid trailing byte hits trailing-bytes check (NOT checksum). */
+    uint8_t *extra = malloc((size_t)sz + 1);
+    assert(extra != NULL);
+    memcpy(extra, raw, (size_t)sz);
+    extra[sz] = 0xab;
+    write_rehashed_umbf(bad_path, extra, (size_t)sz + 1);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "trailing") != NULL);
+    free(extra);
+
+    /* 4. Checksum-valid tiny file claiming 60000 frames rejected by preflight before alloc. */
+    uint8_t tiny[68] = {0};
+    memcpy(tiny, "UMBF", 4);
+    put_le32(tiny + 4, 1);
+    put_le32(tiny + 12, 64);
+    put_le32(tiny + 16, 64);
+    put_le32(tiny + 32, 60000);
+    write_rehashed_umbf(bad_path, tiny, sizeof tiny);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "truncated") != NULL);
+
+    /* 5. Checksum-valid single-command captures exercising reader's structural validators. */
+    umber_command base_cmd = {.kind = UMBER_FILL, .w = 10, .h = 10};
+    umber_frame single_fr = {.commands = &base_cmd, .count = 1};
+    umber_capture single_cap = {.width = 64, .height = 64, .frames = &single_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &single_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long ssz = ftell(fp);
+    assert(ssz == 48 + 20 + 76);
+    rewind(fp);
+    uint8_t sbuf[48 + 20 + 76];
+    assert(fread(sbuf, 1, sizeof sbuf, fp) == sizeof sbuf);
+    fclose(fp);
+
+    /* 5a. Unknown command kind (offset 68 = cmd.kind). */
+    uint8_t mut[sizeof sbuf];
+    memcpy(mut, sbuf, sizeof sbuf);
+    mut[68] = 77;
+    mut[69] = 0;
+    write_rehashed_umbf(bad_path, mut, sizeof mut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "kind") != NULL);
+
+    /* 5b. Invalid lens index (UMBER_LENS with lens_count=0). */
+    memcpy(mut, sbuf, sizeof sbuf);
+    mut[68] = UMBER_LENS;
+    write_rehashed_umbf(bad_path, mut, sizeof mut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "lens") != NULL);
+
+    /* 5c. Missing image ref (UMBER_IMAGE ref=1 with image_count=0). */
+    memcpy(mut, sbuf, sizeof sbuf);
+    mut[68] = UMBER_IMAGE;
+    put_le32(mut + 68 + 64, 1); /* cmd.ref */
+    write_rehashed_umbf(bad_path, mut, sizeof mut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "image") != NULL);
+
+    /* 5d. NaN coordinate (offset 68 + 8 = cmd.x). */
+    memcpy(mut, sbuf, sizeof sbuf);
+    put_le32(mut + 68 + 8, 0x7fc00000u);
+    write_rehashed_umbf(bad_path, mut, sizeof mut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "geometry") != NULL);
+
+    /* 5e. Out-of-bounds UMBER_TURN ref. */
+    memcpy(mut, sbuf, sizeof sbuf);
+    mut[68] = UMBER_TURN;
+    put_le32(mut + 68 + 64, 5);
+    write_rehashed_umbf(bad_path, mut, sizeof mut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "turn") != NULL);
+
+    /* 5f. Zero command kind (UMBER_FILL == 1). */
+    memcpy(mut, sbuf, sizeof sbuf);
+    mut[68] = 0;
+    mut[69] = 0;
+    write_rehashed_umbf(bad_path, mut, sizeof mut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "kind") != NULL);
+
+    /* 5g & 5h. Checksum-valid captures with face.family == INT32_MAX and face.family == -1 rejected. */
+    uint8_t *fmut = malloc((size_t)sz);
+    assert(fmut != NULL);
+    memcpy(fmut, raw, (size_t)sz);
+    /* Face 0 starts at offset 48: index(8), weight(4), family(4) -> family is at offset 60. */
+    put_le32(fmut + 60, (uint32_t)INT32_MAX);
+    write_rehashed_umbf(bad_path, fmut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "face") != NULL);
+    put_le32(fmut + 60, UINT32_MAX);
+    write_rehashed_umbf(bad_path, fmut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "face") != NULL);
+    free(fmut);
+
+    /* 5i. Invalid UTF-8 and embedded NUL element labels rejected at both capture write and capture read. */
+    umber_capture_name bad_utf8_name = {.element = 1, .name = "bad\xfflabel"};
+    umber_capture bad_name_cap = {
+        .width = 64, .height = 64, .names = &bad_utf8_name, .name_count = 1, .frames = &empty_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &bad_name_cap, why, sizeof why) == 0 && strstr(why, "UTF-8") != NULL);
+
+    umber_capture_name ok_name = {.element = 1, .name = "ab"};
+    umber_capture ok_name_cap = {
+        .width = 64, .height = 64, .names = &ok_name, .name_count = 1, .frames = &empty_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &ok_name_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long nsz = ftell(fp);
+    assert(nsz == 48 + 10 + 20);
+    rewind(fp);
+    uint8_t nbuf[48 + 10 + 20];
+    assert(fread(nbuf, 1, sizeof nbuf, fp) == sizeof nbuf);
+    fclose(fp);
+    /* Name bytes live at offsets 56 and 57 ("ab"). */
+    nbuf[57] = 0xffu;
+    write_rehashed_umbf(bad_path, nbuf, sizeof nbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "UTF-8") != NULL);
+    nbuf[57] = 0x00u;
+    write_rehashed_umbf(bad_path, nbuf, sizeof nbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "NUL") != NULL);
+
+    /* 5j. Invalid UTF-8 in UMBER_TEXT rejected at both capture write and read; embedded NUL remains valid UTF-8. */
+    umber_command bad_text_cmd = {.kind = UMBER_TEXT,
+                                  .element = 1,
+                                  .w = 100,
+                                  .h = 20,
+                                  .p = {14.0f, 400.0f, 0.0f},
+                                  .length = 8,
+                                  .text = "bad\xfftext"};
+    umber_frame bad_text_fr = {.commands = &bad_text_cmd, .count = 1};
+    umber_capture bad_text_cap = {.width = 64, .height = 64, .frames = &bad_text_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &bad_text_cap, why, sizeof why) == 0 && strstr(why, "UTF-8") != NULL);
+
+    static const char NUL_TEXT[3] = {'a', '\0', 'b'};
+    umber_command nul_text_cmd = {
+        .kind = UMBER_TEXT, .element = 1, .w = 100, .h = 20, .p = {14.0f, 400.0f, 0.0f}, .length = 3, .text = NUL_TEXT};
+    umber_frame nul_text_fr = {.commands = &nul_text_cmd, .count = 1};
+    umber_capture nul_text_cap = {.width = 64, .height = 64, .frames = &nul_text_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &nul_text_cap, why, sizeof why) == 1);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frames[0].commands[0].length == 3 && memcmp(loaded.frames[0].commands[0].text, NUL_TEXT, 3) == 0);
+    umber_capture_free(&loaded);
+
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long tsz = ftell(fp);
+    assert(tsz == 48 + 20 + 76 + 3);
+    rewind(fp);
+    uint8_t tbuf[48 + 20 + 76 + 3];
+    assert(fread(tbuf, 1, sizeof tbuf, fp) == sizeof tbuf);
+    fclose(fp);
+    tbuf[sizeof tbuf - 2] = 0xffu;
+    write_rehashed_umbf(bad_path, tbuf, sizeof tbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "UTF-8") != NULL);
+
+    free(raw);
+    puts("test_capture_roundtrip_and_validation OK");
+}
+
+static void test_recording_off_and_pixel_accuracy(const char *font_path) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 2, .validation = true, .cpu = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    /* Direct core/text validation rejects unsafe face.family values before touching FT_Face or overflowing. */
+    umber_face bad_hi = {.path = font_path, .weight = 400, .family = INT_MAX};
+    umber_face bad_lo = {.path = font_path, .weight = 400, .family = -1};
+    assert(umber_open(b, &bad_hi, 1, why, sizeof why) == NULL);
+    assert(umber_open(b, &bad_lo, 1, why, sizeof why) == NULL);
+
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    /* 1. Recording off leaves kind_instances, kind_pixels and pass_count zero. */
+    int32_t clip[4] = {0, 0, 4097, 4097};
+    umber_command cmd = {.kind = UMBER_FILL,
+                         .clip = 1,
+                         .element = 1,
+                         .x = 0,
+                         .y = 0,
+                         .w = 4097.0f,
+                         .h = 4097.0f,
+                         .colour = RGBA(255, 0, 0, 255)};
+    umber_frame fr = {.commands = &cmd, .count = 1, .clips = clip, .clip_count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_recording(g, 0);
+    assert(umber_draw(g, t, &fr, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(rec->instances == 1 && rec->pass_count == 0 && (rec->flags & UMBER_RECORD_GPU_TIMED) != 0);
+    for (int k = 0; k < UMBER_STAT_KINDS; k++) {
+        assert(rec->kind_instances[k] == 0 && rec->kind_pixels[k] == 0);
+    }
+
+    /* 2. Exact 64-bit integer pixel area AND umber_finish(g, NULL) populates caller's record with GPU passes/time. */
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_KINDS);
+    assert(umber_draw(g, t, &fr, rec) == 1 && umber_finish(g, NULL) == 1);
+    assert((rec->flags & UMBER_RECORD_GPU_TIMED) != 0 && rec->gpu_ns > 0 && rec->pass_count > 0);
+    assert(rec->kind_instances[UMBER_STAT_FILL] == 1);
+    assert(rec->kind_pixels[UMBER_STAT_FILL] == UINT64_C(16785409));
+    assert(rec->element_count == 1 && rec->elements[0].pixels == UINT64_C(16785409));
+
+    /* 3. Detaching a record via umber_forget_record before freeing leaves umber_finish(g, NULL) safe. */
+    umber_forget_record(g, rec);
+    free(rec);
+    assert(umber_finish(g, NULL) == 1);
+
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("test_recording_off_and_pixel_accuracy OK");
+}
+
+static void render_profile(const char *font_path, uint32_t compat_flags, const char *expect_desc, uint8_t *rgba_out,
+                           uint32_t *draws_out) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .validation = true,
+        .cpu = true,
+        .cpu_lenses = true,
+        .compat_flags = compat_flags,
+    };
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    if (b == NULL) {
+        fprintf(stderr, "umber_vulkan_open compat=0x%x failed: %s\n", compat_flags, why);
+        exit(1);
+    }
+    const char *desc = umber_vulkan_describe(b);
+    assert(strstr(desc, expect_desc) != NULL);
+    umber_face face = {.path = font_path, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 200, 120, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS);
+
+    enum { BASE_CMDS = 8, IMGS = 19 };
+    umber_command cmds[BASE_CMDS + IMGS] = {
+        {.kind = UMBER_GRADIENT,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = 200,
+         .h = 120,
+         .colour = RGBA(30, 50, 120, 255),
+         .colour2 = RGBA(180, 70, 50, 255),
+         .p = {30.0f}},
+        {.kind = UMBER_SHADOW,
+         .element = 2,
+         .x = 16,
+         .y = 14,
+         .w = 80,
+         .h = 44,
+         .radii = {8, 8, 8, 8},
+         .colour = RGBA(0, 0, 0, 140),
+         .p = {10.0f}},
+        {.kind = UMBER_FILL,
+         .element = 2,
+         .x = 16,
+         .y = 14,
+         .w = 80,
+         .h = 44,
+         .radii = {8, 8, 8, 8},
+         .colour = RGBA(240, 244, 250, 255)},
+        {.kind = UMBER_BORDER,
+         .element = 2,
+         .x = 16,
+         .y = 14,
+         .w = 80,
+         .h = 44,
+         .radii = {8, 8, 8, 8},
+         .colour = RGBA(20, 40, 80, 255),
+         .p = {2.0f}},
+        {.kind = UMBER_LENS, .element = 3, .x = 108, .y = 14, .w = 78, .h = 48, .radii = {10, 10, 10, 10}, .ref = 0},
+        {.kind = UMBER_FILL, .element = 3, .x = 108, .y = 14, .w = 78, .h = 48, .colour = RGBA(255, 0, 255, 255)},
+        {.kind = UMBER_TEXT,
+         .element = 4,
+         .x = 24,
+         .y = 26,
+         .w = 70,
+         .h = 24,
+         .colour = RGBA(16, 22, 34, 255),
+         .p = {16.0f, 400.0f, 0.0f},
+         .length = 4,
+         .text = "Vk11"},
+        {.kind = UMBER_PUNCH, .element = 5, .x = 176, .y = 92, .w = 16, .h = 16},
+    };
+    for (int i = 0; i < IMGS; i++) {
+        uint8_t px[4] = {(uint8_t)(30 + i * 9), (uint8_t)(220 - i * 8), 90, 255};
+        assert(umber_image(g, (uint32_t)(i + 1), 1, 1, px) == 1);
+        cmds[BASE_CMDS + i] = (umber_command){.kind = UMBER_IMAGE,
+                                              .element = 6,
+                                              .x = (float)(4 + i * 9),
+                                              .y = 76,
+                                              .w = 7,
+                                              .h = 10,
+                                              .colour = UINT32_MAX,
+                                              .ref = (uint32_t)(i + 1)};
+    }
+    umber_lens lens = {.deviation = 6.0f,
+                       .reach = 5.0f,
+                       .band = 10.0f,
+                       .scatter = 1.0f,
+                       .vivid = 0.1f,
+                       .opacity = 1.0f,
+                       .tint = {1.0f, 1.0f, 1.0f, 0.22f},
+                       .backdrop = 4,
+                       .fallbacks = 1};
+    umber_frame frame = {
+        .commands = cmds, .count = BASE_CMDS + IMGS, .lenses = &lens, .lens_count = 1, .clear = RGBA(10, 14, 20, 255)};
+
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &frame, rec) == 1 && umber_finish(g, rec) == 1);
+
+    unsigned lens_mask = 0;
+    for (uint32_t p = 0; p < rec->pass_count; p++) {
+        if (rec->passes[p].element == 3) {
+            if (strcmp(rec->passes[p].name, "lens-down") == 0) {
+                lens_mask |= 1u;
+            } else if (strcmp(rec->passes[p].name, "lens-blur-x") == 0) {
+                lens_mask |= 2u;
+            } else if (strcmp(rec->passes[p].name, "lens-blur-y") == 0) {
+                lens_mask |= 4u;
+            }
+        }
+    }
+    assert(lens_mask == 7u);
+    if (draws_out != NULL) {
+        *draws_out = rec->draws;
+    }
+    if (rgba_out != NULL) {
+        assert(umber_target_read(t, rgba_out, 200u * 120u * 4u) == 1);
+    }
+
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_compat_profiles_and_parity(const char *font_path) {
+    uint8_t *px13 = calloc(200u * 120u * 4u, 1);
+    uint8_t *px11 = calloc(200u * 120u * 4u, 1);
+    assert(px13 != NULL && px11 != NULL);
+    uint32_t draws13 = 0, draws11 = 0;
+
+    render_profile(font_path, 0, "rendering=dynamic sync=sync2 textures=bindless lens_descriptors=push", px13,
+                   &draws13);
+    render_profile(font_path, UMBER_VULKAN_COMPAT_VK11,
+                   "rendering=renderpass sync=legacy textures=paged lens_descriptors=sets", px11, &draws11);
+    assert(draws11 > draws13);
+    for (size_t i = 0; i < 200u * 120u * 4u; i++) {
+        assert(abs((int)px13[i] - (int)px11[i]) <= 1);
+    }
+
+    render_profile(font_path, UMBER_VULKAN_COMPAT_RENDERPASS,
+                   "rendering=renderpass sync=sync2 textures=bindless lens_descriptors=push", NULL, NULL);
+    render_profile(font_path, UMBER_VULKAN_COMPAT_LEGACY_SYNC,
+                   "rendering=dynamic sync=legacy textures=bindless lens_descriptors=push", NULL, NULL);
+    render_profile(font_path, UMBER_VULKAN_COMPAT_PAGED_TEXTURES,
+                   "rendering=dynamic sync=sync2 textures=paged lens_descriptors=push", NULL, NULL);
+    render_profile(font_path, UMBER_VULKAN_COMPAT_LENS_SETS,
+                   "rendering=dynamic sync=sync2 textures=bindless lens_descriptors=sets", NULL, NULL);
+
+    free(px13);
+    free(px11);
+    puts("test_compat_profiles_and_parity OK");
+}
+
+/* Pass-through Vulkan spy backend that reads back RGBA pixels of non-empty draws on the watched
+ * target inside umber_autopsy_run so tests assert byte-for-byte equality against direct umber_draw. */
+typedef struct vk_spy_backend {
+    umber_backend base;
+    umber_backend *real;
+    umber_target *watch_target;
+    uint8_t *last_rgba;
+    size_t px_bytes;
+    bool capture_next;
+    bool captured_any;
+} vk_spy_backend;
+
+typedef struct vk_spy_target {
+    umber_target base;
+    umber_target *real;
+} vk_spy_target;
+
+static int spy_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) {
+    vk_spy_backend *s = (vk_spy_backend *)b;
+    return s->real->ops->image(s->real, slot, w, h, rgba);
+}
+static void spy_drop_image(umber_backend *b, uint32_t slot) {
+    vk_spy_backend *s = (vk_spy_backend *)b;
+    s->real->ops->drop_image(s->real, slot);
+}
+static umber_target *spy_offscreen(umber_backend *b, int w, int h, int bg, char *why, size_t why_size) {
+    vk_spy_backend *s = (vk_spy_backend *)b;
+    umber_target *rt = s->real->ops->offscreen(s->real, w, h, bg, why, why_size);
+    if (rt == NULL) {
+        return NULL;
+    }
+    vk_spy_target *st = calloc(1, sizeof *st);
+    assert(st != NULL);
+    st->base.backend = b;
+    st->base.background = bg;
+    st->real = rt;
+    return &st->base;
+}
+static int spy_resize(umber_target *t, int w, int h) {
+    vk_spy_target *st = (vk_spy_target *)t;
+    return st->real->backend->ops->resize(st->real, w, h);
+}
+static void spy_size(const umber_target *t, int *w, int *h) {
+    const vk_spy_target *st = (const vk_spy_target *)t;
+    st->real->backend->ops->size(st->real, w, h);
+}
+static void spy_capture(umber_target *t) {
+    vk_spy_target *st = (vk_spy_target *)t;
+    st->real->backend->ops->capture(st->real);
+}
+static int spy_captured(const umber_target *t, int *w, int *h) {
+    const vk_spy_target *st = (const vk_spy_target *)t;
+    return st->real->backend->ops->captured(st->real, w, h);
+}
+static int spy_read(umber_target *t, uint8_t *rgba, size_t cap) {
+    vk_spy_target *st = (vk_spy_target *)t;
+    return st->real->backend->ops->read(st->real, rgba, cap);
+}
+static int spy_done(umber_target *t) {
+    vk_spy_target *st = (vk_spy_target *)t;
+    return st->real->backend->ops->done(st->real);
+}
+static int spy_ready(umber_target *t) {
+    vk_spy_target *st = (vk_spy_target *)t;
+    return st->real->backend->ops->ready(st->real);
+}
+static void spy_close_target(umber_target *t) {
+    vk_spy_target *st = (vk_spy_target *)t;
+    st->real->backend->ops->close_target(st->real);
+    free(st);
+}
+static int spy_frame(umber_backend *b, umber_target *t, const umber_plan *plan, umber_record *rec) {
+    vk_spy_backend *s = (vk_spy_backend *)b;
+    vk_spy_target *st = (vk_spy_target *)t;
+    if (plan->instance_count > 0 && st->real == s->watch_target && s->last_rgba != NULL) {
+        s->real->ops->capture(st->real);
+        s->capture_next = true;
+    }
+    int res = s->real->ops->frame(s->real, st->real, plan, rec);
+    s->base.no_lenses = s->real->no_lenses;
+    return res;
+}
+static int spy_apart(umber_backend *b) {
+    return ((vk_spy_backend *)b)->real->ops->apart(((vk_spy_backend *)b)->real);
+}
+static int spy_lost(umber_backend *b) {
+    return ((vk_spy_backend *)b)->real->ops->lost(((vk_spy_backend *)b)->real);
+}
+static int spy_finish(umber_backend *b, umber_record *rec) {
+    vk_spy_backend *s = (vk_spy_backend *)b;
+    int ok = s->real->ops->finish(s->real, rec);
+    if (ok && s->capture_next) {
+        s->capture_next = false;
+        assert(s->real->ops->read(s->watch_target, s->last_rgba, s->px_bytes) == 1);
+        s->captured_any = true;
+    }
+    return ok;
+}
+static int spy_prepare(umber_backend *b, const umber_plan *plan) {
+    vk_spy_backend *s = (vk_spy_backend *)b;
+    return s->real->ops->prepare(s->real, plan);
+}
+static uint64_t spy_memory(umber_backend *b) {
+    return ((vk_spy_backend *)b)->real->ops->memory(((vk_spy_backend *)b)->real);
+}
+static const char *spy_error(umber_backend *b) {
+    return ((vk_spy_backend *)b)->real->ops->error(((vk_spy_backend *)b)->real);
+}
+static void spy_destroy(umber_backend *b) {
+    free(b);
+}
+
+static const umber_backend_ops SPY_OPS = {
+    .image = spy_image,
+    .drop_image = spy_drop_image,
+    .offscreen = spy_offscreen,
+    .resize = spy_resize,
+    .size = spy_size,
+    .capture = spy_capture,
+    .captured = spy_captured,
+    .read = spy_read,
+    .done = spy_done,
+    .close_target = spy_close_target,
+    .frame = spy_frame,
+    .apart = spy_apart,
+    .lost = spy_lost,
+    .ready = spy_ready,
+    .finish = spy_finish,
+    .prepare = spy_prepare,
+    .memory = spy_memory,
+    .error = spy_error,
+    .destroy = spy_destroy,
+};
+
+static void run_spy_pixel_check(bool cpu_lenses, umber_glass glass, const umber_frame *ref_fr, const umber_capture *cap,
+                                const umber_autopsy_filter *flt, uint32_t expect_lenses, uint32_t expect_fallbacks) {
+    char why[512] = "";
+    umber_vulkan_options vopts = {.frames_in_flight = 2, .validation = true, .cpu = true, .cpu_lenses = cpu_lenses};
+    umber_backend *real = umber_vulkan_open(&vopts, why, sizeof why);
+    assert(real != NULL);
+    size_t px_bytes = (size_t)cap->width * (size_t)cap->height * 4u;
+    uint8_t *ref_px = calloc(px_bytes, 1);
+    uint8_t *spy_px = calloc(px_bytes, 1);
+    assert(ref_px != NULL && spy_px != NULL);
+
+    vk_spy_backend *spy = calloc(1, sizeof *spy);
+    assert(spy != NULL);
+    spy->base.ops = &SPY_OPS;
+    spy->base.no_lenses = real->no_lenses;
+    spy->real = real;
+    spy->last_rgba = spy_px;
+    spy->px_bytes = px_bytes;
+
+    umber *g = umber_open(&spy->base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&spy->base, cap->width, cap->height, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    spy->watch_target = ((vk_spy_target *)t)->real;
+
+    /* 1. Direct reference render of ref_fr. */
+    umber_glass_mode(g, glass);
+    spy->captured_any = false;
+    assert(umber_draw(g, t, ref_fr, NULL) == 1 && umber_finish(g, NULL) == 1);
+    assert(spy->captured_any);
+    memcpy(ref_px, spy_px, px_bytes);
+
+    /* 2. Profiler render via umber_autopsy_run; spy captures actual submitted non-empty frame pixels. */
+    memset(spy_px, 0, px_bytes);
+    spy->captured_any = false;
+    umber_autopsy_options aopts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .no_elements = true,
+        .glass = glass,
+        .filter = flt != NULL ? *flt : (umber_autopsy_filter){0},
+    };
+    umber_autopsy_report rep = {0};
+    assert(umber_autopsy_run(g, t, cap, &aopts, &rep, why, sizeof why) == 1);
+    assert(spy->captured_any);
+    assert(rep.full.lenses == expect_lenses && rep.full.lens_fallbacks == expect_fallbacks);
+    assert(memcmp(spy_px, ref_px, px_bytes) == 0);
+    umber_autopsy_free(&rep);
+
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(real, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&spy->base);
+    umber_backend_close(real);
+    free(ref_px);
+    free(spy_px);
+}
+
+/* Regression tests for TURN + LENS fallback parity under direct Vulkan pixel readback:
+ * unfiltered, no-op filter on no-glass & budget-fallback backends, active filter, lens ablation,
+ * and zero phantom primitive ablations on TURN, LENS, TURN, FILL. */
+static void test_turn_lens_fallback_pixel_parity(void) {
+    umber_lens lens = {.deviation = 4.0f,
+                       .reach = 3.0f,
+                       .band = 6.0f,
+                       .scatter = 1.0f,
+                       .opacity = 1.0f,
+                       .tint = {1.0f, 1.0f, 1.0f, 0.25f},
+                       .backdrop = 1,
+                       .fallbacks = 1};
+    umber_command base4[4] = {
+        {.kind = UMBER_TURN, .element = 1, .x = 64, .y = 28, .w = 32, .h = 32, .p = {30.0f}, .ref = 3},
+        {.kind = UMBER_LENS, .element = 2, .x = 8, .y = 8, .w = 36, .h = 36, .ref = 0},
+        {.kind = UMBER_TURN, .element = 2, .x = 64, .y = 28, .w = 32, .h = 32, .p = {-35.0f}, .ref = 1},
+        {.kind = UMBER_FILL, .element = 3, .x = 64, .y = 28, .w = 32, .h = 32, .colour = RGBA(240, 60, 40, 255)},
+    };
+    umber_command with5[5];
+    memcpy(with5, base4, sizeof base4);
+    with5[4] = (umber_command){
+        .kind = UMBER_FILL, .element = 99, .x = 0, .y = 0, .w = 4, .h = 4, .colour = RGBA(0, 0, 255, 255)};
+    umber_frame fr4 = {.commands = base4, .count = 4, .lenses = &lens, .lens_count = 1, .clear = RGBA(12, 16, 24, 255)};
+    umber_frame fr5 = {.commands = with5, .count = 5, .lenses = &lens, .lens_count = 1, .clear = RGBA(12, 16, 24, 255)};
+    umber_capture cap4 = {.width = 128, .height = 96, .frames = &fr4, .frame_count = 1};
+    umber_capture cap5 = {.width = 128, .height = 96, .frames = &fr5, .frame_count = 1};
+
+    /* Budget-fallback fixture: 2100x2100 lens at deviation=1 exceeds 64 MiB LENS_BUDGET -> falls back on glass Vulkan.
+     */
+    umber_lens huge_lens = {
+        .deviation = 1.0f, .opacity = 1.0f, .tint = {1.0f, 1.0f, 1.0f, 0.25f}, .backdrop = 1, .fallbacks = 1};
+    umber_command bud4[4] = {
+        {.kind = UMBER_TURN, .element = 1, .x = 64, .y = 28, .w = 32, .h = 32, .p = {30.0f}, .ref = 3},
+        {.kind = UMBER_LENS, .element = 2, .x = 0, .y = 0, .w = 2100, .h = 2100, .ref = 0},
+        {.kind = UMBER_TURN, .element = 2, .x = 64, .y = 28, .w = 32, .h = 32, .p = {-35.0f}, .ref = 1},
+        {.kind = UMBER_FILL, .element = 3, .x = 64, .y = 28, .w = 32, .h = 32, .colour = RGBA(240, 60, 40, 255)},
+    };
+    umber_command bud5[5];
+    memcpy(bud5, bud4, sizeof bud4);
+    bud5[4] = with5[4];
+    umber_frame bfr4 = {
+        .commands = bud4, .count = 4, .lenses = &huge_lens, .lens_count = 1, .clear = RGBA(12, 16, 24, 255)};
+    umber_frame bfr5 = {
+        .commands = bud5, .count = 5, .lenses = &huge_lens, .lens_count = 1, .clear = RGBA(12, 16, 24, 255)};
+    umber_capture bcap4 = {.width = 128, .height = 96, .frames = &bfr4, .frame_count = 1};
+    umber_capture bcap5 = {.width = 128, .height = 96, .frames = &bfr5, .frame_count = 1};
+
+    uint32_t absent_id = 99999;
+    uint32_t drop99 = 99;
+    umber_autopsy_filter noop_flt = {.without_elements = &absent_id, .without_element_count = 1};
+    umber_autopsy_filter drop99_flt = {.without_elements = &drop99, .without_element_count = 1};
+    umber_autopsy_filter nolens_flt = {.without_kinds = 1u << UMBER_LENS};
+
+    /* 1. Unfiltered baselines (glass & fallback). */
+    run_spy_pixel_check(true, UMBER_GLASS_FULL, &fr4, &cap4, NULL, 1, 0);
+    run_spy_pixel_check(true, UMBER_GLASS_FALLBACK, &fr4, &cap4, NULL, 0, 1);
+
+    /* 2. No-op filter on BOTH no-glass Vulkan backend AND budget-fallback Vulkan fixture. */
+    run_spy_pixel_check(false, UMBER_GLASS_FULL, &fr4, &cap4, &noop_flt, 0, 1);
+    run_spy_pixel_check(true, UMBER_GLASS_FULL, &bfr4, &bcap4, &noop_flt, 0, 1);
+
+    /* 3. Active filter removing elem 99 preserves exact pixels in glass, fallback, no-glass, and budget-fallback. */
+    run_spy_pixel_check(true, UMBER_GLASS_FULL, &fr4, &cap5, &drop99_flt, 1, 0);
+    run_spy_pixel_check(true, UMBER_GLASS_FALLBACK, &fr4, &cap5, &drop99_flt, 0, 1);
+    run_spy_pixel_check(false, UMBER_GLASS_FULL, &fr4, &cap5, &drop99_flt, 0, 1);
+    run_spy_pixel_check(true, UMBER_GLASS_FULL, &bfr4, &bcap5, &drop99_flt, 0, 1);
+
+    /* 4. Ablating lens keeps outer +30 turn and never resurrects fallback -35 turn. */
+    umber_command no_lens_ref[2] = {
+        {.kind = UMBER_TURN, .element = 1, .x = 64, .y = 28, .w = 32, .h = 32, .p = {30.0f}, .ref = 1},
+        {.kind = UMBER_FILL, .element = 3, .x = 64, .y = 28, .w = 32, .h = 32, .colour = RGBA(240, 60, 40, 255)},
+    };
+    umber_frame fr_nolens = {.commands = no_lens_ref, .count = 2, .clear = RGBA(12, 16, 24, 255)};
+    run_spy_pixel_check(true, UMBER_GLASS_FULL, &fr_nolens, &cap4, &nolens_flt, 0, 0);
+
+    /* 5. TURN, LENS, TURN, FILL produces only lens and fill primitive ablations (never absent kinds). */
+    char why[512] = "";
+    umber_vulkan_options vopts = {.frames_in_flight = 2, .validation = true, .cpu = true, .cpu_lenses = true};
+    umber_backend *b = umber_vulkan_open(&vopts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 128, 96, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_autopsy_options popts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_elements = true, .glass = UMBER_GLASS_FULL};
+    umber_autopsy_report rep = {0};
+    assert(umber_autopsy_run(g, t, &cap4, &popts, &rep, why, sizeof why) == 1);
+    assert(rep.primitive_count == 2);
+    for (uint32_t i = 0; i < rep.primitive_count; i++) {
+        assert(rep.primitives[i].kind == UMBER_LENS || rep.primitives[i].kind == UMBER_FILL);
+    }
+    umber_autopsy_free(&rep);
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("test_turn_lens_fallback_pixel_parity OK");
+}
+
+/* Deterministic mock backend for testing paired medians, floor subtraction, additivity,
+ * signed draw deltas, GPU timestamp unavailability, skipped draws, >512 elements, and
+ * exact filtered turn semantics (capturing every submitted plan's instance rotation). */
+typedef struct mock_backend {
+    umber_backend base;
+    int width;
+    int height;
+    bool gpu_timed;
+    bool skip_draws;
+    bool fail_draw;
+    bool fail_finish;
+    int deferred_finish_left;
+    bool extra_draw_on_single;
+    bool paired_script;
+    bool frame_cost_by_count;
+    bool overflow_on_second_full;
+    bool last_is_watch;
+    uint32_t full_finish_calls;
+    umber_target *watch_target;
+    uint32_t script_full_idx;
+    uint32_t script_noshadow_idx;
+    uint32_t script_nofill_idx;
+    uint64_t override_fill_pixels;
+    uint64_t call_idx;
+    uint64_t last_gpu_ns;
+    uint32_t last_pass_count;
+    umber_pass_time last_passes[4];
+    float last_fill_cos;
+    float last_fill_sin;
+    bool saw_fill_turned;
+    char error[128];
+} mock_backend;
+
+typedef struct mock_target {
+    umber_target base;
+} mock_target;
+
+static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) {
+    return 1;
+}
+static void mock_drop_image(umber_backend *b, uint32_t slot) {}
+static umber_target *mock_offscreen(umber_backend *b, int w, int h, int bg, char *why, size_t why_size) {
+    mock_backend *m = (mock_backend *)b;
+    mock_target *t = calloc(1, sizeof *t);
+    t->base.backend = b;
+    t->base.background = bg;
+    m->width = w;
+    m->height = h;
+    return &t->base;
+}
+static int mock_resize(umber_target *t, int w, int h) {
+    mock_backend *m = (mock_backend *)t->backend;
+    m->width = w;
+    m->height = h;
+    return 1;
+}
+static void mock_size(const umber_target *t, int *w, int *h) {
+    mock_backend *m = (mock_backend *)t->backend;
+    *w = m->width;
+    *h = m->height;
+}
+static void mock_capture(umber_target *t) {}
+static int mock_captured(const umber_target *t, int *w, int *h) {
+    return 0;
+}
+static int mock_read(umber_target *t, uint8_t *rgba, size_t cap) {
+    return 0;
+}
+static int mock_done(umber_target *t) {
+    return 1;
+}
+static int mock_ready(umber_target *t) {
+    return 1;
+}
+static void mock_close_target(umber_target *t) {
+    free(t);
+}
+static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan, umber_record *rec) {
+    mock_backend *m = (mock_backend *)b;
+    if (m->fail_draw) {
+        snprintf(m->error, sizeof m->error, "mock draw failed");
+        return 0;
+    }
+    if (m->skip_draws) {
+        return UMBER_FRAME_SKIPPED;
+    }
+    uint64_t drift = m->call_idx++ * 50u;
+    uint64_t gpu = 1000u + drift;
+    uint64_t cpu = 500u + drift;
+    uint32_t draws = 0;
+    if (plan->instance_count > 0) {
+        m->saw_fill_turned = false;
+    }
+    bool has_fill = false, has_shadow = false;
+    for (uint32_t i = 0; i < plan->instance_count; i++) {
+        uint32_t k = plan->instances[i].meta[0];
+        if (k == UMBER_I_FILL) {
+            has_fill = true;
+            gpu += 3000u;
+            cpu += 200u;
+            if ((plan->instances[i].meta[3] & UMBER_TURNED) != 0) {
+                m->saw_fill_turned = true;
+                m->last_fill_cos = plan->instances[i].p2[0];
+                m->last_fill_sin = plan->instances[i].p2[1];
+            }
+        } else if (k == UMBER_I_SHADOW) {
+            has_shadow = true;
+            gpu += 7000u;
+            cpu += 400u;
+        }
+    }
+    if (m->paired_script && t == m->watch_target) {
+        /* 3 rounds (no probe when --no-elements): full=[100,200,300], no-shadow=[90,100,290] -> paired median 10. */
+        static const uint64_t FULL_SEQ[3] = {100u, 200u, 300u};
+        static const uint64_t NOSHAD_SEQ[3] = {90u, 100u, 290u};
+        static const uint64_t NOFILL_SEQ[3] = {80u, 180u, 280u};
+        if (has_fill && has_shadow) {
+            gpu = FULL_SEQ[(m->script_full_idx++) % 3u];
+        } else if (has_fill && !has_shadow) {
+            gpu = NOSHAD_SEQ[(m->script_noshadow_idx++) % 3u];
+        } else if (!has_fill && has_shadow) {
+            gpu = NOFILL_SEQ[(m->script_nofill_idx++) % 3u];
+        } else {
+            gpu = 50u;
+        }
+        cpu = gpu;
+    } else if (m->frame_cost_by_count && t == m->watch_target) {
+        gpu = plan->instance_count == 1 ? 100u : plan->instance_count >= 7 ? 80000u : 50u;
+        cpu = gpu;
+    }
+    if (plan->instance_count > 0) {
+        draws = m->extra_draw_on_single && plan->instance_count == 1 ? 2u : 1u;
+    }
+    rec->draws = draws;
+    rec->pipeline_binds = draws;
+    rec->descriptor_binds = draws;
+    rec->cpu_ns[UMBER_SPAN_INTAKE] = 0;
+    rec->cpu_ns[UMBER_SPAN_BATCH] = 0;
+    rec->cpu_ns[UMBER_SPAN_RECORD] = cpu;
+    m->last_gpu_ns = gpu;
+    m->last_is_watch = (t == m->watch_target);
+    m->last_pass_count = 1;
+    snprintf(m->last_passes[0].name, sizeof m->last_passes[0].name, "main");
+    m->last_passes[0].element = 0;
+    m->last_passes[0].gpu_ns = gpu;
+    return UMBER_FRAME_DRAWN;
+}
+static int mock_apart(umber_backend *b) {
+    return 0;
+}
+static int mock_lost(umber_backend *b) {
+    return 0;
+}
+static int mock_finish(umber_backend *b, umber_record *rec) {
+    mock_backend *m = (mock_backend *)b;
+    if (m->fail_finish) {
+        snprintf(m->error, sizeof m->error, "mock finish failed");
+        return 0;
+    }
+    if (m->deferred_finish_left > 0) {
+        m->deferred_finish_left--;
+        return 1;
+    }
+    if (m->override_fill_pixels > 0) {
+        if ((rec->recorded & UMBER_RECORD_KINDS) != 0 && rec->kind_instances[UMBER_STAT_FILL] > 0) {
+            rec->kind_pixels[UMBER_STAT_FILL] = m->override_fill_pixels;
+        }
+        if ((rec->recorded & UMBER_RECORD_ELEMENTS) != 0 && rec->element_count > 0) {
+            rec->elements[0].pixels = m->override_fill_pixels;
+        }
+    }
+    if (m->overflow_on_second_full && m->last_is_watch && rec->instances > 0 && ++m->full_finish_calls >= 2) {
+        rec->flags |= UMBER_RECORD_ELEMENTS_OVERFLOW;
+    }
+    if (m->gpu_timed) {
+        rec->flags |= UMBER_RECORD_GPU_TIMED;
+        rec->gpu_ns = m->last_gpu_ns;
+        if (rec->recorded & UMBER_RECORD_PASSES) {
+            rec->pass_count = m->last_pass_count;
+            memcpy(rec->passes, m->last_passes, m->last_pass_count * sizeof *rec->passes);
+        }
+    }
+    return 1;
+}
+static int mock_prepare(umber_backend *b, const umber_plan *plan) {
+    return 1;
+}
+static uint64_t mock_memory(umber_backend *b) {
+    return 4096;
+}
+static const char *mock_error(umber_backend *b) {
+    return ((mock_backend *)b)->error;
+}
+static void mock_destroy(umber_backend *b) {
+    free(b);
+}
+
+static const umber_backend_ops MOCK_OPS = {
+    .image = mock_image,
+    .drop_image = mock_drop_image,
+    .offscreen = mock_offscreen,
+    .resize = mock_resize,
+    .size = mock_size,
+    .capture = mock_capture,
+    .captured = mock_captured,
+    .read = mock_read,
+    .done = mock_done,
+    .close_target = mock_close_target,
+    .frame = mock_frame,
+    .apart = mock_apart,
+    .lost = mock_lost,
+    .ready = mock_ready,
+    .finish = mock_finish,
+    .prepare = mock_prepare,
+    .memory = mock_memory,
+    .error = mock_error,
+    .destroy = mock_destroy,
+};
+
+static void spy_overlay_cb(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    bool *saw_finished = data;
+    if (view->finished != NULL) {
+        *saw_finished = true;
+    }
+}
+
+static void test_deterministic_mock_backend(void) {
+    mock_backend *m = calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->base.ops = &MOCK_OPS;
+    m->gpu_timed = true;
+    m->extra_draw_on_single = true;
+    char why[256] = "";
+    umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&m->base, 512, 512, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    /* 1. Exact paired medians, floor subtraction, additivity, signed negative draws_delta. */
+    umber_command cmds[2] = {
+        {.kind = UMBER_FILL, .element = 10, .x = 0, .y = 0, .w = 40, .h = 40, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_SHADOW,
+         .element = 20,
+         .x = 10,
+         .y = 10,
+         .w = 50,
+         .h = 50,
+         .colour = RGBA(0, 0, 0, 200),
+         .p = {4.0f}},
+    };
+    umber_frame fr = {.commands = cmds, .count = 2};
+    umber_capture cap = {.width = 512, .height = 512, .frames = &fr, .frame_count = 1};
+    umber_autopsy_options opts = {.rounds = 5, .warmup = 1, .seed = 123};
+    umber_autopsy_report rep = {0};
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+    assert(rep.gpu_available && rep.gpu_samples == 5);
+    assert(fabs(rep.audit.scene_gpu_ns - 10000.0) <= 200.0);
+    assert(rep.primitive_count == 2);
+    assert(rep.primitives[0].kind == UMBER_SHADOW && fabs(rep.primitives[0].delta_gpu_ns - 7000.0) <= 200.0);
+    assert(rep.primitives[1].kind == UMBER_FILL && fabs(rep.primitives[1].delta_gpu_ns - 3000.0) <= 200.0);
+    assert(rep.primitives[0].draws_delta == -1 && rep.primitives[1].draws_delta == -1);
+    assert(fabs(rep.audit.prim_accounted_gpu - 1.0) < 0.05);
+    assert(!rep.audit.noisy);
+
+    /* Signed draws_delta round-trips through JSON cleanly. */
+    size_t jlen = umber_autopsy_json(&rep, NULL, 0);
+    char *jbuf = malloc(jlen + 1);
+    assert(jbuf != NULL && umber_autopsy_json(&rep, jbuf, jlen + 1) == jlen);
+    umber_autopsy_report parsed = {0};
+    assert(umber_autopsy_parse_json(jbuf, jlen, &parsed, why, sizeof why) == 1);
+    assert(parsed.primitives[0].draws_delta == -1 && parsed.elements[0].draws_delta == -1);
+    free(jbuf);
+    umber_autopsy_free(&parsed);
+    umber_autopsy_free(&rep);
+
+    /* 1b. Exact paired median vs difference-of-medians: full=[100,200,300], without-shadow=[90,100,290].
+     * Paired diffs [10,100,10] have median 10, strictly different from diff-of-medians (200 - 100 = 100). */
+    m->paired_script = true;
+    m->watch_target = t;
+    m->extra_draw_on_single = false;
+    m->script_full_idx = 0;
+    m->script_noshadow_idx = 0;
+    m->script_nofill_idx = 0;
+    umber_autopsy_options popts = {.rounds = 3, .warmup = 0, .warmup_disabled = true, .no_elements = true, .seed = 777};
+    assert(umber_autopsy_run(g, t, &cap, &popts, &rep, why, sizeof why) == 1);
+    assert(m->script_full_idx == 3 && m->script_noshadow_idx == 3);
+    assert(fabs(rep.full.gpu.p50_ns - 200.0) < 1e-6);
+    bool saw_paired_shadow = false;
+    for (uint32_t i = 0; i < rep.primitive_count; i++) {
+        if (rep.primitives[i].kind == UMBER_SHADOW) {
+            saw_paired_shadow = true;
+            assert(fabs(rep.primitives[i].without_gpu.p50_ns - 100.0) < 1e-6);
+            assert(fabs(rep.primitives[i].delta_gpu_ns - 10.0) < 1e-6);
+            assert(fabs(rep.primitives[i].delta_cpu_ns - 10.0) < 1e-6);
+        }
+    }
+    assert(saw_paired_shadow);
+    umber_autopsy_free(&rep);
+    m->paired_script = false;
+
+    /* 1c. Exact 128-bit sequence pixel averaging: 5 frames x 4e18 overflows uint64 sum, exact mean == 4e18. */
+    umber_command huge_px_cmd = {
+        .kind = UMBER_FILL, .element = 7, .x = 0, .y = 0, .w = 10, .h = 10, .colour = RGBA(255, 255, 255, 255)};
+    umber_frame five_fr[5];
+    for (int i = 0; i < 5; i++) {
+        five_fr[i] = (umber_frame){.commands = &huge_px_cmd, .count = 1};
+    }
+    umber_capture five_cap = {.width = 512, .height = 512, .frames = five_fr, .frame_count = 5};
+    m->override_fill_pixels = UINT64_C(4000000000000000000);
+    umber_autopsy_options avg_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_primitives = true, .top_elements = 1};
+    assert(umber_autopsy_run(g, t, &five_cap, &avg_opts, &rep, why, sizeof why) == 1);
+    assert(rep.full.total_pixels == UINT64_C(4000000000000000000));
+    assert(rep.full.kind_pixels[UMBER_STAT_FILL] == UINT64_C(4000000000000000000));
+    assert(rep.element_count == 1 && rep.elements[0].pixels == UINT64_C(4000000000000000000));
+    umber_autopsy_free(&rep);
+    m->override_fill_pixels = 0;
+
+    /* 2. Unavailable GPU timestamps preserve CPU stats and set gpu_available=false. */
+    m->gpu_timed = false;
+    m->extra_draw_on_single = false;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+    assert(!rep.gpu_available && rep.gpu_samples == 0);
+    assert(rep.full.gpu.p50_ns == 0.0 && rep.audit.scene_gpu_ns == 0.0);
+    assert(rep.full.cpu.p50_ns > 0.0 && rep.audit.scene_cpu_ns > 0.0);
+    assert(rep.primitives[0].kind == UMBER_SHADOW && rep.primitives[0].delta_cpu_ns > 0.0);
+    umber_autopsy_diff_report ndiff = {0};
+    assert(umber_autopsy_diff(&rep, &rep, &ndiff, why, sizeof why) == 1);
+    assert(!ndiff.gpu_available);
+    size_t dlen = umber_autopsy_diff_json(&ndiff, NULL, 0);
+    char *dbuf = malloc(dlen + 1);
+    assert(dbuf != NULL && umber_autopsy_diff_json(&ndiff, dbuf, dlen + 1) == dlen);
+    assert(strstr(dbuf, "\"gpu_available\":false") != NULL);
+    assert(strstr(dbuf, "\"full_gpu\":{\"comparable\":false,\"base_ns\":null") != NULL);
+    free(dbuf);
+    umber_autopsy_diff_free(&ndiff);
+    umber_autopsy_free(&rep);
+
+    /* 3. Skipped draw fails cleanly rather than reporting zero-ns frame; core remains safe for finish(NULL). */
+    m->gpu_timed = true;
+    m->skip_draws = true;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 0 && strstr(why, "skipped") != NULL);
+    assert(umber_finish(g, NULL) == 1);
+    m->skip_draws = false;
+
+    /* 4. Exact unfiltered and filtered TURN + LENS fallback semantics verified on submitted plan instances. */
+    umber_lens lens = {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 1, .fallbacks = 1};
+    umber_command turn_cmds[5] = {
+        {.kind = UMBER_TURN, .element = 1, .x = 64, .y = 28, .w = 32, .h = 32, .p = {30.0f}, .ref = 3},
+        {.kind = UMBER_LENS, .element = 2, .x = 8, .y = 8, .w = 36, .h = 36, .ref = 0},
+        {.kind = UMBER_TURN, .element = 2, .x = 64, .y = 28, .w = 32, .h = 32, .p = {-45.0f}, .ref = 1},
+        {.kind = UMBER_FILL, .element = 3, .x = 64, .y = 28, .w = 32, .h = 32, .colour = RGBA(240, 60, 40, 255)},
+        {.kind = UMBER_SHADOW,
+         .element = 99,
+         .x = 0,
+         .y = 0,
+         .w = 4,
+         .h = 4,
+         .colour = RGBA(0, 0, 0, 255),
+         .p = {2.0f}},
+    };
+    umber_frame tfr4 = {.commands = turn_cmds, .count = 4, .lenses = &lens, .lens_count = 1};
+    umber_capture tcap4 = {.width = 128, .height = 96, .frames = &tfr4, .frame_count = 1};
+    umber_frame tfr = {.commands = turn_cmds, .count = 5, .lenses = &lens, .lens_count = 1};
+    umber_capture tcap = {.width = 128, .height = 96, .frames = &tfr, .frame_count = 1};
+    uint32_t drop99 = 99;
+    umber_autopsy_options topts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .no_elements = true,
+        .glass = UMBER_GLASS_FULL,
+    };
+    /* Unfiltered 4-command baseline preserves +30 deg in glass mode and -45 deg in fallback mode. */
+    assert(umber_autopsy_run(g, t, &tcap4, &topts, &rep, why, sizeof why) == 1);
+    assert(m->saw_fill_turned && fabsf(m->last_fill_sin - sinf(30.0f * 3.14159265f / 180.0f)) < 1e-4f);
+    umber_autopsy_free(&rep);
+    topts.glass = UMBER_GLASS_FALLBACK;
+    assert(umber_autopsy_run(g, t, &tcap4, &topts, &rep, why, sizeof why) == 1);
+    assert(m->saw_fill_turned && fabsf(m->last_fill_sin - sinf(-45.0f * 3.14159265f / 180.0f)) < 1e-4f);
+    umber_autopsy_free(&rep);
+    /* Filtered rewrite dropping elem 99 in glass mode must keep +30 deg rotation on FILL. */
+    topts.glass = UMBER_GLASS_FULL;
+    topts.filter = (umber_autopsy_filter){.without_elements = &drop99, .without_element_count = 1};
+    assert(umber_autopsy_run(g, t, &tcap, &topts, &rep, why, sizeof why) == 1);
+    assert(m->saw_fill_turned && fabsf(m->last_fill_sin - sinf(30.0f * 3.14159265f / 180.0f)) < 1e-4f);
+    umber_autopsy_free(&rep);
+
+    /* Ablating lens in glass mode must NOT resurrect fallback -45 deg turn; FILL keeps +30 deg. */
+    topts.filter = (umber_autopsy_filter){.without_kinds = 1u << UMBER_LENS};
+    assert(umber_autopsy_run(g, t, &tcap, &topts, &rep, why, sizeof why) == 1);
+    assert(m->saw_fill_turned && fabsf(m->last_fill_sin - sinf(30.0f * 3.14159265f / 180.0f)) < 1e-4f);
+    umber_autopsy_free(&rep);
+
+    /* Filtered rewrite dropping elem 99 in fallback mode must apply fallback -45 deg turn on FILL. */
+    topts.glass = UMBER_GLASS_FALLBACK;
+    topts.filter = (umber_autopsy_filter){.without_elements = &drop99, .without_element_count = 1};
+    assert(umber_autopsy_run(g, t, &tcap, &topts, &rep, why, sizeof why) == 1);
+    assert(m->saw_fill_turned && fabsf(m->last_fill_sin - sinf(-45.0f * 3.14159265f / 180.0f)) < 1e-4f);
+    umber_autopsy_free(&rep);
+
+    /* 5. Element overflow accounting:
+     * 5a. Exactly 512 tagged elements must not set elements_truncated. */
+    umber_command exact512[512];
+    for (uint32_t i = 0; i < 512; i++) {
+        exact512[i] = (umber_command){.kind = UMBER_FILL,
+                                      .element = i + 1,
+                                      .x = (float)(i % 50) * 2.0f,
+                                      .y = (float)(i / 50) * 2.0f,
+                                      .w = 2.0f,
+                                      .h = 2.0f,
+                                      .colour = RGBA(100, 100, 100, 255)};
+    }
+    umber_frame fr512 = {.commands = exact512, .count = 512};
+    umber_capture cap512 = {.width = 512, .height = 512, .frames = &fr512, .frame_count = 1};
+    umber_autopsy_options big_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .top_elements = 4, .no_primitives = true};
+    assert(umber_autopsy_run(g, t, &cap512, &big_opts, &rep, why, sizeof why) == 1);
+    assert(!rep.elements_truncated);
+    umber_autopsy_free(&rep);
+
+    /* 5b. 512 small fills + 513th culled zero-width 250x250 border must set elements_truncated,
+     * must NOT invent 62,500 pixels, and must NOT rank #513 ahead of measured elements. */
+    umber_command over513[513];
+    memcpy(over513, exact512, sizeof exact512);
+    over513[512] = (umber_command){.kind = UMBER_BORDER,
+                                   .element = 513,
+                                   .x = 0,
+                                   .y = 0,
+                                   .w = 250.0f,
+                                   .h = 250.0f,
+                                   .colour = RGBA(255, 0, 0, 255),
+                                   .p = {0.0f}};
+    umber_frame fr513 = {.commands = over513, .count = 513};
+    umber_capture cap513 = {.width = 512, .height = 512, .frames = &fr513, .frame_count = 1};
+    assert(umber_autopsy_run(g, t, &cap513, &big_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated && rep.element_count == 4);
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        assert(rep.elements[i].element != 513);
+    }
+    umber_autopsy_free(&rep);
+    umber_autopsy_options all_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .all_elements = true, .no_primitives = true};
+    assert(umber_autopsy_run(g, t, &cap513, &all_opts, &rep, why, sizeof why) == 1);
+    bool saw513 = false;
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        if (rep.elements[i].element == 513) {
+            saw513 = true;
+            assert(rep.elements[i].instances == 0 && rep.elements[i].pixels == 0);
+        }
+    }
+    assert(saw513);
+    umber_autopsy_free(&rep);
+
+    /* 5c. Two-frame >512-element selection finds heavy measured element #9000 in frame 2. */
+    umber_command f0_cmds[520];
+    for (uint32_t i = 0; i < 520; i++) {
+        f0_cmds[i] = (umber_command){.kind = UMBER_FILL,
+                                     .element = i + 1,
+                                     .x = (float)(i % 50) * 2.0f,
+                                     .y = (float)(i / 50) * 2.0f,
+                                     .w = 2.0f,
+                                     .h = 2.0f,
+                                     .colour = RGBA(100, 100, 100, 255)};
+    }
+    umber_command f1_cmd = {.kind = UMBER_SHADOW,
+                            .element = 9000,
+                            .x = 0,
+                            .y = 0,
+                            .w = 500,
+                            .h = 500,
+                            .colour = RGBA(0, 0, 0, 255),
+                            .p = {2.0f}};
+    umber_frame two_fr[2] = {
+        {.commands = f0_cmds, .count = 520},
+        {.commands = &f1_cmd, .count = 1},
+    };
+    umber_capture big_cap = {.width = 512, .height = 512, .frames = two_fr, .frame_count = 2};
+    assert(umber_autopsy_run(g, t, &big_cap, &big_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated);
+    assert(rep.element_count == 4 && rep.elements[0].element == 9000);
+    umber_autopsy_free(&rep);
+
+    /* 5d. Partial element attribution across frames: element #9000 recorded in frame 0 (250x250 = 63,504 px)
+     * and overflowed past UMBER_MAX_ELEMENTS in frame 1 must not be published as a half-average (31,752 px). */
+    umber_command big_box = {.kind = UMBER_FILL,
+                             .element = 9000,
+                             .x = 0,
+                             .y = 0,
+                             .w = 250.0f,
+                             .h = 250.0f,
+                             .colour = RGBA(20, 200, 40, 255)};
+    umber_command ov_frame[513];
+    memcpy(ov_frame, exact512, sizeof exact512);
+    ov_frame[512] = big_box;
+    umber_frame partial_fr[2] = {
+        {.commands = &big_box, .count = 1},
+        {.commands = ov_frame, .count = 513},
+    };
+    umber_capture partial_cap = {.width = 512, .height = 512, .frames = partial_fr, .frame_count = 2};
+    assert(umber_autopsy_run(g, t, &partial_cap, &big_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated && rep.element_count == 4);
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        assert(rep.elements[i].element != 9000);
+    }
+    umber_autopsy_free(&rep);
+    assert(umber_autopsy_run(g, t, &partial_cap, &all_opts, &rep, why, sizeof why) == 1);
+    bool saw_partial_9000 = false;
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        if (rep.elements[i].element == 9000) {
+            saw_partial_9000 = true;
+            assert(rep.elements[i].commands == 0 && rep.elements[i].instances == 0 && rep.elements[i].pixels == 0);
+            assert(rep.elements[i].delta_gpu_ns > 0.0);
+        }
+    }
+    assert(saw_partial_9000);
+    umber_autopsy_free(&rep);
+
+    /* 5e. Measured top-N excludes incomplete rows even when top_elements exceeds complete_elems. */
+    umber_autopsy_options top513_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .top_elements = 513, .no_primitives = true};
+    assert(umber_autopsy_run(g, t, &partial_cap, &top513_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated && rep.element_count == 512);
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        assert(rep.elements[i].element != 9000);
+    }
+    umber_autopsy_free(&rep);
+
+    /* 5f. --no-elements skips the element probe yet still sets elements_truncated across all rounds. */
+    umber_autopsy_options noelem_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_elements = true, .no_primitives = true};
+    assert(umber_autopsy_run(g, t, &cap513, &noelem_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated && rep.element_count == 0);
+    umber_autopsy_free(&rep);
+    m->overflow_on_second_full = true;
+    m->watch_target = t;
+    m->full_finish_calls = 0;
+    noelem_opts.rounds = 2;
+    assert(umber_autopsy_run(g, t, &cap, &noelem_opts, &rep, why, sizeof why) == 1);
+    assert(m->full_finish_calls == 2 && rep.elements_truncated && rep.element_count == 0);
+    umber_autopsy_free(&rep);
+    m->overflow_on_second_full = false;
+
+    /* 5g. Overflowed UMBER_TURN commands mark element #9000 incomplete and set elements_truncated. */
+    umber_command turn_ov[515];
+    memcpy(turn_ov, exact512, sizeof exact512);
+    for (uint32_t i = 0; i < 3; i++) {
+        turn_ov[512 + i] = (umber_command){.kind = UMBER_TURN, .element = 9000, .p = {15.0f}, .ref = 0};
+    }
+    umber_frame turn_ov_fr[2] = {
+        {.commands = &big_box, .count = 1},
+        {.commands = turn_ov, .count = 515},
+    };
+    umber_capture turn_ov_cap = {.width = 512, .height = 512, .frames = turn_ov_fr, .frame_count = 2};
+    assert(umber_autopsy_run(g, t, &turn_ov_cap, &big_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated && rep.element_count == 4);
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        assert(rep.elements[i].element != 9000);
+    }
+    umber_autopsy_free(&rep);
+    assert(umber_autopsy_run(g, t, &turn_ov_cap, &all_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated);
+    bool saw_turn_9000 = false;
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        if (rep.elements[i].element == 9000) {
+            saw_turn_9000 = true;
+            assert(rep.elements[i].commands == 0 && rep.elements[i].instances == 0 && rep.elements[i].pixels == 0);
+        }
+    }
+    assert(saw_turn_9000);
+    umber_autopsy_free(&rep);
+
+    /* 5h. Unrelated overflow with element #9000 appearing only in a glass-skipped fallback keeps #9000 complete. */
+    umber_command two_9000[2] = {
+        {.kind = UMBER_FILL, .element = 9000, .x = 0, .y = 0, .w = 10.0f, .h = 10.0f, .colour = RGBA(1, 2, 3, 255)},
+        {.kind = UMBER_FILL, .element = 9000, .x = 20, .y = 0, .w = 10.0f, .h = 10.0f, .colour = RGBA(1, 2, 3, 255)},
+    };
+    umber_lens glass_skip_lens = {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 1, .fallbacks = 1};
+    umber_command glass_ov[515];
+    memcpy(glass_ov, exact512, sizeof exact512);
+    glass_ov[512] = (umber_command){
+        .kind = UMBER_FILL, .element = 513, .x = 0, .y = 0, .w = 2.0f, .h = 2.0f, .colour = RGBA(9, 9, 9, 255)};
+    glass_ov[513] = (umber_command){.kind = UMBER_LENS, .element = 1, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 0};
+    glass_ov[514] = (umber_command){
+        .kind = UMBER_FILL, .element = 9000, .x = 8, .y = 8, .w = 32.0f, .h = 32.0f, .colour = RGBA(5, 5, 5, 255)};
+    umber_frame glass_ov_fr[2] = {
+        {.commands = two_9000, .count = 2},
+        {.commands = glass_ov, .count = 515, .lenses = &glass_skip_lens, .lens_count = 1},
+    };
+    umber_capture glass_ov_cap = {.width = 512, .height = 512, .frames = glass_ov_fr, .frame_count = 2};
+    assert(umber_autopsy_run(g, t, &glass_ov_cap, &big_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated);
+    bool saw_complete_9000 = false;
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        if (rep.elements[i].element == 9000) {
+            saw_complete_9000 = true;
+            assert(rep.elements[i].commands == 1 && rep.elements[i].instances == 1 && rep.elements[i].pixels == 144);
+        }
+    }
+    assert(saw_complete_9000);
+    umber_autopsy_free(&rep);
+
+    /* 5h2. Past UMBER_MAX_LENS_ROWS (64 inactive lenses + 1 glass lens), skipped fallback #9000 stays complete. */
+    umber_command eight_9000[8];
+    for (uint32_t i = 0; i < 8; i++) {
+        eight_9000[i] = (umber_command){.kind = UMBER_FILL,
+                                        .element = 9000,
+                                        .x = (float)(i * 12),
+                                        .y = 0,
+                                        .w = 10.0f,
+                                        .h = 10.0f,
+                                        .colour = RGBA(1, 2, 3, 255)};
+    }
+    umber_lens lenses65[2] = {
+        {.deviation = 4.0f, .opacity = 0.0f, .backdrop = 1, .fallbacks = 0},
+        {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 1, .fallbacks = 1},
+    };
+    umber_command over_lens_rows[512 + 1 + 64 + 2];
+    memcpy(over_lens_rows, exact512, sizeof exact512);
+    over_lens_rows[512] = (umber_command){
+        .kind = UMBER_FILL, .element = 513, .x = 0, .y = 0, .w = 2.0f, .h = 2.0f, .colour = RGBA(9, 9, 9, 255)};
+    for (uint32_t i = 0; i < 64; i++) {
+        over_lens_rows[513 + i] =
+            (umber_command){.kind = UMBER_LENS, .element = 1, .x = 8, .y = 8, .w = 16, .h = 16, .ref = 0};
+    }
+    over_lens_rows[577] = (umber_command){.kind = UMBER_LENS, .element = 1, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 1};
+    over_lens_rows[578] = (umber_command){
+        .kind = UMBER_FILL, .element = 9000, .x = 8, .y = 8, .w = 32.0f, .h = 32.0f, .colour = RGBA(5, 5, 5, 255)};
+    umber_frame lr_fr[2] = {
+        {.commands = eight_9000, .count = 8},
+        {.commands = over_lens_rows, .count = 579, .lenses = lenses65, .lens_count = 2},
+    };
+    umber_capture lr_cap = {.width = 512, .height = 512, .frames = lr_fr, .frame_count = 2};
+    assert(umber_autopsy_run(g, t, &lr_cap, &big_opts, &rep, why, sizeof why) == 1);
+    assert(rep.elements_truncated);
+    bool saw_65lens_9000 = false;
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        if (rep.elements[i].element == 9000) {
+            saw_65lens_9000 = true;
+            assert(rep.elements[i].commands == 4 && rep.elements[i].instances == 4);
+        }
+    }
+    assert(saw_65lens_9000);
+    umber_autopsy_free(&rep);
+
+    /* 5i. Multi-frame per-frame GPU apportionment: expensive frame's small fills outrank cheap frame's large fill. */
+    umber_command cheap_big = {
+        .kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 200.0f, .h = 200.0f, .colour = RGBA(10, 20, 30, 255)};
+    umber_command exp_small[8];
+    for (uint32_t i = 0; i < 8; i++) {
+        exp_small[i] = (umber_command){.kind = UMBER_FILL,
+                                       .element = 10 + i,
+                                       .x = (float)(i * 12),
+                                       .y = 0,
+                                       .w = 10.0f,
+                                       .h = 10.0f,
+                                       .colour = RGBA(40, 50, 60, 255)};
+    }
+    umber_frame rank_fr[2] = {
+        {.commands = &cheap_big, .count = 1},
+        {.commands = exp_small, .count = 8},
+    };
+    umber_capture rank_cap = {.width = 512, .height = 512, .frames = rank_fr, .frame_count = 2};
+    m->frame_cost_by_count = true;
+    m->watch_target = t;
+    umber_autopsy_options top1_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .top_elements = 1, .no_primitives = true};
+    assert(umber_autopsy_run(g, t, &rank_cap, &top1_opts, &rep, why, sizeof why) == 1);
+    assert(rep.element_count == 1 && rep.elements[0].element >= 10 && rep.elements[0].element <= 17);
+    umber_autopsy_free(&rep);
+    m->frame_cost_by_count = false;
+
+    /* 6. Linear-time turn rewriting handles thousands of overlapping empty turns cleanly. */
+    enum { MANY_TURNS = 2000 };
+    umber_command *many = calloc(MANY_TURNS + 1, sizeof *many);
+    assert(many != NULL);
+    for (uint32_t i = 0; i < MANY_TURNS; i++) {
+        many[i] = (umber_command){.kind = UMBER_TURN, .element = 1, .p = {10.0f}, .ref = MANY_TURNS - i};
+    }
+    many[MANY_TURNS] = (umber_command){
+        .kind = UMBER_FILL, .element = 2, .x = 0, .y = 0, .w = 8, .h = 8, .colour = RGBA(255, 255, 255, 255)};
+    umber_frame many_fr = {.commands = many, .count = MANY_TURNS + 1};
+    umber_capture many_cap = {.width = 64, .height = 64, .frames = &many_fr, .frame_count = 1};
+    umber_autopsy_options many_opts = {.rounds = 1, .warmup = 0, .warmup_disabled = true, .no_elements = true};
+    assert(umber_autopsy_run(g, t, &many_cap, &many_opts, &rep, why, sizeof why) == 1);
+    assert(rep.primitive_count == 1 && rep.primitives[0].kind == UMBER_FILL);
+    umber_autopsy_free(&rep);
+    free(many);
+
+    /* 7. Implicit umber_finish(g, NULL) preserves pending retry and persistent failure, and detaches on forget. */
+    umber_record *caller_rec = calloc(1, sizeof *caller_rec);
+    assert(caller_rec != NULL);
+    umber_recording(g, UMBER_RECORD_PASSES);
+    m->gpu_timed = true;
+    m->deferred_finish_left = 1;
+    assert(umber_draw(g, t, &fr, caller_rec) == 1);
+    m->last_gpu_ns = 4000u;
+    m->last_passes[0].gpu_ns = 4000u;
+    assert(umber_finish(g, NULL) == 1);
+    assert((caller_rec->flags & UMBER_RECORD_GPU_TIMED) == 0 && caller_rec->gpu_ns == 0);
+    assert(umber_finish(g, NULL) == 1);
+    assert((caller_rec->flags & UMBER_RECORD_GPU_TIMED) != 0 && caller_rec->gpu_ns == 4000u &&
+           caller_rec->pass_count == 1);
+    m->fail_finish = true;
+    assert(umber_finish(g, NULL) == 0);
+    assert(umber_finish(g, NULL) == 0);
+    umber_forget_record(g, caller_rec);
+    free(caller_rec);
+    assert(umber_finish(g, NULL) == 1);
+    m->fail_finish = false;
+
+    /* Confirm umber_finish(g, NULL) is safe after umber_autopsy_run frees its internal record. */
+    assert(umber_autopsy_run(g, t, &cap, &avg_opts, &rep, why, sizeof why) == 1);
+    umber_autopsy_free(&rep);
+    assert(umber_finish(g, NULL) == 1);
+
+    /* 8. Failed or skipped visible draw must not clobber previously published overflow element IDs. */
+    umber_command ov7000[513], ov8000[513];
+    memcpy(ov7000, exact512, sizeof exact512);
+    memcpy(ov8000, exact512, sizeof exact512);
+    ov7000[512] = (umber_command){
+        .kind = UMBER_FILL, .element = 7000, .x = 0, .y = 0, .w = 4, .h = 4, .colour = RGBA(1, 2, 3, 255)};
+    ov8000[512] = (umber_command){
+        .kind = UMBER_FILL, .element = 8000, .x = 0, .y = 0, .w = 4, .h = 4, .colour = RGBA(1, 2, 3, 255)};
+    umber_frame fr7000 = {.commands = ov7000, .count = 513};
+    umber_frame fr8000 = {.commands = ov8000, .count = 513};
+    umber_record *rec1 = calloc(1, sizeof *rec1);
+    umber_record *rec2 = calloc(1, sizeof *rec2);
+    umber_record *rec3 = calloc(1, sizeof *rec3);
+    assert(rec1 != NULL && rec2 != NULL && rec3 != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS);
+    assert(umber_draw(g, t, &fr7000, rec1) == 1 && umber_finish(g, rec1) == 1);
+    const uint32_t *ov_ids = NULL;
+    uint32_t ov_n = 0;
+    assert(umber_overflow_elements(g, rec1, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+    assert(umber_overflow_elements(g, NULL, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+
+    m->fail_draw = true;
+    assert(umber_draw(g, t, &fr8000, rec2) == 0);
+    m->fail_draw = false;
+    assert(umber_overflow_elements(g, rec1, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+    assert(umber_overflow_elements(g, NULL, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+    assert(umber_overflow_elements(g, rec2, &ov_ids, &ov_n) == 0);
+
+    m->skip_draws = true;
+    assert(umber_draw(g, t, &fr8000, rec3) == 1);
+    m->skip_draws = false;
+    assert(umber_overflow_elements(g, rec1, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+    assert(umber_overflow_elements(g, rec3, &ov_ids, &ov_n) == 0);
+    assert(umber_overflow_elements(g, NULL, &ov_ids, &ov_n) == 0);
+    umber_forget_record(g, rec3);
+    free(rec1);
+    free(rec2);
+    free(rec3);
+
+    /* 8b. Reusing the same record buffer across background or failed visible draws preserves NULL visible lookup. */
+    umber_target *bg_mock = umber_background_target(&m->base, 128, 128, why, sizeof why);
+    umber_record *reused = calloc(1, sizeof *reused);
+    assert(bg_mock != NULL && reused != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS);
+    assert(umber_draw(g, t, &fr7000, reused) == 1 && umber_finish(g, reused) == 1);
+    assert(umber_overflow_elements(g, NULL, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+    /* Reuse buffer for a background draw overflowing #8000 -> NULL overflow stays #7000, NULL finish errors. */
+    assert(umber_draw(g, bg_mock, &fr8000, reused) == 1);
+    assert(umber_finish(g, NULL) == 0 && strstr(umber_error(g), "overwritten") != NULL);
+    assert(umber_finish(g, reused) == 1);
+    assert(umber_overflow_elements(g, reused, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 8000);
+    assert(umber_overflow_elements(g, NULL, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+    /* Reuse buffer for a failed visible draw overflowing #8000 -> NULL overflow stays #7000, NULL finish errors. */
+    m->fail_draw = true;
+    assert(umber_draw(g, t, &fr8000, reused) == 0);
+    m->fail_draw = false;
+    assert(umber_finish(g, NULL) == 0 && strstr(umber_error(g), "overwritten") != NULL);
+    assert(umber_overflow_elements(g, NULL, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+    assert(umber_overflow_elements(g, reused, &ov_ids, &ov_n) == 0);
+    umber_forget_record(g, reused);
+    free(reused);
+    umber_target_close(bg_mock);
+
+    /* 9. umber_prepare must never erase frame 0's published overflow IDs (with or without backend prepare). */
+    for (int with_prep = 0; with_prep < 2; with_prep++) {
+        umber_backend_ops ops_var = MOCK_OPS;
+        if (!with_prep) {
+            ops_var.prepare = NULL;
+        }
+        mock_backend *m0 = calloc(1, sizeof *m0);
+        assert(m0 != NULL);
+        m0->base.ops = &ops_var;
+        m0->gpu_timed = true;
+        umber *g0 = umber_open(&m0->base, NULL, 0, why, sizeof why);
+        umber_target *t0 = umber_offscreen_target(&m0->base, 128, 128, why, sizeof why);
+        umber_record *r0 = calloc(1, sizeof *r0);
+        assert(g0 != NULL && t0 != NULL && r0 != NULL);
+        umber_recording(g0, UMBER_RECORD_ELEMENTS);
+        assert(umber_draw(g0, t0, &fr7000, r0) == 1 && umber_finish(g0, r0) == 1);
+        assert(r0->frame == 0);
+        assert(umber_overflow_elements(g0, r0, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+        umber_frame empty_prep = {.clear = 0};
+        assert(umber_prepare(g0, &empty_prep) == 1);
+        assert(umber_overflow_elements(g0, r0, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+        assert(umber_overflow_elements(g0, NULL, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+        umber_forget_record(g0, r0);
+        free(r0);
+        umber_target_close(t0);
+        umber_close(g0);
+        umber_backend_close(&m0->base);
+    }
+
+    /* 10. Two live cores drawing frame 0 reject cross-core finish/overflow and zero records without mutation. */
+    mock_backend *ma = calloc(1, sizeof *ma);
+    mock_backend *mb = calloc(1, sizeof *mb);
+    assert(ma != NULL && mb != NULL);
+    ma->base.ops = &MOCK_OPS;
+    mb->base.ops = &MOCK_OPS;
+    ma->gpu_timed = true;
+    mb->gpu_timed = true;
+    umber *ga = umber_open(&ma->base, NULL, 0, why, sizeof why);
+    umber *gb = umber_open(&mb->base, NULL, 0, why, sizeof why);
+    umber_target *ta = umber_offscreen_target(&ma->base, 128, 128, why, sizeof why);
+    umber_target *tb = umber_offscreen_target(&mb->base, 128, 128, why, sizeof why);
+    umber_record *ra = calloc(1, sizeof *ra);
+    umber_record *rb = calloc(1, sizeof *rb);
+    umber_record *rb_snap = calloc(1, sizeof *rb_snap);
+    umber_record *zrec = calloc(1, sizeof *zrec);
+    umber_record *zrec_snap = calloc(1, sizeof *zrec_snap);
+    umber_record *copy_a = calloc(1, sizeof *copy_a);
+    assert(ga != NULL && gb != NULL && ta != NULL && tb != NULL && ra != NULL && rb != NULL && rb_snap != NULL &&
+           zrec != NULL && zrec_snap != NULL && copy_a != NULL);
+    bool overlay_saw_finished = false;
+    assert(umber_overlay(ga, spy_overlay_cb, &overlay_saw_finished) == 1);
+    umber_recording(ga, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES);
+    umber_recording(gb, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES);
+    assert(umber_draw(ga, ta, &fr7000, ra) == 1);
+    assert(umber_draw(gb, tb, &fr8000, rb) == 1);
+    assert(ra->frame == 0 && rb->frame == 0 && ra->core_id != 0 && rb->core_id != 0 && ra->core_id != rb->core_id);
+    /* Cross-core and zero-initialized umber_finish/overflow fail at frame 0 without mutating records or overlay. */
+    *rb_snap = *rb;
+    assert(umber_finish(ga, rb) == 0 && strstr(umber_error(ga), "belong") != NULL);
+    assert(memcmp(rb, rb_snap, sizeof *rb) == 0);
+    assert(umber_finish(ga, zrec) == 0 && strstr(umber_error(ga), "belong") != NULL);
+    assert(memcmp(zrec, zrec_snap, sizeof *zrec) == 0);
+    assert(umber_overflow_elements(ga, rb, &ov_ids, &ov_n) == 0 && ov_n == 0 && ov_ids == NULL);
+    assert(umber_overflow_elements(gb, ra, &ov_ids, &ov_n) == 0 && ov_n == 0 && ov_ids == NULL);
+    assert(umber_overflow_elements(ga, zrec, &ov_ids, &ov_n) == 0);
+    *copy_a = *ra;
+    assert(umber_overflow_elements(ga, copy_a, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 7000);
+    assert(umber_draw(ga, ta, &fr7000, copy_a) == 1);
+    assert(!overlay_saw_finished);
+    assert(umber_finish(ga, copy_a) == 1 && umber_finish(gb, rb) == 1);
+    assert(umber_overlay(ga, NULL, NULL) == 1);
+    umber_forget_record(ga, copy_a);
+    umber_forget_record(gb, rb);
+    free(rb_snap);
+    free(zrec);
+    free(zrec_snap);
+    free(copy_a);
+    free(ra);
+    free(rb);
+    umber_target_close(ta);
+    umber_target_close(tb);
+    umber_close(ga);
+    umber_close(gb);
+    umber_backend_close(&ma->base);
+    umber_backend_close(&mb->base);
+
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&m->base);
+    puts("test_deterministic_mock_backend OK");
+}
+
+static void test_json_codec_and_diff_presence(void) {
+    char why[256] = "";
+    umber_autopsy_report base = {
+        .width = 640,
+        .height = 480,
+        .frame_count = 1,
+        .rounds = 5,
+        .warmup = 2,
+        .seed = UINT64_C(0x554d42464155544f),
+        .glass = UMBER_GLASS_FULL,
+        .gpu_available = true,
+        .gpu_samples = 5,
+        .profile = "vk13/full",
+        .backend = "mock",
+    };
+    base.full.gpu.p50_ns = 12345.678;
+    base.full.cpu.p50_ns = 2345.5;
+    base.audit.scene_gpu_ns = 10000.25;
+    base.audit.scene_cpu_ns = 2000.125;
+
+    umber_autopsy_primitive p_base[2] = {
+        {.kind = UMBER_FILL,
+         .instances = 2,
+         .pixels = 100,
+         .draws_delta = 1,
+         .delta_gpu_ns = 3000.5,
+         .delta_cpu_ns = 500.25},
+        {.kind = UMBER_LENS,
+         .instances = 1,
+         .pixels = 200,
+         .draws_delta = -1,
+         .delta_gpu_ns = 7000.0,
+         .delta_cpu_ns = 800.0},
+    };
+    umber_autopsy_element e_base[2] = {
+        {.element = 10,
+         .name = "caf\xc3\xa9 \xf0\x9f\x98\x80",
+         .pixels = 100,
+         .delta_gpu_ns = 4000.0,
+         .delta_cpu_ns = 300.0},
+        {.element = 11, .name = "only-in-base", .pixels = 50, .delta_gpu_ns = 2000.0, .delta_cpu_ns = 150.0},
+    };
+    base.primitives = p_base;
+    base.primitive_count = 2;
+    base.elements = e_base;
+    base.element_count = 2;
+
+    /* 1. Exact 64-bit seed round-trip (default seed, 2^53+1, UINT64_MAX) and locale independence. */
+    const char *old_loc = setlocale(LC_NUMERIC, NULL);
+    char saved_loc[64] = "C";
+    if (old_loc != NULL) {
+        snprintf(saved_loc, sizeof saved_loc, "%s", old_loc);
+    }
+    const char *comma_locales[] = {"de_DE.UTF-8", "fr_FR.UTF-8", "pt_BR.UTF-8", "es_ES.UTF-8"};
+    for (size_t i = 0; i < sizeof comma_locales / sizeof *comma_locales; i++) {
+        if (setlocale(LC_NUMERIC, comma_locales[i]) != NULL) {
+            break;
+        }
+    }
+    uint64_t seeds[3] = {UINT64_C(0x554d42464155544f), UINT64_C(9007199254740993), UINT64_MAX};
+    for (int i = 0; i < 3; i++) {
+        base.seed = seeds[i];
+        size_t len = umber_autopsy_json(&base, NULL, 0);
+        char *buf = malloc(len + 1);
+        assert(buf != NULL && umber_autopsy_json(&base, buf, len + 1) == len);
+        assert(strstr(buf, "12345.678") != NULL);
+        umber_autopsy_report got = {0};
+        assert(umber_autopsy_parse_json(buf, len, &got, why, sizeof why) == 1);
+        assert(got.seed == seeds[i]);
+        assert(fabs(got.full.gpu.p50_ns - 12345.678) < 1e-3);
+        assert(strcmp(got.elements[0].name, "caf\xc3\xa9 \xf0\x9f\x98\x80") == 0);
+        umber_autopsy_free(&got);
+        free(buf);
+    }
+    setlocale(LC_NUMERIC, saved_loc);
+
+    /* 2. Build valid JSON to mutate for negative codec tests. */
+    base.seed = UINT64_C(0x554d42464155544f);
+    size_t vlen = umber_autopsy_json(&base, NULL, 0);
+    char *vjson = malloc(vlen + 1);
+    assert(vjson != NULL && umber_autopsy_json(&base, vjson, vlen + 1) == vlen);
+
+    umber_autopsy_report bad = {0};
+    /* 2a. Emits umber-autopsy/2; incomplete format-only object rejected. */
+    assert(strstr(vjson, "\"format\":\"umber-autopsy/2\"") != NULL);
+    const char *incomplete = "{\"format\":\"umber-autopsy/2\"}";
+    assert(umber_autopsy_parse_json(incomplete, strlen(incomplete), &bad, why, sizeof why) == 0);
+
+    /* 2a-legacy. Legacy umber-autopsy/1 parses both original 15-field and extended 18-field forms,
+     * while rejecting partial subsets of availability metadata. */
+    const char *gpu_avail_pos = strstr(vjson, "\"gpu_available\":true,");
+    const char *prof_after_v2 = strstr(vjson, "\"profile\":\"vk13/full\"");
+    assert(gpu_avail_pos != NULL && prof_after_v2 != NULL && prof_after_v2 > gpu_avail_pos);
+    char *v1_json = malloc(vlen + 1);
+    assert(v1_json != NULL);
+    size_t pre_v2 = (size_t)(gpu_avail_pos - vjson);
+    memcpy(v1_json, vjson, pre_v2);
+    memcpy(v1_json + pre_v2, prof_after_v2, vlen - (size_t)(prof_after_v2 - vjson) + 1);
+    char *fmt_slot = strstr(v1_json, "umber-autopsy/2");
+    assert(fmt_slot != NULL);
+    fmt_slot[strlen("umber-autopsy/")] = '1';
+    umber_autopsy_report leg = {0};
+    assert(umber_autopsy_parse_json(v1_json, strlen(v1_json), &leg, why, sizeof why) == 1);
+    assert(!leg.gpu_available && leg.gpu_samples == 0 && !leg.elements_truncated);
+    assert(fabs(leg.full.gpu.p50_ns - 12345.678) < 1e-3 && leg.primitive_count == 2 && leg.element_count == 2);
+    umber_autopsy_free(&leg);
+    free(v1_json);
+
+    /* Extended 18-field umber-autopsy/1 preserves explicit availability fields. */
+    char *v1_ext = malloc(vlen + 1);
+    assert(v1_ext != NULL);
+    memcpy(v1_ext, vjson, vlen + 1);
+    strstr(v1_ext, "umber-autopsy/2")[strlen("umber-autopsy/")] = '1';
+    assert(umber_autopsy_parse_json(v1_ext, vlen, &leg, why, sizeof why) == 1);
+    assert(leg.gpu_available && leg.gpu_samples == 5 && !leg.elements_truncated);
+    umber_autopsy_free(&leg);
+
+    /* Partial umber-autopsy/1 (missing gpu_samples/elements_truncated while keeping gpu_available) is rejected. */
+    const char *gs_pos = strstr(v1_ext, "\"gpu_samples\":5,");
+    const char *pf_pos = strstr(v1_ext, "\"profile\":\"vk13/full\"");
+    assert(gs_pos != NULL && pf_pos != NULL && pf_pos > gs_pos);
+    char *v1_partial = malloc(vlen + 1);
+    assert(v1_partial != NULL);
+    size_t pre_gs = (size_t)(gs_pos - v1_ext);
+    memcpy(v1_partial, v1_ext, pre_gs);
+    memcpy(v1_partial + pre_gs, pf_pos, strlen(pf_pos) + 1);
+    assert(umber_autopsy_parse_json(v1_partial, strlen(v1_partial), &bad, why, sizeof why) == 0);
+    free(v1_partial);
+    free(v1_ext);
+
+    /* 2a-syntax. Strict signed integer rejects whitespace after '-' and elements array rejects duplicate IDs. */
+    const char *neg_draw = strstr(vjson, "\"draws_delta\":-1");
+    assert(neg_draw != NULL);
+    size_t nd_off = (size_t)(neg_draw - vjson);
+    char *bad_neg = malloc(vlen + 4);
+    assert(bad_neg != NULL);
+    memcpy(bad_neg, vjson, nd_off);
+    memcpy(bad_neg + nd_off, "\"draws_delta\":- 1", 17);
+    memcpy(bad_neg + nd_off + 17, neg_draw + 16, vlen - nd_off - 16 + 1);
+    assert(umber_autopsy_parse_json(bad_neg, strlen(bad_neg), &bad, why, sizeof why) == 0);
+    free(bad_neg);
+
+    const char *elem11 = strstr(vjson, "{\"element\":11,");
+    assert(elem11 != NULL);
+    size_t e11_off = (size_t)(elem11 - vjson);
+    char *dup_eid = malloc(vlen + 1);
+    assert(dup_eid != NULL);
+    memcpy(dup_eid, vjson, vlen + 1);
+    dup_eid[e11_off + 12] = '0'; /* change 11 -> 10 to duplicate element 10 */
+    assert(umber_autopsy_parse_json(dup_eid, vlen, &bad, why, sizeof why) == 0);
+    free(dup_eid);
+
+    /* 2a-utf8-emit. Serializer sanitizes any stray invalid UTF-8 byte so emitted JSON always parses cleanly. */
+    umber_autopsy_report bad_prof = base;
+    snprintf(bad_prof.profile, sizeof bad_prof.profile, "bad\xffprof");
+    size_t slen = umber_autopsy_json(&bad_prof, NULL, 0);
+    char *sbuf = malloc(slen + 1);
+    assert(sbuf != NULL && umber_autopsy_json(&bad_prof, sbuf, slen + 1) == slen);
+    assert(umber_autopsy_parse_json(sbuf, slen, &leg, why, sizeof why) == 1);
+    assert(valid_utf8(leg.profile));
+    umber_autopsy_free(&leg);
+    free(sbuf);
+
+    /* 2b. Duplicate primitives array must be rejected. */
+    const char *p_pos = strstr(vjson, "\"primitives\":[");
+    const char *e_pos = strstr(vjson, ",\"elements\":[");
+    assert(p_pos != NULL && e_pos != NULL);
+    size_t prim_sec_len = (size_t)(e_pos - p_pos);
+    char *dup_prim = malloc(vlen + prim_sec_len + 4);
+    assert(dup_prim != NULL);
+    size_t head = (size_t)(e_pos - vjson);
+    memcpy(dup_prim, vjson, head);
+    dup_prim[head] = ',';
+    memcpy(dup_prim + head + 1, p_pos, prim_sec_len);
+    memcpy(dup_prim + head + 1 + prim_sec_len, e_pos, vlen - head + 1);
+    assert(umber_autopsy_parse_json(dup_prim, strlen(dup_prim), &bad, why, sizeof why) == 0);
+    free(dup_prim);
+
+    /* 2c. Duplicate elements array must be rejected. */
+    const char *a_pos = strstr(vjson, ",\"audit\":{");
+    assert(a_pos != NULL);
+    size_t elem_sec_len = (size_t)(a_pos - (e_pos + 1));
+    char *dup_elem = malloc(vlen + elem_sec_len + 4);
+    assert(dup_elem != NULL);
+    size_t ehead = (size_t)(a_pos - vjson);
+    memcpy(dup_elem, vjson, ehead);
+    dup_elem[ehead] = ',';
+    memcpy(dup_elem + ehead + 1, e_pos + 1, elem_sec_len);
+    memcpy(dup_elem + ehead + 1 + elem_sec_len, a_pos, vlen - ehead + 1);
+    assert(umber_autopsy_parse_json(dup_elem, strlen(dup_elem), &bad, why, sizeof why) == 0);
+    free(dup_elem);
+
+    /* 2d. RFC 8259 \uXXXX + surrogate pairs accepted; invalid escapes, surrogates, NUL, invalid UTF-8 rejected. */
+    const char *prof_key = strstr(vjson, "\"profile\":\"vk13/full\"");
+    assert(prof_key != NULL);
+    size_t p_off = (size_t)(prof_key - vjson);
+    const char *esc_cases[] = {
+        "\"profile\":\"caf\\u00e9 \\uD83D\\uDE00\"", "\"profile\":\"bad\\qescape\"", "\"profile\":\"lone\\uD800surr\"",
+        "\"profile\":\"lone\\uDC00surr\"",           "\"profile\":\"ctrl\x01char\"", "\"profile\":\"nul\\u0000cut\"",
+        "\"pro\\u0000file\":\"vk13/full\"",          "\"profile\":\"bad\xffutf8\"",  "\"profile\":\"over\xc0\xaflog\"",
+        "\"profile\":\"surr\xed\xa0\x80utf8\"",
+    };
+    for (int i = 0; i < 10; i++) {
+        char *mut = malloc(vlen + 128);
+        assert(mut != NULL);
+        memcpy(mut, vjson, p_off);
+        size_t rep_len = strlen(esc_cases[i]);
+        memcpy(mut + p_off, esc_cases[i], rep_len);
+        memcpy(mut + p_off + rep_len, vjson + p_off + strlen("\"profile\":\"vk13/full\""),
+               vlen - p_off - strlen("\"profile\":\"vk13/full\"") + 1);
+        int ok = umber_autopsy_parse_json(mut, strlen(mut), &bad, why, sizeof why);
+        if (i == 0) {
+            assert(ok == 1 && strcmp(bad.profile, "caf\xc3\xa9 \xf0\x9f\x98\x80") == 0);
+            umber_autopsy_free(&bad);
+        } else {
+            assert(ok == 0);
+        }
+        free(mut);
+    }
+
+    /* 2d-maps. Missing keys in passes, cpu_spans, kinds, and pass_delta_gpu_ns must be rejected. */
+    const char *empty_passes_s = strstr(vjson, "\"passes\":{");
+    const char *counts_after_p = strstr(vjson, ",\"counts\":{");
+    assert(empty_passes_s != NULL && counts_after_p != NULL);
+    char *miss_pass = malloc(vlen + 32);
+    assert(miss_pass != NULL);
+    size_t mp_off = (size_t)(empty_passes_s - vjson);
+    memcpy(miss_pass, vjson, mp_off);
+    memcpy(miss_pass + mp_off, "\"passes\":{}", 11);
+    memcpy(miss_pass + mp_off + 11, counts_after_p, vlen - (size_t)(counts_after_p - vjson) + 1);
+    assert(umber_autopsy_parse_json(miss_pass, strlen(miss_pass), &bad, why, sizeof why) == 0);
+    free(miss_pass);
+
+    const char *map_drops[] = {
+        ",\"wait\":{\"p50_ns\":0.000,\"p95_ns\":0.000,\"p99_ns\":0.000,\"min_ns\":0.000,\"max_ns\":0.000,\"iqr_ns\":0."
+        "000,\"mad_ns\":0.000}",
+        ",\"punch\":{\"instances\":0,\"pixels\":0}",
+        ",\"other\":0.000",
+    };
+    for (int i = 0; i < 3; i++) {
+        const char *hit = strstr(vjson, map_drops[i]);
+        assert(hit != NULL);
+        size_t h_off = (size_t)(hit - vjson);
+        size_t h_len = strlen(map_drops[i]);
+        char *mut = malloc(vlen + 1);
+        assert(mut != NULL);
+        memcpy(mut, vjson, h_off);
+        memcpy(mut + h_off, hit + h_len, vlen - h_off - h_len + 1);
+        assert(umber_autopsy_parse_json(mut, strlen(mut), &bad, why, sizeof why) == 0);
+        free(mut);
+    }
+
+    /* 2e. Multibyte UTF-8 truncation at 63-byte profile boundary keeps valid UTF-8. */
+    char long_prof[96];
+    memset(long_prof, 'a', 61);
+    memcpy(long_prof + 61, "\xf0\x9f\x98\x80", 4);
+    long_prof[65] = '\0';
+    char *mut_long = malloc(vlen + 128);
+    assert(mut_long != NULL);
+    memcpy(mut_long, vjson, p_off);
+    int wn = snprintf(mut_long + p_off, 128, "\"profile\":\"%s\"", long_prof);
+    memcpy(mut_long + p_off + (size_t)wn, vjson + p_off + strlen("\"profile\":\"vk13/full\""),
+           vlen - p_off - strlen("\"profile\":\"vk13/full\"") + 1);
+    assert(umber_autopsy_parse_json(mut_long, strlen(mut_long), &bad, why, sizeof why) == 1);
+    assert(valid_utf8(bad.profile) && strlen(bad.profile) == 61);
+    umber_autopsy_free(&bad);
+    free(mut_long);
+
+    /* 2f. Non-integer and overflowing uint64 seed rejected. */
+    const char *seed_key = strstr(vjson, "\"seed\":6146641935941850191");
+    assert(seed_key != NULL);
+    size_t s_off = (size_t)(seed_key - vjson);
+    const char *bad_seeds[] = {"\"seed\":1.5", "\"seed\":-1", "\"seed\":18446744073709551616"};
+    for (int i = 0; i < 3; i++) {
+        char *mut = malloc(vlen + 64);
+        assert(mut != NULL);
+        memcpy(mut, vjson, s_off);
+        size_t rl = strlen(bad_seeds[i]);
+        memcpy(mut + s_off, bad_seeds[i], rl);
+        memcpy(mut + s_off + rl, vjson + s_off + strlen("\"seed\":6146641935941850191"),
+               vlen - s_off - strlen("\"seed\":6146641935941850191") + 1);
+        assert(umber_autopsy_parse_json(mut, strlen(mut), &bad, why, sizeof why) == 0);
+        free(mut);
+    }
+
+    /* 2g. Consistency between gpu_available, gpu_samples, and rounds. */
+    const char *ga_key = strstr(vjson, "\"gpu_available\":true,\"gpu_samples\":5");
+    assert(ga_key != NULL);
+    size_t ga_off = (size_t)(ga_key - vjson);
+    size_t ga_len = strlen("\"gpu_available\":true,\"gpu_samples\":5");
+    const char *gpu_meta_cases[] = {
+        "\"gpu_available\":false,\"gpu_samples\":3", "\"gpu_available\":true,\"gpu_samples\":0",
+        "\"gpu_available\":true,\"gpu_samples\":4",  "\"gpu_available\":true,\"gpu_samples\":6",
+        "\"gpu_available\":false,\"gpu_samples\":6",
+    };
+    for (int i = 0; i < 5; i++) {
+        char *mut = malloc(vlen + 64);
+        assert(mut != NULL);
+        memcpy(mut, vjson, ga_off);
+        size_t rl = strlen(gpu_meta_cases[i]);
+        memcpy(mut + ga_off, gpu_meta_cases[i], rl);
+        memcpy(mut + ga_off + rl, vjson + ga_off + ga_len, vlen - ga_off - ga_len + 1);
+        int ok = umber_autopsy_parse_json(mut, strlen(mut), &bad, why, sizeof why);
+        if (i == 0) {
+            assert(ok == 1 && !bad.gpu_available && bad.gpu_samples == 3);
+            umber_autopsy_free(&bad);
+        } else {
+            assert(ok == 0);
+        }
+        free(mut);
+    }
+
+    /* 2h. Duplicate decoded keys rejected for unknown top-level members and nested skipped objects. */
+    const char *extra_cases[] = {
+        ",\"extra\":{\"k\":1,\"m\":2}}",
+        ",\"extra\":1,\"extra\":2}",
+        ",\"extra\":1,\"extr\\u0061\":2}",
+        ",\"extra\":{\"k\":1,\"k\":2}}",
+        ",\"extra\":{\"k\":1,\"nested\":[{\"a\":1,\"a\":2}]}}",
+    };
+    for (int i = 0; i < 5; i++) {
+        size_t rl = strlen(extra_cases[i]);
+        char *mut = malloc(vlen + rl + 1);
+        assert(mut != NULL);
+        memcpy(mut, vjson, vlen - 1);
+        memcpy(mut + vlen - 1, extra_cases[i], rl + 1);
+        int ok = umber_autopsy_parse_json(mut, vlen - 1 + rl, &bad, why, sizeof why);
+        if (i == 0) {
+            assert(ok == 1);
+            umber_autopsy_free(&bad);
+        } else {
+            assert(ok == 0);
+        }
+        free(mut);
+    }
+
+    /* 2i. Many distinct unknown keys trigger hash-table rehash cleanly, and late duplicates are rejected. */
+    size_t many_cap = vlen + 256 * 20 + 64;
+    char *many_ok = malloc(many_cap);
+    assert(many_ok != NULL);
+    memcpy(many_ok, vjson, vlen - 1);
+    size_t mpos = vlen - 1;
+    for (int i = 0; i < 256; i++) {
+        mpos += (size_t)snprintf(many_ok + mpos, many_cap - mpos, ",\"u%d\":%d", i, i);
+    }
+    many_ok[mpos++] = '}';
+    many_ok[mpos] = '\0';
+    assert(umber_autopsy_parse_json(many_ok, mpos, &bad, why, sizeof why) == 1);
+    umber_autopsy_free(&bad);
+    mpos--;
+    mpos += (size_t)snprintf(many_ok + mpos, many_cap - mpos, ",\"u128\":0}");
+    assert(umber_autopsy_parse_json(many_ok, mpos, &bad, why, sizeof why) == 0);
+    free(many_ok);
+    free(vjson);
+
+    /* 3. Diff presence tracking: base-only and candidate-only rows do not fabricate deltas. */
+    umber_autopsy_report cand = base;
+    umber_autopsy_primitive p_cand[2] = {
+        {.kind = UMBER_FILL, .instances = 2, .pixels = 100, .delta_gpu_ns = 3500.5, .delta_cpu_ns = 600.25},
+        {.kind = UMBER_SHADOW, .instances = 1, .pixels = 150, .delta_gpu_ns = 5000.0, .delta_cpu_ns = 400.0},
+    };
+    umber_autopsy_element e_cand[2] = {
+        {.element = 10, .name = "shared", .pixels = 100, .delta_gpu_ns = 4500.0, .delta_cpu_ns = 350.0},
+        {.element = 12, .name = "only-in-cand", .pixels = 80, .delta_gpu_ns = 1800.0, .delta_cpu_ns = 120.0},
+    };
+    cand.primitives = p_cand;
+    cand.primitive_count = 2;
+    cand.elements = e_cand;
+    cand.element_count = 2;
+
+    umber_autopsy_diff_report diff = {0};
+    assert(umber_autopsy_diff(&base, &cand, &diff, why, sizeof why) == 1);
+    assert(diff.gpu_available && diff.primitive_count == 3 && diff.element_count == 3);
+    /* Comparable row sorts first. */
+    assert(diff.elements[0].element == 10 && diff.elements[0].in_base && diff.elements[0].in_candidate);
+    assert(fabs(diff.elements[0].gpu.delta_ns - 500.0) < 1e-6);
+    bool saw11 = false, saw12 = false;
+    for (uint32_t i = 1; i < diff.element_count; i++) {
+        if (diff.elements[i].element == 11) {
+            saw11 = true;
+            assert(diff.elements[i].in_base && !diff.elements[i].in_candidate && diff.elements[i].gpu.delta_ns == 0.0);
+        } else if (diff.elements[i].element == 12) {
+            saw12 = true;
+            assert(!diff.elements[i].in_base && diff.elements[i].in_candidate && diff.elements[i].gpu.delta_ns == 0.0);
+        }
+    }
+    assert(saw11 && saw12);
+    size_t dlen = umber_autopsy_diff_json(&diff, NULL, 0);
+    char *dbuf = malloc(dlen + 1);
+    assert(dbuf != NULL && umber_autopsy_diff_json(&diff, dbuf, dlen + 1) == dlen);
+    assert(strstr(dbuf, "\"format\":\"umber-autopsy-diff/2\"") != NULL);
+    assert(strstr(dbuf, "\"in_base\":true,\"in_candidate\":false,\"comparable\":false") != NULL);
+    assert(strstr(dbuf, "\"in_base\":false,\"in_candidate\":true,\"comparable\":false") != NULL);
+    assert(strstr(dbuf, "\"delta_ns\":null") != NULL);
+    free(dbuf);
+    umber_autopsy_diff_free(&diff);
+
+    /* 4. Mixed GPU-availability diff preserves the measured side and nulls only the missing side + delta. */
+    umber_autopsy_report gpu_side = base;
+    gpu_side.full.gpu.p50_ns = 100.0;
+    gpu_side.full.passes[UMBER_AUTOPSY_PASS_MAIN].p50_ns = 80.0;
+    umber_autopsy_report nogpu_side = cand;
+    nogpu_side.gpu_available = false;
+    nogpu_side.gpu_samples = 0;
+    nogpu_side.full.gpu.p50_ns = 0.0;
+    umber_autopsy_diff_report mdiff = {0};
+    assert(umber_autopsy_diff(&gpu_side, &nogpu_side, &mdiff, why, sizeof why) == 1);
+    assert(mdiff.base_gpu_available && !mdiff.candidate_gpu_available && !mdiff.gpu_available);
+    assert(fabs(mdiff.full_gpu.base_ns - 100.0) < 1e-6);
+    assert(fabs(mdiff.passes[UMBER_AUTOPSY_PASS_MAIN].base_ns - 80.0) < 1e-6);
+    size_t mlen = umber_autopsy_diff_json(&mdiff, NULL, 0);
+    char *mbuf = malloc(mlen + 1);
+    assert(mbuf != NULL && umber_autopsy_diff_json(&mdiff, mbuf, mlen + 1) == mlen);
+    assert(strstr(mbuf, "\"gpu_available\":false,\"base_gpu_available\":true,\"candidate_gpu_available\":false") !=
+           NULL);
+    assert(strstr(mbuf, "\"full_gpu\":{\"comparable\":false,\"base_ns\":100.000,\"candidate_ns\":null,"
+                        "\"delta_ns\":null,\"delta_us\":null,\"delta_pct\":null}") != NULL);
+    free(mbuf);
+    umber_autopsy_diff_free(&mdiff);
+
+    /* 5. Zero, tiny, huge, and non-finite ratio baseline percentages behave accurately without overflow. */
+    umber_autopsy_report zbase = base;
+    zbase.full.gpu.p50_ns = 0.0;
+    zbase.floor.gpu.p50_ns = 1e-9;
+    zbase.audit.scene_gpu_ns = 1e307;
+    zbase.full.cpu.p50_ns = 1e-308;
+    umber_autopsy_report zcand = cand;
+    zcand.full.gpu.p50_ns = 1000.0;
+    zcand.floor.gpu.p50_ns = 2e-9;
+    zcand.audit.scene_gpu_ns = 2e307;
+    zcand.full.cpu.p50_ns = 1e308;
+    umber_autopsy_diff_report zdiff = {0};
+    assert(umber_autopsy_diff(&zbase, &zcand, &zdiff, why, sizeof why) == 1);
+    assert(fabs(zdiff.full_gpu.delta_ns - 1000.0) < 1e-6 && !zdiff.full_gpu.has_pct);
+    assert(zdiff.floor_gpu.has_pct && fabs(zdiff.floor_gpu.delta_pct - 100.0) < 1e-6);
+    assert(zdiff.scene_gpu.has_pct && isfinite(zdiff.scene_gpu.delta_pct) &&
+           fabs(zdiff.scene_gpu.delta_pct - 100.0) < 1e-6);
+    assert(!zdiff.full_cpu.has_pct);
+    size_t zlen = umber_autopsy_diff_json(&zdiff, NULL, 0);
+    char *zbuf = malloc(zlen + 1);
+    assert(zbuf != NULL && umber_autopsy_diff_json(&zdiff, zbuf, zlen + 1) == zlen);
+    assert(strstr(zbuf, "\"full_gpu\":{\"comparable\":true,\"base_ns\":0.000,\"candidate_ns\":1000.000,"
+                        "\"delta_ns\":1000.000,\"delta_us\":1.000,\"delta_pct\":null}") != NULL);
+    assert(strstr(zbuf, "\"floor_gpu\":{\"comparable\":true,\"base_ns\":0.000,\"candidate_ns\":0.000,"
+                        "\"delta_ns\":0.000,\"delta_us\":0.000,\"delta_pct\":100.000}") != NULL);
+    assert(strstr(zbuf, "\"delta_pct\":100.000") != NULL);
+    free(zbuf);
+    umber_autopsy_diff_free(&zdiff);
+
+    puts("test_json_codec_and_diff_presence OK");
+}
+
+static void test_autopsy_ablation_json_and_diff(const char *font_path) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .validation = true,
+        .cpu = true,
+        .cpu_lenses = true,
+    };
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 320, 240, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    uint8_t img[16 * 16 * 4];
+    fill_img(img, 16, 16, 100, 180, 240);
+    umber_capture_image ci = {.ref = 1, .width = 16, .height = 16, .rgba = img};
+    umber_capture_name names[] = {
+        {1, "backdrop"},
+        {2, "turned-box"},
+        {3, "heavy-glass"},
+        {4, "headline"},
+    };
+    umber_lens lens = {
+        .deviation = 14.0f,
+        .reach = 10.0f,
+        .band = 18.0f,
+        .scatter = 2.0f,
+        .vivid = 0.2f,
+        .opacity = 1.0f,
+        .tint = {0.95f, 0.96f, 1.0f, 0.25f},
+        .backdrop = 5,
+        .fallbacks = 1,
+    };
+    const char *label = "Ablation Probe 12345";
+    umber_command cmds[] = {
+        {.kind = UMBER_GRADIENT,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = 320,
+         .h = 240,
+         .colour = RGBA(20, 40, 80, 255),
+         .colour2 = RGBA(120, 40, 80, 255),
+         .p = {45.0f}},
+        {.kind = UMBER_TURN, .element = 2, .x = 20, .y = 20, .w = 100, .h = 80, .p = {18.0f}, .ref = 2},
+        {.kind = UMBER_FILL,
+         .element = 2,
+         .x = 20,
+         .y = 20,
+         .w = 100,
+         .h = 80,
+         .radii = {10, 10, 10, 10},
+         .colour = RGBA(220, 80, 60, 255)},
+        {.kind = UMBER_BORDER,
+         .element = 2,
+         .x = 20,
+         .y = 20,
+         .w = 100,
+         .h = 80,
+         .radii = {10, 10, 10, 10},
+         .colour = RGBA(255, 255, 255, 220),
+         .p = {3.0f}},
+        {.kind = UMBER_IMAGE,
+         .element = 2,
+         .x = 140,
+         .y = 20,
+         .w = 64,
+         .h = 64,
+         .colour = RGBA(255, 255, 255, 255),
+         .ref = 1},
+        {.kind = UMBER_LENS, .element = 3, .x = 16, .y = 16, .w = 288, .h = 208, .radii = {16, 16, 16, 16}, .ref = 0},
+        {.kind = UMBER_FILL,
+         .element = 3,
+         .x = 16,
+         .y = 16,
+         .w = 288,
+         .h = 208,
+         .radii = {16, 16, 16, 16},
+         .colour = RGBA(30, 40, 60, 200)},
+        {.kind = UMBER_TEXT,
+         .element = 4,
+         .x = 24,
+         .y = 190,
+         .w = 260,
+         .h = 32,
+         .colour = RGBA(255, 255, 255, 255),
+         .p = {18.0f, 400.0f, 0.0f},
+         .length = (uint32_t)strlen(label),
+         .text = label},
+        {.kind = UMBER_PUNCH, .element = 4, .x = 290, .y = 210, .w = 20, .h = 20},
+    };
+    umber_frame frame = {
+        .commands = cmds,
+        .count = (uint32_t)(sizeof cmds / sizeof *cmds),
+        .lenses = &lens,
+        .lens_count = 1,
+        .clear = RGBA(12, 16, 24, 255),
+    };
+    umber_face face = {.path = font_path, .weight = 400};
+    umber_capture cap = {
+        .width = 320,
+        .height = 240,
+        .faces = &face,
+        .face_count = 1,
+        .images = &ci,
+        .image_count = 1,
+        .names = names,
+        .name_count = 4,
+        .frames = &frame,
+        .frame_count = 1,
+    };
+
+    umber_autopsy_options aopts = {
+        .rounds = 5,
+        .warmup = 2,
+        .seed = 0, /* exercise default seed round-trip */
+        .glass = UMBER_GLASS_FULL,
+        .profile_name = "vk13/full",
+        .backend_desc = umber_vulkan_describe(b),
+    };
+    umber_autopsy_report rep_full = {0};
+    assert(umber_autopsy_run(g, t, &cap, &aopts, &rep_full, why, sizeof why) == 1);
+    /* Calling umber_finish(g, NULL) after umber_autopsy_run must remain safe. */
+    assert(umber_finish(g, NULL) == 1);
+    assert(rep_full.gpu_available && rep_full.gpu_samples == 5);
+    assert(rep_full.full.gpu.p50_ns > 0.0);
+    assert(rep_full.full.passes[UMBER_AUTOPSY_PASS_MAIN].p50_ns > 0.0);
+    assert(rep_full.full.passes[UMBER_AUTOPSY_PASS_LENS_DOWN].p50_ns > 0.0);
+    assert(rep_full.full.passes[UMBER_AUTOPSY_PASS_LENS_BLUR_X].p50_ns > 0.0);
+    assert(rep_full.full.passes[UMBER_AUTOPSY_PASS_LENS_BLUR_Y].p50_ns > 0.0);
+
+    bool saw_lens_prim = false, saw_fill_prim = false;
+    for (uint32_t i = 0; i < rep_full.primitive_count; i++) {
+        const umber_autopsy_primitive *p = &rep_full.primitives[i];
+        if (p->kind == UMBER_LENS) {
+            saw_lens_prim = true;
+            assert(p->commands_removed == 2);
+            assert(p->pass_breaks_delta == 1 && p->draws_delta >= 3);
+        }
+        if (p->kind == UMBER_FILL) {
+            saw_fill_prim = true;
+            assert(p->commands_removed == 2);
+        }
+    }
+    assert(saw_lens_prim && saw_fill_prim);
+
+    bool saw_glass_elem = false;
+    for (uint32_t i = 0; i < rep_full.element_count; i++) {
+        if (rep_full.elements[i].element == 3) {
+            saw_glass_elem = true;
+            assert(strcmp(rep_full.elements[i].name, "heavy-glass") == 0);
+            assert(rep_full.elements[i].pass_breaks_delta == 1);
+            assert(rep_full.elements[i].owned_gpu_ns > 0);
+        }
+    }
+    assert(saw_glass_elem);
+
+    /* JSON serialize -> parse round-trip preserves exact default seed and fields. */
+    size_t jlen = umber_autopsy_json(&rep_full, NULL, 0);
+    char *jbuf = malloc(jlen + 1);
+    assert(jbuf != NULL && umber_autopsy_json(&rep_full, jbuf, jlen + 1) == jlen);
+    umber_autopsy_report parsed = {0};
+    assert(umber_autopsy_parse_json(jbuf, jlen, &parsed, why, sizeof why) == 1);
+    assert(parsed.seed == rep_full.seed && parsed.gpu_available && parsed.gpu_samples == rep_full.gpu_samples);
+    assert(parsed.width == rep_full.width && parsed.height == rep_full.height);
+    assert(parsed.rounds == rep_full.rounds && parsed.primitive_count == rep_full.primitive_count);
+    assert(parsed.element_count == rep_full.element_count);
+    assert(fabs(parsed.full.gpu.p50_ns - rep_full.full.gpu.p50_ns) < 1.0);
+    assert(strcmp(parsed.profile, rep_full.profile) == 0);
+    free(jbuf);
+
+    /* Compare full vs fallback glass and verify structural diff. */
+    aopts.glass = UMBER_GLASS_FALLBACK;
+    aopts.profile_name = "vk13/fallback";
+    umber_autopsy_report rep_fb = {0};
+    assert(umber_autopsy_run(g, t, &cap, &aopts, &rep_fb, why, sizeof why) == 1);
+    assert(rep_fb.full.lenses == 0 && rep_fb.full.lens_fallbacks == 1);
+    assert(rep_fb.full.passes[UMBER_AUTOPSY_PASS_LENS_DOWN].p50_ns == 0.0);
+
+    umber_autopsy_diff_report diff = {0};
+    assert(umber_autopsy_diff(&parsed, &rep_fb, &diff, why, sizeof why) == 1);
+    assert(diff.gpu_available && diff.pass_breaks_delta == -1);
+    assert(fabs(diff.full_gpu.delta_ns - (rep_fb.full.gpu.p50_ns - parsed.full.gpu.p50_ns)) < 1.0);
+
+    /* Targeted --only filter check. */
+    umber_autopsy_options fopts = {
+        .rounds = 3,
+        .warmup = 1,
+        .no_elements = true,
+        .no_primitives = true,
+        .filter = {.only_kinds = 1u << UMBER_GRADIENT},
+    };
+    umber_autopsy_report rep_flt = {0};
+    assert(umber_autopsy_run(g, t, &cap, &fopts, &rep_flt, why, sizeof why) == 1);
+    assert(rep_flt.full.commands == 1 && rep_flt.full.kind_instances[UMBER_STAT_GRADIENT] == 1);
+    assert(rep_flt.full.kind_instances[UMBER_STAT_LENS] == 0);
+
+    umber_autopsy_free(&rep_flt);
+    umber_autopsy_diff_free(&diff);
+    umber_autopsy_free(&rep_fb);
+    umber_autopsy_free(&parsed);
+    umber_autopsy_free(&rep_full);
+
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("test_autopsy_ablation_json_and_diff OK");
+}
+
+/* Nested lens whose timed GPU passes overflow UMBER_MAX_ELEMENTS is reported by core and marked incomplete. */
+static void test_overflow_pass_attribution_vulkan(void) {
+    char why[512] = "";
+    umber_vulkan_options vopts = {.frames_in_flight = 2, .validation = true, .cpu = true, .cpu_lenses = true};
+    umber_backend *b = umber_vulkan_open(&vopts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 128, 128, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    umber_command f0_cmd = {
+        .kind = UMBER_FILL, .element = 9000, .x = 0, .y = 0, .w = 80.0f, .h = 80.0f, .colour = RGBA(40, 180, 90, 255)};
+    umber_lens nested_lenses[2] = {
+        {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 1, .fallbacks = 1},
+        {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 1, .fallbacks = 0},
+    };
+    umber_command f1_cmds[514];
+    for (uint32_t i = 0; i < 512; i++) {
+        f1_cmds[i] = (umber_command){.kind = UMBER_FILL,
+                                     .element = i + 1,
+                                     .x = (float)(i % 32) * 2.0f,
+                                     .y = (float)(i / 32) * 2.0f,
+                                     .w = 2.0f,
+                                     .h = 2.0f,
+                                     .colour = RGBA(80, 90, 100, 255)};
+    }
+    f1_cmds[512] = (umber_command){.kind = UMBER_LENS, .element = 1, .x = 8, .y = 8, .w = 40, .h = 40, .ref = 0};
+    f1_cmds[513] = (umber_command){.kind = UMBER_LENS, .element = 9000, .x = 12, .y = 12, .w = 32, .h = 32, .ref = 1};
+    umber_frame frames[2] = {
+        {.commands = &f0_cmd, .count = 1, .clear = RGBA(10, 12, 16, 255)},
+        {.commands = f1_cmds, .count = 514, .lenses = nested_lenses, .lens_count = 2, .clear = RGBA(10, 12, 16, 255)},
+    };
+    umber_capture cap = {.width = 128, .height = 128, .frames = frames, .frame_count = 2};
+
+    /* Direct draw + finish confirms 3 timed GPU passes for #9000 overflow credit_passes and report #9000. */
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
+    assert(umber_draw(g, t, &frames[1], rec) == 1 && umber_finish(g, rec) == 1);
+    uint32_t passes_9000 = 0;
+    for (uint32_t p = 0; p < rec->pass_count; p++) {
+        if (rec->passes[p].element == 9000) {
+            passes_9000++;
+        }
+    }
+    assert(passes_9000 == 3);
+    assert((rec->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0);
+    const uint32_t *ov_ids = NULL;
+    uint32_t ov_n = 0;
+    assert(umber_overflow_elements(g, rec, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids != NULL && ov_ids[0] == 9000);
+
+    /* Background target keeps its own overflow set independent of visible draws and profiles accurately. */
+    umber_target *bg = umber_background_target(b, 128, 128, why, sizeof why);
+    umber_record *rec_bg = calloc(1, sizeof *rec_bg);
+    assert(bg != NULL && rec_bg != NULL);
+    umber_command bg_f1[513];
+    memcpy(bg_f1, f1_cmds, 512 * sizeof *f1_cmds);
+    bg_f1[512] = (umber_command){
+        .kind = UMBER_FILL, .element = 9100, .x = 0, .y = 0, .w = 4, .h = 4, .colour = RGBA(10, 20, 30, 255)};
+    umber_frame bg_fr = {.commands = bg_f1, .count = 513, .clear = RGBA(10, 12, 16, 255)};
+    assert(umber_draw(g, bg, &bg_fr, rec_bg) == 1 && umber_finish(g, rec_bg) == 1);
+    assert(umber_overflow_elements(g, rec, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 9000);
+    assert(umber_overflow_elements(g, rec_bg, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 9100);
+
+    /* Reusing the visible record buffer for a background draw makes implicit umber_finish(g, NULL) fail cleanly,
+     * while finishing the saved visible copy still attributes nested lens #9000 overflow. */
+    umber_record *shared = calloc(1, sizeof *shared);
+    umber_record *saved = calloc(1, sizeof *saved);
+    assert(shared != NULL && saved != NULL);
+    assert(umber_draw(g, t, &frames[1], shared) == 1);
+    *saved = *shared;
+    assert(umber_draw(g, bg, &bg_fr, shared) == 1);
+    assert(umber_finish(g, NULL) == 0 && strstr(umber_error(g), "overwritten") != NULL);
+    assert((shared->flags & UMBER_RECORD_GPU_TIMED) == 0);
+    assert(umber_finish(g, saved) == 1);
+    assert((saved->flags & UMBER_RECORD_GPU_TIMED) != 0 && (saved->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0);
+    assert(umber_overflow_elements(g, saved, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 9000);
+    assert(umber_overflow_elements(g, NULL, &ov_ids, &ov_n) == 1 && ov_n == 1 && ov_ids[0] == 9000);
+    assert(umber_finish(g, shared) == 1);
+    umber_forget_record(g, shared);
+    free(shared);
+    free(saved);
+    free(rec_bg);
+    umber_forget_record(g, rec);
+    free(rec);
+
+    /* Autopsy excludes #9000 from measured top-N on BOTH visible and background targets. */
+    umber_autopsy_options top_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .top_elements = 4, .no_primitives = true};
+    umber_autopsy_report rep = {0};
+    umber_target *targets[2] = {t, bg};
+    for (int ti = 0; ti < 2; ti++) {
+        assert(umber_autopsy_run(g, targets[ti], &cap, &top_opts, &rep, why, sizeof why) == 1);
+        assert(rep.elements_truncated);
+        for (uint32_t i = 0; i < rep.element_count; i++) {
+            assert(rep.elements[i].element != 9000);
+        }
+        umber_autopsy_free(&rep);
+    }
+
+    umber_autopsy_options all_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .all_elements = true, .no_primitives = true};
+    for (int ti = 0; ti < 2; ti++) {
+        assert(umber_autopsy_run(g, targets[ti], &cap, &all_opts, &rep, why, sizeof why) == 1);
+        assert(rep.elements_truncated);
+        bool saw_9000 = false;
+        for (uint32_t i = 0; i < rep.element_count; i++) {
+            if (rep.elements[i].element == 9000) {
+                saw_9000 = true;
+                assert(rep.elements[i].commands == 0 && rep.elements[i].instances == 0 && rep.elements[i].pixels == 0 &&
+                       rep.elements[i].owned_gpu_ns == 0);
+            }
+        }
+        assert(saw_9000);
+        umber_autopsy_free(&rep);
+    }
+
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_target_close(bg);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("test_overflow_pass_attribution_vulkan OK");
+}
+
+#ifdef UMBER_TEST_WRAP_CALLOC
+void *__real_calloc(size_t nmemb, size_t size);
+void *__real_realloc(void *ptr, size_t size);
+void *__wrap_calloc(size_t nmemb, size_t size);
+void *__wrap_realloc(void *ptr, size_t size);
+
+static bool fail_ov_table_calloc;
+static bool fail_ov_ids_realloc;
+
+void *__wrap_calloc(size_t nmemb, size_t size) {
+    if (fail_ov_table_calloc && nmemb == 64 && size == sizeof(uint32_t)) {
+        fail_ov_table_calloc = false;
+        return NULL;
+    }
+    return __real_calloc(nmemb, size);
+}
+
+void *__wrap_realloc(void *ptr, size_t size) {
+    if (fail_ov_ids_realloc && ptr == NULL && size == 32 * sizeof(uint32_t)) {
+        fail_ov_ids_realloc = false;
+        return NULL;
+    }
+    return __real_realloc(ptr, size);
+}
+
+static void test_overflow_oom_rejection(void) {
+    char why[256] = "";
+    umber_command big9000 = {
+        .kind = UMBER_FILL, .element = 9000, .x = 0, .y = 0, .w = 200, .h = 200, .colour = RGBA(20, 200, 40, 255)};
+    umber_command ov513[513];
+    for (uint32_t i = 0; i < 512; i++) {
+        ov513[i] = (umber_command){.kind = UMBER_FILL,
+                                   .element = i + 1,
+                                   .x = (float)(i % 32) * 2.0f,
+                                   .y = (float)(i / 32) * 2.0f,
+                                   .w = 2,
+                                   .h = 2,
+                                   .colour = RGBA(100, 100, 100, 255)};
+    }
+    ov513[512] = big9000;
+    umber_frame frs[2] = {
+        {.commands = &big9000, .count = 1},
+        {.commands = ov513, .count = 513},
+    };
+    umber_capture cap = {.width = 256, .height = 256, .frames = frs, .frame_count = 2};
+
+    for (int mode = 0; mode < 2; mode++) {
+        mock_backend *m = calloc(1, sizeof *m);
+        assert(m != NULL);
+        m->base.ops = &MOCK_OPS;
+        m->gpu_timed = true;
+        umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(&m->base, 256, 256, why, sizeof why);
+        umber_record *rec = calloc(1, sizeof *rec);
+        assert(g != NULL && t != NULL && rec != NULL);
+        umber_recording(g, UMBER_RECORD_ELEMENTS);
+
+        fail_ov_table_calloc = (mode == 0);
+        fail_ov_ids_realloc = (mode == 1);
+        assert(umber_draw(g, t, &frs[1], rec) == 1 && umber_finish(g, rec) == 1);
+        assert((rec->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0);
+        const uint32_t *ids = NULL;
+        uint32_t n = 0;
+        assert(umber_overflow_elements(g, rec, &ids, &n) == 0 && n == 0 && ids == NULL);
+        umber_forget_record(g, rec);
+        free(rec);
+
+        /* Autopsy must refuse incomplete overflow tracking instead of ranking partial #9000. */
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(&m->base);
+
+        m = calloc(1, sizeof *m);
+        assert(m != NULL);
+        m->base.ops = &MOCK_OPS;
+        m->gpu_timed = true;
+        g = umber_open(&m->base, NULL, 0, why, sizeof why);
+        t = umber_offscreen_target(&m->base, 256, 256, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        fail_ov_table_calloc = (mode == 0);
+        fail_ov_ids_realloc = (mode == 1);
+        umber_autopsy_options opts = {
+            .rounds = 1, .warmup = 0, .warmup_disabled = true, .top_elements = 4, .no_primitives = true};
+        umber_autopsy_report rep = {0};
+        assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 0);
+        assert(strstr(why, "incomplete overflow") != NULL);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(&m->base);
+    }
+    puts("test_overflow_oom_rejection OK");
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifdef UMBER_TEST_WRAP_CALLOC
+    if (argc == 2 && strcmp(argv[1], "--test-overflow-oom") == 0) {
+        test_overflow_oom_rejection();
+        return 0;
+    }
+#endif
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "usage: %s FONT.ttf SCRATCH_DIR [ICD_LIBRARY]\n", argv[0]);
+        return 2;
+    }
+    if (argc == 4) {
+        void *icd = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        assert(icd != NULL && dlclose(icd) == 0);
+    }
+    test_capture_roundtrip_and_validation(argv[1], argv[2]);
+    test_recording_off_and_pixel_accuracy(argv[1]);
+    test_compat_profiles_and_parity(argv[1]);
+    test_turn_lens_fallback_pixel_parity();
+    test_deterministic_mock_backend();
+    test_json_codec_and_diff_presence();
+    test_autopsy_ablation_json_and_diff(argv[1]);
+    test_overflow_pass_attribution_vulkan();
+    puts("test_autopsy OK");
+    return 0;
+}

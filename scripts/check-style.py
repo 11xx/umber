@@ -16,6 +16,8 @@ C_SOURCES = [
     "src/vulkan.c",
     "src/webgpu.c",
     "extensions/inspector/inspector.c",
+    "extensions/autopsy/autopsy.c",
+    "tools/umber-autopsy.c",
 ]
 C_HEADERS = [
     "include/umber.h",
@@ -24,6 +26,7 @@ C_HEADERS = [
     "src/backend.h",
     "src/text.h",
     "extensions/inspector/inspector.h",
+    "extensions/autopsy/autopsy.h",
 ]
 SLANG_FILES = [
     "shaders/common.slang",
@@ -341,6 +344,7 @@ def check_webgpu_layout(errors: list[str]) -> None:
         ("frame_args", "step_count"): "ARGS_STEP_COUNT",
         ("frame_args", "takes"): "ARGS_TAKES",
         ("frame_args", "take_count"): "ARGS_TAKE_COUNT",
+        ("frame_args", "record_passes"): "ARGS_RECORD_PASSES",
     }
     for (struct_name, field_name), key in field_map.items():
         expected[key] = need_match(

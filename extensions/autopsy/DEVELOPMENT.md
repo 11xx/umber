@@ -1,0 +1,160 @@
+# Autopsy
+
+An extension for programmatic rendering-cost profiling, self-contained `.umbf` frame captures,
+leave-one-out ablation, and profile-to-profile comparison. It builds against umber's public API
+alone (`include/umber.h`) into `libumber_autopsy.a`, alongside the standalone `umber-autopsy`
+command-line tool in `tools/umber-autopsy.c`.
+
+## The `.umbf` capture format
+
+A `.umbf` file holds everything needed to replay one frame or a frame sequence on any machine or
+device without external font or image files. All multi-byte integers are little-endian and all
+floats are little-endian IEEE 754 `binary32`.
+
+### Header (48 bytes)
+
+| Offset | Type | Field | Constraints |
+| --- | --- | --- | --- |
+| 0 | `char[4]` | `magic` | `"UMBF"` |
+| 4 | `uint32_t` | `version` | `1` |
+| 8 | `uint32_t` | `flags` | `0` |
+| 12 | `uint32_t` | `width` | `1..65536` target pixel width |
+| 16 | `uint32_t` | `height` | `1..65536` target pixel height |
+| 20 | `uint32_t` | `face_count` | `0..UMBER_MAX_FACES` |
+| 24 | `uint32_t` | `image_count` | `0..UMBER_MAX_IMAGES` |
+| 28 | `uint32_t` | `name_count` | `0..65536` element labels |
+| 32 | `uint32_t` | `frame_count` | `1..65536` frames in sequence |
+| 36 | `uint32_t` | `reserved` | `0` |
+| 40 | `uint64_t` | `payload_fnv` | FNV-1a 64-bit hash of bytes `[48..EOF)` |
+
+### Sections
+
+Four sections follow the header in order, ending at exact EOF:
+
+1. **Font faces (`face_count` entries):**
+   `int64_t index`, `int32_t weight`, `int32_t family`, `int32_t group`, `uint32_t data_size`,
+   followed by `data_size` raw font bytes. When writing a capture whose `umber_face` supplies a
+   file `path` without `data`, `umber_capture_write` reads and embeds the file bytes.
+2. **RGBA images (`image_count` entries):**
+   `uint32_t ref` (`1..UMBER_MAX_IMAGES`), `uint32_t width`, `uint32_t height`, followed by
+   `width * height * 4` straight RGBA8 bytes.
+3. **Element names (`name_count` entries):**
+   `uint32_t element`, `uint32_t name_len` (`<= 4096`), followed by `name_len` UTF-8 bytes
+   (stored without a terminating NUL and NUL-terminated on read).
+4. **Frames (`frame_count` entries):**
+   - Frame header: `uint32_t clear`, `uint32_t command_count`, `uint32_t clip_count`,
+     `uint32_t lens_count`, `uint32_t text_pool_bytes`.
+   - Clips: `clip_count * 4` `int32_t` tuples (`x, y, w, h`).
+   - Lenses: `lens_count` 60-byte records (`deviation`, `reach`, `band`, `scatter`, `vivid`,
+     `opacity`, `fold`, `waist`, `span`, `tint[4]`, `backdrop`, `fallbacks`).
+   - Commands: `command_count` 76-byte records (`uint16_t kind`, `uint16_t clip`,
+     `uint32_t element`, `float x, y, w, h`, `float radii[4]`, `uint32_t colour, colour2`,
+     `float p[4]`, `uint32_t ref`, `uint32_t length`, `uint32_t text_offset`).
+   - Text pool: `text_pool_bytes` UTF-8 bytes. Every command with `length > 0` satisfies
+     `text_offset + length <= text_pool_bytes`.
+
+`umber_capture_write` and `umber_capture_read` share identical limits (maximum 512 MiB total file
+size enforced centrally during serialization, valid command kinds `UMBER_FILL..UMBER_TURN`, valid
+non-negative font metadata `0 <= family < INT_MAX`, clip/lens/image references, non-overflowing clip
+bounds, finite safe geometry, and in-bounds structural spans for `turn.ref`, `lens.backdrop`, and
+`lens.fallbacks`). `umber_capture_read` verifies the header, payload checksum, preflight section
+byte sizes, structural validity, and exact file length before returning. Any mismatch leaves the
+output zeroed and reports a diagnostic reason.
+
+## Capture API
+
+```c
+umber_capture cap = {
+    .width = w, .height = h,
+    .faces = faces, .face_count = face_count,
+    .images = images, .image_count = image_count,
+    .names = names, .name_count = name_count,
+    .frames = &frame, .frame_count = 1,
+};
+umber_capture_write("frame.umbf", &cap, why, sizeof why);
+
+umber_capture loaded = {0};
+if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
+    /* replay or profile */
+    umber_capture_free(&loaded);
+}
+```
+
+## Autopsy Engine
+
+`umber_autopsy_run` profiles a capture through a live `umber` core and `umber_target`:
+
+1. **Setup and priming:** Validates the capture, resizes the target if needed, loads embedded faces
+   and RGBA images, selects the configured glass tier, enables `UMBER_RECORD_ELEMENTS |
+   UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS`, primes caches with
+   `umber_prepare`, and runs `warmup` full passes (default 3) with `umber_finish` synchronization.
+2. **Variant construction:**
+   - **Full baseline:** the capture verbatim when no commands match any configured `without`/`only`
+     filter, or the filtered sequence when commands are excluded.
+   - **Floor:** an empty frame (`count = 0`) with the same clear colour and target, isolating fixed
+     clear and submission overhead from scene work.
+   - **Primitive-kind ablations:** leaves out one `umber_kind` at a time (`fill`, `gradient`,
+     `border`, `arc`, `shadow`, `text`, `image`, `lens`, `punch`) only for kinds directly matched in
+     the filtered capture.
+   - **Element ablations:** collects tagged non-zero elements across all frames (skipped when
+     `no_elements` is set; setting `elements_truncated` whenever core sets
+     `UMBER_RECORD_ELEMENTS_OVERFLOW` and treating any executed element missed by overflow in any
+     frame as incomplete without publishing partial or invented pixel/instance averages), ranks
+     completely measured elements by summing per-frame owned pass GPU time plus per-frame
+     pixel-apportioned main-pass share, and ablates the top `top_elements` complete elements
+     (default 16, or all tagged elements when `all_elements` is set).
+3. **Structural command rewriting:**
+   - Frames where zero non-turn commands match the filter are borrowed verbatim with no rewriting.
+   - Dropping a `UMBER_LENS` removes its following `lens.fallbacks` commands so fallback fills or
+     fallback turns do not substitute for or outlive the ablated lens.
+   - Keeping a `UMBER_LENS` remaps `lens.backdrop` and `lens.fallbacks` to the surviving command
+     indices and allocates an independent lens entry per kept lens command.
+   - Non-dropped `UMBER_TURN` commands are retained whenever they cover a surviving command or lie
+     inside an outer active turn, rewriting `turn.ref` to the surviving span without guessing
+     runtime glass vs fallback lens outcomes.
+4. **Shuffled multi-round measurement:**
+   Runs `rounds` (default 7) rounds. Each round executes every variant in a deterministic
+   Fisher-Yates shuffle seeded by `seed`, calling `umber_finish` after every frame. Skipped draws
+   fail cleanly rather than reporting zero-cost frames. Multi-frame averages accumulate exact 128-bit
+   sums before dividing by `frame_count`. When a backend cannot deliver synchronous GPU timestamps,
+   `gpu_available` is `false` (`gpu_samples` records valid rounds) and CPU metrics remain populated.
+   Paired round differences (`full[r] - without[r]`) yield median GPU and CPU deltas, per-pass
+   deltas (`upload`, `main`, `lens-down`, `lens-blur-x`, `lens-blur-y`, `present`, `readback`),
+   signed draw and pass-break deltas, and MAD spread, mitigating sensitivity to monotonic thermal or
+   clock drift.
+5. **Additivity and variance audit:**
+   Reports `scene = median(full - floor)`, the ratio `sum(delta) / scene` for both primitive and
+   element ablations (GPU and CPU), the median relative MAD and IQR across variants, and a `noisy`
+   flag when relative MAD exceeds 15% (using CPU MAD when `gpu_available` is `false`).
+
+`umber_autopsy_json` serializes a report as locale-independent RFC 8259 JSON (`"umber-autopsy/2"`),
+`umber_autopsy_parse_json` strictly validates and restores `"umber-autopsy/2"` reports (requiring
+complete maps, valid UTF-8, no embedded NULs, no duplicate decoded keys in any object, no duplicate
+primitive/element rows, strict integer syntax, consistent `gpu_available`/`gpu_samples`/`rounds`
+counts, and exact 64-bit integers) and also accepts legacy `"umber-autopsy/1"` reports in both their
+original 15-field form (`gpu_available = false`, `gpu_samples = 0`, `elements_truncated = false`)
+and extended 18-field form (preserving explicit availability metadata). `umber_autopsy_diff` /
+`umber_autopsy_diff_json` (`"umber-autopsy-diff/2"`) compare two reports while tracking per-side GPU
+availability (`base_gpu_available`, `candidate_gpu_available`), undefined zero-base relative
+percentages (`has_pct = false`, `"delta_pct": null`), and item presence (`in_base`, `in_candidate`)
+so measured values on either side are preserved and unavailable or one-sided deltas never fabricate
+performance changes.
+
+## Command-line tool (`umber-autopsy`)
+
+- `umber-autopsy run [options] CAPTURE.umbf` — runs an autopsy on a capture and prints a formatted
+  summary table, with optional `--json OUT.json`. Supports `--rounds`, `--warmup`, `--seed`,
+  `--top-elements`, `--no-elements`, `--no-primitives`, `--glass full|reduced|fallback`,
+  `--profile vk13|vk11|custom`, `--compat-flags MASK`, `--cpu`, `--cpu-lenses`, `--validation`,
+  and repeatable `--without prim=KIND|element=ID` / `--only prim=KIND|element=ID`.
+- `umber-autopsy compare [options] CAPTURE.umbf` — runs the capture across `--profiles P1,P2,...`
+  and `--glasses G1,G2,...` and prints a side-by-side table plus diffs against the first run.
+- `umber-autopsy diff BASE.json CANDIDATE.json [--json OUT.json]` — compares two saved JSON reports.
+- `umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N]` — generates a
+  self-contained synthetic multi-primitive UI capture.
+
+## Android `arm64-v8a` cross-build
+
+`scripts/build-android-autopsy.sh` cross-compiles `umber-autopsy` for Android `arm64-v8a` using an
+Android NDK Clang toolchain and static arm64-v8a FreeType and HarfBuzz libraries supplied via
+environment variables. Run it with `--help` for configuration options.

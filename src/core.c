@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,15 +25,21 @@ typedef enum intake_status {
     INTAKE_DONE = 1,
 } intake_status;
 
-_Static_assert(offsetof(umber_record, elements) + sizeof(((umber_record *)0)->elements) == sizeof(umber_record),
-               "elements must be the final field of umber_record");
+_Static_assert(offsetof(umber_record, passes) < offsetof(umber_record, lens_rows) &&
+                   offsetof(umber_record, lens_rows) < offsetof(umber_record, elements) &&
+                   offsetof(umber_record, elements) + sizeof(((umber_record *)0)->elements) == sizeof(umber_record),
+               "passes, lens_rows and elements must be the trailing fields of umber_record");
 
 static const char *const SPAN_NAMES[] = {"intake", "batch", "upload", "record", "submit", "present", "wait"};
+static const char *const KIND_NAMES[] = {
+    "fill", "gradient", "border", "arc", "shadow", "image", "glyph", "lens", "punch",
+};
 static const char *const LENS_OUTCOMES[] = {
     "glass", "no-backdrops", "too-many", "past-budget", "backdrop-after", "unnamed", "unseen", "disabled",
 };
 
 _Static_assert(sizeof SPAN_NAMES / sizeof *SPAN_NAMES == UMBER_SPANS, "SPAN_NAMES must match UMBER_SPANS");
+_Static_assert(sizeof KIND_NAMES / sizeof *KIND_NAMES == UMBER_STAT_KINDS, "KIND_NAMES must match UMBER_STAT_KINDS");
 _Static_assert(sizeof LENS_OUTCOMES / sizeof *LENS_OUTCOMES == UMBER_LENS_DISABLED + 1,
                "LENS_OUTCOMES must cover umber_lens_outcome");
 
@@ -71,7 +78,19 @@ typedef struct frame_overlay {
     uint64_t waited_ns;
 } frame_overlay;
 
+typedef struct overflow_set {
+    uint32_t *ids;
+    uint32_t *table;
+    uint32_t count;
+    uint32_t capacity;
+    uint32_t table_cap;
+    uint64_t frame;
+    bool valid;
+    bool incomplete;
+} overflow_set;
+
 struct umber {
+    uint64_t id;
     umber_backend *backend;
     umber_text *text;
     umber_instance *instances;
@@ -88,11 +107,17 @@ struct umber {
     umber_glass glass;
     uint32_t recording;
     uint32_t faults;
-    umber_record *last; /* last visible draw's record, for umber_finish(g, NULL) */
+    umber_record *last; /* last unfinished visible draw's record, for umber_finish(g, NULL) */
+    uint64_t last_visible_frame;
+    bool last_visible_valid;
     umber_record scratch[2]; /* fallback records when caller passes NULL (front, background) */
+    overflow_set overflow[2]; /* latest submitted overflow set per lane (0: visible, 1: background) */
+    overflow_set overflow_staging; /* in-progress draw scratch; swapped on submission success */
     overlay over;
     char error[256];
 };
+
+static _Atomic uint64_t next_core_id;
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -112,6 +137,7 @@ umber *umber_open(umber_backend *backend, const umber_face *faces, int face_coun
         snprintf(why, why_size, "no memory for umber");
         return NULL;
     }
+    g->id = atomic_fetch_add_explicit(&next_core_id, 1, memory_order_relaxed) + 1;
     g->text = umber_text_open(faces, face_count, why, why_size);
     if (g->text == NULL) {
         umber_close(g);
@@ -162,11 +188,17 @@ void umber_glass_mode(umber *g, umber_glass mode) {
 }
 
 void umber_recording(umber *g, uint32_t what) {
-    g->recording = what & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
+    g->recording = what & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS);
 }
 
 void umber_faults(umber *g, uint32_t faults) {
     g->faults = faults & (UMBER_FAULT_UNDITHERED | UMBER_FAULT_COARSE | UMBER_FAULT_ALIASED | UMBER_FAULT_UNBLURRED);
+}
+
+static void overflow_free(overflow_set *s) {
+    free(s->ids);
+    free(s->table);
+    memset(s, 0, sizeof *s);
 }
 
 void umber_close(umber *g) {
@@ -182,6 +214,9 @@ void umber_close(umber *g) {
     free(g->instances);
     free(g->ops);
     free(g->placed);
+    overflow_free(&g->overflow[0]);
+    overflow_free(&g->overflow[1]);
+    overflow_free(&g->overflow_staging);
     free(g);
 }
 
@@ -338,7 +373,87 @@ static void straight(uint32_t c, float out[4]) {
     out[3] = (float)((c >> 24) & 0xff) / 255.0f;
 }
 
-static umber_element_cost *cost_of(umber_record *r, uint32_t element) {
+static uint32_t overflow_hash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static void overflow_reset(overflow_set *s) {
+    if (s->count > 0) {
+        memset(s->table, 0, s->table_cap * sizeof *s->table);
+        s->count = 0;
+    }
+    s->incomplete = false;
+}
+
+static void overflow_add(overflow_set *s, uint32_t element) {
+    if (s == NULL || element == 0) {
+        return;
+    }
+    if ((s->count + 1u) * 2u > s->table_cap) {
+        uint32_t nc = s->table_cap ? s->table_cap * 2u : 64u;
+        if (nc <= s->table_cap) {
+            s->incomplete = true;
+            return;
+        }
+        uint32_t *nt = calloc(nc, sizeof *nt);
+        if (nt == NULL) {
+            s->incomplete = true;
+            return;
+        }
+        uint32_t mask = nc - 1u;
+        for (uint32_t i = 0; i < s->count; i++) {
+            uint32_t id = s->ids[i];
+            uint32_t idx = overflow_hash(id) & mask;
+            while (nt[idx] != 0) {
+                idx = (idx + 1u) & mask;
+            }
+            nt[idx] = id;
+        }
+        free(s->table);
+        s->table = nt;
+        s->table_cap = nc;
+    }
+    uint32_t mask = s->table_cap - 1u;
+    uint32_t idx = overflow_hash(element) & mask;
+    while (s->table[idx] != 0) {
+        if (s->table[idx] == element) {
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (s->count == s->capacity) {
+        uint32_t nc = s->capacity ? s->capacity * 2u : 32u;
+        if (nc <= s->capacity) {
+            s->incomplete = true;
+            return;
+        }
+        uint32_t *ne = realloc(s->ids, (size_t)nc * sizeof *ne);
+        if (ne == NULL) {
+            s->incomplete = true;
+            return;
+        }
+        s->ids = ne;
+        s->capacity = nc;
+    }
+    s->table[idx] = element;
+    s->ids[s->count++] = element;
+}
+
+static overflow_set *overflow_for_frame(umber *g, uint64_t frame) {
+    for (int lane = 0; lane < 2; lane++) {
+        if (g->overflow[lane].valid && g->overflow[lane].frame == frame) {
+            return &g->overflow[lane];
+        }
+    }
+    return NULL;
+}
+
+static umber_element_cost *cost_of(umber_record *r, overflow_set *ov, uint32_t element) {
     if (!(r->recorded & UMBER_RECORD_ELEMENTS)) {
         return NULL;
     }
@@ -348,6 +463,8 @@ static umber_element_cost *cost_of(umber_record *r, uint32_t element) {
         }
     }
     if (r->element_count == UMBER_MAX_ELEMENTS) {
+        r->flags |= UMBER_RECORD_ELEMENTS_OVERFLOW;
+        overflow_add(ov, element);
         return NULL;
     }
     umber_element_cost *c = &r->elements[r->element_count++];
@@ -428,11 +545,69 @@ static void turned_bounds(const turn *t, float x0, float y0, float x1, float y1,
     }
 }
 
-static void count(umber_record *r, umber_element_cost *c, const umber_instance *i) {
-    r->instances++;
+static umber_stat_kind stat_kind_of(uint16_t kind) {
+    switch (kind) {
+    case UMBER_GRADIENT:
+        return UMBER_STAT_GRADIENT;
+    case UMBER_BORDER:
+        return UMBER_STAT_BORDER;
+    case UMBER_ARC:
+        return UMBER_STAT_ARC;
+    case UMBER_SHADOW:
+        return UMBER_STAT_SHADOW;
+    case UMBER_TEXT:
+        return UMBER_STAT_GLYPH;
+    case UMBER_IMAGE:
+        return UMBER_STAT_IMAGE;
+    case UMBER_LENS:
+        return UMBER_STAT_LENS;
+    case UMBER_PUNCH:
+        return UMBER_STAT_PUNCH;
+    default:
+        return UMBER_STAT_FILL;
+    }
+}
+
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static uint64_t span_u64(float a, float b) {
+    double lo = floor((double)a);
+    double hi = ceil((double)b);
+    if (!isfinite(lo) || !isfinite(hi) || hi <= lo) {
+        return 0;
+    }
+    if (lo >= -(double)(INT64_MAX / 2) && hi <= (double)(INT64_MAX / 2)) {
+        return (uint64_t)((int64_t)hi - (int64_t)lo);
+    }
+    double d = hi - lo;
+    return (!isfinite(d) || d >= 18446744073709551616.0) ? UINT64_MAX : (uint64_t)d;
+}
+
+static uint64_t instance_pixels(const umber_instance *i) {
+    uint64_t w = span_u64(i->quad[0], i->quad[2]);
+    uint64_t h = span_u64(i->quad[1], i->quad[3]);
+    return w > 0 && h > UINT64_MAX / w ? UINT64_MAX : w * h;
+}
+
+static void count_recorded(umber_record *r, umber_element_cost *c, const umber_instance *i, uint16_t cmd_kind) {
+    bool kinds = (r->recorded & UMBER_RECORD_KINDS) != 0;
+    if (!kinds && c == NULL) {
+        return;
+    }
+    uint64_t pixels = instance_pixels(i);
+    if (kinds) {
+        umber_stat_kind kind = stat_kind_of(cmd_kind);
+        r->kind_instances[kind]++;
+        r->kind_pixels[kind] = sat_add_u64(r->kind_pixels[kind], pixels);
+    }
     if (c != NULL) {
         c->instances++;
-        c->pixels += (uint64_t)((ceilf(i->quad[2]) - floorf(i->quad[0])) * (ceilf(i->quad[3]) - floorf(i->quad[1])));
+        c->pixels = sat_add_u64(c->pixels, pixels);
+        if (cmd_kind == UMBER_TEXT) {
+            c->glyphs++;
+        }
     }
 }
 
@@ -471,15 +646,35 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32
     t->sigma = (float)sqrt(fmax(left, 0.25));
     t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2 : 4) * t->sigma);
     float margin = rim_reads(lens, fminf(c->w, c->h)) + (t->radius + 2) * (float)f;
-    int x0 = (int)floorf((c->x - margin) / (float)f) * f;
-    int y0 = (int)floorf((c->y - margin) / (float)f) * f;
-    int x1 = (int)ceilf((c->x + c->w + margin) / (float)f) * f;
-    int y1 = (int)ceilf((c->y + c->h + margin) / (float)f) * f;
-    t->region[0] = x0;
-    t->region[1] = y0;
-    t->region[2] = x1 - x0;
-    t->region[3] = y1 - y0;
-    return (uint64_t)(t->region[2] / f) * (uint64_t)(t->region[3] / f) * 8 * 2;
+    if (!isfinite(margin) || !isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || c->w < 0.0f ||
+        c->h < 0.0f) {
+        return UINT64_MAX;
+    }
+    double fx0 = floor(((double)c->x - (double)margin) / (double)f);
+    double fy0 = floor(((double)c->y - (double)margin) / (double)f);
+    double fx1 = ceil(((double)c->x + (double)c->w + (double)margin) / (double)f);
+    double fy1 = ceil(((double)c->y + (double)c->h + (double)margin) / (double)f);
+    double lim = (double)(INT32_MAX / (4 * f));
+    if (fx0 < -lim || fy0 < -lim || fx1 > lim || fy1 > lim || fx1 <= fx0 || fy1 <= fy0) {
+        return UINT64_MAX;
+    }
+    int64_t x0 = (int64_t)fx0 * f;
+    int64_t y0 = (int64_t)fy0 * f;
+    int64_t rw = (int64_t)fx1 * f - x0;
+    int64_t rh = (int64_t)fy1 * f - y0;
+    if (x0 < INT32_MIN || y0 < INT32_MIN || x0 > INT32_MAX || y0 > INT32_MAX || rw > INT32_MAX || rh > INT32_MAX) {
+        return UINT64_MAX;
+    }
+    t->region[0] = (int32_t)x0;
+    t->region[1] = (int32_t)y0;
+    t->region[2] = (int32_t)rw;
+    t->region[3] = (int32_t)rh;
+    uint64_t lw = (uint64_t)(rw / f);
+    uint64_t lh = (uint64_t)(rh / f);
+    if (lw > 0 && lh > UINT64_MAX / 16 / lw) {
+        return UINT64_MAX;
+    }
+    return lw * lh * 16;
 }
 
 static const umber_lens *lens_of(const umber_frame *frame, const umber_command *c) {
@@ -520,8 +715,8 @@ static void clip_of(const int32_t *clips, uint32_t count, uint16_t n, float out[
     const int32_t *cr = &clips[4 * (n - 1)];
     out[0] = (float)cr[0];
     out[1] = (float)cr[1];
-    out[2] = (float)(cr[0] + cr[2]);
-    out[3] = (float)(cr[1] + cr[3]);
+    out[2] = (float)((int64_t)cr[0] + (int64_t)cr[2]);
+    out[3] = (float)((int64_t)cr[1] + (int64_t)cr[3]);
 }
 
 static intake_status take_in_text(umber *g, const umber_command *c, const float clip[4], umber_element_cost *ec,
@@ -572,15 +767,15 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
         memcpy(i->p1, g->placed[q].uv, sizeof i->p1);
         memcpy(i->clip, clip, 4 * sizeof *clip);
         memcpy(i->c0, colour, sizeof i->c0);
-        count(r, ec, i);
+        r->instances++;
+        if (own && (r->recorded & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS)) != 0) {
+            count_recorded(r, ec, i, UMBER_TEXT);
+        }
         i->p0[0] = g->placed[q].minified ? 1 : 0;
         i->meta[0] = UMBER_I_GLYPH;
         i->meta[1] = UMBER_ATLAS;
         i->meta[2] = c->element;
         i->meta[3] = g->placed[q].colour ? UMBER_COLOUR_GLYPH : 0;
-        if (ec != NULL) {
-            ec->glyphs++;
-        }
     }
     return INTAKE_DONE;
 }
@@ -725,7 +920,10 @@ static intake_status take_in(umber *g, uint32_t k, const umber_command *c, const
         g->instance_count--;
         return INTAKE_DONE;
     }
-    count(r, ec, i);
+    r->instances++;
+    if (own && (r->recorded & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS)) != 0) {
+        count_recorded(r, ec, i, c->kind);
+    }
     return INTAKE_DONE;
 }
 
@@ -765,10 +963,10 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
         }
         umber_take t = {.lens = lenses->count, .element = c->element};
         uint64_t cost = plan_lens(c, lens, g->faults, g->glass, &t);
-        uint32_t outcome = lenses->count == UMBER_MAX_LENSES ? UMBER_LENS_TOO_MANY
-                           : bytes + cost > LENS_BUDGET      ? UMBER_LENS_PAST_BUDGET
-                           : lens->backdrop > k              ? UMBER_LENS_BACKDROP_AFTER
-                                                             : UMBER_LENS_GLASS;
+        uint32_t outcome = lenses->count == UMBER_MAX_LENSES                  ? UMBER_LENS_TOO_MANY
+                           : cost > LENS_BUDGET || bytes > LENS_BUDGET - cost ? UMBER_LENS_PAST_BUDGET
+                           : lens->backdrop > k                               ? UMBER_LENS_BACKDROP_AFTER
+                                                                              : UMBER_LENS_GLASS;
         lens_row(r, k, c, outcome, &t);
         if (outcome != UMBER_LENS_GLASS) {
             r->lens_fallbacks++;
@@ -782,8 +980,8 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
     r->lenses = lenses->count;
 }
 
-static intake_status intake_frame_commands(umber *g, const umber_frame *frame, umber_record *r, const planned *lenses,
-                                           uint32_t *first, bool *punching) {
+static intake_status intake_frame_commands(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov,
+                                           const planned *lenses, uint32_t *first, bool *punching) {
     uint32_t taken = 0;
     uint32_t skip = 0;
     uint32_t unturned = 0;
@@ -819,7 +1017,7 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
             }
             *punching = c->kind == UMBER_PUNCH;
         }
-        umber_element_cost *ec = cost_of(r, c->element);
+        umber_element_cost *ec = cost_of(r, ov, c->element);
         if (timed && ec != timing) {
             uint64_t t = now_ns();
             if (timing != NULL) {
@@ -900,11 +1098,20 @@ static intake_status intake_overlay_commands(umber *g, const umber_frame *frame,
     return INTAKE_DONE;
 }
 
-static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over) {
+static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov,
+                            frame_overlay *over) {
     g->instance_count = 0;
     g->op_count = 0;
     r->instances = 0;
+    if (r->recorded & UMBER_RECORD_KINDS) {
+        memset(r->kind_instances, 0, sizeof r->kind_instances);
+        memset(r->kind_pixels, 0, sizeof r->kind_pixels);
+    }
     r->element_count = 0;
+    r->flags &= ~UMBER_RECORD_ELEMENTS_OVERFLOW;
+    if (ov != NULL) {
+        overflow_reset(ov);
+    }
     r->lenses = 0;
     r->lens_fallbacks = 0;
     r->lens_row_count = 0;
@@ -920,7 +1127,7 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     plan_frame_lenses(g, frame, r, &lenses);
     uint32_t first = 0;
     bool punching = false;
-    intake_status status = intake_frame_commands(g, frame, r, &lenses, &first, &punching);
+    intake_status status = intake_frame_commands(g, frame, r, ov, &lenses, &first, &punching);
     if (status != INTAKE_DONE) {
         return status;
     }
@@ -936,12 +1143,12 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     return INTAKE_DONE;
 }
 
-static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over,
+static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
                         bool reset_text_counters) {
     umber_text_begin(g->text, reset_text_counters);
     intake_status taken;
     do {
-        taken = intake(g, frame, r, over);
+        taken = intake(g, frame, r, ov, over);
     } while (taken == INTAKE_FAILED && umber_text_retry(g->text));
     umber_text_end(g->text);
     return taken == INTAKE_DONE;
@@ -979,7 +1186,8 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
     for (int attempt = 0; attempt < 2; attempt++) {
         bool no_lenses = g->backend->no_lenses;
         uint64_t t0 = now_ns();
-        if (!intake_whole(g, frame, r, over, attempt == 0)) {
+        overflow_set *ov = preparing ? NULL : &g->overflow_staging;
+        if (!intake_whole(g, frame, r, ov, over, attempt == 0)) {
             return 0;
         }
         uint64_t t1 = now_ns();
@@ -1019,8 +1227,9 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
         return 0;
     }
     bool background = target->background != 0;
-    memset(r, 0, offsetof(umber_record, elements));
+    memset(r, 0, offsetof(umber_record, passes));
     r->frame = g->backend->next_frame++;
+    r->core_id = g->id;
     r->recorded = r != &g->scratch[background] ? g->recording : 0;
     r->commands = frame->count;
     const char *text_failed = umber_text_error(g->text);
@@ -1049,7 +1258,18 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     if (!drawn) {
         return 0;
     }
+    if (drawn == UMBER_FRAME_SKIPPED) {
+        r->flags |= UMBER_RECORD_SKIPPED;
+    }
     r->cpu_ns[UMBER_SPAN_PRESENT] += overlay_state.waited_ns;
+    if (!preparing && umber_frame_submitted(drawn)) {
+        int lane = background ? 1 : 0;
+        overflow_set prev = g->overflow[lane];
+        g->overflow[lane] = g->overflow_staging;
+        g->overflow[lane].frame = r->frame;
+        g->overflow[lane].valid = true;
+        g->overflow_staging = prev;
+    }
     if (!background) {
         if (umber_frame_submitted(drawn)) {
             umber_text_uploaded(g->text);
@@ -1058,6 +1278,8 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
         }
         if (!preparing) {
             g->last = r;
+            g->last_visible_frame = r->frame;
+            g->last_visible_valid = true;
         }
     }
     r->memory_allocated = g->backend->ops->memory(g->backend);
@@ -1080,7 +1302,7 @@ int umber_prepare(umber *g, const umber_frame *frame) {
         return 0;
     }
     if (g->backend == NULL || g->backend->ops->prepare == NULL) {
-        int made = intake_whole(g, frame, scratch, NULL, true);
+        int made = intake_whole(g, frame, scratch, NULL, NULL, true);
         umber_text_take(g->text, scratch);
         g->instance_count = 0;
         g->op_count = 0;
@@ -1118,7 +1340,8 @@ int umber_prepare(umber *g, const umber_frame *frame) {
     return made;
 }
 
-static void credit_passes(umber_record *record) {
+static void credit_passes(umber *g, umber_record *record) {
+    overflow_set *ov = record->core_id == g->id ? overflow_for_frame(g, record->frame) : NULL;
     for (uint32_t e = 0; e < record->element_count; e++) {
         record->elements[e].gpu_ns = 0;
     }
@@ -1126,7 +1349,7 @@ static void credit_passes(umber_record *record) {
         if (record->passes[p].element == 0) {
             continue;
         }
-        umber_element_cost *c = cost_of(record, record->passes[p].element);
+        umber_element_cost *c = cost_of(record, ov, record->passes[p].element);
         if (c != NULL) {
             c->gpu_ns += record->passes[p].gpu_ns;
         }
@@ -1136,15 +1359,22 @@ static void credit_passes(umber_record *record) {
 int umber_finish(umber *g, umber_record *record) {
     if (record == NULL) {
         record = g->last;
-    }
-    if (record == NULL) {
-        return 1;
+        if (record == NULL) {
+            return 1;
+        }
+        if (!g->last_visible_valid || record->core_id != g->id || record->frame != g->last_visible_frame) {
+            snprintf(g->error, sizeof g->error, "the last visible record buffer was overwritten");
+            return 0;
+        }
+    } else if (record->core_id != g->id) {
+        snprintf(g->error, sizeof g->error, "record does not belong to this umber core");
+        return 0;
     }
     if (!g->backend->ops->finish(g->backend, record)) {
         snprintf(g->error, sizeof g->error, "%s", g->backend->ops->error(g->backend));
         return 0;
     }
-    credit_passes(record);
+    credit_passes(g, record);
     overlay *o = &g->over;
     for (uint32_t k = 0; o->draw != NULL && k < KEPT_RECORDS; k++) {
         if (o->state[k] != KEPT_WAITING || o->kept[k]->frame != record->frame) {
@@ -1154,6 +1384,47 @@ int umber_finish(umber *g, umber_record *record) {
         o->state[k] = KEPT_FINISHED;
     }
     return 1;
+}
+
+void umber_forget_record(umber *g, const umber_record *record) {
+    if (g != NULL && record != NULL && g->last == record) {
+        g->last = NULL;
+    }
+}
+
+int umber_overflow_elements(const umber *g, const umber_record *record, const uint32_t **ids, uint32_t *count) {
+    if (ids != NULL) {
+        *ids = NULL;
+    }
+    if (count != NULL) {
+        *count = 0;
+    }
+    if (g == NULL) {
+        return 0;
+    }
+    const overflow_set *s = NULL;
+    if (record == NULL) {
+        if (g->last_visible_valid && g->overflow[0].valid && g->overflow[0].frame == g->last_visible_frame) {
+            s = &g->overflow[0];
+        }
+    } else if (record->core_id == g->id) {
+        for (int lane = 0; lane < 2; lane++) {
+            if (g->overflow[lane].valid && g->overflow[lane].frame == record->frame) {
+                s = &g->overflow[lane];
+                break;
+            }
+        }
+    }
+    if (s == NULL) {
+        return 0;
+    }
+    if (ids != NULL) {
+        *ids = s->count > 0 ? s->ids : NULL;
+    }
+    if (count != NULL) {
+        *count = s->count;
+    }
+    return s->incomplete ? 0 : 1;
 }
 
 static void overlay_free(overlay *o) {
@@ -1207,7 +1478,7 @@ static void overlay_poll(umber *g) {
         }
         int got = g->backend->ops->finished(g->backend, o->kept[k]);
         if (got > 0) {
-            credit_passes(o->kept[k]);
+            credit_passes(g, o->kept[k]);
         }
         o->state[k] = got > 0 ? KEPT_FINISHED : got < 0 ? KEPT_NONE : KEPT_WAITING;
     }
@@ -1247,7 +1518,7 @@ static uint64_t overlay_before_frame(umber *g, umber_target *target, uint64_t *p
     uint64_t t0 = now_ns();
     if (g->backend->ops->finish(g->backend, o->kept[oldest])) {
         o->kept[oldest]->cpu_ns[UMBER_SPAN_WAIT] = own;
-        credit_passes(o->kept[oldest]);
+        credit_passes(g, o->kept[oldest]);
         o->state[oldest] = KEPT_FINISHED;
     }
     return now_ns() - t0;
@@ -1366,6 +1637,15 @@ static size_t json_write_rows(const umber_record *r, char *out, size_t capacity,
                         r->overlay_commands, r->overlay_instances, (unsigned long long)r->overlay_ns);
 }
 
+static size_t json_write_kinds(const umber_record *r, char *out, size_t capacity, size_t n) {
+    n = json_appendf(out, capacity, n, ",\"kinds\":{");
+    for (int k = 0; k < UMBER_STAT_KINDS; k++) {
+        n = json_appendf(out, capacity, n, "%s\"%s\":{\"instances\":%u,\"pixels\":%llu}", k ? "," : "", KIND_NAMES[k],
+                         r->kind_instances[k], (unsigned long long)r->kind_pixels[k]);
+    }
+    return json_appendf(out, capacity, n, "}");
+}
+
 size_t umber_record_json(const umber_record *r, char *out, size_t capacity) {
     size_t n = json_appendf(out, capacity, 0, "{\"frame\":%llu,\"recorded\":%u,\"cpu_ns\":{",
                             (unsigned long long)r->frame, r->recorded);
@@ -1384,13 +1664,15 @@ size_t umber_record_json(const umber_record *r, char *out, size_t capacity) {
         "\"pass_breaks\":%u,\"lenses\":%u,\"lens_fallbacks\":%u,\"bytes_uploaded\":%llu,\"instance_bytes\":%llu,"
         "\"glyph_bytes\":%llu,\"image_bytes\":%llu,\"atlas_hits\":%u,\"atlas_misses\":%u,\"atlas_evictions\":%u,"
         "\"runs_shaped\":%u,\"run_hits\":%u,\"glyphs_shaped\":%u,\"glyphs_drawn\":%u,\"texts_past_box\":%u,"
-        "\"texts_measured\":%u,\"measure_runs_shaped\":%u,\"measure_run_hits\":%u,\"memory_allocated\":%llu},"
-        "\"recovered\":{\"devices\":%u,\"memory\":%u,\"surfaces\":%u,\"cpu\":%u},\"elements\":[",
+        "\"texts_measured\":%u,\"measure_runs_shaped\":%u,\"measure_run_hits\":%u,\"memory_allocated\":%llu}",
         r->commands, r->instances, r->draws, r->pipeline_binds, r->descriptor_binds, r->pass_breaks, r->lenses,
         r->lens_fallbacks, (unsigned long long)r->bytes_uploaded, (unsigned long long)r->instance_bytes,
         (unsigned long long)r->glyph_bytes, (unsigned long long)r->image_bytes, r->atlas_hits, r->atlas_misses,
         r->atlas_evictions, r->runs_shaped, r->run_hits, r->glyphs_shaped, r->glyphs_drawn, r->texts_past_box,
-        r->texts_measured, r->measure_runs_shaped, r->measure_run_hits, (unsigned long long)r->memory_allocated,
-        r->recovered_devices, r->recovered_memory, r->recovered_surfaces, r->recovered_cpu);
+        r->texts_measured, r->measure_runs_shaped, r->measure_run_hits, (unsigned long long)r->memory_allocated);
+    n = json_write_kinds(r, out, capacity, n);
+    n = json_appendf(out, capacity, n,
+                     ",\"recovered\":{\"devices\":%u,\"memory\":%u,\"surfaces\":%u,\"cpu\":%u},\"elements\":[",
+                     r->recovered_devices, r->recovered_memory, r->recovered_surfaces, r->recovered_cpu);
     return json_write_rows(r, out, capacity, n);
 }

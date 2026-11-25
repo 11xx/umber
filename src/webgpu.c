@@ -15,7 +15,7 @@ enum {
     FRAME_UNIFORM_BYTES = 80,
     LENS_BASE = UMBER_IMAGES + 1,
     TAKE_PASSES = 3,
-    TIMED_PASSES = 2 * UMBER_MAX_LENSES + 1,
+    TIMED_PASSES = 4 * UMBER_MAX_LENSES + 1,
 };
 
 static const uint32_t NO_SLOT = 0xffffffffu;
@@ -70,6 +70,7 @@ typedef struct frame_args {
     uint32_t step_count;
     const take *takes;
     uint32_t take_count;
+    uint32_t record_passes;
 } frame_args;
 
 /* Verified mechanically against web/umber-webgpu.mjs LAYOUT by scripts/check-style.py. */
@@ -104,6 +105,7 @@ _Static_assert(offsetof(frame_args, steps) == 104, "frame_args.steps");
 _Static_assert(offsetof(frame_args, step_count) == 108, "frame_args.step_count");
 _Static_assert(offsetof(frame_args, takes) == 112, "frame_args.takes");
 _Static_assert(offsetof(frame_args, take_count) == 116, "frame_args.take_count");
+_Static_assert(offsetof(frame_args, record_passes) == 120, "frame_args.record_passes");
 _Static_assert(sizeof(void *) == 4, "wasm32 pointer size");
 
 IMPORT(open) int wg_open(char *why, size_t why_size, char *described, size_t described_size);
@@ -494,6 +496,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         .step_count = steps,
         .takes = w->takes,
         .take_count = takes,
+        .record_passes = (plan->recording & UMBER_RECORD_PASSES) != 0 ? 1u : 0u,
     };
     memcpy(a.clear, plan->clear, sizeof a.clear);
     memcpy(a.dirty, plan->atlas_dirty, sizeof a.dirty);
@@ -533,13 +536,18 @@ static int op_finish(umber_backend *b, umber_record *rec) {
     double passes[3 * TIMED_PASSES];
     int n = wg_times((double)rec->frame, passes, TIMED_PASSES);
     if (n > 0) {
+        static const char *const LENS_PASS_NAMES[TAKE_PASSES] = {"lens-down", "lens-blur-x", "lens-blur-y"};
+        rec->flags |= UMBER_RECORD_GPU_TIMED;
         rec->gpu_ns = (uint64_t)(passes[3 * (n - 1) + 1] - passes[0]);
         if (rec->recorded & UMBER_RECORD_PASSES) {
             rec->pass_count = 0;
+            int lens_sub = 0;
             for (int p = 0; p < n && p < UMBER_MAX_PASSES; p++) {
                 umber_pass_time *into = &rec->passes[rec->pass_count++];
                 bool lens = passes[3 * p + 2] >= 0;
-                snprintf(into->name, sizeof into->name, "%s", lens ? "lens" : "main");
+                const char *name = lens ? LENS_PASS_NAMES[lens_sub] : "main";
+                lens_sub = lens ? (lens_sub + 1) % TAKE_PASSES : 0;
+                snprintf(into->name, sizeof into->name, "%s", name);
                 into->element = lens ? (uint32_t)passes[3 * p + 2] : 0;
                 double end = p + 1 < n ? passes[3 * (p + 1)] : passes[3 * p + 1];
                 into->gpu_ns = (uint64_t)(end - passes[3 * p]);

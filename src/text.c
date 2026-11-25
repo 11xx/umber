@@ -151,6 +151,10 @@ static int64_t css_weight_distance(int weight, int64_t has) {
 }
 
 static bool load_face(umber_text *t, const umber_face *spec, int i, char *why, size_t why_size) {
+    if (spec->family < 0 || spec->family == INT_MAX) {
+        snprintf(why, why_size, "face %d: family %d is out of range", i, spec->family);
+        return false;
+    }
     face *f = &t->faces[t->face_count];
     f->index = spec->index;
     bool missing = spec->data == NULL && spec->path == NULL;

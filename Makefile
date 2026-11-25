@@ -22,16 +22,22 @@ override CFLAGS += $(STRICT) -Iinclude -Isrc $(shell pkg-config --cflags vulkan 
 SOURCES = src/core.c src/text.c src/vulkan.c
 OBJECTS = $(SOURCES:src/%.c=$(OUT)/%.o)
 INSPECTOR_OBJ = $(OUT)/inspector.o
+AUTOPSY_OBJ = $(OUT)/autopsy.o
+AUTOPSY_CLI_OBJ = $(OUT)/umber-autopsy.o
 HEADERS = src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
 
 SANITIZERS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+LDLIBS = $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
 
-all: $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/umber.pc
+all: $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a $(OUT)/umber-autopsy $(OUT)/umber.pc
 
 $(OUT)/libumber.a: $(OBJECTS)
 	ar rcs $@ $^
 
 $(OUT)/libumber_inspector.a: $(INSPECTOR_OBJ)
+	ar rcs $@ $^
+
+$(OUT)/libumber_autopsy.a: $(AUTOPSY_OBJ)
 	ar rcs $@ $^
 
 $(OUT)/%.o: src/%.c $(HEADERS)
@@ -41,6 +47,17 @@ $(OUT)/%.o: src/%.c $(HEADERS)
 $(OUT)/inspector.o: extensions/inspector/inspector.c extensions/inspector/inspector.h include/umber.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -Iextensions/inspector -c $< -o $@
+
+$(OUT)/autopsy.o: extensions/autopsy/autopsy.c extensions/autopsy/autopsy.h include/umber.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -Iextensions/autopsy -c $< -o $@
+
+$(OUT)/umber-autopsy.o: tools/umber-autopsy.c extensions/autopsy/autopsy.h include/umber.h include/umber_vulkan.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -Iextensions/autopsy -c $< -o $@
+
+$(OUT)/umber-autopsy: $(AUTOPSY_CLI_OBJ) $(OUT)/libumber_autopsy.a $(OUT)/libumber.a
+	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
 
 # Install variables may change between the build and the install invocation.
 PC_LIBDIR = $(patsubst $(PREFIX)/%,$${prefix}/%,$(LIBDIR))
@@ -55,7 +72,7 @@ libs:
 
 sanitized:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitized CFLAGS='-O0 -g $(SANITIZERS)' \
-		$(OUT)/sanitized/libumber.a $(OUT)/sanitized/libumber_inspector.a
+		$(OUT)/sanitized/libumber.a $(OUT)/sanitized/libumber_inspector.a $(OUT)/sanitized/libumber_autopsy.a
 
 sanitized-libs:
 	@echo $(SANITIZERS) $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
@@ -64,7 +81,8 @@ install: all
 	install -d $(DESTDIR)$(INCLUDEDIR) $(DESTDIR)$(INCLUDEDIR)/umber $(DESTDIR)$(LIBDIR) $(DESTDIR)$(PKGCONFIGDIR)
 	install -m 644 include/umber.h include/umber_vulkan.h include/umber_webgpu.h $(DESTDIR)$(INCLUDEDIR)/
 	install -m 644 extensions/inspector/inspector.h $(DESTDIR)$(INCLUDEDIR)/umber/inspector.h
-	install -m 644 $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(DESTDIR)$(LIBDIR)/
+	install -m 644 extensions/autopsy/autopsy.h $(DESTDIR)$(INCLUDEDIR)/umber/autopsy.h
+	install -m 644 $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a $(DESTDIR)$(LIBDIR)/
 	install -m 644 $(OUT)/umber.pc $(DESTDIR)$(PKGCONFIGDIR)/umber.pc
 
 check-style:
@@ -88,10 +106,12 @@ check-install:
 	printf '%s\n' \
 	  '#include <umber.h>' \
 	  '#include <umber/inspector.h>' \
+	  '#include <umber/autopsy.h>' \
 	  '#include <string.h>' \
 	  'int main(void) {' \
 	  '  char why[128] = "";' \
 	  '  if (strcmp(UMBER_VERSION, "$(VERSION)") != 0) return 2;' \
+	  '  if (strcmp(umber_autopsy_kind_name(UMBER_LENS), "lens") != 0) return 5;' \
 	  '  umber *g = umber_open(NULL, NULL, 0, why, sizeof why);' \
 	  '  if (!g) return 3;' \
 	  '  umber_inspector *ins = umber_inspector_open(g, 0, 1.0f);' \
@@ -100,7 +120,7 @@ check-install:
 	  '}' > "$$stage/consumer.c" && \
 	$(CC) -std=c11 -Wall -Wextra -Werror "$$stage/consumer.c" \
 		$$(pkg-config --cflags --static umber) \
-		$$(pkg-config --libs-only-L umber) -lumber_inspector \
+		$$(pkg-config --libs-only-L umber) -lumber_inspector -lumber_autopsy \
 		$$(pkg-config --static --libs umber) \
 		-o "$$stage/consumer" && \
 	"$$stage/consumer" && \

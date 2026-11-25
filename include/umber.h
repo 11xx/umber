@@ -86,10 +86,23 @@ typedef struct umber_face {
 
 enum {
     UMBER_SPANS = 7,
-    UMBER_MAX_PASSES = 64,
+    UMBER_STAT_KINDS = 9,
+    UMBER_MAX_PASSES = 192,
     UMBER_MAX_ELEMENTS = 512,
     UMBER_MAX_LENS_ROWS = 64,
 };
+
+typedef enum umber_stat_kind {
+    UMBER_STAT_FILL,
+    UMBER_STAT_GRADIENT,
+    UMBER_STAT_BORDER,
+    UMBER_STAT_ARC,
+    UMBER_STAT_SHADOW,
+    UMBER_STAT_IMAGE,
+    UMBER_STAT_GLYPH,
+    UMBER_STAT_LENS,
+    UMBER_STAT_PUNCH,
+} umber_stat_kind;
 
 typedef enum umber_span {
     UMBER_SPAN_INTAKE,
@@ -105,7 +118,14 @@ typedef enum umber_record_what {
     UMBER_RECORD_ELEMENTS = 1, /* per-element and per-lens rows */
     UMBER_RECORD_PASSES = 2, /* per-pass GPU timestamps */
     UMBER_RECORD_LENSES = 4, /* per-lens rows without element rows */
+    UMBER_RECORD_KINDS = 8, /* per-primitive-kind instance and pixel counts */
 } umber_record_what;
+
+typedef enum umber_record_flag {
+    UMBER_RECORD_SKIPPED = 1, /* backend skipped drawing the frame */
+    UMBER_RECORD_GPU_TIMED = 2, /* gpu_ns and passes came from backend timestamps */
+    UMBER_RECORD_ELEMENTS_OVERFLOW = 4, /* frame had more distinct elements than UMBER_MAX_ELEMENTS */
+} umber_record_flag;
 
 typedef struct umber_pass_time {
     char name[24];
@@ -146,12 +166,14 @@ typedef struct umber_lens_row {
 /* Per-frame timing and counts (times in nanoseconds); GPU times fill on umber_finish. */
 typedef struct umber_record {
     uint64_t frame;
+    uint64_t core_id; /* non-zero identity of the core that produced this record */
     uint32_t recorded; /* umber_record_what bitmask */
+    uint32_t flags; /* umber_record_flag bitmask */
     uint64_t cpu_ns[UMBER_SPANS];
     uint64_t gpu_ns;
-    uint32_t pass_count;
-    umber_pass_time passes[UMBER_MAX_PASSES];
     uint32_t commands, instances, draws, pipeline_binds, descriptor_binds, pass_breaks;
+    uint32_t kind_instances[UMBER_STAT_KINDS];
+    uint64_t kind_pixels[UMBER_STAT_KINDS]; /* clipped quad pixel area per instance kind */
     uint32_t lenses, lens_fallbacks;
     uint64_t bytes_uploaded, instance_bytes, glyph_bytes, image_bytes;
     uint32_t atlas_hits, atlas_misses, atlas_evictions;
@@ -162,9 +184,11 @@ typedef struct umber_record {
     uint64_t memory_allocated;
     uint32_t overlay_commands, overlay_instances;
     uint64_t overlay_ns;
+    uint32_t pass_count;
     uint32_t lens_row_count;
-    umber_lens_row lens_rows[UMBER_MAX_LENS_ROWS];
     uint32_t element_count;
+    umber_pass_time passes[UMBER_MAX_PASSES];
+    umber_lens_row lens_rows[UMBER_MAX_LENS_ROWS];
     umber_element_cost elements[UMBER_MAX_ELEMENTS];
 } umber_record;
 
@@ -244,13 +268,21 @@ void umber_faults(umber *g, uint32_t faults);
 /* Pre-warms text, textures and pipelines for FRAME out of sight; returns 0 on failure. */
 int umber_prepare(umber *g, const umber_frame *frame);
 
-/* Draws FRAME into TARGET; borrows FRAME and text pointers until return.
- * Returns 1 for a successful or skipped draw, or 0 on failure (reason in umber_error).
- * Non-NULL RECORD must stay valid until the next visible draw if umber_finish(g, NULL) is used. */
+/* Draws FRAME into TARGET, borrowing FRAME and text pointers until return (returns 1 on draw/skip, 0 on error).
+ * A non-NULL RECORD passed to a visible draw must remain valid until umber_forget_record(g, RECORD)
+ * is called or a subsequent visible umber_draw replaces it. */
 int umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
 
 /* Completes GPU timing for RECORD (or last visible draw if NULL); returns 0 on failure. */
 int umber_finish(umber *g, umber_record *record);
+
+/* Detaches RECORD from core's implicit-finish tracking before freeing it; safe if NULL or not tracked. */
+void umber_forget_record(umber *g, const umber_record *record);
+
+/* Reports distinct non-zero element IDs dropped past UMBER_MAX_ELEMENTS for RECORD (or the last
+ * visible draw if NULL), writing the array pointer to *IDS and its length to *COUNT.
+ * Returns 1 if the set is complete, or 0 if tracking was incomplete or RECORD is not current. */
+int umber_overflow_elements(const umber *g, const umber_record *record, const uint32_t **ids, uint32_t *count);
 
 typedef struct umber_extent {
     float width; /* widest line in pixels */

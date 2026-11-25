@@ -37,8 +37,10 @@ enum {
 enum { FRONT, BACKGROUND };
 enum { RECOVERED_DEVICES, RECOVERED_MEMORY, RECOVERED_SURFACES, RECOVERED_CPU };
 
-_Static_assert(offsetof(umber_record, elements) + sizeof(((umber_record *)0)->elements) == sizeof(umber_record),
-               "elements must be the final field of umber_record");
+_Static_assert(offsetof(umber_record, passes) < offsetof(umber_record, lens_rows) &&
+                   offsetof(umber_record, lens_rows) < offsetof(umber_record, elements) &&
+                   offsetof(umber_record, elements) + sizeof(((umber_record *)0)->elements) == sizeof(umber_record),
+               "passes, lens_rows and elements must be the trailing fields of umber_record");
 
 /* platform: runtime-loaded Vulkan dispatch so binaries run without libvulkan.so.1;
  * symbols exported ahead of the loader (tests/interpose.h) override loader trampolines. */
@@ -314,6 +316,7 @@ typedef struct slot {
     buffer staging;
     VkQueryPool queries;
     uint32_t query_count;
+    uint32_t query_limit;
     char names[UMBER_MAX_PASSES][24];
     uint32_t elements[UMBER_MAX_PASSES];
     uint32_t pass_count;
@@ -348,6 +351,7 @@ struct vk {
     VkPhysicalDevice physical;
     VkPhysicalDeviceMemoryProperties memory_types;
     float period;
+    uint32_t timestamp_bits;
     VkDevice device;
     uint32_t family;
     bool own_queue;
@@ -401,6 +405,7 @@ struct vk {
     bool cpu;
     bool cpu_retry;
     bool cpu_lenses;
+    uint32_t compat_flags;
     uint32_t max_image_side;
     bool validation;
     bool surfaces;
@@ -1629,6 +1634,7 @@ static bool choose_physical_device(vk *v, bool cpu, VkPhysicalDeviceProperties *
     for (uint32_t i = 0; i < qn && v->family == UINT32_MAX; i++) {
         if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && families[i].timestampValidBits > 0) {
             v->family = i;
+            v->timestamp_bits = families[i].timestampValidBits > 64 ? 64 : families[i].timestampValidBits;
             *queue_count = families[i].queueCount;
         }
     }
@@ -1733,10 +1739,17 @@ static bool query_features(vk *v, device_features *f, void **features) {
     if (!f->draw.shaderDrawParameters) {
         return fail_error(v, "the device lacks shaderDrawParameters");
     }
+    if (v->compat_flags & UMBER_VULKAN_COMPAT_RENDERPASS) {
+        f->dynamic.dynamicRendering = VK_FALSE;
+    }
+    if (v->compat_flags & UMBER_VULKAN_COMPAT_LEGACY_SYNC) {
+        f->sync.synchronization2 = VK_FALSE;
+    }
     VkPhysicalDeviceDescriptorIndexingFeatures *i = &f->indexing;
-    v->bindless = i->runtimeDescriptorArray && i->shaderSampledImageArrayNonUniformIndexing &&
-                  i->descriptorBindingPartiallyBound && i->descriptorBindingSampledImageUpdateAfterBind &&
-                  i->descriptorBindingUpdateUnusedWhilePending && bindless_limits(v);
+    v->bindless = !(v->compat_flags & UMBER_VULKAN_COMPAT_PAGED_TEXTURES) && i->runtimeDescriptorArray &&
+                  i->shaderSampledImageArrayNonUniformIndexing && i->descriptorBindingPartiallyBound &&
+                  i->descriptorBindingSampledImageUpdateAfterBind && i->descriptorBindingUpdateUnusedWhilePending &&
+                  bindless_limits(v);
     *i = (VkPhysicalDeviceDescriptorIndexingFeatures){.sType = i->sType,
                                                       .runtimeDescriptorArray = v->bindless,
                                                       .shaderSampledImageArrayNonUniformIndexing = v->bindless,
@@ -1754,7 +1767,7 @@ static bool query_features(vk *v, device_features *f, void **features) {
     v->present_fences = f->maintenance.swapchainMaintenance1;
     bool enable[DEVICE_EXTENSIONS] = {
         [SWAPCHAIN] = v->presents,
-        [PUSH] = !v->base.no_lenses,
+        [PUSH] = !v->base.no_lenses && !(v->compat_flags & UMBER_VULKAN_COMPAT_LENS_SETS),
         [TIMELINE] = !core12,
         [HOST_RESET] = !core12 && f->reset.hostQueryReset,
         [INDEXING] = !core12 && v->bindless,
@@ -2338,6 +2351,7 @@ umber_backend *umber_vulkan_open(const umber_vulkan_options *o, char *why, size_
     v->fitting = -1;
     v->cpu_retry = o->cpu_retry;
     v->cpu_lenses = o->cpu_lenses;
+    v->compat_flags = o->compat_flags & UMBER_VULKAN_COMPAT_VK11;
     v->validation = o->validation;
     v->surfaces = o->instance_extension_count > 0;
     if (o->pipeline_cache_dir != NULL && o->pipeline_cache_dir[0] != '\0') {
@@ -2660,7 +2674,7 @@ static void op_capture(umber_target *base) {
 }
 
 static void stamp(vk *v, slot *r, const char *name, uint32_t element) {
-    if (r->query_count + 1 >= QUERIES) {
+    if (r->query_count + (name != NULL ? 1u : 0u) >= r->query_limit) {
         return;
     }
     if (v->timestamp2) {
@@ -2780,7 +2794,7 @@ static bool fit_lens(vk *v, int s, uint32_t l, int w, int h) {
     return true;
 }
 
-static bool take_backdrop(vk *v, target *into, slot *r, const umber_take *t) {
+static bool take_backdrop(vk *v, target *into, slot *r, const umber_take *t, bool passes) {
     int f = t->factor;
     image *low = &r->low[t->lens];
     image *other = &r->other[t->lens];
@@ -2798,8 +2812,22 @@ static bool take_backdrop(vk *v, target *into, slot *r, const umber_take *t) {
     };
     float across[8] = {0, 0, 1, 1, 1.0f / (float)low->w, 0, t->sigma, t->radius};
     float along[8] = {0, 0, 1, 1, 0, 1.0f / (float)low->h, t->sigma, t->radius};
-    return lens_pass(v, r, v->down, &into->image, low, down) && lens_pass(v, r, v->blur, low, other, across) &&
-           lens_pass(v, r, v->blur, other, low, along);
+    if (passes) {
+        stamp(v, r, "lens-down", t->element);
+    }
+    if (!lens_pass(v, r, v->down, &into->image, low, down)) {
+        return false;
+    }
+    if (passes) {
+        stamp(v, r, "lens-blur-x", t->element);
+    }
+    if (!lens_pass(v, r, v->blur, low, other, across)) {
+        return false;
+    }
+    if (passes) {
+        stamp(v, r, "lens-blur-y", t->element);
+    }
+    return lens_pass(v, r, v->blur, other, low, along);
 }
 
 static const char CACHE_MAGIC[16] = {'u', 'm', 'b', 'e', 'r', ' ', 'p', 'i', 'p', 'e', 'l', 'i', 'n', 'e', 's', '\n'};
@@ -3353,12 +3381,30 @@ static bool prepare_frame_uploads(vk *v, target *t, slot *r, int s, const umber_
     return true;
 }
 
-static void record_frame_uploads(vk *v, lane *l, slot *r, bool back, bool passes, pending *carried,
+static uint32_t query_budget(const umber_plan *plan, bool passes, bool tail_pass) {
+    if (!passes) {
+        return 2;
+    }
+    uint32_t n = 3 + (tail_pass ? 1u : 0u);
+    for (uint32_t i = 0; i < plan->op_count; i++) {
+        if (plan->ops[i].kind != UMBER_OP_TAKE) {
+            continue;
+        }
+        n += 3;
+        if (i + 1 == plan->op_count || plan->ops[i + 1].kind != UMBER_OP_TAKE) {
+            n += 1;
+        }
+    }
+    return n < QUERIES ? n : QUERIES;
+}
+
+static void record_frame_uploads(vk *v, lane *l, slot *r, bool back, bool passes, uint32_t queries, pending *carried,
                                  uint32_t carried_count, const int32_t d[4], VkDeviceSize abytes) {
+    r->query_limit = queries;
     if (v->reset_queries) {
-        v->reset_queries(v->device, r->queries, 0, QUERIES);
+        v->reset_queries(v->device, r->queries, 0, queries);
     } else {
-        vkCmdResetQueryPool(r->cmd, r->queries, 0, QUERIES);
+        vkCmdResetQueryPool(r->cmd, r->queries, 0, queries);
     }
     r->query_count = 0;
     r->pass_count = 0;
@@ -3582,10 +3628,7 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         for (;;) {
-            if (passes) {
-                stamp(v, r, "lens", o->take.element);
-            }
-            if (!take_backdrop(v, t, r, &o->take)) {
+            if (!take_backdrop(v, t, r, &o->take, passes)) {
                 return false;
             }
             rec->draws += 3;
@@ -3888,7 +3931,8 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     rec->glyph_bytes = abytes;
     rec->bytes_uploaded = ibytes + abytes + image_bytes;
     uint64_t t2 = now_ns();
-    record_frame_uploads(v, l, r, back, passes, carried, carried_count, d, abytes);
+    record_frame_uploads(v, l, r, back, passes, query_budget(plan, passes, window || t->capture || capture_presented),
+                         carried, carried_count, d, abytes);
     if (!record_frame_passes(v, t, r, s, plan, rec, passes) ||
         !record_frame_present_and_capture(v, t, r, plan, passes, window, swap, capture_presented)) {
         return unsubmit(v, l, t, r, &undo, window, swap);
@@ -3913,7 +3957,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
 static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan, umber_record *rec) {
     vk *v = (vk *)b;
     target *t = (target *)base;
-    unsigned char before[offsetof(umber_record, elements)];
+    unsigned char before[offsetof(umber_record, passes)];
     memcpy(before, rec, sizeof before);
     bool capture = t->capture;
     bool capture_presented = t->capture_presented;
@@ -4038,17 +4082,25 @@ static bool kept_ready(vk *v, target *t, bool wait) {
     return false;
 }
 
+static uint64_t stamp_ns(uint64_t a, uint64_t b, uint32_t bits, float period) {
+    uint64_t mask = bits == 0 || bits >= 64 ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+    uint64_t ticks = (b - a) & mask;
+    return (uint64_t)((double)ticks * (double)period);
+}
+
 static void times(vk *v, int s, umber_record *rec) {
     slot *r = &v->slots[s];
     uint64_t stamps[QUERIES];
-    if (r->query_count > 1 && vkGetQueryPoolResults(v->device, r->queries, 0, r->query_count, sizeof stamps, stamps,
-                                                    sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-        rec->gpu_ns = (uint64_t)((double)(stamps[r->query_count - 1] - stamps[0]) * v->period);
+    if (v->period > 0.0f && r->query_count > 1 &&
+        vkGetQueryPoolResults(v->device, r->queries, 0, r->query_count, sizeof stamps, stamps, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        rec->flags |= UMBER_RECORD_GPU_TIMED;
+        rec->gpu_ns = stamp_ns(stamps[0], stamps[r->query_count - 1], v->timestamp_bits, v->period);
         rec->pass_count = r->pass_count;
         for (uint32_t p = 0; p < r->pass_count && p + 1 < r->query_count; p++) {
             snprintf(rec->passes[p].name, sizeof rec->passes[p].name, "%s", r->names[p]);
             rec->passes[p].element = r->elements[p];
-            rec->passes[p].gpu_ns = (uint64_t)((double)(stamps[p + 1] - stamps[p]) * v->period);
+            rec->passes[p].gpu_ns = stamp_ns(stamps[p], stamps[p + 1], v->timestamp_bits, v->period);
         }
     }
 }
