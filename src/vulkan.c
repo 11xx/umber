@@ -110,12 +110,20 @@ static bool load_vulkan(PFN_vkGetInstanceProcAddr given, char *why, size_t why_s
             if (dladdr((void *)given, &found) && found.dli_fname != NULL) {
                 loader.library = dlopen(found.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
             }
-        } else if ((loader.library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_GLOBAL)) == NULL) {
-            const char *said = dlerror();
-            snprintf(loader.error, sizeof loader.error, "no Vulkan loader: %s", said != NULL ? said : "libvulkan.so.1");
-        } else if ((vkGetInstanceProcAddr =
-                        (PFN_vkGetInstanceProcAddr)dlsym(loader.library, "vkGetInstanceProcAddr")) == NULL) {
-            snprintf(loader.error, sizeof loader.error, "the Vulkan loader has no vkGetInstanceProcAddr");
+        } else {
+#ifdef __ANDROID__
+            /* platform: Android ships the Vulkan loader as libvulkan.so rather than libvulkan.so.1. */
+            const char *soname = "libvulkan.so";
+#else
+            const char *soname = "libvulkan.so.1";
+#endif
+            if ((loader.library = dlopen(soname, RTLD_NOW | RTLD_GLOBAL)) == NULL) {
+                const char *said = dlerror();
+                snprintf(loader.error, sizeof loader.error, "no Vulkan loader: %s", said != NULL ? said : soname);
+            } else if ((vkGetInstanceProcAddr =
+                            (PFN_vkGetInstanceProcAddr)dlsym(loader.library, "vkGetInstanceProcAddr")) == NULL) {
+                snprintf(loader.error, sizeof loader.error, "the Vulkan loader has no vkGetInstanceProcAddr");
+            }
         }
 #define GLOBAL(f)                                                                                                      \
     if (loader.error[0] == '\0' && (f = (PFN_##f)entry(VK_NULL_HANDLE, #f)) == NULL) {                                 \
@@ -1459,6 +1467,13 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
     if (caps.maxImageCount > 0 && count > caps.maxImageCount) {
         count = caps.maxImageCount;
     }
+    VkSurfaceTransformFlagBitsKHR transform = caps.currentTransform;
+#ifdef __ANDROID__
+    /* platform: let SurfaceFlinger rotate the presented image rather than pre-rotating draw commands. */
+    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+        transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    }
+#endif
     VkSwapchainKHR old = t->swapchain;
     VkSwapchainCreateInfoKHR info = {
         VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -1470,7 +1485,7 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
         .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .preTransform = caps.currentTransform,
+        .preTransform = transform,
         .compositeAlpha = alpha,
         .presentMode = mode,
         .clipped = VK_TRUE,
@@ -2705,10 +2720,6 @@ static VkDescriptorSet draw_set(vk *v, slot *r, VkDescriptorSetLayout layout) {
 
 /* Runs one lens pass from SOURCE into INTO using pipeline P and 32-byte push constants. */
 static bool lens_pass(vk *v, slot *r, VkPipeline p, image *source, image *into, const float constants[8]) {
-    move(v, r->cmd, into, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-    begin_colour(v, r, into, VK_ATTACHMENT_LOAD_OP_DONT_CARE, NULL);
-    vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     VkDescriptorImageInfo info = {v->sampler, source->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w = {
         VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -2717,14 +2728,20 @@ static bool lens_pass(vk *v, slot *r, VkPipeline p, image *source, image *into, 
         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         .pImageInfo = &info,
     };
-    if (v->push_descriptor) {
-        v->push_descriptor(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lens_pipeline_layout, 0, 1, &w);
-    } else {
+    if (!v->push_descriptor) {
         w.dstSet = draw_set(v, r, v->lens_layout);
         if (!w.dstSet) {
             return false;
         }
         vkUpdateDescriptorSets(v->device, 1, &w, 0, NULL);
+    }
+    move(v, r->cmd, into, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    begin_colour(v, r, into, VK_ATTACHMENT_LOAD_OP_DONT_CARE, NULL);
+    vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    if (v->push_descriptor) {
+        v->push_descriptor(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lens_pipeline_layout, 0, 1, &w);
+    } else {
         vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lens_pipeline_layout, 0, 1, &w.dstSet, 0,
                                 NULL);
     }
@@ -3056,7 +3073,10 @@ static int acquire(vk *v, target *t, slot *r, uint32_t *swap, bool *skip) {
             return 1;
         }
         if (a == VK_SUBOPTIMAL_KHR) {
+#ifndef __ANDROID__
+            /* platform: Android returns VK_SUBOPTIMAL_KHR on every rotated frame under identity preTransform. */
             t->stale = true;
+#endif
             return 1;
         }
         if (a != VK_ERROR_OUT_OF_DATE_KHR) {
@@ -3485,7 +3505,8 @@ static bool bind_page(vk *v, slot *r, const shape_constants *c) {
         const image *im = &v->dummy;
         if (index <= UMBER_IMAGES && v->textures[index].view) {
             im = &v->textures[index];
-        } else if (index >= c->lens_base && index - c->lens_base < UMBER_MAX_LENSES) {
+        } else if (index >= c->lens_base && index - c->lens_base < UMBER_MAX_LENSES &&
+                   r->low[index - c->lens_base].view) {
             im = &r->low[index - c->lens_base];
         }
         images[i] =
@@ -3541,6 +3562,7 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
                 while (constants.first < end) {
                     uint32_t next = texture_page(&constants, plan->instances, end);
                     if (!bind_page(v, r, &constants)) {
+                        end_colour(v, r);
                         return false;
                     }
                     vkCmdPushConstants(r->cmd, v->shapes_layout,
@@ -3772,13 +3794,18 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
     if (!present_wait_enqueued(p)) {
         abandon_present(v, t, swap);
     }
-    if (p == VK_SUBOPTIMAL_KHR || p == VK_ERROR_OUT_OF_DATE_KHR) {
-        t->stale = true;
-    }
     if (p == VK_ERROR_OUT_OF_DATE_KHR) {
+        t->stale = true;
         return UMBER_FRAME_PRESENT_OUT_OF_DATE;
     }
-    if (p == VK_SUCCESS || p == VK_SUBOPTIMAL_KHR) {
+    if (p == VK_SUBOPTIMAL_KHR) {
+#ifndef __ANDROID__
+        /* platform: Android returns VK_SUBOPTIMAL_KHR on every rotated frame under identity preTransform. */
+        t->stale = true;
+#endif
+        return UMBER_FRAME_DRAWN;
+    }
+    if (p == VK_SUCCESS) {
         return UMBER_FRAME_DRAWN;
     }
     surface_check(v, t, p, "vkQueuePresentKHR");
@@ -4526,6 +4553,8 @@ static void reset_device_state(vk *v) {
     v->clear_pass = v->load_pass = v->lens_pass = VK_NULL_HANDLE;
     v->page_layout = VK_NULL_HANDLE;
     v->push_descriptor = NULL;
+    v->api = 0;
+    v->bindless = false;
     v->own_queue = false;
     v->presents = false;
     v->present_fences = false;
