@@ -925,8 +925,9 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     return INTAKE_DONE;
 }
 
-static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over) {
-    umber_text_begin(g->text);
+static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over,
+                        bool reset_text_counters) {
+    umber_text_begin(g->text, reset_text_counters);
     intake_status taken;
     do {
         taken = intake(g, frame, r, over);
@@ -967,7 +968,7 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
     for (int attempt = 0; attempt < 2; attempt++) {
         bool no_lenses = g->backend->no_lenses;
         uint64_t t0 = now_ns();
-        if (!intake_whole(g, frame, r, over)) {
+        if (!intake_whole(g, frame, r, over, attempt == 0)) {
             return 0;
         }
         uint64_t t1 = now_ns();
@@ -1068,7 +1069,7 @@ int umber_prepare(umber *g, const umber_frame *frame) {
         return 0;
     }
     if (g->backend == NULL || g->backend->ops->prepare == NULL) {
-        int made = intake_whole(g, frame, scratch, NULL);
+        int made = intake_whole(g, frame, scratch, NULL, true);
         umber_text_take(g->text, scratch);
         g->instance_count = 0;
         g->op_count = 0;

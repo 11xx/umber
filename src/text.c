@@ -334,15 +334,17 @@ static void empty_runs(umber_text *t) {
     t->key_used = 0;
 }
 
-void umber_text_begin(umber_text *t) {
+void umber_text_begin(umber_text *t, bool reset_counters) {
     t->frame++;
     t->placing_frame = true;
-    t->hits = 0;
-    t->misses = 0;
-    t->evictions = 0;
-    t->shaped = 0;
-    t->run_hits = 0;
-    t->shaped_glyphs = 0;
+    if (reset_counters) {
+        t->hits = 0;
+        t->misses = 0;
+        t->evictions = 0;
+        t->shaped = 0;
+        t->run_hits = 0;
+        t->shaped_glyphs = 0;
+    }
 }
 
 void umber_text_end(umber_text *t) {

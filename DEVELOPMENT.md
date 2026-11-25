@@ -496,7 +496,8 @@ made outside umber's core: a backend of the application's own through the backen
   whole with the next frame that draws text; lens textures are made again as frames need them. The
   frame that met the loss is drawn again on the new device. When glass capability changes, the
   core rebuilds the live plan under the same frame number. The overlay callback reads the rebuilt
-  record, and the result counts glyph placements from the submitted plan.
+  record. The frame record includes cache work from both plans and counts glyph placements in the
+  submitted plan.
   Preparation warms lens slots only on devices that support glass. A capture lost with its device
   is drawn again before `umber_target_read` or `umber_target_done` answers. A capture is lost if it draws an image given again or
   dropped since it was kept, if it draws glyphs and an atlas tile was evicted or its text state

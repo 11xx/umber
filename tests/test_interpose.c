@@ -496,6 +496,7 @@ static void test_live_replan(const char *font_path, bool from_cpu) {
     assert(umber_draw(g, t, &frame, rec));
     assert(rec->lens_rows[0].outcome == (from_cpu ? UMBER_LENS_NO_BACKDROPS : UMBER_LENS_GLASS));
     uint64_t expected_frame = rec->frame + 1;
+    commands[2].text = "W";
     active_list = from_cpu ? &LISTS[0] : NULL;
     overlay_probe probe = {0};
     assert(umber_overlay(g, record_overlay, &probe));
@@ -508,6 +509,8 @@ static void test_live_replan(const char *font_path, bool from_cpu) {
     assert(rec->recovered_devices == 1 && rec->lens_row_count == 1);
     assert(rec->lens_rows[0].outcome == (from_cpu ? UMBER_LENS_GLASS : UMBER_LENS_NO_BACKDROPS));
     assert(lens_passes == (from_cpu ? 3u : 0u));
+    assert(rec->atlas_misses >= 1 && rec->atlas_hits >= 1);
+    assert(rec->runs_shaped >= 1 && rec->glyphs_shaped >= 1);
     assert(rec->glyphs_drawn == 1);
     assert(rec->overlay_commands == 1 && rec->overlay_instances == 1);
     assert(rec->overlay_ns > 0 && rec->overlay_ns >= probe.elapsed_ns);
