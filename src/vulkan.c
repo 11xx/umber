@@ -3074,16 +3074,23 @@ static void record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
         }
         vkCmdEndRendering(r->cmd);
         rec->pass_breaks++;
-        if (passes) {
-            stamp(v, r, "lens", o->take.element);
-        }
         move(r->cmd, &t->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        take_backdrop(v, t, r, &o->take);
-        rec->draws += 3;
-        rec->pipeline_binds += 3;
-        rec->descriptor_binds += 3;
+        for (;;) {
+            if (passes) {
+                stamp(v, r, "lens", o->take.element);
+            }
+            take_backdrop(v, t, r, &o->take);
+            rec->draws += 3;
+            rec->pipeline_binds += 3;
+            rec->descriptor_binds += 3;
+            if (o + 1 < plan->ops + plan->op_count && (o + 1)->kind == UMBER_OP_TAKE) {
+                o++;
+                continue;
+            }
+            break;
+        }
         move(r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
              VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);

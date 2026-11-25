@@ -207,6 +207,7 @@ float4 lens_composite(Instance i, float2 p) {
     float d;
     float2 g = float2(0.0);
     float n = 0.0;
+    bool rim_active = band > 0.0 && (reach != 0.0 || scatter != 0.0);
     if (i.c0.y > 0.0) {
         // a fold's outline is no distance: over its change across a pixel, it is one at the edge
         d = lens_outline(i, p);
@@ -218,7 +219,7 @@ float4 lens_composite(Instance i, float2 p) {
         float2 centre = i.box.xy + 0.5 * i.box.zw;
         float2 half_size = 0.5 * i.box.zw;
         d = rounded_box(p - centre, half_size, i.radii);
-        if (band > 0.0) {
+        if (rim_active && -d < band) {
             g = float2(rounded_box(p + float2(0.5, 0.0) - centre, half_size, i.radii) - rounded_box(p - float2(0.5, 0.0) - centre, half_size, i.radii),
                        rounded_box(p + float2(0.0, 0.5) - centre, half_size, i.radii) - rounded_box(p - float2(0.0, 0.5) - centre, half_size, i.radii));
             n = length(g);
@@ -226,7 +227,7 @@ float4 lens_composite(Instance i, float2 p) {
     }
     float2 q = p;
     float2 smear = float2(0.0);
-    if (band > 0.0) {
+    if (rim_active && -d < band) {
         float k = clamp(1.0 - (-d) / band, 0.0, 1.0);
         if (n > 0.0 && k > 0.0) {
             q = p + g / n * reach * k * k;
