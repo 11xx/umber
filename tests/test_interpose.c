@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 
 typedef struct listed {
@@ -111,6 +112,182 @@ VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAlloca
     return REAL(vkCreateImage)(d, info, a, image);
 }
 
+static atomic_uint lens_pipelines;
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                        const VkGraphicsPipelineCreateInfo *infos,
+                                                        const VkAllocationCallbacks *allocator, VkPipeline *out) {
+    for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t j = 0; j < infos[i].stageCount; j++) {
+            const char *entry = infos[i].pStages[j].pName;
+            if (strcmp(entry, "down_main") == 0 || strcmp(entry, "blur_main") == 0) {
+                lens_pipelines++;
+            }
+        }
+    }
+    return REAL(vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, out);
+}
+
+static void test_lazy_pipelines(void) {
+    lens_pipelines = 0;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_command commands[] = {
+        {.kind = UMBER_FILL, .w = 32, .h = 32, .colour = UINT32_MAX},
+        {.kind = UMBER_LENS, .element = 1, .x = 4, .y = 4, .w = 24, .h = 24},
+    };
+    umber_lens lens = {.opacity = 1, .band = 8, .deviation = 4, .reach = 6, .backdrop = 1};
+    umber_frame frame = {.commands = commands, .count = 1, .lenses = &lens, .lens_count = 1};
+    assert(umber_draw(g, t, &frame, NULL));
+    assert(lens_pipelines == 0);
+    frame.count = 2;
+    assert(umber_draw(g, t, &frame, NULL));
+    assert(lens_pipelines == 2);
+    assert(umber_draw(g, t, &frame, NULL));
+    assert(lens_pipelines == 2);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static struct {
+    VkDeviceMemory handle;
+    VkDeviceSize size;
+} allocations[2048];
+static bool count_memory;
+static uint32_t memory_calls;
+static uint32_t dedicated_calls;
+static VkDeviceSize live_bytes;
+
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
+                                               const VkAllocationCallbacks *allocator, VkDeviceMemory *out) {
+    if (count_memory) {
+        memory_calls++;
+        const VkBaseInStructure *next = info->pNext;
+        if (next != NULL && next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+            dedicated_calls++;
+        }
+    }
+    VkResult result = REAL(vkAllocateMemory)(device, info, allocator, out);
+    if (count_memory && result == VK_SUCCESS) {
+        for (size_t i = 0; i < sizeof allocations / sizeof *allocations; i++) {
+            if (allocations[i].handle == VK_NULL_HANDLE) {
+                allocations[i].handle = *out;
+                allocations[i].size = info->allocationSize;
+                live_bytes += info->allocationSize;
+                return result;
+            }
+        }
+        assert(false);
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory,
+                                       const VkAllocationCallbacks *allocator) {
+    if (count_memory && memory != VK_NULL_HANDLE) {
+        size_t i = 0;
+        while (i < sizeof allocations / sizeof *allocations && allocations[i].handle != memory) {
+            i++;
+        }
+        assert(i < sizeof allocations / sizeof *allocations);
+        live_bytes -= allocations[i].size;
+        allocations[i].handle = VK_NULL_HANDLE;
+    }
+    REAL(vkFreeMemory)(device, memory, allocator);
+}
+
+enum { GRID = 16, IMAGES = GRID * GRID, SIDE = 32 };
+
+static void put_image(umber *g, uint32_t index, uint8_t value) {
+    uint8_t rgba[SIDE * SIDE * 4];
+    for (uint32_t i = 0; i < sizeof rgba; i += 4) {
+        rgba[i] = value;
+        rgba[i + 1] = 0;
+        rgba[i + 2] = 0;
+        rgba[i + 3] = 255;
+    }
+    assert(umber_image(g, index + 1, SIDE, SIDE, rgba));
+}
+
+static void check_images(umber *g, umber_target *t, const umber_frame *frame, umber_record *record, bool replaced) {
+    umber_target_capture(t);
+    assert(umber_draw(g, t, frame, record));
+    assert(record->memory_allocated == live_bytes);
+    uint8_t rgba[IMAGES * 4];
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    for (uint32_t i = 0; i < IMAGES; i++) {
+        uint8_t want = (uint8_t)(replaced && i % 2 == 0 ? i + 1 : i);
+        assert(rgba[i * 4] == want && rgba[i * 4 + 3] == 255);
+    }
+}
+
+static void test_image_suballocation(void) {
+    count_memory = true;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, GRID, GRID, why, sizeof why);
+    umber_record *record = calloc(1, sizeof *record);
+    assert(g != NULL && t != NULL && record != NULL);
+    umber_command commands[IMAGES];
+    umber_frame frame = {.commands = commands, .count = IMAGES};
+    uint32_t initial = memory_calls;
+    for (uint32_t i = 0; i < IMAGES; i++) {
+        put_image(g, i, (uint8_t)i);
+        commands[i] = (umber_command){.kind = UMBER_IMAGE, .x = i % GRID, .y = i / GRID,
+                                     .w = 1, .h = 1, .colour = UINT32_MAX, .ref = i + 1};
+    }
+    uint32_t uploads = memory_calls - initial;
+    printf("Image suballocation: %u vkAllocateMemory calls for %u uploads (including staging)\n", uploads, IMAGES);
+    fflush(stdout);
+    assert(uploads <= IMAGES / 8);
+    check_images(g, t, &frame, record, false);
+
+    VkDeviceSize before_drops = live_bytes;
+    initial = memory_calls;
+    for (uint32_t i = 0; i < IMAGES; i += 2) {
+        umber_image_drop(g, i + 1);
+        put_image(g, i, (uint8_t)(i + 1));
+    }
+    printf("Image suballocation: %u vkAllocateMemory calls for %u replacements\n", memory_calls - initial, IMAGES / 2);
+    assert(memory_calls == initial);
+    check_images(g, t, &frame, record, true);
+    for (uint32_t i = 0; i < IMAGES; i++) {
+        umber_image_drop(g, i + 1);
+    }
+    assert(live_bytes < before_drops);
+
+    before_drops = live_bytes;
+    uint32_t before_dedicated = dedicated_calls;
+    uint8_t *oversize = calloc(1024 * 512, 4);
+    assert(oversize != NULL);
+    assert(umber_image(g, 1, 1024, 512, oversize));
+    assert(dedicated_calls == before_dedicated + 1 && live_bytes > before_drops);
+    umber_image_drop(g, 1);
+    assert(live_bytes == before_drops);
+    free(oversize);
+    free(record);
+    umber_target_close(t);
+    umber_close(g);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_backend_close(b);
+    assert(live_bytes == 0);
+    count_memory = false;
+}
+
 static void test_device_ranking(void) {
     for (size_t i = 0; i < sizeof LISTS / sizeof *LISTS; i++) {
         active_list = &LISTS[i];
@@ -193,6 +370,8 @@ int main(int argc, char **argv) {
     }
     test_device_ranking();
     test_per_call_error_clearing(argv[1]);
+    test_lazy_pipelines();
+    test_image_suballocation();
     printf("test_interpose OK\n");
     return 0;
 }

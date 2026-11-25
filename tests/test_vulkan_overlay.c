@@ -385,9 +385,14 @@ static void check_skipped_present(wayland *wl, umber_backend *b, umber *g) {
 static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
     window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
     umber_target *t = open_target(b, &win);
-    const umber_command glyph = {.kind = UMBER_TEXT, .x = 4, .y = 4, .w = 20, .h = 20, .p = {13, 400},
-                                 .text = "Z", .length = 1, .colour = RGBA(255, 255, 255, 255)};
-    const umber_frame frame = {.commands = &glyph, .count = 1};
+    const uint8_t image[] = {0, 255, 0, 255};
+    assert(umber_image(g, 1, 1, 1, image));
+    const umber_command commands[] = {
+        {.kind = UMBER_TEXT, .x = 4, .y = 4, .w = 20, .h = 20, .p = {13, 400},
+         .text = "Z", .length = 1, .colour = RGBA(255, 255, 255, 255)},
+        {.kind = UMBER_IMAGE, .x = 40, .y = 4, .w = 8, .h = 8, .ref = 1, .colour = UINT32_MAX},
+    };
+    const umber_frame frame = {.commands = commands, .count = sizeof commands / sizeof *commands};
     umber_record *record = calloc(1, sizeof *record);
     assert(record != NULL);
     int w, h;
@@ -407,10 +412,13 @@ static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
     uint8_t expected[WIDTH * HEIGHT * 4];
     assert(umber_target_read(t, expected, sizeof expected));
     unsigned ink = 0;
-    for (size_t i = 3; i < sizeof expected; i += 4) {
-        ink += expected[i];
+    for (int y = 0; y < HEIGHT; y++) {
+        for (int x = 0; x < 24; x++) {
+            ink += expected[(y * WIDTH + x) * 4 + 3];
+        }
     }
     assert(ink > 0);
+    assert(memcmp(expected + (8 * WIDTH + 44) * 4, image, sizeof image) == 0);
 
     assert(umber_vulkan_capture_presented(t));
     present_out_of_date = true;
@@ -424,6 +432,7 @@ static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
     assert(!lose_device_on_fence_status && !present_out_of_date && !umber_vulkan_window_presented(t));
     assert(memcmp(recovered, expected, sizeof recovered) == 0);
 
+    umber_image_drop(g, 1);
     free(record);
     umber_target_close(t);
     wl_surface_destroy(win.surface);

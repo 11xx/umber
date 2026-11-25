@@ -28,6 +28,9 @@ enum {
     MAX_SWAP = 8,
     PAGE = 4 << 20, /* staging page size unless a single upload needs more */
     KEPT_PAGES = 4, /* idle staging pages retained */
+    IMAGE_BLOCK_MAX = 4 << 20,
+    IMAGE_CELL_MIN = 1 << 10,
+    IMAGE_CELL_MAX = 1 << 20,
 };
 
 enum { FRONT, BACKGROUND };
@@ -59,7 +62,7 @@ _Static_assert(offsetof(umber_record, elements) + sizeof(((umber_record *)0)->el
     X(vkDestroySemaphore) X(vkDestroyShaderModule) X(vkDestroySwapchainKHR) X(vkDeviceWaitIdle)                        \
     X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeMemory)        \
     X(vkGetBufferMemoryRequirements) X(vkGetDeviceProcAddr) X(vkGetDeviceQueue) X(vkGetFenceStatus)                    \
-    X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties)             \
+    X(vkGetImageMemoryRequirements2) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties)             \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2)          \
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPipelineCacheData) X(vkGetQueryPoolResults)                     \
     X(vkGetSwapchainImagesKHR) X(vkMapMemory) X(vkQueuePresentKHR) X(vkQueueSubmit2) X(vkResetCommandPool)             \
@@ -162,11 +165,23 @@ enum found { CACHE_NONE, CACHE_ABSENT, CACHE_LOADED, CACHE_STALE, CACHE_CORRUPT,
 static const char *const FOUND[] = {"none", "absent", "loaded", "stale", "corrupt", "foreign"};
 _Static_assert(sizeof FOUND / sizeof *FOUND == CACHE_FOREIGN + 1, "FOUND must cover enum found");
 
+typedef struct image_block {
+    struct image_block *next;
+    VkDeviceMemory memory;
+    VkDeviceSize stride;
+    uint64_t available;
+    uint32_t cells;
+} image_block;
+
 typedef struct image {
     VkImage image;
     VkImageView view;
     VkDeviceMemory memory;
     VkImageLayout layout;
+    VkDeviceSize allocation_size;
+    image_block *block;
+    uint32_t cell;
+    uint32_t memory_type;
     int w;
     int h;
     VkFormat format;
@@ -312,6 +327,7 @@ struct vk {
     uint32_t presented_count;
     uint32_t presented_capacity;
     uint64_t memory;
+    image_block *image_blocks[VK_MAX_MEMORY_TYPES];
     int frames;
     image textures[UMBER_IMAGES + 1];
     uint8_t stale[UMBER_IMAGES + 1];
@@ -484,23 +500,26 @@ static VkResult tried_again(vk *v, VkResult r) {
     return r;
 }
 
-static bool allocate(vk *v, VkMemoryRequirements need, VkMemoryPropertyFlags flags, VkDeviceMemory *out) {
+static uint32_t memory_type(vk *v, uint32_t bits, VkMemoryPropertyFlags flags) {
     for (uint32_t i = 0; i < v->memory_types.memoryTypeCount; i++) {
-        if ((need.memoryTypeBits & (1u << i)) && (v->memory_types.memoryTypes[i].propertyFlags & flags) == flags) {
-            VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, i};
-            VkResult r = vkAllocateMemory(v->device, &info, NULL, out);
-            if (freed_for(v, r)) {
-                r = tried_again(v, vkAllocateMemory(v->device, &info, NULL, out));
-            }
-            if (!check(v, r, "vkAllocateMemory")) {
-                return false;
-            }
-            v->memory += need.size;
-            return true;
+        if ((bits & (1u << i)) && (v->memory_types.memoryTypes[i].propertyFlags & flags) == flags) {
+            return i;
         }
     }
     snprintf(v->error, sizeof v->error, "no memory type for %#x", flags);
-    return false;
+    return VK_MAX_MEMORY_TYPES;
+}
+
+static bool allocate(vk *v, const VkMemoryAllocateInfo *info, VkDeviceMemory *out) {
+    VkResult r = vkAllocateMemory(v->device, info, NULL, out);
+    if (freed_for(v, r)) {
+        r = tried_again(v, vkAllocateMemory(v->device, info, NULL, out));
+    }
+    if (!check(v, r, "vkAllocateMemory")) {
+        return false;
+    }
+    v->memory += info->allocationSize;
+    return true;
 }
 
 static void free_buffer(vk *v, buffer *b);
@@ -531,7 +550,10 @@ static bool made_buffer(vk *v, buffer *b, VkDeviceSize size, VkBufferUsageFlags 
     }
     VkMemoryRequirements need;
     vkGetBufferMemoryRequirements(v->device, b->buffer, &need);
-    if (!allocate(v, need, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &b->memory)) {
+    uint32_t type =
+        memory_type(v, need.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateInfo allocation = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, type};
+    if (type == VK_MAX_MEMORY_TYPES || !allocate(v, &allocation, &b->memory)) {
         vkDestroyBuffer(v->device, b->buffer, NULL);
         memset(b, 0, sizeof *b);
         return false;
@@ -622,9 +644,118 @@ static bool fit_buffer(vk *v, buffer *b, VkDeviceSize size, VkBufferUsageFlags u
     return make_buffer(v, b, grown, usage);
 }
 
+static uint64_t cells_mask(uint32_t cells) {
+    return UINT64_MAX >> (64 - cells);
+}
+
+static image_block *find_image_block(vk *v, uint32_t type, VkDeviceSize stride) {
+    for (image_block *block = v->image_blocks[type]; block != NULL; block = block->next) {
+        if (block->stride == stride && block->available != 0) {
+            return block;
+        }
+    }
+    return NULL;
+}
+
+static image_block *new_image_block(vk *v, uint32_t type, VkDeviceSize stride) {
+    image_block *block = calloc(1, sizeof *block);
+    if (block == NULL) {
+        return NULL;
+    }
+    uint32_t cells = IMAGE_BLOCK_MAX / stride;
+    if (cells > 64) {
+        cells = 64;
+    }
+    VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, stride * cells, type};
+    VkResult made = vkAllocateMemory(v->device, &info, NULL, &block->memory);
+    if (made != VK_SUCCESS) {
+        free(block);
+        if (made != VK_ERROR_OUT_OF_HOST_MEMORY && made != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            check(v, made, "vkAllocateMemory");
+        }
+        return NULL;
+    }
+    block->stride = stride;
+    block->cells = cells;
+    block->available = cells_mask(cells);
+    block->next = v->image_blocks[type];
+    v->image_blocks[type] = block;
+    v->memory += info.allocationSize;
+    return block;
+}
+
+static bool allocate_image(vk *v, image *im, bool pooled) {
+    VkImageMemoryRequirementsInfo2 query = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, im->image};
+    VkMemoryDedicatedRequirements dedicated = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 requirements = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+    vkGetImageMemoryRequirements2(v->device, &query, &requirements);
+    VkMemoryRequirements need = requirements.memoryRequirements;
+    uint32_t type = memory_type(v, need.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == VK_MAX_MEMORY_TYPES) {
+        return false;
+    }
+    if (pooled && !dedicated.requiresDedicatedAllocation && need.size <= IMAGE_CELL_MAX &&
+        need.alignment <= IMAGE_CELL_MAX) {
+        VkDeviceSize stride = IMAGE_CELL_MIN;
+        while (stride < need.size || stride < need.alignment) {
+            stride *= 2;
+        }
+        image_block *block = find_image_block(v, type, stride);
+        if (block == NULL) {
+            block = new_image_block(v, type, stride);
+        }
+        if (block != NULL) {
+            uint32_t cell = (uint32_t)__builtin_ctzll(block->available);
+            block->available &= ~(UINT64_C(1) << cell);
+            im->block = block;
+            im->memory = block->memory;
+            im->memory_type = type;
+            im->cell = cell;
+            return true;
+        }
+        if (v->lost || v->error[0] != '\0') {
+            return false;
+        }
+    }
+    VkMemoryDedicatedAllocateInfo alone = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, im->image};
+    VkMemoryAllocateInfo info = {
+        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        pooled || dedicated.requiresDedicatedAllocation ? &alone : NULL,
+        need.size,
+        type,
+    };
+    if (!allocate(v, &info, &im->memory)) {
+        return false;
+    }
+    im->allocation_size = need.size;
+    return true;
+}
+
+static void release_image_memory(vk *v, const image *im) {
+    image_block *block = im->block;
+    if (block == NULL) {
+        v->memory -= im->allocation_size;
+        vkFreeMemory(v->device, im->memory, NULL);
+        return;
+    }
+    block->available |= UINT64_C(1) << im->cell;
+    if (block->available != cells_mask(block->cells)) {
+        return;
+    }
+    image_block **link = &v->image_blocks[im->memory_type];
+    while (*link != block) {
+        link = &(*link)->next;
+    }
+    *link = block->next;
+    v->memory -= block->stride * block->cells;
+    vkFreeMemory(v->device, block->memory, NULL);
+    free(block);
+}
+
 static void free_image(vk *v, image *im);
 
-static bool make_image(vk *v, image *im, int w, int h, VkFormat format, VkImageUsageFlags usage) {
+static bool make_image_with_memory(vk *v, image *im, int w, int h, VkFormat format, VkImageUsageFlags usage,
+                                   bool pooled) {
     VkImageCreateInfo info = {
         VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -645,9 +776,7 @@ static bool make_image(vk *v, image *im, int w, int h, VkFormat format, VkImageU
         memset(im, 0, sizeof *im);
         return false;
     }
-    VkMemoryRequirements need;
-    vkGetImageMemoryRequirements(v->device, im->image, &need);
-    if (!allocate(v, need, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &im->memory)) {
+    if (!allocate_image(v, im, pooled)) {
         vkDestroyImage(v->device, im->image, NULL);
         memset(im, 0, sizeof *im);
         return false;
@@ -659,7 +788,8 @@ static bool make_image(vk *v, image *im, int w, int h, VkFormat format, VkImageU
         .format = format,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
     };
-    if (!check(v, vkBindImageMemory(v->device, im->image, im->memory, 0), "vkBindImageMemory") ||
+    VkDeviceSize offset = im->block != NULL ? im->block->stride * im->cell : 0;
+    if (!check(v, vkBindImageMemory(v->device, im->image, im->memory, offset), "vkBindImageMemory") ||
         !check(v, vkCreateImageView(v->device, &view, NULL, &im->view), "vkCreateImageView")) {
         im->view = VK_NULL_HANDLE;
         free_image(v, im);
@@ -672,16 +802,17 @@ static bool make_image(vk *v, image *im, int w, int h, VkFormat format, VkImageU
     return true;
 }
 
+static bool make_image(vk *v, image *im, int w, int h, VkFormat format, VkImageUsageFlags usage) {
+    return make_image_with_memory(v, im, w, h, format, usage, false);
+}
+
 static void free_image(vk *v, image *im) {
     if (im->image == VK_NULL_HANDLE) {
         return;
     }
-    VkMemoryRequirements need;
-    vkGetImageMemoryRequirements(v->device, im->image, &need);
-    v->memory -= need.size;
     vkDestroyImageView(v->device, im->view, NULL);
     vkDestroyImage(v->device, im->image, NULL);
-    vkFreeMemory(v->device, im->memory, NULL);
+    release_image_memory(v, im);
     memset(im, 0, sizeof *im);
 }
 
@@ -708,7 +839,7 @@ static void move(VkCommandBuffer cmd, image *im, VkImageLayout layout, VkPipelin
 static void write_texture(vk *v, uint32_t index, const image *im, int only_slot) {
     VkDescriptorImageInfo info = {v->sampler, im->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     int from = only_slot >= 0 ? only_slot : 0;
-    int to = only_slot >= 0 ? only_slot + 1 : RING;
+    int to = only_slot >= 0 ? only_slot + 1 : v->frames;
     for (int s = from; s < to; s++) {
         VkWriteDescriptorSet w = {
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -878,7 +1009,12 @@ static void retire_both(vk *v, image *im, buffer *buf) {
 }
 
 static void retire(vk *v, image *im) {
-    retire_both(v, im, NULL);
+    if (v->lanes[FRONT].submitted == v->lanes[FRONT].completed &&
+        v->lanes[BACKGROUND].submitted == v->lanes[BACKGROUND].completed) {
+        free_image(v, im);
+    } else {
+        retire_both(v, im, NULL);
+    }
 }
 
 static bool signalled(vk *v, VkFence fence) {
@@ -1211,30 +1347,35 @@ static void load_cache(vk *v, const VkPhysicalDeviceProperties *props);
 static int make_on_thread(void *data);
 static bool pipelines_ready(vk *v);
 
-static bool offers(vk *v, VkPhysicalDevice physical, const char *name) {
+static uint32_t offered(vk *v, VkPhysicalDevice physical, const char *const *names, uint32_t count) {
     uint32_t n = 0;
     VkResult r = physical != VK_NULL_HANDLE ? vkEnumerateDeviceExtensionProperties(physical, NULL, &n, NULL)
                                             : vkEnumerateInstanceExtensionProperties(NULL, &n, NULL);
     const char *what = physical != VK_NULL_HANDLE ? "the device's extensions" : "the instance's extensions";
     if (!check(v, r, what)) {
-        return false;
+        return 0;
     }
     VkExtensionProperties *all = calloc(n ? n : 1, sizeof *all);
     if (all == NULL) {
-        return starve(v, what);
+        starve(v, what);
+        return 0;
     }
     r = physical != VK_NULL_HANDLE ? vkEnumerateDeviceExtensionProperties(physical, NULL, &n, all)
                                    : vkEnumerateInstanceExtensionProperties(NULL, &n, all);
-    bool has = false;
+    uint32_t mask = 0;
     if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
-        for (uint32_t i = 0; i < n && !has; i++) {
-            has = strcmp(all[i].extensionName, name) == 0;
+        for (uint32_t i = 0; i < n; i++) {
+            for (uint32_t j = 0; j < count; j++) {
+                if (strcmp(all[i].extensionName, names[j]) == 0) {
+                    mask |= 1u << j;
+                }
+            }
         }
     } else {
         check(v, r, what);
     }
     free(all);
-    return has;
+    return mask;
 }
 
 static uint32_t preference(VkPhysicalDevice d, bool cpu) {
@@ -1338,18 +1479,20 @@ static bool create_logical_device(vk *v, uint32_t queue_count) {
         .queueCount = v->own_queue ? 2 : 1,
         .pQueuePriorities = priorities,
     };
-    v->presents = v->surfaces && offers(v, v->physical, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    const char *device_extensions[3] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    uint32_t device_extension_count = v->presents ? 2 : 1;
     const char *swapchain_maintenance =
         v->surface_maintenance == NULL ? NULL
         : strcmp(v->surface_maintenance, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME) == 0
             ? VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME
             : VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
+    const char *const names[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, swapchain_maintenance};
+    uint32_t mask = v->surfaces ? offered(v, v->physical, names, swapchain_maintenance != NULL ? 2 : 1) : 0;
+    v->presents = (mask & 1) != 0;
+    const char *device_extensions[3] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    uint32_t device_extension_count = v->presents ? 2 : 1;
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maintenance = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR,
     };
-    if (v->presents && swapchain_maintenance != NULL && offers(v, v->physical, swapchain_maintenance)) {
+    if (v->presents && (mask & 2) != 0) {
         VkPhysicalDeviceFeatures2 offered = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &maintenance};
         vkGetPhysicalDeviceFeatures2(v->physical, &offered);
         v->present_fences = maintenance.swapchainMaintenance1 == VK_TRUE;
@@ -1487,6 +1630,9 @@ static bool create_device_layouts(vk *v) {
 
 static bool create_frame_slots(vk *v) {
     for (int s = 0; s < SLOTS; s++) {
+        if (s >= v->frames && s < RING) {
+            continue;
+        }
         slot *r = &v->slots[s];
         r->lane = s < RING ? FRONT : BACKGROUND;
         VkCommandPoolCreateInfo ci = {
@@ -1530,9 +1676,6 @@ static bool create_frame_slots(vk *v) {
         };
         if (!check(v, vkCreateQueryPool(v->device, &qpi, NULL, &r->queries), "vkCreateQueryPool")) {
             return fail_error(v, "queries");
-        }
-        if (!fit_buffer(v, &r->instances, 1 << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
-            return fail_error(v, "instances");
         }
     }
     if (!make_image(v, &v->textures[UMBER_ATLAS], UMBER_ATLAS_SIDE, UMBER_ATLAS_SIDE, VK_FORMAT_R8_UNORM,
@@ -1580,7 +1723,7 @@ static bool open_device(vk *v, bool cpu, bool threaded) {
     VkPhysicalDeviceProperties props = {0};
     uint32_t queue_count = 0;
     return choose_physical_device(v, cpu, &props, &queue_count) && create_logical_device(v, queue_count) &&
-           create_device_layouts(v) && create_frame_slots(v) && start_device_pipelines(v, &props, threaded);
+           create_device_layouts(v) && start_device_pipelines(v, &props, threaded) && create_frame_slots(v);
 }
 
 static void describe(vk *v) {
@@ -1625,14 +1768,14 @@ static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
     for (uint32_t i = 0; i < o->instance_extension_count && extension_count < 18; i++) {
         extensions[extension_count++] = o->instance_extensions[i];
     }
-    const char *surface_maintenance = !o->instance_extension_count ? NULL
-                                      : offers(v, VK_NULL_HANDLE, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
-                                          ? VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME
-                                      : offers(v, VK_NULL_HANDLE, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
-                                          ? VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME
-                                          : NULL;
-    bool capabilities_2 =
-        surface_maintenance != NULL && offers(v, VK_NULL_HANDLE, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    const char *const names[] = {
+        VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+        VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+        VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+    };
+    uint32_t mask = o->instance_extension_count > 0 ? offered(v, VK_NULL_HANDLE, names, 3) : 0;
+    const char *surface_maintenance = (mask & 1) ? names[0] : (mask & 2) ? names[1] : NULL;
+    bool capabilities_2 = surface_maintenance != NULL && (mask & 4) != 0;
     if (v->error[0] != '\0') {
         return fail_error(v, "instance extensions");
     }
@@ -2330,25 +2473,50 @@ static bool make_pipelines(vk *v) {
         return false;
     }
     VkShaderModule shapes = module(v, umber_shapes_spv, sizeof umber_shapes_spv);
-    VkShaderModule lens = module(v, umber_lens_spv, sizeof umber_lens_spv);
-    if (shapes != VK_NULL_HANDLE && lens != VK_NULL_HANDLE) {
+    if (shapes != VK_NULL_HANDLE) {
         v->shapes =
             pipeline(v, v->shapes_layout, shapes, "vertex_main", "fragment_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
-        v->punch =
-            pipeline(v, v->shapes_layout, shapes, "vertex_main", "fragment_main", VK_FORMAT_R8G8B8A8_UNORM, PUNCH);
+        vkDestroyShaderModule(v->device, shapes, NULL);
+    }
+    return v->shapes != VK_NULL_HANDLE;
+}
+
+static bool make_punch(vk *v) {
+    VkShaderModule shapes = module(v, umber_shapes_spv, sizeof umber_shapes_spv);
+    if (shapes == VK_NULL_HANDLE) {
+        return false;
+    }
+    v->punch = pipeline(v, v->shapes_layout, shapes, "vertex_main", "fragment_main", VK_FORMAT_R8G8B8A8_UNORM, PUNCH);
+    vkDestroyShaderModule(v->device, shapes, NULL);
+    return v->punch != VK_NULL_HANDLE;
+}
+
+static bool make_lens(vk *v) {
+    VkShaderModule lens = module(v, umber_lens_spv, sizeof umber_lens_spv);
+    if (lens == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (v->down == VK_NULL_HANDLE) {
         v->down = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "down_main", VK_FORMAT_R16G16B16A16_SFLOAT,
                            REPLACE);
+    }
+    if (v->down != VK_NULL_HANDLE) {
         v->blur = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "blur_main", VK_FORMAT_R16G16B16A16_SFLOAT,
                            REPLACE);
     }
-    vkDestroyShaderModule(v->device, shapes, NULL);
     vkDestroyShaderModule(v->device, lens, NULL);
-    if (v->shapes == VK_NULL_HANDLE || v->punch == VK_NULL_HANDLE || v->down == VK_NULL_HANDLE ||
-        v->blur == VK_NULL_HANDLE) {
-        return false;
-    }
-    if (v->cache_path != NULL) {
-        keep_cache(v);
+    return v->blur != VK_NULL_HANDLE;
+}
+
+static bool frame_pipelines(vk *v, const umber_plan *plan) {
+    for (uint32_t i = 0; i < plan->op_count; i++) {
+        const umber_op *o = &plan->ops[i];
+        if (o->kind == UMBER_OP_TAKE && v->blur == VK_NULL_HANDLE && !make_lens(v)) {
+            return false;
+        }
+        if (o->kind == UMBER_OP_DRAW && o->punch && v->punch == VK_NULL_HANDLE && !make_punch(v)) {
+            return false;
+        }
     }
     return true;
 }
@@ -2696,21 +2864,21 @@ static void record_frame_uploads(vk *v, lane *l, slot *r, bool back, bool passes
         v->taken_back_latest = l->submitted + 1;
     }
     image *atlas = &v->textures[UMBER_ATLAS];
-    if (!back && atlas->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        move(r->cmd, atlas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
-             VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VkClearColorValue zero = {{0, 0, 0, 0}};
-        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(r->cmd, atlas->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
-        move(r->cmd, atlas, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
-             VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    }
     if (abytes > 0) {
+        bool first = atlas->layout == VK_IMAGE_LAYOUT_UNDEFINED;
+        if (first) {
+            move(r->cmd, atlas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            VkClearColorValue zero = {{0, 0, 0, 0}};
+            VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(r->cmd, atlas->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &all);
+        }
         move(r->cmd, atlas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
-             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
-             VK_ACCESS_2_TRANSFER_WRITE_BIT);
+             first ? VK_PIPELINE_STAGE_2_CLEAR_BIT
+                   : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+             first ? VK_ACCESS_2_TRANSFER_WRITE_BIT
+                   : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkBufferImageCopy c = {
             .bufferRowLength = (uint32_t)d[2],
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -2718,9 +2886,9 @@ static void record_frame_uploads(vk *v, lane *l, slot *r, bool back, bool passes
             .imageExtent = {(uint32_t)d[2], (uint32_t)d[3], 1},
         };
         vkCmdCopyBufferToImage(r->cmd, r->staging.buffer, atlas->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
-        move(r->cmd, atlas, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-             VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        VkPipelineStageFlags2 written = VK_PIPELINE_STAGE_2_COPY_BIT | (first ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0);
+        move(r->cmd, atlas, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, written, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
 }
 
@@ -2974,7 +3142,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     bool back = t->lane == BACKGROUND;
     bool passes = (plan->recording & UMBER_RECORD_PASSES) != 0;
     uint64_t t0 = now_ns();
-    if (v->lost || !pipelines_ready(v)) {
+    if (v->lost || !pipelines_ready(v) || !frame_pipelines(v, plan)) {
         return 0;
     }
     if (!back) {
@@ -3362,8 +3530,8 @@ static bool made_upload(vk *v, uint32_t slot_number) {
     image *im = &v->textures[slot_number];
     int w = v->kept[slot_number].w;
     int h = v->kept[slot_number].h;
-    if (!make_image(v, im, w, h, VK_FORMAT_R8G8B8A8_UNORM,
-                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    if (!make_image_with_memory(v, im, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, true)) {
         return false;
     }
     pending staged = {.slot = slot_number};
@@ -3595,6 +3763,9 @@ static void destroy_device_objects(vk *v) {
         if (v->lanes[l].timeline != VK_NULL_HANDLE) {
             vkDestroySemaphore(v->device, v->lanes[l].timeline, NULL);
         }
+    }
+    if (!v->lost && v->pipelines_made && v->cache_path != NULL) {
+        keep_cache(v);
     }
     vkDestroyPipeline(v->device, v->shapes, NULL);
     vkDestroyPipeline(v->device, v->punch, NULL);

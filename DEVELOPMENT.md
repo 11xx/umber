@@ -529,14 +529,18 @@ drawn.
 
 ### Start-up
 
-`umber_vulkan_open` makes the instance and device, then makes the four pipelines (shapes, punch,
-and the lens's averaging down and blur) on a thread of its own, through a pipeline cache, while the
-caller makes its targets, faces and images; the first frame drawn, `umber_prepare`'s included, waits
-for the thread, and a failure to make the pipelines is that frame's. A driver that compiles a
-pipeline's shaders, or the code that samples a texture, as it first runs them, as llvmpipe does,
-compiles them in the first frame that does: `umber_prepare` draws the frame it readies once, out of
-sight, so that frame is its own and not the first one shown. Mesa's shader cache keeps llvmpipe's
-compiled code from one run to the next; its pipeline cache holds none of it.
+`umber_vulkan_open` makes the instance and device and starts the shapes pipeline on a worker
+while the caller makes its targets, faces and images. The first frame waits for the worker.
+A frame that uses punch blending creates the punch pipeline on first use. A frame with a
+backdrop pass creates the lens downsample and blur pipelines on first use. These pipelines
+share the device's pipeline cache. Frame slots allocate instance buffers when first used.
+The glyph atlas is cleared on its first upload, with a single transition back to the
+shader-readable layout after the clear and copy.
+
+A driver can compile shaders when it first runs them. `umber_prepare` draws the frame it
+readies out of sight, so it can exercise this first use before a frame is shown. Mesa's
+shader cache holds llvmpipe's compiled code between processes. A loaded Vulkan pipeline
+cache on llvmpipe can contain only the cache header.
 
 `umber_vulkan_options.pipeline_cache_dir` names the directory the cache is kept in; umber names no
 path of its own and makes no directory. Its file there is
@@ -557,14 +561,30 @@ size and FNV-1a hash), then the driver's data. `umber_vulkan_describe` says what
 | `foreign` | a file not umber's, or one that cannot be read | no | no |
 
 Whatever lies there and is not read is left as it is, and umber says once on standard error which
-file it is, for a person to remove. The cache is written only where the file was absent, once its
-pipelines are made: whole and synced into a file with no name in the cache's directory
+file it is, for a person to remove. A healthy device saves its cache at teardown, including any
+optional pipelines it used. The cache is written only where the file was absent: whole and synced
+into a file with no name in the cache's directory
 (`O_TMPFILE`), then given its name with `linkat` (`AT_EMPTY_PATH`, or the descriptor's
 `/proc/self/fd` link where that needs privilege), which fails where anything has come to lie there
 meanwhile; a file left unnamed vanishes as its descriptor closes. umber's cache code holds no call
 that removes, moves or truncates a path, so nothing at the place is ever lost, and the files of
 drivers no longer installed stay for a person to remove. Where the directory's filesystem cannot
 hold a file with no name, umber keeps no cache and says so once on standard error.
+
+### Uploaded image memory
+
+Uploaded RGBA images share device-local blocks with other optimal-tiled uploads of the same
+memory type and size class. Each block has up to 64 reusable cells and holds at most 4 MiB.
+A cell's power-of-two stride covers the image's size and alignment. Images that need a
+dedicated allocation, exceed the largest cell (1 MiB), or cannot obtain a block use an
+individual allocation. Render targets, staging buffers and the glyph atlas have separate
+allocations.
+
+Dropping or replacing an image releases its cell once both queues have finished any work
+that can reference it. Empty blocks return their memory to the device. Device teardown
+releases live and retired images, including on recovery from device loss. The
+`memory_allocated` record counts full live allocations, including the unused cells in a
+partially occupied block.
 
 ## The WebGPU backend
 
