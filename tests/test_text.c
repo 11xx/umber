@@ -356,6 +356,26 @@ static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
     }
     assert(found_text);
 
+    /* Fractional clipped glyph (< 1 px wide strip) must count outward-rounded pixels, not truncate to 0. */
+    umber_command frac_cmd = {.kind = UMBER_TEXT, .element = 25, .x = 10.25f, .y = 10.0f, .w = 40, .h = 20,
+                              .colour = 0xffffffffu, .p = {12.5f, 400.0f, 0.0f}, .ref = 0, .length = 1, .text = "M"};
+    umber_frame frac_unclipped = {.commands = &frac_cmd, .count = 1};
+    assert(umber_draw(g, t, &frac_unclipped, rec) == 1);
+    float qx1 = mb.first_quad[2];
+    float frac_tail = qx1 - floorf(qx1);
+    if (frac_tail < 0.05f || frac_tail > 0.5f) {
+        frac_cmd.x += 0.2f - frac_tail;
+        assert(umber_draw(g, t, &frac_unclipped, rec) == 1);
+        qx1 = mb.first_quad[2];
+    }
+    int32_t strip_clip[4] = {(int32_t)floorf(qx1), (int32_t)floorf(mb.first_quad[1]) + 1, 1, 4};
+    frac_cmd.clip = 1;
+    umber_frame frac_clipped = {.commands = &frac_cmd, .count = 1, .clips = strip_clip, .clip_count = 1};
+    assert(umber_draw(g, t, &frac_clipped, rec) == 1);
+    assert(mb.first_quad[2] - mb.first_quad[0] > 0.0f && mb.first_quad[2] - mb.first_quad[0] < 1.0f);
+    assert(rec->element_count == 1 && rec->elements[0].element == 25);
+    assert(rec->elements[0].pixels == 4);
+
     /* Evict atlas regions under pressure without clearing or uploading the whole atlas. */
     uint32_t evicted = 0;
     char big[64];
@@ -665,6 +685,50 @@ static void test_run_keys(const char *regular) {
     umber_close(g);
 }
 
+static void test_run_cache_fallback_weight(const char *regular, const char *fallback) {
+    mock_backend mb_warm = {.base = {.ops = &MOCK_OPS}};
+    mock_backend mb_cold = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face faces[] = {
+        {.path = regular, .family = 0, .weight = 400, .group = 0},
+        {.path = regular, .family = 1, .weight = 400, .group = 0},
+        {.path = fallback, .family = 1, .weight = 500, .group = 0},
+    };
+    umber *warm = umber_open(&mb_warm.base, faces, 3, why, sizeof why);
+    umber *cold = umber_open(&mb_cold.base, faces, 3, why, sizeof why);
+    umber_target *tw = umber_offscreen_target(&mb_warm.base, 256, 64, why, sizeof why);
+    umber_target *tc = umber_offscreen_target(&mb_cold.base, 256, 64, why, sizeof why);
+    umber_record *rw = calloc(1, sizeof *rw);
+    umber_record *rc = calloc(1, sizeof *rc);
+    assert(warm != NULL && cold != NULL && tw != NULL && tc != NULL && rw != NULL && rc != NULL);
+
+    /* U+2023 is absent from Liberation Mono (400) and present in Noto Sans Mono (500). */
+    const char text[] = "A\xe2\x80\xa3";
+    umber_command c = {.kind = UMBER_TEXT, .w = 200, .h = 32, .colour = 0xffffffffu,
+                       .length = sizeof text - 1, .text = text, .p = {16.0f, 400.0f}};
+    umber_frame frame = {.commands = &c, .count = 1};
+    assert(umber_draw(warm, tw, &frame, rw) && rw->runs_shaped == 1);
+
+    /* Requesting weight 500 keeps primary family 0 on the same sized face but changes fallback family 1. */
+    c.p[1] = 500.0f;
+    unicode_script_calls = 0;
+    assert(umber_draw(warm, tw, &frame, rw));
+    assert(unicode_script_calls > 0);
+    assert(umber_draw(cold, tc, &frame, rc));
+    assert(rw->runs_shaped == 2 && rc->runs_shaped == 2);
+    assert(rw->glyphs_drawn == rc->glyphs_drawn);
+    umber_extent ew = umber_measure(warm, text, sizeof text - 1, 16.0f, 500, 0, 0, NULL, 0);
+    umber_extent ec = umber_measure(cold, text, sizeof text - 1, 16.0f, 500, 0, 0, NULL, 0);
+    assert(ew.width == ec.width && ew.line == ec.line);
+
+    free(rw);
+    free(rc);
+    umber_target_close(tw);
+    umber_target_close(tc);
+    umber_close(warm);
+    umber_close(cold);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -679,6 +743,7 @@ int main(int argc, char **argv) {
     test_fractional_scale(argv[1]);
     test_sized_lru_and_long_text(argv[1]);
     test_run_keys(argv[1]);
+    test_run_cache_fallback_weight(argv[1], argv[3]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_shared_atlas_index(argv[1], emoji);

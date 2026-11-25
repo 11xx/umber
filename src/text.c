@@ -81,6 +81,9 @@ typedef struct shaped {
     uint32_t first;
     uint32_t count;
     float advance;
+    uint32_t whole_family;
+    int whole_weight;
+    bool whole_valid;
 } shaped;
 
 typedef struct run_glyph {
@@ -666,22 +669,17 @@ static uint64_t hash_run(const char *chars, uint32_t length, uint64_t serial) {
     return h == 0 ? 1 : h;
 }
 
-static const shaped *find_shaped(umber_text *t, uint64_t serial, const char *chars, uint32_t length, uint64_t *hash_out,
-                                 uint32_t *slot_out) {
+static shaped *find_shaped(umber_text *t, uint64_t serial, const char *chars, uint32_t length, uint64_t *hash_out,
+                           uint32_t *slot_out) {
     uint64_t h = hash_run(chars, length, serial);
     uint32_t i = (uint32_t)h & (RUN_SLOTS - 1);
     for (;; i = (i + 1) & (RUN_SLOTS - 1)) {
         if (t->runs[i].hash == 0) {
             break;
         }
-        const shaped *cached = &t->runs[i];
+        shaped *cached = &t->runs[i];
         if (cached->hash == h && cached->serial == serial && cached->key_length == length &&
             memcmp(t->run_keys + cached->key_offset, chars, length) == 0) {
-            if (t->measuring) {
-                t->measure_hits++;
-            } else {
-                t->run_hits++;
-            }
             return cached;
         }
     }
@@ -694,11 +692,30 @@ static const shaped *find_shaped(umber_text *t, uint64_t serial, const char *cha
     return NULL;
 }
 
-static const shaped *shape(umber_text *t, sized *s, const run *r) {
+static const shaped *find_whole_shaped(umber_text *t, uint64_t serial, const char *chars, uint32_t length,
+                                       uint32_t family, int weight) {
+    const shaped *cached = find_shaped(t, serial, chars, length, NULL, NULL);
+    if (cached == NULL || !cached->whole_valid || cached->whole_family != family || cached->whole_weight != weight) {
+        return NULL;
+    }
+    if (t->measuring) {
+        t->measure_hits++;
+    } else {
+        t->run_hits++;
+    }
+    return cached;
+}
+
+static shaped *shape(umber_text *t, sized *s, const run *r) {
     uint64_t h = 0;
     uint32_t i = 0;
-    const shaped *cached = find_shaped(t, s->serial, r->chars, r->length, &h, &i);
+    shaped *cached = find_shaped(t, s->serial, r->chars, r->length, &h, &i);
     if (cached != NULL) {
+        if (t->measuring) {
+            t->measure_hits++;
+        } else {
+            t->run_hits++;
+        }
         return cached;
     }
     hb_buffer_clear_contents(t->buffer);
@@ -762,7 +779,7 @@ static const shaped *shape(umber_text *t, sized *s, const run *r) {
         pen += pos[g].x_advance / 64.0f + (float)s->bold;
     }
     memcpy(t->run_keys + t->key_used, r->chars, r->length);
-    *k = (shaped){h, s->serial, t->key_used, r->length, t->pool_used, n, pen * ratio};
+    *k = (shaped){h, s->serial, t->key_used, r->length, t->pool_used, n, pen * ratio, 0, 0, false};
     t->key_used = keys_needed;
     t->pool_used += n;
     t->run_count++;
@@ -1100,7 +1117,7 @@ static bool line_extent(umber_text *t, const char *text, uint32_t length, text_s
     if (t->error[0] != '\0') {
         return false;
     }
-    const shaped *whole = first != NULL ? find_shaped(t, first->serial, text, length, NULL, NULL) : NULL;
+    const shaped *whole = first != NULL ? find_whole_shaped(t, first->serial, text, length, family, weight) : NULL;
     if (whole != NULL) {
         return extent_of_run(t, first, whole, scale, &pen, e) && reach(t, e, scale.smooth ? pen : floorf(pen), 0, 0);
     }
@@ -1115,9 +1132,14 @@ static bool line_extent(umber_text *t, const char *text, uint32_t length, text_s
             continue;
         }
         sized *s = r == 0 && fi == primary ? first : sized_for(t, fi, scale.px, weight, scale.smooth);
-        const shaped *k = s != NULL && t->error[0] == '\0' ? shape(t, s, &runs[r]) : NULL;
+        shaped *k = s != NULL && t->error[0] == '\0' ? shape(t, s, &runs[r]) : NULL;
         if (k == NULL || !extent_of_run(t, s, k, scale, &pen, e)) {
             return false;
+        }
+        if (n == 1 && runs[0].family == (int)family && s == first) {
+            k->whole_family = family;
+            k->whole_weight = weight;
+            k->whole_valid = true;
         }
     }
     return reach(t, e, scale.smooth ? pen : floorf(pen), 0, 0);
@@ -1409,7 +1431,7 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
     extent e = {0, 0};
     float pen = 0;
     int placed = 0;
-    const shaped *whole = primary >= 0 ? find_shaped(t, line->serial, text, length, NULL, NULL) : NULL;
+    const shaped *whole = primary >= 0 ? find_whole_shaped(t, line->serial, text, length, family, weight) : NULL;
     if (whole != NULL) {
         if (!place_run(t, line, whole, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
             return -1;
@@ -1430,9 +1452,14 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
             if (s == NULL) {
                 continue;
             }
-            const shaped *k = shape(t, s, &runs[r]);
+            shaped *k = shape(t, s, &runs[r]);
             if (k == NULL || !place_run(t, s, k, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
                 return -1;
+            }
+            if (n == 1 && runs[0].family == (int)family && s == line) {
+                k->whole_family = family;
+                k->whole_weight = weight;
+                k->whole_valid = true;
             }
         }
     }
