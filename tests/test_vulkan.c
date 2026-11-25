@@ -1,5 +1,6 @@
 /* Standalone Vulkan rendering, inspector, background target and pipeline cache tests.
  * Usage: test_vulkan FONT.ttf CACHE_DIR */
+#include "interpose.h"
 #include "backend.h"
 #include "inspector.h"
 #include "shaders.h"
@@ -16,15 +17,64 @@
 
 static const uint8_t *px(const uint8_t *buf, int w, int x, int y) { return buf + ((size_t)y * (size_t)w + (size_t)x) * 4; }
 
+static bool lose_capture_device;
+
+VkResult vkGetFenceStatus(VkDevice device, VkFence fence) {
+    if (lose_capture_device) {
+        lose_capture_device = false;
+        assert(REAL(vkWaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return REAL(vkGetFenceStatus)(device, fence);
+}
+
+static int max_channel_delta;
+
+static void compare_reference(uint8_t *reference, const uint8_t *pixels, size_t bytes) {
+    if (test_profile == NATIVE) {
+        memcpy(reference, pixels, bytes);
+        return;
+    }
+    for (size_t i = 0; i < bytes; i++) {
+        int delta = abs((int)reference[i] - pixels[i]);
+        if (delta > max_channel_delta) {
+            max_channel_delta = delta;
+        }
+        if (delta > 1) {
+            fprintf(stderr, "reference mismatch at byte %zu: %u vs %u\n", i, reference[i], pixels[i]);
+            abort();
+        }
+    }
+}
+
 static void test_render_and_inspector(const char *font_path, const char *cache_dir) {
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .cpu_lenses = true, .pipeline_cache_dir = cache_dir};
+    umber_vulkan_options opts = {.frames_in_flight = 2,
+                                 .cpu = test_profile == NATIVE,
+                                 .cpu_lenses = true,
+                                 .pipeline_cache_dir = cache_dir,
+                                 .get_instance_proc_addr = test_vk_proc,
+                                 .validation = true};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     if (b == NULL) {
         fprintf(stderr, "umber_vulkan_open failed: %s\n", why);
         exit(1);
     }
-    assert(strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
+    const char *desc = umber_vulkan_describe(b);
+    assert(strstr(desc, cache_dir ? "pipeline_cache=absent" : "pipeline_cache=none"));
+    const char *path = "rendering=dynamic sync=sync2 textures=bindless lens_descriptors=push";
+    if (test_profile == NOTE_10 || test_profile == NO_HOST_RESET) {
+        path = "rendering=renderpass sync=legacy textures=paged lens_descriptors=sets";
+    }
+    if (test_profile == MIXED_12) {
+        path = "rendering=renderpass sync=sync2 textures=paged lens_descriptors=push";
+    }
+    if (test_profile == NO_PUSH_13) {
+        path = "rendering=dynamic sync=sync2 textures=bindless lens_descriptors=sets";
+    }
+    assert(strstr(desc, path));
+    static uint8_t reference[3][200 * 120 * 4];
+    static uint32_t reference_draws;
 
     umber_face face = {.path = font_path, .family = 0, .weight = 400};
     umber *g = umber_open(b, &face, 1, why, sizeof why);
@@ -55,7 +105,8 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
         .fallbacks = 1,
     };
     const char *txt = "Hi";
-    umber_command cmds[] = {
+    enum { SHAPES = 11, IMAGES = 19 };
+    umber_command cmds[SHAPES + IMAGES] = {
         {.kind = UMBER_FILL, .element = 1, .x = 10, .y = 10, .w = 40, .h = 40, .colour = RGBA(220, 40, 40, 255)},
         {.kind = UMBER_IMAGE, .element = 2, .x = 60, .y = 10, .w = 30, .h = 30, .colour = RGBA(255, 255, 255, 255), .ref = 1},
         {.kind = UMBER_GRADIENT, .element = 3, .x = 100, .y = 10, .w = 80, .h = 40,
@@ -67,9 +118,27 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
         {.kind = UMBER_TEXT, .element = 7, .x = 110, .y = 66, .w = 70, .h = 28, .colour = RGBA(255, 255, 255, 255),
          .p = {20.0f, 400.0f, 0.0f}, .ref = 0, .length = 2, .text = txt},
         {.kind = UMBER_PUNCH, .element = 8, .x = 175, .y = 95, .w = 20, .h = 20},
+        {.kind = UMBER_TURN, .x = 80, .y = 78, .w = 25, .h = 16, .p = {27}, .ref = 1},
+        {.kind = UMBER_SHADOW,
+         .x = 80,
+         .y = 78,
+         .w = 25,
+         .h = 16,
+         .p = {4, 2},
+         .clip = 1,
+         .colour = RGBA(200, 120, 10, 180)},
     };
+    const int32_t clip[] = {75, 72, 24, 34};
+    for (int i = 0; i < IMAGES; i++) {
+        uint8_t texel[] = {(uint8_t)(20 + i), (uint8_t)(200 - i), 45, 255};
+        assert(umber_image(g, i + 2, 1, 1, texel));
+        cmds[SHAPES + i] = (umber_command){
+            .kind = UMBER_IMAGE, .x = i * 8, .y = 110, .w = 8, .h = 8, .colour = UINT32_MAX, .ref = i + 2};
+    }
     umber_frame frame = {
         .commands = cmds,
+        .clips = clip,
+        .clip_count = 1,
         .count = (uint32_t)(sizeof cmds / sizeof *cmds),
         .lenses = &lens,
         .lens_count = 1,
@@ -112,6 +181,17 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
     assert(rgba != NULL);
     assert(umber_target_read(t, rgba, (size_t)cw * (size_t)ch * 4) == 1);
 
+    compare_reference(reference[0], rgba, sizeof reference[0]);
+    if (test_profile == NATIVE) {
+        reference_draws = rec->draws;
+    }
+    if (test_profile == NOTE_10) {
+        assert(rec->draws > reference_draws);
+    }
+    for (int i = 0; i < IMAGES; i++) {
+        assert(px(rgba, cw, i * 8 + 4, 114)[0] == 20 + i);
+    }
+
     /* Clear pixel at (2, 2). */
     const uint8_t *c0 = px(rgba, cw, 2, 2);
     assert(c0[0] == 10 && c0[1] == 20 && c0[2] == 30 && c0[3] == 255);
@@ -121,6 +201,11 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
     /* Cyan image at (75, 25). */
     const uint8_t *c2 = px(rgba, cw, 75, 25);
     assert(c2[0] == 0 && c2[1] == 200 && c2[2] == 240 && c2[3] == 255);
+    assert(px(rgba, cw, 104, 14)[0] < px(rgba, cw, 176, 14)[0]);
+    assert(memcmp(px(rgba, cw, 12, 78), (uint8_t[]){255, 255, 255, 255}, 4) == 0);
+    assert(memcmp(px(rgba, cw, 80, 63), (uint8_t[]){40, 220, 80, 255}, 4) == 0);
+    assert(px(rgba, cw, 92, 85)[0] > 70);
+    assert(memcmp(px(rgba, cw, 101, 86), c0, 4) == 0);
     /* Punched region at (185, 105) cleared to transparent black. */
     const uint8_t *cp = px(rgba, cw, 185, 105);
     assert(cp[0] == 0 && cp[1] == 0 && cp[2] == 0 && cp[3] == 0);
@@ -146,6 +231,7 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
     assert(rec->lenses == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
     assert(rec->lens_rows[0].region[2] < full_width);
     assert(umber_target_read(t, rgba, (size_t)cw * (size_t)ch * 4));
+    compare_reference(reference[1], rgba, sizeof reference[1]);
     assert(memcmp(px(rgba, cw, 140, 25), (uint8_t[]){255, 0, 255, 255}, 4) != 0);
 
     umber_glass_mode(g, UMBER_GLASS_FALLBACK);
@@ -157,9 +243,19 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
         assert(strcmp(rec->passes[i].name, "lens") != 0);
     }
     assert(umber_target_read(t, rgba, (size_t)cw * (size_t)ch * 4));
+    compare_reference(reference[2], rgba, sizeof reference[2]);
     assert(memcmp(px(rgba, cw, 140, 25), (uint8_t[]){255, 0, 255, 255}, 4) == 0);
     assert(umber_record_json(rec, json, sizeof json) < sizeof json && strstr(json, "\"disabled\"") != NULL);
     umber_glass_mode(g, UMBER_GLASS_FULL);
+
+    if (test_profile == NOTE_10) {
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &frame, rec));
+        lose_capture_device = true;
+        assert(umber_target_read(t, rgba, sizeof reference[0]) && !lose_capture_device);
+        compare_reference(reference[0], rgba, sizeof reference[0]);
+        puts("Note 10+ device loss: recovered glass, glyph and multi-page image capture OK");
+    }
 
     /* Inspector overlay integration. */
     umber_inspector *ins = umber_inspector_open(g, 0, 1.0f);
@@ -192,6 +288,9 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
     assert(umber_has_image(g, 1) == 0);
     umber_target_close(t);
     umber_close(g);
+    uint32_t errors, warnings;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(!errors && !warnings);
     umber_backend_close(b);
 }
 
@@ -210,7 +309,8 @@ static void test_pipeline_cache_reload_and_preserve(const char *cache_dir) {
     closedir(d);
 
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .pipeline_cache_dir = cache_dir};
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1, .cpu = test_profile == NATIVE, .cpu_lenses = true, .pipeline_cache_dir = cache_dir};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     if (cache_file[0] != '\0') {
@@ -242,7 +342,7 @@ static void test_pipeline_cache_reload_and_preserve(const char *cache_dir) {
 
 static void test_colour_atlas(const char *regular, const char *emoji) {
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true};
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = test_profile == NATIVE};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber_face faces[] = {{.path = regular}, {.path = emoji, .family = 1}};
@@ -264,6 +364,8 @@ static void test_colour_atlas(const char *regular, const char *emoji) {
         assert(k == 2 ? rec->glyph_bytes == 0 : rec->glyph_bytes > 0);
         uint8_t rgba[64 * 48 * 4];
         assert(umber_target_read(t, rgba, sizeof rgba));
+        static uint8_t reference[3][64 * 48 * 4];
+        compare_reference(reference[k], rgba, sizeof rgba);
         int coloured = 0, white = 0;
         for (size_t i = 0; i < sizeof rgba; i += 4) {
             const uint8_t *p = rgba + i;
@@ -282,7 +384,7 @@ static void test_colour_atlas(const char *regular, const char *emoji) {
 static void test_reused_atlas_padding(void) {
     enum { SIDE = UMBER_ATLAS_SIDE, PLANE = SIDE / 4, IMAGE = 8 };
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true};
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = test_profile == NATIVE};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber_target *t = umber_offscreen_target(b, IMAGE, IMAGE, why, sizeof why);
@@ -347,7 +449,7 @@ static void test_clipped_glyph_parity_and_no_opkill(const char *font_path) {
     }
 
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .validation = true};
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = test_profile == NATIVE, .validation = true};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber_face face = {.path = font_path, .family = 0, .weight = 400};
@@ -458,6 +560,9 @@ static void test_clipped_glyph_parity_and_no_opkill(const char *font_path) {
         }
     }
 
+    static uint8_t reference[128 * 96 * 4];
+    compare_reference(reference, clip_buf, sizeof reference);
+
     uint32_t errors = 0, warnings = 0;
     umber_vulkan_validation(b, &errors, &warnings);
     assert(errors == 0 && warnings == 0);
@@ -473,7 +578,8 @@ static void test_clipped_glyph_parity_and_no_opkill(const char *font_path) {
 
 static void test_coalesced_takes_and_lens_parity(void) {
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber *g = umber_open(b, NULL, 0, why, sizeof why);
@@ -582,9 +688,13 @@ static void test_coalesced_takes_and_lens_parity(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR\n", argv[0]);
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
         return 2;
+    }
+    if (argc == 4) {
+        void *icd = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        assert(icd && dlclose(icd) == 0);
     }
     test_render_and_inspector(argv[1], argv[2]);
     test_pipeline_cache_reload_and_preserve(argv[2]);
@@ -596,6 +706,36 @@ int main(int argc, char **argv) {
         test_colour_atlas(argv[1], emoji);
         puts("test_colour_atlas OK");
     }
+    test_profile = NOTE_10;
+    if (emoji != NULL) {
+        test_colour_atlas(argv[1], emoji);
+    }
+    test_render_and_inspector(argv[1], NULL);
+    test_reused_atlas_padding();
+    test_clipped_glyph_parity_and_no_opkill(argv[1]);
+    test_coalesced_takes_and_lens_parity();
+    printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
+           "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n", max_channel_delta);
+    test_profile = EXTENSIONS_11;
+    test_render_and_inspector(argv[1], NULL);
+    puts("Vulkan 1.1 with promoted extensions: bindless, dynamic rendering, sync2 and push descriptors OK");
+    test_profile = MIXED_12;
+    test_render_and_inspector(argv[1], NULL);
+    test_profile = NO_PUSH_13;
+    test_render_and_inspector(argv[1], NULL);
+    test_profile = NO_HOST_RESET;
+    test_render_and_inspector(argv[1], NULL);
+    puts("Mixed capabilities: 1.2 paged + sync2 + push, 1.3 bindless + lens sets, 1.1 command query reset OK");
+    const enum test_vk_profile rejected[] = {OLD_LOADER, OLD_DEVICE, NO_TIMELINE};
+    const char *diagnostics[] = {"loader must offer Vulkan 1.1", "offers Vulkan below 1.1",
+                                 "VK_KHR_timeline_semaphore"};
+    for (int i = 0; i < 3; i++) {
+        char why[512] = "";
+        test_profile = rejected[i];
+        assert(!umber_vulkan_open(&(umber_vulkan_options){0}, why, sizeof why));
+        assert(strstr(why, diagnostics[i]));
+    }
+    puts("Vulkan baseline: rejected 1.0 loader, 1.0 device and missing timeline semaphore OK");
     printf("test_vulkan OK\n");
     return 0;
 }

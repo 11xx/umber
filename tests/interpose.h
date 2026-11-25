@@ -8,6 +8,7 @@
 #endif
 
 #include <dlfcn.h>
+#include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -19,6 +20,20 @@ static inline void *umber_test_next(const char *name) {
     }
     return fn;
 }
+
+enum test_vk_profile {
+    NATIVE,
+    NOTE_10,
+    NO_TIMELINE,
+    OLD_LOADER,
+    OLD_DEVICE,
+    EXTENSIONS_11,
+    MIXED_12,
+    NO_PUSH_13,
+    NO_HOST_RESET
+};
+extern enum test_vk_profile test_profile;
+PFN_vkVoidFunction VKAPI_CALL test_vk_proc(VkInstance instance, const char *name);
 
 #define REAL(name) ((PFN_##name)umber_test_next(#name))
 

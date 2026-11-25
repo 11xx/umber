@@ -9,7 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from run import find_lavapipe_icd, overlay_phase
+from run import find_lavapipe_icd, vulkan_phase
 
 
 class RunnerTests(unittest.TestCase):
@@ -65,7 +65,7 @@ class RunnerTests(unittest.TestCase):
         stderr = io.StringIO()
         with patch("run.subprocess.run", side_effect=timeout), redirect_stderr(stderr), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(SystemExit, "sanitized churn timed out after 180s"):
-                overlay_phase("sanitized churn", ["overlay"], {}, 180, capture_validation=True)
+                vulkan_phase("sanitized churn", ["overlay"], {}, 180, capture_validation=True)
         self.assertEqual(stderr.getvalue(), "last diagnostic\n")
 
 

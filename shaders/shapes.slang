@@ -19,9 +19,8 @@ struct Instance {
 static const uint FILL = 1, GRADIENT = 2, BORDER = 3, ARC = 4, SHADOW = 5, IMAGE = 6, GLYPH = 7, LENS = 8;
 static const uint COLOUR_GLYPH = 1, TURNED = 4;
 
-#ifdef UMBER_WGSL
-// platform: browser WGSL lacks binding_array, so each draw binds a 16-texture page in group 1
-// and passes the slot table in Frame.pages (0xffffffff for unused bindings).
+#if defined(UMBER_WGSL) || defined(UMBER_VK_PAGED)
+// Each draw binds a 16-texture page in set 1 and carries its slot table in Frame.pages.
 static const uint PAGE = 16;
 struct Frame {
     float2 viewport;  // the target's size in pixels
@@ -29,7 +28,11 @@ struct Frame {
     uint lens_base;   // the texture a lens's own number counts from
     uint4 pages[PAGE / 4]; // the texture slot each binding of the page holds
 };
+#ifdef UMBER_WGSL
 [[vk::binding(2, 0)]] ConstantBuffer<Frame> frame;
+#else
+[[vk::push_constant]] ConstantBuffer<Frame> frame;
+#endif
 [[vk::binding(1, 0)]] SamplerState linear_sampler;
 #define PAGE_TEXTURE(k) [[vk::binding(k, 1)]] Texture2D page_##k;
 PAGE_TEXTURE(0) PAGE_TEXTURE(1) PAGE_TEXTURE(2) PAGE_TEXTURE(3) PAGE_TEXTURE(4) PAGE_TEXTURE(5) PAGE_TEXTURE(6)
@@ -89,7 +92,7 @@ float band_cover(float s, float thick, float wide) {
     return over;
 }
 
-#ifdef UMBER_WGSL
+#if defined(UMBER_WGSL) || defined(UMBER_VK_PAGED)
 float4 sample_page(uint k, float2 uv) {
 #define PAGE_CASE(k) case k: return page_##k.SampleLevel(linear_sampler, uv, 0.0);
     switch (k) {

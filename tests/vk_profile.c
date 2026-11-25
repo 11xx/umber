@@ -1,0 +1,263 @@
+/* Application-side capability interposer. Rendering and presentation execute on Lavapipe. */
+#include "interpose.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <string.h>
+
+enum test_vk_profile test_profile;
+
+static uint32_t profile_api(void) {
+    switch (test_profile) {
+    case OLD_LOADER:
+        return VK_API_VERSION_1_0;
+    case MIXED_12:
+        return VK_API_VERSION_1_2;
+    case NO_PUSH_13:
+        return VK_API_VERSION_1_3;
+    default:
+        return VK_API_VERSION_1_1;
+    }
+}
+
+VkResult vkEnumerateInstanceVersion(uint32_t *version) {
+    if (test_profile == NATIVE) {
+        return REAL(vkEnumerateInstanceVersion)(version);
+    }
+    *version = profile_api();
+    return VK_SUCCESS;
+}
+
+static bool hidden(const char *name) {
+    if (test_profile == NATIVE) {
+        return false;
+    }
+    if (test_profile == NO_PUSH_13) {
+        return !strcmp(name, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    }
+    if (test_profile == MIXED_12) {
+        return false;
+    }
+    if (test_profile == NO_HOST_RESET && !strcmp(name, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) {
+        return true;
+    }
+    if (strstr(name, "maintenance1") && (strstr(name, "surface") || strstr(name, "swapchain"))) {
+        return true;
+    }
+    if (test_profile == NO_TIMELINE && !strcmp(name, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+        return true;
+    }
+    return test_profile != EXTENSIONS_11 && (!strcmp(name, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ||
+                                             !strcmp(name, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME) ||
+                                             !strcmp(name, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME) ||
+                                             !strcmp(name, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME));
+}
+
+static bool note_device_extension(const char *name) {
+    const char *listed[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+                            VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+                            VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME,
+                            VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME,
+                            VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+                            VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME,
+                            VK_KHR_SPIRV_1_4_EXTENSION_NAME};
+    for (unsigned i = 0; i < sizeof listed / sizeof *listed; i++) {
+        if (!strcmp(name, listed[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static VkResult enumerate(VkPhysicalDevice d, const char *layer, uint32_t *count, VkExtensionProperties *out) {
+    VkExtensionProperties all[512];
+    uint32_t n = 512;
+    VkResult result = d ? REAL(vkEnumerateDeviceExtensionProperties)(d, layer, &n, all)
+                        : REAL(vkEnumerateInstanceExtensionProperties)(layer, &n, all);
+    if (result != VK_SUCCESS) {
+        return result;
+    }
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (hidden(all[i].extensionName) ||
+            (d && test_profile == NOTE_10 && !note_device_extension(all[i].extensionName))) {
+            continue;
+        }
+        if (out) {
+            if (written == *count) {
+                return VK_INCOMPLETE;
+            }
+            out[written] = all[i];
+        }
+        written++;
+    }
+    *count = written;
+    return VK_SUCCESS;
+}
+
+VkResult vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *count, VkExtensionProperties *out) {
+    return enumerate(VK_NULL_HANDLE, layer, count, out);
+}
+
+VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice d, const char *layer, uint32_t *count,
+                                              VkExtensionProperties *out) {
+    return enumerate(d, layer, count, out);
+}
+
+void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDeviceProperties *props) {
+    REAL(vkGetPhysicalDeviceProperties)(d, props);
+    if (test_profile != NATIVE) {
+        props->apiVersion = test_profile == OLD_DEVICE ? VK_API_VERSION_1_0 : profile_api();
+        if (props->apiVersion == VK_API_VERSION_1_1) {
+            props->apiVersion = VK_MAKE_API_VERSION(0, 1, 1, 177);
+        }
+        props->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        props->limits.maxImageDimension2D = 16384;
+        strcpy(props->deviceName, "Mali-G76 test profile");
+    }
+}
+
+void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *count, VkQueueFamilyProperties *out) {
+    REAL(vkGetPhysicalDeviceQueueFamilyProperties)(d, count, out);
+    if (test_profile != NATIVE && out && *count) {
+        assert(*count == 1 && out->queueCount == 1 && out->timestampValidBits == 64);
+        out->queueCount = 2;
+        out->queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+    }
+}
+
+void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *features) {
+    REAL(vkGetPhysicalDeviceFeatures2)(d, features);
+    if (test_profile == NATIVE || test_profile == EXTENSIONS_11 || test_profile == NO_PUSH_13) {
+        return;
+    }
+    for (VkBaseOutStructure *p = features->pNext; p; p = p->pNext) {
+        assert(p->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES &&
+               p->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES &&
+               p->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES) {
+            ((VkPhysicalDeviceDynamicRenderingFeatures *)p)->dynamicRendering = false;
+        }
+        if (test_profile == MIXED_12) {
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES) {
+                ((VkPhysicalDeviceDescriptorIndexingFeatures *)p)->descriptorBindingUpdateUnusedWhilePending = false;
+            }
+            continue;
+        }
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) {
+            ((VkPhysicalDeviceSynchronization2Features *)p)->synchronization2 = false;
+        }
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES) {
+            *(VkPhysicalDeviceDescriptorIndexingFeatures *)p =
+                (VkPhysicalDeviceDescriptorIndexingFeatures){.sType = p->sType, .pNext = p->pNext};
+        }
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR) {
+            ((VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR *)p)->swapchainMaintenance1 = false;
+        }
+    }
+}
+
+VkResult vkCreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbacks *allocator,
+                          VkInstance *instance) {
+    if (test_profile != NATIVE) {
+        assert(info->pApplicationInfo->apiVersion == profile_api());
+        for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+            assert(!hidden(info->ppEnabledExtensionNames[i]));
+        }
+    }
+    return REAL(vkCreateInstance)(info, allocator, instance);
+}
+
+VkResult vkCreateDevice(VkPhysicalDevice d, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *allocator,
+                        VkDevice *device) {
+    if (test_profile == NATIVE) {
+        return REAL(vkCreateDevice)(d, info, allocator, device);
+    }
+    bool timeline = false, reset = false;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+        const char *name = info->ppEnabledExtensionNames[i];
+        assert(!hidden(name));
+        timeline |= !strcmp(name, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        reset |= !strcmp(name, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+    }
+    assert(timeline == (profile_api() < VK_API_VERSION_1_2));
+    assert(reset == (profile_api() < VK_API_VERSION_1_2 && test_profile != NO_HOST_RESET));
+    if (test_profile == NOTE_10) {
+        bool draw_feature = false, timeline_feature = false, reset_feature = false;
+        for (const VkBaseInStructure *p = info->pNext; p; p = p->pNext) {
+            switch (p->sType) {
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES:
+                draw_feature = ((const VkPhysicalDeviceShaderDrawParametersFeatures *)p)->shaderDrawParameters;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+                timeline_feature = ((const VkPhysicalDeviceTimelineSemaphoreFeaturesKHR *)p)->timelineSemaphore;
+                break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:
+                reset_feature = ((const VkPhysicalDeviceHostQueryResetFeaturesEXT *)p)->hostQueryReset;
+                break;
+            default:
+                abort();
+            }
+        }
+        assert(draw_feature && timeline_feature && reset_feature);
+    }
+    /* Lavapipe exposes one physical queue. Both logical lanes execute on it. */
+    VkDeviceCreateInfo adjusted = *info;
+    VkDeviceQueueCreateInfo queue = info->pQueueCreateInfos[0];
+    assert(info->queueCreateInfoCount == 1 && queue.queueCount == 2);
+    queue.queueCount = 1;
+    adjusted.pQueueCreateInfos = &queue;
+    return REAL(vkCreateDevice)(d, &adjusted, allocator, device);
+}
+
+void vkGetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue *queue) {
+    REAL(vkGetDeviceQueue)(device, family, test_profile == NATIVE ? index : 0, queue);
+}
+
+static bool missing_command(const char *name) {
+    if (test_profile == NATIVE) {
+        return false;
+    }
+    const char *promoted12[] = {"vkWaitSemaphores", "vkGetSemaphoreCounterValue", "vkResetQueryPool"};
+    const char *promoted13[] = {"vkQueueSubmit2", "vkCmdPipelineBarrier2", "vkCmdWriteTimestamp2",
+                                "vkCmdBeginRendering", "vkCmdEndRendering"};
+    if (profile_api() < VK_API_VERSION_1_2) {
+        for (unsigned i = 0; i < sizeof promoted12 / sizeof *promoted12; i++) {
+            if (!strcmp(name, promoted12[i])) {
+                return true;
+            }
+        }
+    }
+    if (profile_api() < VK_API_VERSION_1_3) {
+        for (unsigned i = 0; i < sizeof promoted13 / sizeof *promoted13; i++) {
+            if (!strcmp(name, promoted13[i])) {
+                return true;
+            }
+            bool alias = test_profile == EXTENSIONS_11 || test_profile == MIXED_12;
+            if (!alias && !strncmp(name, promoted13[i], strlen(promoted13[i]))) {
+                return true;
+            }
+        }
+    }
+    return (!strcmp(name, "vkCmdPushDescriptorSetKHR") && hidden(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) ||
+           (!strcmp(name, "vkResetQueryPoolEXT") && hidden(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME));
+}
+
+PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    return missing_command(name) ? NULL : REAL(vkGetDeviceProcAddr)(device, name);
+}
+
+PFN_vkVoidFunction VKAPI_CALL test_vk_proc(VkInstance instance, const char *name) {
+    static void *loader;
+    if (!loader) {
+        loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_GLOBAL);
+    }
+    assert(loader);
+    if (missing_command(name)) {
+        return NULL;
+    }
+    void *own = dlsym(RTLD_DEFAULT, name);
+    if (own && own != dlsym(loader, name)) {
+        return (PFN_vkVoidFunction)own;
+    }
+    return REAL(vkGetInstanceProcAddr)(instance, name);
+}

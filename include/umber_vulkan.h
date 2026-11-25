@@ -1,4 +1,4 @@
-/* umber's Vulkan 1.3 backend; full lifecycle and recovery details in DEVELOPMENT.md.
+/* umber's Vulkan backend (1.1 and later). Lifecycle and recovery details are in DEVELOPMENT.md.
  * Single-threaded per backend; loads the Vulkan loader at run time without linking it. */
 #ifndef UMBER_VULKAN_H
 #define UMBER_VULKAN_H

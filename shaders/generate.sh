@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compiles the shaders once each from Slang to SPIR-V, which the Vulkan backend embeds through
+# Compiles the shaders from Slang to SPIR-V, which the Vulkan backend embeds through
 # src/shaders.h, and to WGSL, which the WebGPU backend loads (shaders/wgsl/). Both outputs are
 # committed so a build needs no shader compiler. The compiler is the Slang release pinned-slangc
 # pins, kept where UMBER_TOOLS names; SLANGC names a copy of that release instead, and a compiler of
@@ -23,13 +23,23 @@ mkdir -p "$work/wgsl"
   echo
   echo "#include <stdint.h>"
   echo
-  for name in shapes lens; do
-    "$slangc" "$here/$name.slang" -target spirv -fvk-use-entrypoint-name -O2 -o "$work/$name.spv"
+  for name in shapes lens shapes_paged shapes_bindless11; do
+    source=${name%%_*}
+    flags=(-profile spirv_1_3)
+    case "$name" in
+      shapes) flags=() ;;
+      shapes_paged) flags+=(-DUMBER_VK_PAGED) ;;
+      shapes_bindless11) flags+=(-capability spvShaderNonUniformEXT -Wno-41012) ;;
+    esac
+    "$slangc" "$here/$source.slang" -target spirv "${flags[@]}" -fvk-use-entrypoint-name -O2 -o "$work/$name.spv"
     spirv-val --target-env vulkan1.3 "$work/$name.spv"
-    "$slangc" "$here/$name.slang" -target wgsl -DUMBER_WGSL -o "$work/wgsl/$name.raw"
-    # trailing spaces and blank lines at its end dropped
-    sed -e 's/[[:space:]]*$//' "$work/wgsl/$name.raw" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' > "$work/wgsl/$name.wgsl"
-    rm "$work/wgsl/$name.raw"
+    if [[ $name != shapes ]]; then spirv-val --target-env vulkan1.1 "$work/$name.spv"; fi
+    if [[ $name == "$source" ]]; then
+      "$slangc" "$here/$name.slang" -target wgsl -DUMBER_WGSL -o "$work/wgsl/$name.raw"
+      # trailing spaces and blank lines at its end dropped
+      sed -e 's/[[:space:]]*$//' "$work/wgsl/$name.raw" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' > "$work/wgsl/$name.wgsl"
+      rm "$work/wgsl/$name.raw"
+    fi
     echo "static const uint32_t umber_${name}_spv[] = {"
     od -An -v -tx4 "$work/$name.spv" | sed 's/  */ /g; s/^ //; s/ $//; s/\([0-9a-f]\{8\}\)/0x\1,/g'
     echo "};"

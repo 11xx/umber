@@ -37,11 +37,21 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysi
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
+    assert((info->pNext == NULL) == (test_profile == NOTE_10));
     if (!present_out_of_date) {
         return REAL(vkQueuePresentKHR)(queue, info);
     }
     present_out_of_date = false;
     const VkSwapchainPresentFenceInfoKHR *fenced = info->pNext;
+    if (!fenced) {
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                               .waitSemaphoreCount = 1,
+                               .pWaitSemaphores = info->pWaitSemaphores,
+                               .pWaitDstStageMask = &stage};
+        assert(REAL(vkQueueSubmit)(queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
     assert(fenced != NULL && fenced->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR);
     assert(fenced->swapchainCount == 1 && info->waitSemaphoreCount == 1);
     const VkSemaphoreSubmitInfo wait = {
@@ -552,16 +562,19 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
     const umber_vulkan_options opts = {
         .frames_in_flight = 2,
         .validation = validation,
-        .cpu = true,
+        .cpu = test_profile == NATIVE,
         .cpu_lenses = true,
         .instance_extensions = extensions,
         .instance_extension_count = sizeof extensions / sizeof *extensions,
         .pipeline_cache_dir = cache,
+        .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
     };
     const umber_face face = {.path = font, .weight = 400};
     char why[512] = "";
     double start = monotonic_ms();
-    assert(umber_vulkan_load(why, sizeof why));
+    if (test_profile == NATIVE) {
+        assert(umber_vulkan_load(why, sizeof why));
+    }
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     if (b == NULL) {
         fprintf(stderr, "Vulkan open: %s\n", why);
@@ -569,6 +582,7 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
     assert(b != NULL);
     double backend_ms = monotonic_ms() - start;
     const char *description = umber_vulkan_describe(b);
+    assert(strstr(description, test_profile == NOTE_10 ? "present_fences=off" : "present_fences=on"));
     assert(strstr(description, seed ? "pipeline_cache=absent" : "pipeline_cache=loaded") != NULL);
     umber *g = umber_open(b, &face, 1, why, sizeof why);
     assert(g != NULL);
@@ -607,7 +621,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     bool seed = strcmp(argv[3], "seed") == 0;
-    bool reopen = strcmp(argv[3], "reopen") == 0;
+    if (strcmp(argv[3], "note10") == 0) {
+        test_profile = NOTE_10;
+    }
+    bool reopen = strcmp(argv[3], "reopen") == 0 || test_profile == NOTE_10;
     assert(seed || reopen || strcmp(argv[3], "latency") == 0);
     assert(reopen == (argc == 5));
     if (reopen) {

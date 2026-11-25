@@ -2,7 +2,7 @@
 
 umber is a GPU renderer for Clay-style command lists: a frame is the list of commands a layout
 pass produces, in drawing order, and umber draws it, glass included, with every frame's cost
-recorded. It is C11, depends on FreeType and HarfBuzz for text, and draws on Vulkan 1.3, and in a
+recorded. It is C11, depends on FreeType and HarfBuzz for text, and draws on Vulkan 1.1 or later, and in a
 browser on WebGPU, compiled to WebAssembly. It is released into the public domain (`UNLICENSE`, the Unlicense).
 
 ## The pieces
@@ -418,11 +418,28 @@ llvmpipe is) and on no other, so its frames depend on no GPU, the open failing w
 With `cpu_retry`, a device that does not open, or whose queue cannot present to a window target asked
 for, gives way to one on the CPU (see [Recovery](#recovery)).
 `umber_vulkan_describe` names the device, and the driver as it names itself with its version in its
-own words (`VkPhysicalDeviceDriverProperties`): for llvmpipe, Mesa's release.
+own words on Vulkan 1.2 and later (`VkPhysicalDeviceDriverProperties`).
 
-Vulkan 1.3: dynamic rendering and synchronization2, descriptor indexing with update-after-bind for
-the texture array, push descriptors for the lens passes, timeline semaphores, a front ring of up to
-three frames in flight and a background ring of two. A frame takes a slot of its lane's ring whose
+The primary Vulkan 1.3 path uses dynamic rendering, synchronization2, a bindless texture array
+with update-after-bind, and push descriptors for lens passes. The backend requests up to Vulkan
+1.3 from the loader and selects each operation from the effective API version, device extensions,
+features and descriptor limits. Vulkan 1.1 requires shader draw parameters and timeline semaphores
+(`VK_KHR_timeline_semaphore`). Host query reset uses `VK_EXT_host_query_reset` when available on
+1.1, with command-buffer query reset as the fallback.
+
+* Classic render passes use a framebuffer per target or lens scratch image. The framebuffer follows
+  its image through resize, retirement and device recovery.
+* Legacy synchronization uses pipeline barriers, timestamps and queue submissions with timeline
+  values for the same frame dependencies.
+* Without bindless indexing, each shape draw binds its instance buffer and sampler in set 0 and up
+  to 16 sampled images in set 1. Its 80-byte push constants map image, glyph and lens slots to the
+  current page. A seventeenth distinct texture starts another draw in the same order. Shape and
+  glass shading come from the same Slang entry points on both paths.
+* Each in-flight slot recycles a descriptor pool after its submission fence signals. Paged draws
+  allocate a set per page. Lens passes allocate a set per source image when push descriptors are
+  unavailable.
+
+The front ring holds up to three frames in flight and the background ring holds two. A frame takes a slot of its lane's ring whose
 frame has finished where one has, so it waits for an earlier frame only when every slot it may take
 holds one unfinished, never for one that finished after another. Each lane signals a timeline with
 its frames' serials, which the other lane's frames wait on where they must. Images' pixels are
@@ -435,16 +452,13 @@ readback. A window target's swapchain is its own: the format asked for, else RGB
 own, then BGRA8; composite alpha premultiplied where the surface offers it and the window is
 transparent, else opaque (`umber_vulkan_window_alpha` says whether the surface offers it), since
 post-multiplied alpha composites straight colour and the target holds premultiplied; present mode
-FIFO with vsync or else mailbox, immediate, FIFO. A frame's fence says
-nothing of its present, which runs after it, so a window target needs the instance and device to
-offer surface and swapchain maintenance (`present_fences=on` in `umber_vulkan_describe`);
-`umber_window_target` declines a window, saying so, where they don't. Every present takes a fence,
-and a swapchain made again keeps the one before and its present semaphores, one for each image and
-reused once that image is acquired again, until umber has seen every present to them signal its
-fence and the frames that signalled those semaphores have finished. A fence allocation failure
-fails the frame before presentation. A present rejected before Vulkan enqueues the semaphore wait
-and fence signal has its unused fence destroyed. The image's semaphore stays signalled and goes
-with the retired swapchain, which is rebuilt for the next frame. An out-of-date present queues the
+FIFO with vsync or else mailbox, immediate, FIFO. Each swapchain image owns a present wait semaphore which can be
+reused when that image is acquired again. With surface and swapchain maintenance
+(`present_fences=on` in `umber_vulkan_describe`), each present takes a fence. A retired swapchain
+and its semaphores live until their submissions and present fences finish. A present rejected
+before its wait is enqueued retires the unused fence and marks the swapchain stale.
+Without maintenance, frame fences guard slot reuse and the backend waits for device idle before
+destroying a retired swapchain and its semaphores. An out-of-date present queues the
 synchronization operations and marks the swapchain stale. The submitted frame's glyph uploads and
 capture copy still run. A zero-area swapchain skips submission and leaves pending glyph uploads and
 capture requests for the next draw.
@@ -749,7 +763,10 @@ text, Vulkan interposition and Wayland lifecycle tests run against it. The Wayla
 development libraries (`wayland-client` and `wayland-server`), Mesa lavapipe with swapchain
 maintenance, and the Khronos validation layer. It runs against a private shared-memory
 compositor, checking real Vulkan Wayland swapchain presentation, resize, premultiplied pixels,
-validation diagnostics and file-descriptor balance. It reports first-present latency on fresh
+validation diagnostics and file-descriptor balance on both full-featured Vulkan and an interposed
+Vulkan 1.1 device without maintenance. Offscreen tests compare shape, glyph and lens pixels against
+the bindless reference on the same driver with a tolerance of one 8-bit channel unit. Across
+GPUs, fixed-function blend rounding can accumulate where translucent edges overlap. It reports first-present latency on fresh
 processes after seeding the pipeline and Mesa shader caches. That latency depends on the driver
 and machine. Set `VK_DRIVER_FILES` (or `VK_ICD_FILENAMES`) to select a lavapipe manifest. System
 discovery prefers the host architecture's manifest and skips drivers marked for the other word
