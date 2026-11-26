@@ -100,14 +100,8 @@ fn down_main( _S3 : pixelInput_0, @builtin(position) position_1 : vec4<f32>) -> 
         }
         j_0 = j_0 + i32(1);
     }
-    var _S8 : vec4<f32> = sum_0 / vec4<f32>(total_0);
-    var res_0 : vec4<f32> = _S8;
-    var _S9 : vec3<f32> = clamp(_S8.xyz + vec3<f32>(((fract(52.982917785644531f * fract(dot(floor(position_1.xy), vec2<f32>(0.067110560834407806f, 0.0058371499180793762f)))) - 0.5f) / 1023.0f)), vec3<f32>(0.0f), vec3<f32>(1.0f));
-    res_0.x = _S9.x;
-    res_0.y = _S9.y;
-    res_0.z = _S9.z;
-    var _S10 : pixelOutput_0 = pixelOutput_0( res_0 );
-    return _S10;
+    var _S8 : pixelOutput_0 = pixelOutput_0( sum_0 / vec4<f32>(total_0) );
+    return _S8;
 }
 
 struct pixelOutput_1
@@ -121,21 +115,21 @@ struct pixelInput_1
 };
 
 @fragment
-fn blur_main( _S11 : pixelInput_1, @builtin(position) position_2 : vec4<f32>) -> pixelOutput_1
+fn blur_main( _S9 : pixelInput_1, @builtin(position) position_2 : vec4<f32>) -> pixelOutput_1
 {
-    var _S12 : vec4<f32> = (textureSampleLevel((source_texture_0), (source_sampler_0), (_S11.uv_3), (0.0f)));
-    var _S13 : i32 = i32(pass_0.radius_0 + 0.5f);
+    var _S10 : vec4<f32> = (textureSampleLevel((source_texture_0), (source_sampler_0), (_S9.uv_3), (0.0f)));
+    var _S11 : i32 = i32(pass_0.radius_0 + 0.5f);
     var step_0 : f32 = exp(-0.5f / (pass_0.factor_0 * pass_0.factor_0));
     var step2_0 : f32 = step_0 * step_0;
-    var _S14 : f32 = step_0 * step2_0;
+    var _S12 : f32 = step_0 * step2_0;
     var i_1 : i32 = i32(1);
     var w_0 : f32 = step_0;
-    var d_0 : f32 = _S14;
-    var sum_2 : vec4<f32> = _S12;
+    var d_0 : f32 = _S12;
+    var sum_2 : vec4<f32> = _S10;
     var total_2 : f32 = 1.0f;
     loop
     {
-        if((i_1 <= _S13))
+        if((i_1 <= _S11))
         {
         }
         else
@@ -145,7 +139,7 @@ fn blur_main( _S11 : pixelInput_1, @builtin(position) position_2 : vec4<f32>) ->
         var w_1 : f32 = w_0 * d_0;
         var d_1 : f32 = d_0 * step2_0;
         var b_0 : f32;
-        if(((i_1 + i32(1)) <= _S13))
+        if(((i_1 + i32(1)) <= _S11))
         {
             b_0 = w_1;
         }
@@ -156,8 +150,8 @@ fn blur_main( _S11 : pixelInput_1, @builtin(position) position_2 : vec4<f32>) ->
         var w_2 : f32 = w_1 * d_1;
         var d_2 : f32 = d_1 * step2_0;
         var ab_0 : f32 = w_0 + b_0;
-        var _S15 : vec2<f32> = vec2<f32>((f32(i_1) + b_0 / ab_0));
-        var sum_3 : vec4<f32> = sum_2 + ((textureSampleLevel((source_texture_0), (source_sampler_0), (_S11.uv_3 + pass_0.texel_0 * _S15), (0.0f))) + (textureSampleLevel((source_texture_0), (source_sampler_0), (_S11.uv_3 - pass_0.texel_0 * _S15), (0.0f)))) * vec4<f32>(ab_0);
+        var _S13 : vec2<f32> = vec2<f32>((f32(i_1) + b_0 / ab_0));
+        var sum_3 : vec4<f32> = sum_2 + ((textureSampleLevel((source_texture_0), (source_sampler_0), (_S9.uv_3 + pass_0.texel_0 * _S13), (0.0f))) + (textureSampleLevel((source_texture_0), (source_sampler_0), (_S9.uv_3 - pass_0.texel_0 * _S13), (0.0f)))) * vec4<f32>(ab_0);
         var total_3 : f32 = total_2 + 2.0f * ab_0;
         i_1 = i_1 + i32(2);
         w_0 = w_2;
@@ -165,12 +159,6 @@ fn blur_main( _S11 : pixelInput_1, @builtin(position) position_2 : vec4<f32>) ->
         sum_2 = sum_3;
         total_2 = total_3;
     }
-    var _S16 : vec4<f32> = sum_2 / vec4<f32>(total_2);
-    var res_1 : vec4<f32> = _S16;
-    var _S17 : vec3<f32> = clamp(_S16.xyz + vec3<f32>(((fract(52.982917785644531f * fract(dot(floor(position_2.xy), vec2<f32>(0.067110560834407806f, 0.0058371499180793762f)))) - 0.5f) / 1023.0f)), vec3<f32>(0.0f), vec3<f32>(1.0f));
-    res_1.x = _S17.x;
-    res_1.y = _S17.y;
-    res_1.z = _S17.z;
-    var _S18 : pixelOutput_1 = pixelOutput_1( res_1 );
-    return _S18;
+    var _S14 : pixelOutput_1 = pixelOutput_1( sum_2 / vec4<f32>(total_2) );
+    return _S14;
 }

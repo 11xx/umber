@@ -57,10 +57,7 @@ float4 down_main(Out input) : SV_Target {
             total += ti.y * tj.y;
         }
     }
-    float4 res = sum / total;
-    float noise = frac(52.9829189 * frac(dot(floor(input.position.xy), float2(0.06711056, 0.00583715))));
-    res.rgb = clamp(res.rgb + (noise - 0.5) / 1023.0, 0.0, 1.0);
-    return res;
+    return sum / total;
 }
 
 [shader("fragment")]
@@ -85,8 +82,5 @@ float4 blur_main(Out input) : SV_Target {
         sum += (source.SampleLevel(input.uv + pass.texel * at, 0.0) + source.SampleLevel(input.uv - pass.texel * at, 0.0)) * ab;
         total += 2.0 * ab;
     }
-    float4 res = sum / total;
-    float noise = frac(52.9829189 * frac(dot(floor(input.position.xy), float2(0.06711056, 0.00583715))));
-    res.rgb = clamp(res.rgb + (noise - 0.5) / 1023.0, 0.0, 1.0);
-    return res;
+    return sum / total;
 }

@@ -14,7 +14,7 @@
 
 enum {
     LARGEST_FACTOR = 16,
-    LENS_BUDGET = 64 << 20, /* blur textures a frame's lenses may hold together */
+    LENS_BUDGET = 128 << 20, /* blur textures a frame's lenses may hold together */
     PREPARED_MOST = 4096, /* max side for umber_prepare's offscreen target */
     KEPT_RECORDS = 4, /* ring of recent frame records kept for overlays */
     OVER_TEXT_BLOCK = 64 << 10,
@@ -683,7 +683,7 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32
     double left = deviation * deviation / ((double)f * f) - (f > 1 ? 1.0 / 3.0 : 0.0);
     t->factor = f;
     t->sigma = (float)sqrt(fmax(left, 0.25));
-    t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2 : 3) * t->sigma);
+    t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2.0f : 3.5f) * t->sigma);
     float margin = rim_reads(lens, fminf(c->w, c->h)) + (t->radius + 2) * (float)f;
     if (!isfinite(margin) || !isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || c->w < 0.0f ||
         c->h < 0.0f) {
@@ -710,10 +710,10 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32
     t->region[3] = (int32_t)rh;
     uint64_t lw = (uint64_t)(rw / f);
     uint64_t lh = (uint64_t)(rh / f);
-    if (lw > 0 && lh > UINT64_MAX / 8 / lw) {
+    if (lw > 0 && lh > UINT64_MAX / 16 / lw) {
         return UINT64_MAX;
     }
-    return lw * lh * 8;
+    return lw * lh * 16;
 }
 
 static const umber_lens *lens_of(const umber_frame *frame, const umber_command *c) {

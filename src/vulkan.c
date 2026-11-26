@@ -2174,7 +2174,7 @@ static bool create_render_passes(vk *v) {
            (make_render_pass(v, VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR, &v->clear_pass) &&
             make_render_pass(v, VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_LOAD, &v->load_pass) &&
             (v->base.no_lenses ||
-             make_render_pass(v, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_ATTACHMENT_LOAD_OP_DONT_CARE, &v->lens_pass)));
+             make_render_pass(v, VK_FORMAT_R16G16B16A16_SFLOAT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, &v->lens_pass)));
 }
 
 static bool create_lens_layout(vk *v) {
@@ -3149,8 +3149,8 @@ static bool fit_lens(vk *v, int s, uint32_t l, int w, int h) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     int outer = v->fitting;
     v->fitting = s;
-    bool made = make_image(v, &r->low[l], w, h, VK_FORMAT_A2B10G10R10_UNORM_PACK32, usage) &&
-                make_image(v, &r->other[l], w, h, VK_FORMAT_A2B10G10R10_UNORM_PACK32, usage);
+    bool made = make_image(v, &r->low[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage) &&
+                make_image(v, &r->other[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
     v->fitting = outer;
     if (!made) {
         return false;
@@ -3421,12 +3421,12 @@ static bool make_lens(vk *v) {
         return false;
     }
     if (v->down == VK_NULL_HANDLE) {
-        v->down = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "down_main",
-                           VK_FORMAT_A2B10G10R10_UNORM_PACK32, REPLACE);
+        v->down = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "down_main", VK_FORMAT_R16G16B16A16_SFLOAT,
+                           REPLACE);
     }
     if (v->down != VK_NULL_HANDLE) {
-        v->blur = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "blur_main",
-                           VK_FORMAT_A2B10G10R10_UNORM_PACK32, REPLACE);
+        v->blur = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "blur_main", VK_FORMAT_R16G16B16A16_SFLOAT,
+                           REPLACE);
     }
     vkDestroyShaderModule(v->device, lens, NULL);
     return v->blur != VK_NULL_HANDLE;
