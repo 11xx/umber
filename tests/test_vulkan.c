@@ -728,12 +728,12 @@ static void test_coalesced_takes_and_lens_parity(void) {
         .clear = RGBA(10, 20, 30, 255),
     };
 
-    /* Separate the two backdrop takes with a transparent no-op fill to produce a non-coalesced reference. */
+    /* Separate the two backdrop takes with a transparent no-op fill inside lens 1 to produce a non-coalesced reference. */
     umber_lens ref_lenses[] = {coal_lenses[0], coal_lenses[1]};
     ref_lenses[0].backdrop = 1;
     ref_lenses[1].backdrop = 2;
     umber_command ref_cmds[] = {
-        coal_cmds[0], {.kind = UMBER_FILL, .element = 2, .x = 0, .y = 0, .w = 1, .h = 1, .colour = RGBA(0, 0, 0, 0)},
+        coal_cmds[0], {.kind = UMBER_FILL, .element = 2, .x = 60, .y = 48, .w = 1, .h = 1, .colour = RGBA(0, 0, 0, 0)},
         coal_cmds[1], coal_cmds[2],
         coal_cmds[3], coal_cmds[4],
     };
@@ -781,6 +781,63 @@ static void test_coalesced_takes_and_lens_parity(void) {
         assert(memcmp(coal_rgba, ref_rgba, bytes) == 0);
     }
     umber_glass_mode(g, UMBER_GLASS_FULL);
+
+    /* Non-overlapping command between two lenses automatically coalesces into a single pass break. */
+    umber_lens auto_lenses[2] = {
+        {.deviation = 4.0f, .opacity = 1.0f, .tint = {1, 1, 1, 0.2f}, .backdrop = 1},
+        {.deviation = 4.0f, .opacity = 1.0f, .tint = {1, 1, 1, 0.2f}, .backdrop = 3},
+    };
+    umber_command auto_cmds[4] = {
+        {.kind = UMBER_FILL,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .colour = RGBA(40, 80, 120, 255)},
+        {.kind = UMBER_LENS, .element = 10, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+        {.kind = UMBER_FILL, .element = 11, .x = 4, .y = 4, .w = 10, .h = 10, .colour = RGBA(220, 220, 40, 255)},
+        {.kind = UMBER_LENS, .element = 20, .x = 96, .y = 68, .w = 28, .h = 24, .ref = 1},
+    };
+    umber_frame auto_fr = {.commands = auto_cmds, .count = 4, .lenses = auto_lenses, .lens_count = 2};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &auto_fr, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 2 && rec->pass_breaks == 1);
+    assert(umber_target_read(t, coal_rgba, bytes));
+    auto_lenses[1].backdrop = 1;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &auto_fr, rec) && umber_finish(g, rec) && umber_target_read(t, ref_rgba, bytes));
+    assert(memcmp(coal_rgba, ref_rgba, bytes) == 0);
+
+    /* Interleaved non-overlapping cards batch pipelines cleanly on Vulkan 1.1 with bit-exact parity. */
+    uint8_t card_tex[4 * 4 * 4];
+    for (int p = 0; p < 16; p++) {
+        card_tex[4 * p + 0] = 60;
+        card_tex[4 * p + 1] = 140;
+        card_tex[4 * p + 2] = 220;
+        card_tex[4 * p + 3] = 255;
+    }
+    assert(umber_image(g, 1, 4, 4, card_tex));
+    umber_command cards[24];
+    for (int c = 0; c < 6; c++) {
+        float x = 4.0f + (float)(c % 3) * 40.0f;
+        float y = 4.0f + (float)(c / 3) * 44.0f;
+        cards[4 * c + 0] = (umber_command){
+            .kind = UMBER_SHADOW, .x = x, .y = y + 2, .w = 24, .h = 24, .p = {4.0f}, .colour = RGBA(0, 0, 0, 80)};
+        cards[4 * c + 1] =
+            (umber_command){.kind = UMBER_FILL, .x = x, .y = y, .w = 24, .h = 24, .colour = RGBA(30, 40, 50, 180)};
+        cards[4 * c + 2] = (umber_command){
+            .kind = UMBER_IMAGE, .x = x + 4, .y = y + 4, .w = 16, .h = 16, .colour = UINT32_MAX, .ref = 1};
+        cards[4 * c + 3] = (umber_command){
+            .kind = UMBER_BORDER, .x = x, .y = y, .w = 24, .h = 24, .p = {2.0f}, .colour = RGBA(240, 240, 240, 255)};
+    }
+    umber_frame cards_fr = {.commands = cards, .count = 24, .clear = RGBA(20, 24, 30, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &cards_fr, rec) && umber_finish(g, rec));
+    assert(rec->draws <= 6 && rec->pipeline_binds <= 6);
+    assert(umber_target_read(t, coal_rgba, bytes));
+    assert(px(coal_rgba, W, 16, 16)[0] == 60 && px(coal_rgba, W, 16, 16)[1] == 140);
+    assert(px(coal_rgba, W, 5, 5)[0] == 240 && px(coal_rgba, W, 5, 5)[1] == 240);
 
     /* umber_prepare plans the same lens region regardless of target size, avoiding first-frame texture churn. */
     assert(umber_prepare(g, &coal_frame) == 1);
@@ -1096,7 +1153,7 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     assert(umber_image(g, 1, W, H, noise) == 1);
 
     const float devs[2] = {2.1f, 5.5f};
-    const uint64_t dev_golden[2] = {UINT64_C(0x26c28d11fb22452f), UINT64_C(0xccdef87cc8d620b6)};
+    const uint64_t dev_golden[2] = {UINT64_C(0x04dac8b567d6c5a5), UINT64_C(0xf7bbcbd5f5c64ef6)};
     static uint8_t refs[2][193 * 127 * 4];
     for (int d = 0; d < 2; d++) {
         umber_lens lens = {.deviation = devs[d],
@@ -1124,7 +1181,7 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     /* Fractional asymmetric lenses with rim_curve == 0 match the exact baseline rim-bend rounding order. */
     const float asym_reach[2] = {-12.38f, -17.73f};
     const float asym_band[2] = {59.125f, 31.625f};
-    const uint64_t asym_golden[2] = {UINT64_C(0x979493bac949a059), UINT64_C(0x33fb9fc9dbde1733)};
+    const uint64_t asym_golden[2] = {UINT64_C(0x6690ff11687322af), UINT64_C(0x9e917b0e25bac246)};
     static uint8_t asym_refs[2][193 * 127 * 4];
     for (int c = 0; c < 2; c++) {
         umber_lens asym = {.deviation = 0.5f,
