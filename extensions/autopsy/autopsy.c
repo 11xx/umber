@@ -2447,6 +2447,7 @@ static void compute_clock_and_cycles(const variant *vars, uint32_t rounds, bool 
     for (uint32_t r = 0; r < rounds; r++) {
         sc->buf[r] = vars[0].samples[r].gpu_cycles;
     }
+    out->paired_cycles = true;
     out->full_gpu_cycles = median_of(sc->buf, rounds, sc);
     if (!all_floor_clk) {
         return;
@@ -3073,7 +3074,9 @@ size_t umber_autopsy_json(const umber_autopsy_report *r, char *out, size_t cap) 
     n = j_fixed(out, cap, n, r->gpu_clock_min_mhz, 2);
     n = j_printf(out, cap, n, ",\"max_mhz\":");
     n = j_fixed(out, cap, n, r->gpu_clock_max_mhz, 2);
-    n = j_printf(out, cap, n, ",\"dvfs_drift\":%s,\"full_gpu_cycles\":", r->dvfs_drift ? "true" : "false");
+    n = j_printf(out, cap, n,
+                 ",\"dvfs_drift\":%s,\"cycles_method\":%s,\"full_gpu_cycles\":", r->dvfs_drift ? "true" : "false",
+                 (r->clock_available && r->gpu_available) ? (r->paired_cycles ? "\"paired\"" : "\"legacy\"") : "null");
     n = (r->clock_available && r->gpu_available) ? j_fixed(out, cap, n, r->full_gpu_cycles, 3)
                                                  : j_printf(out, cap, n, "null");
     n = j_printf(out, cap, n,
@@ -4339,15 +4342,24 @@ static bool jp_audit_obj(jp *p, umber_autopsy_audit *a) {
 }
 
 typedef struct jp_clock_meta {
+    bool seen_p50;
+    bool seen_method_null;
+    bool seen_full_num;
     bool seen_scene_avail;
-    bool full_null;
-    bool scene_null;
+    bool seen_scene_num;
 } jp_clock_meta;
 
-static bool jp_num_or_null(jp *p, double *out, bool *is_null) {
+static bool jp_eat_null(jp *p) {
     jp_ws(p);
     if (p->len - p->pos >= 4 && memcmp(p->s + p->pos, "null", 4) == 0) {
         p->pos += 4;
+        return true;
+    }
+    return false;
+}
+
+static bool jp_num_or_null(jp *p, double *out, bool *is_null) {
+    if (jp_eat_null(p)) {
         *out = 0.0;
         if (is_null != NULL) {
             *is_null = true;
@@ -4358,6 +4370,28 @@ static bool jp_num_or_null(jp *p, double *out, bool *is_null) {
         *is_null = false;
     }
     return jp_num(p, out);
+}
+
+static bool jp_cycles_method(jp *p, umber_autopsy_report *out, jp_clock_meta *meta) {
+    if (jp_eat_null(p)) {
+        out->paired_cycles = false;
+        meta->seen_method_null = true;
+        return true;
+    }
+    char method[32];
+    if (!jp_str(p, method, sizeof method)) {
+        return false;
+    }
+    if (strcmp(method, "paired") == 0) {
+        out->paired_cycles = true;
+        return true;
+    }
+    if (strcmp(method, "legacy") == 0) {
+        out->paired_cycles = false;
+        return true;
+    }
+    p->err = true;
+    return false;
 }
 
 static bool jp_clock_obj(jp *p, umber_autopsy_report *out, jp_clock_meta *meta) {
@@ -4376,6 +4410,7 @@ static bool jp_clock_obj(jp *p, umber_autopsy_report *out, jp_clock_meta *meta) 
             if (strcmp(key, "available") == 0) {
                 ok = jp_bool(p, &out->clock_available);
             } else if (strcmp(key, "p50_mhz") == 0) {
+                meta->seen_p50 = true;
                 ok = jp_num(p, &out->gpu_clock_p50_mhz);
             } else if (strcmp(key, "min_mhz") == 0) {
                 ok = jp_num(p, &out->gpu_clock_min_mhz);
@@ -4383,13 +4418,19 @@ static bool jp_clock_obj(jp *p, umber_autopsy_report *out, jp_clock_meta *meta) 
                 ok = jp_num(p, &out->gpu_clock_max_mhz);
             } else if (strcmp(key, "dvfs_drift") == 0) {
                 ok = jp_bool(p, &out->dvfs_drift);
+            } else if (strcmp(key, "cycles_method") == 0) {
+                ok = jp_cycles_method(p, out, meta);
             } else if (strcmp(key, "full_gpu_cycles") == 0) {
-                ok = jp_num_or_null(p, &out->full_gpu_cycles, &meta->full_null);
+                bool is_null = false;
+                ok = jp_num_or_null(p, &out->full_gpu_cycles, &is_null);
+                meta->seen_full_num = ok && !is_null;
             } else if (strcmp(key, "scene_cycles_available") == 0) {
                 meta->seen_scene_avail = true;
                 ok = jp_bool(p, &out->scene_cycles_available);
             } else if (strcmp(key, "scene_gpu_cycles") == 0) {
-                ok = jp_num_or_null(p, &out->scene_gpu_cycles, &meta->scene_null);
+                bool is_null = false;
+                ok = jp_num_or_null(p, &out->scene_gpu_cycles, &is_null);
+                meta->seen_scene_num = ok && !is_null;
             } else {
                 ok = jp_skip_val(p, 0);
             }
@@ -4538,11 +4579,12 @@ int umber_autopsy_parse_json(const char *json, size_t length, umber_autopsy_repo
     bool ok_gpu =
         !has_gpu_meta || (out->gpu_samples <= out->rounds && (!out->gpu_available || out->gpu_samples == out->rounds));
     if (!clock_meta.seen_scene_avail) {
-        out->scene_cycles_available = out->clock_available && out->gpu_available && !clock_meta.scene_null;
+        out->scene_cycles_available = out->clock_available && out->gpu_available && clock_meta.seen_scene_num;
     }
-    bool ok_clock =
-        (!out->scene_cycles_available || (out->clock_available && out->gpu_available && !clock_meta.scene_null)) &&
-        (!(out->clock_available && out->gpu_available) || !clock_meta.full_null);
+    bool has_full_cycles = out->clock_available && out->gpu_available;
+    bool ok_clock = (!out->clock_available || (clock_meta.seen_p50 && out->gpu_clock_p50_mhz > 0.0)) &&
+                    (!has_full_cycles || (clock_meta.seen_full_num && !clock_meta.seen_method_null)) &&
+                    (!out->scene_cycles_available || (has_full_cycles && clock_meta.seen_scene_num));
     if (p.err || !ok_ver || !ok_gpu || !ok_clock || p.pos != p.len) {
         umber_autopsy_free(out);
         set_why(why, why_size, "invalid umber-autopsy JSON at offset %zu", p.pos);
@@ -4702,23 +4744,29 @@ int umber_autopsy_diff(const umber_autopsy_report *base, const umber_autopsy_rep
     out->gpu_available = base->gpu_available && cand->gpu_available;
     out->clock_available = base->clock_available && cand->clock_available && base->gpu_clock_p50_mhz > 0.0 &&
                            cand->gpu_clock_p50_mhz > 0.0;
-    out->base_scene_cycles_available =
-        base->clock_available && base->gpu_available && base->scene_cycles_available && base->gpu_clock_p50_mhz > 0.0;
-    out->candidate_scene_cycles_available =
-        cand->clock_available && cand->gpu_available && cand->scene_cycles_available && cand->gpu_clock_p50_mhz > 0.0;
-    out->scene_cycles_available = out->base_scene_cycles_available && out->candidate_scene_cycles_available;
     if (out->clock_available) {
         out->clock_base_mhz = base->gpu_clock_p50_mhz;
         out->clock_candidate_mhz = cand->gpu_clock_p50_mhz;
         out->clock_drift_pct = 100.0 * ((cand->gpu_clock_p50_mhz / base->gpu_clock_p50_mhz) - 1.0);
         out->dvfs_warning = fabs(out->clock_drift_pct) > 8.0 || base->dvfs_drift || cand->dvfs_drift;
-        out->full_gpu_cycles =
-            make_opt_delta(base->full_gpu_cycles, base->gpu_available, cand->full_gpu_cycles, cand->gpu_available);
     } else if (base->dvfs_drift || cand->dvfs_drift) {
         out->dvfs_warning = true;
     }
-    out->scene_gpu_cycles = make_opt_delta(base->scene_gpu_cycles, out->base_scene_cycles_available,
-                                           cand->scene_gpu_cycles, out->candidate_scene_cycles_available);
+    bool b_full = base->clock_available && base->gpu_available && base->gpu_clock_p50_mhz > 0.0;
+    bool c_full = cand->clock_available && cand->gpu_available && cand->gpu_clock_p50_mhz > 0.0;
+    bool b_scene = b_full && base->scene_cycles_available;
+    bool c_scene = c_full && cand->scene_cycles_available;
+    bool method_mismatch = b_full && c_full && base->paired_cycles != cand->paired_cycles;
+    if (!method_mismatch) {
+        out->base_full_cycles_available = b_full;
+        out->candidate_full_cycles_available = c_full;
+        out->full_cycles_available = b_full && c_full;
+        out->base_scene_cycles_available = b_scene;
+        out->candidate_scene_cycles_available = c_scene;
+        out->scene_cycles_available = b_scene && c_scene;
+        out->full_gpu_cycles = make_opt_delta(base->full_gpu_cycles, b_full, cand->full_gpu_cycles, c_full);
+        out->scene_gpu_cycles = make_opt_delta(base->scene_gpu_cycles, b_scene, cand->scene_gpu_cycles, c_scene);
+    }
     copy_utf8_trunc(out->base_profile, sizeof out->base_profile, base->profile);
     copy_utf8_trunc(out->candidate_profile, sizeof out->candidate_profile, cand->profile);
     copy_utf8_trunc(out->base_backend, sizeof out->base_backend, base->backend);
@@ -4809,7 +4857,8 @@ size_t umber_autopsy_diff_json(const umber_autopsy_diff_report *d, char *out, si
     n = j_printf(out, cap, n, ",\"drift_pct\":");
     n = j_fixed(out, cap, n, d->clock_drift_pct, 2);
     n = j_printf(out, cap, n, ",\"dvfs_warning\":%s,\"full_gpu_cycles\":", d->dvfs_warning ? "true" : "false");
-    n = j_delta_opt(out, cap, n, &d->full_gpu_cycles, d->clock_available && bg, d->clock_available && cg);
+    n = j_delta_opt(out, cap, n, &d->full_gpu_cycles, d->base_full_cycles_available,
+                    d->candidate_full_cycles_available);
     n = j_printf(out, cap, n, ",\"scene_gpu_cycles\":");
     n = j_delta_opt(out, cap, n, &d->scene_gpu_cycles, d->base_scene_cycles_available,
                     d->candidate_scene_cycles_available);

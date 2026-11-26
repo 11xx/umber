@@ -570,9 +570,10 @@ static void print_diff_table(const umber_autopsy_diff_report *d) {
     if (d->clock_available) {
         printf("  clock: %.1f -> %.1f MHz (%+.1f%%)%s\n", d->clock_base_mhz, d->clock_candidate_mhz, d->clock_drift_pct,
                d->dvfs_warning ? "  [DVFS WARNING]" : "");
-        if (gpu && (d->full_gpu_cycles.has_pct || (d->scene_cycles_available && d->scene_gpu_cycles.has_pct))) {
+        if (gpu && ((d->full_cycles_available && d->full_gpu_cycles.has_pct) ||
+                    (d->scene_cycles_available && d->scene_gpu_cycles.has_pct))) {
             printf("  cycles (freq-norm): full=");
-            if (d->full_gpu_cycles.has_pct) {
+            if (d->full_cycles_available && d->full_gpu_cycles.has_pct) {
                 printf("%+.1f%%", d->full_gpu_cycles.delta_pct);
             } else {
                 printf("n/a");

@@ -3043,11 +3043,100 @@ static void test_paired_cycles_and_long_clock_path(const char *dir) {
     umber_autopsy_report paired = {0};
     assert(umber_autopsy_run(g, t, &cap, &opts, &paired, why, sizeof why) == 1);
     assert(m->clock_step == 6);
-    assert(paired.clock_available && paired.scene_cycles_available && paired.dvfs_drift);
+    assert(paired.clock_available && paired.paired_cycles && paired.scene_cycles_available && paired.dvfs_drift);
     assert(fabs(paired.full.gpu.p50_ns - 200.0) < 1e-6);
     assert(fabs(paired.gpu_clock_p50_mhz - 900.0) < 1e-6);
     assert(fabs(paired.full_gpu_cycles - 100.0) < 1e-6);
     assert(fabs(paired.scene_gpu_cycles - 76.0) < 1e-6);
+
+    /* 1b. Legacy saved JSON (lacking cycles_method) vs paired report suppresses cycle deltas, while
+     * legacy-vs-legacy stays comparable, and malformed missing/null cycle fields are rejected. */
+    size_t plen_j = umber_autopsy_json(&paired, NULL, 0);
+    char *pjson = malloc(plen_j + 1);
+    assert(pjson != NULL && umber_autopsy_json(&paired, pjson, plen_j + 1) == plen_j);
+    assert(strstr(pjson, "\"cycles_method\":\"paired\"") != NULL);
+    const char *clk_start = strstr(pjson, "\"clock\":{");
+    const char *clk_end = clk_start != NULL ? strstr(clk_start, "},\"full\":") : NULL;
+    assert(clk_start != NULL && clk_end != NULL);
+    size_t prefix_len = (size_t)(clk_start - pjson);
+    const char *suffix = clk_end + 1;
+    size_t suffix_len = strlen(suffix);
+
+    const char *legacy_clk =
+        "\"clock\":{\"available\":true,\"p50_mhz\":900.000,\"min_mhz\":100.000,\"max_mhz\":1000.000,"
+        "\"dvfs_drift\":true,\"full_gpu_cycles\":180.000,\"scene_gpu_cycles\":144.000}";
+    size_t lcap = prefix_len + strlen(legacy_clk) + suffix_len + 1;
+    char *ljson = malloc(lcap);
+    assert(ljson != NULL);
+    memcpy(ljson, pjson, prefix_len);
+    memcpy(ljson + prefix_len, legacy_clk, strlen(legacy_clk));
+    memcpy(ljson + prefix_len + strlen(legacy_clk), suffix, suffix_len + 1);
+
+    umber_autopsy_report legacy = {0};
+    assert(umber_autopsy_parse_json(ljson, strlen(ljson), &legacy, why, sizeof why) == 1);
+    assert(legacy.clock_available && !legacy.paired_cycles && legacy.scene_cycles_available);
+    assert(fabs(legacy.full_gpu_cycles - 180.0) < 1e-3 && fabs(legacy.scene_gpu_cycles - 144.0) < 1e-3);
+
+    umber_autopsy_diff_report mdiff = {0};
+    assert(umber_autopsy_diff(&legacy, &paired, &mdiff, why, sizeof why) == 1);
+    assert(mdiff.clock_available && fabs(mdiff.clock_drift_pct) < 1e-6);
+    assert(!mdiff.full_cycles_available && !mdiff.base_full_cycles_available && !mdiff.candidate_full_cycles_available);
+    assert(!mdiff.scene_cycles_available && !mdiff.base_scene_cycles_available &&
+           !mdiff.candidate_scene_cycles_available);
+    assert(!mdiff.full_gpu_cycles.has_pct && mdiff.full_gpu_cycles.delta_ns == 0.0);
+    assert(!mdiff.scene_gpu_cycles.has_pct && mdiff.scene_gpu_cycles.delta_ns == 0.0);
+    size_t mdlen = umber_autopsy_diff_json(&mdiff, NULL, 0);
+    char *mdbuf = malloc(mdlen + 1);
+    assert(mdbuf != NULL && umber_autopsy_diff_json(&mdiff, mdbuf, mdlen + 1) == mdlen);
+    assert(strstr(mdbuf, "\"full_gpu_cycles\":{\"comparable\":false,\"base_ns\":null,\"candidate_ns\":null,"
+                         "\"delta_ns\":null,\"delta_us\":null,\"delta_pct\":null}") != NULL);
+    assert(strstr(mdbuf, "\"scene_gpu_cycles\":{\"comparable\":false,\"base_ns\":null,\"candidate_ns\":null,"
+                         "\"delta_ns\":null,\"delta_us\":null,\"delta_pct\":null}") != NULL);
+    free(mdbuf);
+    umber_autopsy_diff_free(&mdiff);
+
+    assert(umber_autopsy_diff(&paired, &legacy, &mdiff, why, sizeof why) == 1);
+    assert(!mdiff.full_cycles_available && !mdiff.scene_cycles_available);
+    assert(!mdiff.full_gpu_cycles.has_pct && !mdiff.scene_gpu_cycles.has_pct);
+    umber_autopsy_diff_free(&mdiff);
+
+    assert(umber_autopsy_diff(&legacy, &legacy, &mdiff, why, sizeof why) == 1);
+    assert(mdiff.full_cycles_available && mdiff.scene_cycles_available);
+    assert(mdiff.full_gpu_cycles.has_pct && mdiff.scene_gpu_cycles.has_pct);
+    umber_autopsy_diff_free(&mdiff);
+    umber_autopsy_free(&legacy);
+    free(ljson);
+
+    const char *bad_clks[] = {
+        "\"clock\":{\"available\":true,\"p50_mhz\":900.000,\"min_mhz\":100.000,\"max_mhz\":1000.000,"
+        "\"dvfs_drift\":true,\"cycles_method\":\"paired\",\"scene_cycles_available\":true,\"scene_gpu_cycles\":76.000}",
+        "\"clock\":{\"available\":true,\"p50_mhz\":900.000,\"min_mhz\":100.000,\"max_mhz\":1000.000,"
+        "\"dvfs_drift\":true,\"cycles_method\":\"paired\",\"full_gpu_cycles\":null,"
+        "\"scene_cycles_available\":false,\"scene_gpu_cycles\":null}",
+        "\"clock\":{\"available\":true,\"p50_mhz\":900.000,\"min_mhz\":100.000,\"max_mhz\":1000.000,"
+        "\"dvfs_drift\":true,\"cycles_method\":\"paired\",\"full_gpu_cycles\":100.000,\"scene_cycles_available\":true}",
+        "\"clock\":{\"available\":true,\"p50_mhz\":900.000,\"min_mhz\":100.000,\"max_mhz\":1000.000,"
+        "\"dvfs_drift\":true,\"cycles_method\":\"paired\",\"full_gpu_cycles\":100.000,"
+        "\"scene_cycles_available\":true,\"scene_gpu_cycles\":null}",
+        "\"clock\":{\"available\":true,\"p50_mhz\":900.000,\"min_mhz\":100.000,\"max_mhz\":1000.000,"
+        "\"dvfs_drift\":true,\"cycles_method\":\"bogus\",\"full_gpu_cycles\":100.000,"
+        "\"scene_cycles_available\":false,\"scene_gpu_cycles\":null}",
+        "\"clock\":{\"available\":true,\"p50_mhz\":900.000,\"min_mhz\":100.000,\"max_mhz\":1000.000,"
+        "\"dvfs_drift\":true,\"cycles_method\":null,\"full_gpu_cycles\":100.000,"
+        "\"scene_cycles_available\":false,\"scene_gpu_cycles\":null}",
+    };
+    for (size_t i = 0; i < sizeof bad_clks / sizeof *bad_clks; i++) {
+        size_t bcap = prefix_len + strlen(bad_clks[i]) + suffix_len + 1;
+        char *bjson = malloc(bcap);
+        assert(bjson != NULL);
+        memcpy(bjson, pjson, prefix_len);
+        memcpy(bjson + prefix_len, bad_clks[i], strlen(bad_clks[i]));
+        memcpy(bjson + prefix_len + strlen(bad_clks[i]), suffix, suffix_len + 1);
+        umber_autopsy_report bad_rep = {0};
+        assert(umber_autopsy_parse_json(bjson, strlen(bjson), &bad_rep, why, sizeof why) == 0);
+        free(bjson);
+    }
+    free(pjson);
 
     /* 2. Missing floor clock keeps full paired cycles valid and leaves scene cycles unavailable. */
     write_small_text(clk_path, "1000000000\n");

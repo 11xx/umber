@@ -182,6 +182,7 @@ typedef struct umber_autopsy_report {
     bool elements_truncated; /* true if any frame exceeded UMBER_MAX_ELEMENTS during probe */
     bool has_tagged_elements; /* true if any frame had a command with non-zero element id */
     bool clock_available; /* true when GPU clock frequency was sampled for all full rounds */
+    bool paired_cycles; /* true when full/scene cycle metrics came from per-observation clock pairing */
     bool scene_cycles_available; /* true when GPU timestamps and clocks were sampled for all full and floor rounds */
     bool dvfs_drift; /* true when sampled GPU clock drifted > 10% across rounds */
     double gpu_clock_p50_mhz;
@@ -236,9 +237,12 @@ typedef struct umber_autopsy_diff_report {
     bool candidate_gpu_available; /* true when candidate report has valid GPU timestamps */
     bool gpu_available; /* true when both base and candidate reports have GPU timestamps */
     bool clock_available; /* true when both reports sampled GPU clock frequency */
-    bool base_scene_cycles_available; /* true when base report has paired scene GPU cycles */
-    bool candidate_scene_cycles_available; /* true when candidate report has paired scene GPU cycles */
-    bool scene_cycles_available; /* true when both reports have paired scene GPU cycles */
+    bool base_full_cycles_available; /* true when base full GPU cycles are comparable */
+    bool candidate_full_cycles_available; /* true when candidate full GPU cycles are comparable */
+    bool full_cycles_available; /* true when both reports share cycle method and have full GPU cycles */
+    bool base_scene_cycles_available; /* true when base scene GPU cycles are comparable */
+    bool candidate_scene_cycles_available; /* true when candidate scene GPU cycles are comparable */
+    bool scene_cycles_available; /* true when both reports share cycle method and have scene GPU cycles */
     bool dvfs_warning; /* true when clock drifted > 8% between reports or inside either run */
     double clock_base_mhz;
     double clock_candidate_mhz;
