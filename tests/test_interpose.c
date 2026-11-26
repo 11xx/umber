@@ -28,9 +28,18 @@ typedef struct list {
 
 static const list LISTS[] = {
     {"integrated-before-cpu", false, 2, {REAL_AS(INTEGRATED_GPU), NAMED(CPU, VK_API_VERSION_1_3)}},
-    {"integrated-before-discrete-below-1.3", false, 2, {NAMED(DISCRETE_GPU, VK_API_VERSION_1_2), REAL_AS(INTEGRATED_GPU)}},
-    {"virtual-before-cpu", false, 3, {NAMED(CPU, VK_API_VERSION_1_3), REAL_AS(VIRTUAL_GPU), NAMED(CPU, VK_API_VERSION_1_3)}},
-    {"discrete-before-integrated", false, 3, {NAMED(INTEGRATED_GPU, VK_API_VERSION_1_3), REAL_AS(DISCRETE_GPU), NAMED(VIRTUAL_GPU, VK_API_VERSION_1_3)}},
+    {"integrated-before-discrete-below-1.3",
+     false,
+     2,
+     {NAMED(DISCRETE_GPU, VK_API_VERSION_1_2), REAL_AS(INTEGRATED_GPU)}},
+    {"virtual-before-cpu",
+     false,
+     3,
+     {NAMED(CPU, VK_API_VERSION_1_3), REAL_AS(VIRTUAL_GPU), NAMED(CPU, VK_API_VERSION_1_3)}},
+    {"discrete-before-integrated",
+     false,
+     3,
+     {NAMED(INTEGRATED_GPU, VK_API_VERSION_1_3), REAL_AS(DISCRETE_GPU), NAMED(VIRTUAL_GPU, VK_API_VERSION_1_3)}},
     {"cpu-asked-for", true, 2, {NAMED(DISCRETE_GPU, VK_API_VERSION_1_3), REAL_AS(CPU)}},
 };
 
@@ -65,8 +74,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPh
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *info,
-                                                      const VkAllocationCallbacks *allocator,
-                                                      VkDescriptorPool *out) {
+                                                      const VkAllocationCallbacks *allocator, VkDescriptorPool *out) {
     if (track_desc_pool) {
         desc_pool_calls++;
         last_pool_max_sets = info->maxSets;
@@ -145,16 +153,17 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMem
     if (fake_memory_mode == 1) {
         *m = (VkPhysicalDeviceMemoryProperties){
             .memoryTypeCount = 4,
-            .memoryTypes = {
-                {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
-                {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1},
-                {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                 1},
-                {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                 0},
-            },
+            .memoryTypes =
+                {
+                    {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
+                    {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1},
+                    {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                     1},
+                    {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                     0},
+                },
             .memoryHeapCount = 2,
             .memoryHeaps = {{256ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}, {1024ull << 20, 0}},
         };
@@ -163,16 +172,17 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMem
     if (fake_memory_mode == 2) {
         *m = (VkPhysicalDeviceMemoryProperties){
             .memoryTypeCount = 4,
-            .memoryTypes = {
-                {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
-                {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                 0},
-                {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                 1},
-                {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1},
-            },
+            .memoryTypes =
+                {
+                    {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0},
+                    {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                     0},
+                    {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                     1},
+                    {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1},
+                },
             .memoryHeapCount = 2,
             .memoryHeaps = {{256ull << 20, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT}, {1024ull << 20, 0}},
         };
@@ -228,8 +238,7 @@ void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *coun
 VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
                                                      uint32_t queryCount, size_t dataSize, void *pData,
                                                      VkDeviceSize stride, VkQueryResultFlags flags) {
-    VkResult r =
-        REAL(vkGetQueryPoolResults)(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
+    VkResult r = REAL(vkGetQueryPoolResults)(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
     if (fake_timestamp_wrap && r == VK_SUCCESS && (flags & VK_QUERY_RESULT_64_BIT) != 0 && pData != NULL &&
         stride >= sizeof(uint64_t)) {
         uint64_t mask = (UINT64_C(1) << 36) - 1u;
@@ -256,8 +265,8 @@ static atomic_uint lens_pipelines;
 static atomic_bool fail_blur;
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
-                                                        const VkGraphicsPipelineCreateInfo *infos,
-                                                        const VkAllocationCallbacks *allocator, VkPipeline *out) {
+                                                         const VkGraphicsPipelineCreateInfo *infos,
+                                                         const VkAllocationCallbacks *allocator, VkPipeline *out) {
     for (uint32_t i = 0; i < count; i++) {
         for (uint32_t j = 0; j < infos[i].stageCount; j++) {
             const char *entry = infos[i].pStages[j].pName;
@@ -320,7 +329,7 @@ static uint32_t dedicated_calls;
 static VkDeviceSize live_bytes;
 
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
-                                               const VkAllocationCallbacks *allocator, VkDeviceMemory *out) {
+                                                const VkAllocationCallbacks *allocator, VkDeviceMemory *out) {
     if (count_memory) {
         memory_calls++;
         const VkBaseInStructure *next = info->pNext;
@@ -367,7 +376,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
 }
 
 VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory,
-                                       const VkAllocationCallbacks *allocator) {
+                                        const VkAllocationCallbacks *allocator) {
     if (count_memory && memory != VK_NULL_HANDLE) {
         size_t i = 0;
         while (i < sizeof allocations / sizeof *allocations && allocations[i].handle != memory) {
@@ -420,8 +429,8 @@ static void test_image_suballocation(void) {
     uint32_t initial = memory_calls;
     for (uint32_t i = 0; i < IMAGES; i++) {
         put_image(g, i, (uint8_t)i);
-        commands[i] = (umber_command){.kind = UMBER_IMAGE, .x = i % GRID, .y = i / GRID,
-                                     .w = 1, .h = 1, .colour = UINT32_MAX, .ref = i + 1};
+        commands[i] = (umber_command){
+            .kind = UMBER_IMAGE, .x = i % GRID, .y = i / GRID, .w = 1, .h = 1, .colour = UINT32_MAX, .ref = i + 1};
     }
     uint32_t uploads = memory_calls - initial;
     printf("Image suballocation: %u vkAllocateMemory calls for %u uploads (including staging)\n", uploads, IMAGES);
@@ -568,8 +577,8 @@ void vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo *dep) {
     REAL(vkCmdPipelineBarrier2)(cmd, dep);
 }
 
-void vkUpdateDescriptorSets(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes,
-                            uint32_t copy_count, const VkCopyDescriptorSet *copies) {
+void vkUpdateDescriptorSets(VkDevice device, uint32_t count, const VkWriteDescriptorSet *writes, uint32_t copy_count,
+                            const VkCopyDescriptorSet *copies) {
     for (uint32_t i = 0; i < count; i++) {
         if (writes[i].dstBinding == 0 && writes[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
             binding0_descriptor_writes++;
@@ -660,8 +669,7 @@ static void test_live_replan(const char *font_path, bool from_cpu) {
     umber_command commands[] = {
         {.kind = UMBER_LENS, .w = 32, .h = 32},
         {.kind = UMBER_FILL, .w = 32, .h = 32, .colour = 0xff102030},
-        {.kind = UMBER_TEXT, .x = 8, .w = 22, .h = 30, .text = "M", .length = 1,
-         .p = {18, 400}, .colour = 0xffffffff},
+        {.kind = UMBER_TEXT, .x = 8, .w = 22, .h = 30, .text = "M", .length = 1, .p = {18, 400}, .colour = 0xffffffff},
     };
     umber_frame frame = {.commands = commands, .count = 3, .lenses = &lens, .lens_count = 1, .clear = 0xff000000};
     assert(umber_draw(g, t, &frame, rec));
@@ -714,8 +722,14 @@ static void refill_overlay(void *data, const umber_overlay_view *view, umber_ove
     *fill = (umber_command){.kind = UMBER_FILL, .w = 4, .h = 4, .colour = colour};
     umber_command *text = umber_overlay_command(sink);
     assert(text != NULL);
-    *text = (umber_command){.kind = UMBER_TEXT, .x = 8, .w = 2000, .h = 1200, .text = "MA", .length = 2,
-                            .p = {800, 400}, .colour = 0xffffffff};
+    *text = (umber_command){.kind = UMBER_TEXT,
+                            .x = 8,
+                            .w = 2000,
+                            .h = 1200,
+                            .text = "MA",
+                            .length = 2,
+                            .p = {800, 400},
+                            .colour = 0xffffffff};
 }
 
 static void test_overlay_atlas_refill(const char *font_path) {
@@ -729,8 +743,8 @@ static void test_overlay_atlas_refill(const char *font_path) {
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && t != NULL && rec != NULL);
     /* The previous frame fills the large tile. The overlay pins M before A needs the tile evicted. */
-    umber_command text = {.kind = UMBER_TEXT, .w = 2000, .h = 1200, .text = "HM", .length = 2,
-                          .p = {800, 400}, .colour = 0xffffffff};
+    umber_command text = {
+        .kind = UMBER_TEXT, .w = 2000, .h = 1200, .text = "HM", .length = 2, .p = {800, 400}, .colour = 0xffffffff};
     umber_frame preceding = {.commands = &text, .count = 1};
     assert(umber_draw(g, t, &preceding, rec));
     uint64_t expected_frame = rec->frame + 1;
@@ -849,8 +863,8 @@ static void test_capture_after_loss(const char *font_path, enum atlas_change cha
     assert(g != NULL);
     umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
     assert(t != NULL);
-    umber_command text = {.kind = UMBER_TEXT, .w = 32, .h = 32, .text = "M", .length = 1,
-                          .p = {18, 400}, .colour = 0xffffffff};
+    umber_command text = {
+        .kind = UMBER_TEXT, .w = 32, .h = 32, .text = "M", .length = 1, .p = {18, 400}, .colour = 0xffffffff};
     umber_frame frame = {.commands = &text, .count = 1};
     uint8_t original[32 * 32 * 4] = {0};
     uint8_t rgba[sizeof original] = {0};
@@ -866,8 +880,8 @@ static void test_capture_after_loss(const char *font_path, enum atlas_change cha
         umber_target *pressure = umber_offscreen_target(b, 32, 32, why, sizeof why);
         umber_record *rec = calloc(1, sizeof *rec);
         assert(pressure != NULL && rec != NULL);
-        umber_command large = {.kind = UMBER_TEXT, .w = 2000, .h = 1200, .colour = 0xffffffff,
-                               .p = {800, 400}, .length = 2, .text = "HM"};
+        umber_command large = {
+            .kind = UMBER_TEXT, .w = 2000, .h = 1200, .colour = 0xffffffff, .p = {800, 400}, .length = 2, .text = "HM"};
         umber_frame more = {.commands = &large, .count = 1};
         assert(umber_draw(g, pressure, &more, rec));
         large.text = "MA";
@@ -906,7 +920,9 @@ static void test_instance_extensions(void) {
     }
     extensions[18] = "VK_UMBER_unoffered";
     umber_vulkan_options opts = {
-        .instance_extensions = extensions, .instance_extension_count = 19, .cpu = true,
+        .instance_extensions = extensions,
+        .instance_extension_count = 19,
+        .cpu = true,
     };
     char why[512] = "";
     assert(umber_vulkan_open(&opts, why, sizeof why) == NULL);
@@ -990,8 +1006,8 @@ static void test_validation_registration(void) {
     assert(loader != NULL);
     real_instance_proc = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
     assert(real_instance_proc != NULL);
-    umber_vulkan_options opts = {.frames_in_flight = 1, .validation = true, .cpu = true,
-                                 .get_instance_proc_addr = validation_proc};
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1, .validation = true, .cpu = true, .get_instance_proc_addr = validation_proc};
     char why[512] = "";
     assert(umber_vulkan_open(&opts, why, sizeof why) == NULL);
     assert(strstr(why, "vkCreateDebugUtilsMessengerEXT") != NULL && strstr(why, "VkResult -3") != NULL);
@@ -1038,8 +1054,9 @@ static void test_buffer_memory_selection(int mode) {
     /* When ReBAR allocation fails with OOM, fall back cleanly to another compatible host-visible type. */
     fail_rebar_alloc = true;
     umber_command many[600];
-    for (size_t i = 0; i < sizeof many / sizeof *many; i++) {
-        many[i] = cmd;
+    many[0] = cmd;
+    for (size_t i = 1; i < sizeof many / sizeof *many; i++) {
+        many[i] = (umber_command){.kind = UMBER_BORDER, .w = 8, .h = 8, .p = {1.0f}, .colour = cmd.colour};
     }
     umber_frame grown = {.commands = many, .count = (uint32_t)(sizeof many / sizeof *many)};
     umber_target_capture(t);
@@ -1100,8 +1117,9 @@ static void test_skip_redundant_frame_overhead(void) {
 
     /* Growing the instance buffer rebinds binding 0 even without capture. */
     umber_command many[600];
-    for (size_t i = 0; i < sizeof many / sizeof *many; i++) {
-        many[i] = cmd;
+    many[0] = cmd;
+    for (size_t i = 1; i < sizeof many / sizeof *many; i++) {
+        many[i] = (umber_command){.kind = UMBER_BORDER, .w = 16, .h = 16, .p = {1.0f}, .colour = cmd.colour};
     }
     umber_frame grown = {.commands = many, .count = (uint32_t)(sizeof many / sizeof *many)};
     assert(umber_draw(g, t, &grown, rec) && umber_finish(g, rec));
@@ -1202,10 +1220,9 @@ static void test_paged_descriptor_pool_reuse(void) {
     for (int i = 0; i < PAIRS; i++) {
         float x = (float)((i % 16) * 4);
         float y = (float)(((i / 16) % 16) * 4);
-        cmds[2 * i] = (umber_command){
-            .kind = UMBER_IMAGE, .x = x, .y = y, .w = 4, .h = 4, .colour = UINT32_MAX, .ref = 1};
-        cmds[2 * i + 1] = (umber_command){
-            .kind = UMBER_FILL, .x = x, .y = y, .w = 2, .h = 2, .colour = 0xff2030e0u};
+        cmds[2 * i] =
+            (umber_command){.kind = UMBER_IMAGE, .x = x, .y = y, .w = 4, .h = 4, .colour = UINT32_MAX, .ref = 1};
+        cmds[2 * i + 1] = (umber_command){.kind = UMBER_FILL, .x = x, .y = y, .w = 2, .h = 2, .colour = 0xff2030e0u};
     }
     umber_frame fr = {.commands = cmds, .count = PAIRS * 2};
     umber_record *rec = calloc(1, sizeof *rec);
@@ -1224,8 +1241,7 @@ static void test_paged_descriptor_pool_reuse(void) {
     assert(umber_target_read(t, rgba, sizeof rgba));
     assert(rgba[(0 * 64 + 0) * 4 + 0] == 0xe0 && rgba[(0 * 64 + 0) * 4 + 1] == 0x30 &&
            rgba[(0 * 64 + 0) * 4 + 2] == 0x20);
-    assert(rgba[(2 * 64 + 2) * 4 + 0] == 40 && rgba[(2 * 64 + 2) * 4 + 1] == 180 &&
-           rgba[(2 * 64 + 2) * 4 + 2] == 240);
+    assert(rgba[(2 * 64 + 2) * 4 + 0] == 40 && rgba[(2 * 64 + 2) * 4 + 1] == 180 && rgba[(2 * 64 + 2) * 4 + 2] == 240);
 
     uint32_t errors = 0, warnings = 0;
     umber_vulkan_validation(b, &errors, &warnings);
@@ -1258,11 +1274,22 @@ static void test_capture_pipeline_mode_recovery(bool start_paged) {
     }
     assert(umber_image(g, 1, 4, 4, img) == 1);
 
-    umber_lens lens = {.deviation = 3.0f, .reach = 4.0f, .band = 6.0f, .opacity = 1.0f,
-                       .tint = {1.0f, 1.0f, 1.0f, 0.2f}, .backdrop = 5, .fallbacks = 1};
+    umber_lens lens = {.deviation = 3.0f,
+                       .reach = 4.0f,
+                       .band = 6.0f,
+                       .opacity = 1.0f,
+                       .tint = {1.0f, 1.0f, 1.0f, 0.2f},
+                       .backdrop = 5,
+                       .fallbacks = 1};
     umber_command cmds[] = {
-        {.kind = UMBER_BORDER, .x = 0, .y = 0, .w = 32, .h = 16,
-         .colour = 0xff0000ffu, .colour2 = 0xff000000u, .p = {3.0f, 0.0f, (float)UMBER_BORDER_GRADIENT, 0.0f}},
+        {.kind = UMBER_BORDER,
+         .x = 0,
+         .y = 0,
+         .w = 32,
+         .h = 16,
+         .colour = 0xff0000ffu,
+         .colour2 = 0xff000000u,
+         .p = {3.0f, 0.0f, (float)UMBER_BORDER_GRADIENT, 0.0f}},
         {.kind = UMBER_FILL, .x = 36, .y = 2, .w = 24, .h = 12, .colour = 0xff4080c0u},
         {.kind = UMBER_ARC, .x = 4, .y = 20, .w = 14, .h = 14, .p = {3.0f, 0.0f, 0.75f}, .colour = 0xff40e060u},
         {.kind = UMBER_SHADOW, .x = 22, .y = 22, .w = 12, .h = 12, .p = {3.0f}, .colour = 0x90000000u},

@@ -1591,7 +1591,7 @@ static void test_deterministic_mock_backend(void) {
      * and overflowed past UMBER_MAX_ELEMENTS in frame 1 must not be published as a half-average (31,752 px). */
     umber_command big_box = {.kind = UMBER_FILL,
                              .element = 9000,
-                             .x = 0,
+                             .x = 120,
                              .y = 0,
                              .w = 250.0f,
                              .h = 250.0f,
