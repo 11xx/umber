@@ -41,6 +41,44 @@ static VkResult fail_create_image = VK_SUCCESS;
 static uint32_t image_side_limit;
 static bool fake_timestamp_wrap;
 static uint32_t wrapped_queries_seen;
+static bool track_desc_pool;
+static uint32_t desc_pool_calls;
+static uint32_t last_pool_max_sets;
+static uint32_t last_pool_sampled_images;
+static bool hide_bindless;
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *out) {
+    REAL(vkGetPhysicalDeviceFeatures2)(d, out);
+    if (!hide_bindless) {
+        return;
+    }
+    for (VkBaseOutStructure *p = out->pNext; p != NULL; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES) {
+            VkPhysicalDeviceDescriptorIndexingFeatures *idx = (VkPhysicalDeviceDescriptorIndexingFeatures *)p;
+            idx->runtimeDescriptorArray = VK_FALSE;
+            idx->shaderSampledImageArrayNonUniformIndexing = VK_FALSE;
+            idx->descriptorBindingPartiallyBound = VK_FALSE;
+            idx->descriptorBindingSampledImageUpdateAfterBind = VK_FALSE;
+            idx->descriptorBindingUpdateUnusedWhilePending = VK_FALSE;
+        }
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice device, const VkDescriptorPoolCreateInfo *info,
+                                                      const VkAllocationCallbacks *allocator,
+                                                      VkDescriptorPool *out) {
+    if (track_desc_pool) {
+        desc_pool_calls++;
+        last_pool_max_sets = info->maxSets;
+        last_pool_sampled_images = 0;
+        for (uint32_t i = 0; i < info->poolSizeCount; i++) {
+            if (info->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                last_pool_sampled_images += info->pPoolSizes[i].descriptorCount;
+            }
+        }
+    }
+    return REAL(vkCreateDescriptorPool)(device, info, allocator, out);
+}
 
 static const listed *lookup_device(VkPhysicalDevice d) {
     if (active_list == NULL) {
@@ -1140,6 +1178,130 @@ static void test_timestamp_wraparound(void) {
     fake_timestamp_wrap = false;
 }
 
+static void test_paged_descriptor_pool_reuse(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1, .cpu = true, .validation = true, .compat_flags = UMBER_VULKAN_COMPAT_VK11};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    uint8_t img[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) {
+        img[4 * i + 0] = 40;
+        img[4 * i + 1] = 180;
+        img[4 * i + 2] = 240;
+        img[4 * i + 3] = 255;
+    }
+    assert(umber_image(g, 1, 4, 4, img) == 1);
+
+    enum { PAIRS = 512 };
+    umber_command cmds[PAIRS * 2];
+    for (int i = 0; i < PAIRS; i++) {
+        float x = (float)((i % 16) * 4);
+        float y = (float)(((i / 16) % 16) * 4);
+        cmds[2 * i] = (umber_command){
+            .kind = UMBER_IMAGE, .x = x, .y = y, .w = 4, .h = 4, .colour = UINT32_MAX, .ref = 1};
+        cmds[2 * i + 1] = (umber_command){
+            .kind = UMBER_FILL, .x = x, .y = y, .w = 2, .h = 2, .colour = 0xff2030e0u};
+    }
+    umber_frame fr = {.commands = cmds, .count = PAIRS * 2};
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    track_desc_pool = true;
+    desc_pool_calls = 0;
+    last_pool_max_sets = 0;
+    last_pool_sampled_images = 0;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+    track_desc_pool = false;
+    assert(desc_pool_calls == 1 && last_pool_max_sets == 1 && last_pool_sampled_images == 16);
+
+    uint8_t rgba[64 * 64 * 4];
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    assert(rgba[(0 * 64 + 0) * 4 + 0] == 0xe0 && rgba[(0 * 64 + 0) * 4 + 1] == 0x30 &&
+           rgba[(0 * 64 + 0) * 4 + 2] == 0x20);
+    assert(rgba[(2 * 64 + 2) * 4 + 0] == 40 && rgba[(2 * 64 + 2) * 4 + 1] == 180 &&
+           rgba[(2 * 64 + 2) * 4 + 2] == 240);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_capture_pipeline_mode_recovery(bool start_paged) {
+    enum { W = 64, H = 48 };
+    hide_bindless = start_paged;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    assert(strstr(umber_vulkan_describe(b), start_paged ? "textures=paged" : "textures=bindless") != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    uint8_t img[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) {
+        img[4 * i + 0] = 30;
+        img[4 * i + 1] = 200;
+        img[4 * i + 2] = 240;
+        img[4 * i + 3] = 255;
+    }
+    assert(umber_image(g, 1, 4, 4, img) == 1);
+
+    umber_lens lens = {.deviation = 3.0f, .reach = 4.0f, .band = 6.0f, .opacity = 1.0f,
+                       .tint = {1.0f, 1.0f, 1.0f, 0.2f}, .backdrop = 5, .fallbacks = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_BORDER, .x = 0, .y = 0, .w = 32, .h = 16,
+         .colour = 0xff0000ffu, .colour2 = 0xff000000u, .p = {3.0f, 0.0f, (float)UMBER_BORDER_GRADIENT, 0.0f}},
+        {.kind = UMBER_FILL, .x = 36, .y = 2, .w = 24, .h = 12, .colour = 0xff4080c0u},
+        {.kind = UMBER_ARC, .x = 4, .y = 20, .w = 14, .h = 14, .p = {3.0f, 0.0f, 0.75f}, .colour = 0xff40e060u},
+        {.kind = UMBER_SHADOW, .x = 22, .y = 22, .w = 12, .h = 12, .p = {3.0f}, .colour = 0x90000000u},
+        {.kind = UMBER_IMAGE, .x = 40, .y = 20, .w = 16, .h = 16, .colour = UINT32_MAX, .ref = 1},
+        {.kind = UMBER_LENS, .x = 38, .y = 18, .w = 20, .h = 20, .radii = {4, 4, 4, 4}, .ref = 0},
+        {.kind = UMBER_FILL, .x = 38, .y = 18, .w = 20, .h = 20, .colour = 0xffff00ffu},
+        {.kind = UMBER_PUNCH, .x = 56, .y = 40, .w = 6, .h = 6},
+    };
+    umber_frame fr = {
+        .commands = cmds,
+        .count = (uint32_t)(sizeof cmds / sizeof *cmds),
+        .lenses = &lens,
+        .lens_count = 1,
+        .clear = 0xff201810u,
+    };
+    uint8_t expected[W * H * 4], recovered[W * H * 4];
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, expected, sizeof expected));
+    assert(expected[(1 * W + 30) * 4 + 0] == 12u);
+
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, NULL));
+    hide_bindless = !start_paged;
+    lose_fence = true;
+    memset(recovered, 0, sizeof recovered);
+    assert(umber_target_read(t, recovered, sizeof recovered) && !lose_fence);
+    assert(strstr(umber_vulkan_describe(b), start_paged ? "textures=bindless" : "textures=paged") != NULL);
+    assert(recovered[(1 * W + 30) * 4 + 0] == 12u);
+    assert(memcmp(recovered, expected, sizeof expected) == 0);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    hide_bindless = false;
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -1176,6 +1338,9 @@ int main(int argc, char **argv) {
     test_buffer_memory_selection(2);
     test_skip_redundant_frame_overhead();
     test_timestamp_wraparound();
+    test_paged_descriptor_pool_reuse();
+    test_capture_pipeline_mode_recovery(true);
+    test_capture_pipeline_mode_recovery(false);
     printf("test_interpose OK\n");
     return 0;
 }

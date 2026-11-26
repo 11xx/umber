@@ -591,7 +591,18 @@ static uint64_t instance_pixels(const umber_instance *i) {
     return w > 0 && h > UINT64_MAX / w ? UINT64_MAX : w * h;
 }
 
-static void count_recorded(umber_record *r, umber_element_cost *c, const umber_instance *i, uint16_t cmd_kind) {
+typedef struct clear_fold {
+    uint32_t clear_rgba;
+    bool defer;
+    uint32_t deferred_rgba;
+    float cover[2];
+    umber_element_cost *ec;
+    uint64_t other_fill_pixels;
+    uint64_t other_ec_pixels;
+} clear_fold;
+
+static void count_recorded(umber_record *r, umber_element_cost *c, const umber_instance *i, uint16_t cmd_kind,
+                           clear_fold *cf) {
     bool kinds = (r->recorded & UMBER_RECORD_KINDS) != 0;
     if (!kinds && c == NULL) {
         return;
@@ -601,10 +612,16 @@ static void count_recorded(umber_record *r, umber_element_cost *c, const umber_i
         umber_stat_kind kind = stat_kind_of(cmd_kind);
         r->kind_instances[kind]++;
         r->kind_pixels[kind] = sat_add_u64(r->kind_pixels[kind], pixels);
+        if (cf != NULL && cf->defer && kind == UMBER_STAT_FILL) {
+            cf->other_fill_pixels = sat_add_u64(cf->other_fill_pixels, pixels);
+        }
     }
     if (c != NULL) {
         c->instances++;
         c->pixels = sat_add_u64(c->pixels, pixels);
+        if (cf != NULL && cf->defer && c == cf->ec) {
+            cf->other_ec_pixels = sat_add_u64(cf->other_ec_pixels, pixels);
+        }
         if (cmd_kind == UMBER_TEXT) {
             c->glyphs++;
         }
@@ -720,7 +737,7 @@ static void clip_of(const int32_t *clips, uint32_t count, uint16_t n, float out[
 }
 
 static intake_status take_in_text(umber *g, const umber_command *c, const float clip[4], umber_element_cost *ec,
-                                  umber_record *r, bool own) {
+                                  umber_record *r, bool own, clear_fold *cf) {
     double weight = c->p[1];
     if (!text_size(c->p[0]) || !isfinite(weight) || weight < INT_MIN || weight > INT_MAX || c->length > INT_MAX) {
         snprintf(g->error, sizeof g->error, "text size, weight or length is out of range");
@@ -769,7 +786,7 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
         memcpy(i->c0, colour, sizeof i->c0);
         r->instances++;
         if (own && (r->recorded & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS)) != 0) {
-            count_recorded(r, ec, i, UMBER_TEXT);
+            count_recorded(r, ec, i, UMBER_TEXT, cf);
         }
         i->p0[0] = g->placed[q].minified ? 1 : 0;
         i->meta[0] = UMBER_I_GLYPH;
@@ -806,6 +823,7 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     i->p1[3] = (float)t->region[3];
     i->p2[0] = lens->vivid;
     i->p2[1] = rim ? lens->scatter : 0;
+    i->p2[2] = rim ? fminf(fmaxf(lens->rim_curve, 0.0f), 1.0f) : 0.0f;
     i->c0[0] = folded ? lens->fold : 0;
     i->c0[1] = folded ? lens->waist : 0;
     i->c0[2] = folded ? lens->span : 1.0f;
@@ -841,6 +859,16 @@ static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const u
     case UMBER_BORDER:
         i->meta[0] = UMBER_I_BORDER;
         i->p0[0] = c->p[0];
+        if (c->p[2] > 0.0f) {
+            straight(c->colour2, i->c1);
+            float ux = cosf(c->p[1] * 3.14159265f / 180.0f);
+            float uy = sinf(c->p[1] * 3.14159265f / 180.0f);
+            float length = fabsf(c->w * ux) + fabsf(c->h * uy);
+            i->p0[1] = length > 0 ? ux / length : 0;
+            i->p0[2] = length > 0 ? uy / length : 0;
+            i->p0[3] = c->p[2];
+            i->p1[0] = fminf(fmaxf(c->p[3], 0.0f), 1.0f);
+        }
         return keep && c->p[0] > 0;
     case UMBER_ARC:
         i->meta[0] = UMBER_I_ARC;
@@ -878,12 +906,12 @@ static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const u
 
 static intake_status take_in(umber *g, uint32_t k, const umber_command *c, const float clip[4], umber_element_cost *ec,
                              umber_record *r, const umber_frame *frame, const planned *lenses, uint32_t *skip, bool own,
-                             const turn *turned) {
+                             clear_fold *cf, const turn *turned) {
     if (c->kind == UMBER_TURN) {
         return INTAKE_DONE;
     }
     if (c->kind == UMBER_TEXT) {
-        return take_in_text(g, c, clip, ec, r, own);
+        return take_in_text(g, c, clip, ec, r, own, cf);
     }
     umber_instance *i = instance(g);
     if (i == NULL) {
@@ -922,22 +950,81 @@ static intake_status take_in(umber *g, uint32_t k, const umber_command *c, const
     }
     r->instances++;
     if (own && (r->recorded & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS)) != 0) {
-        count_recorded(r, ec, i, c->kind);
+        count_recorded(r, ec, i, c->kind, cf);
     }
     return INTAKE_DONE;
 }
 
-static bool end_draw(umber *g, uint32_t *first, bool punching) {
-    if (g->instance_count == *first) {
+static umber_pipeline pipe_of_instance(bool split, uint16_t cmd_kind, const umber_instance *in) {
+    if (cmd_kind == UMBER_PUNCH) {
+        return UMBER_PIPE_PUNCH;
+    }
+    if (!split) {
+        return in->meta[0] == UMBER_I_BORDER && in->p0[3] > 0.0f ? UMBER_PIPE_LIT_BORDER : UMBER_PIPE_FLAT;
+    }
+    switch (in->meta[0]) {
+    case UMBER_I_ARC:
+    case UMBER_I_SHADOW:
+        return UMBER_PIPE_SOLID;
+    case UMBER_I_IMAGE:
+    case UMBER_I_GLYPH:
+        return UMBER_PIPE_TEXTURED;
+    case UMBER_I_LENS:
+        return UMBER_PIPE_LENS;
+    default:
+        return UMBER_PIPE_FLAT;
+    }
+}
+
+static bool end_draw_to(umber *g, uint32_t *first, uint32_t limit, umber_pipeline pipe) {
+    if (limit == *first) {
         return true;
     }
     umber_op *o = op(g);
     if (o == NULL) {
         return false;
     }
-    *o = (umber_op){.kind = UMBER_OP_DRAW, .first = *first, .count = g->instance_count - *first, .punch = punching};
-    *first = g->instance_count;
+    *o = (umber_op){.kind = UMBER_OP_DRAW, .first = *first, .count = limit - *first, .pipe = pipe};
+    *first = limit;
     return true;
+}
+
+static bool switch_pipe(umber *g, bool split, uint32_t *first, uint32_t before, umber_pipeline *pipe,
+                        uint16_t cmd_kind) {
+    if (g->instance_count == before) {
+        return true;
+    }
+    umber_pipeline wanted = pipe_of_instance(split, cmd_kind, &g->instances[before]);
+    if (wanted != *pipe && !end_draw_to(g, first, before, *pipe)) {
+        return false;
+    }
+    *pipe = wanted;
+    return true;
+}
+
+/* Sharp opaque fills within float32 exact half-pixel coverage bounds may fold into clear. */
+static bool is_foldable_fill(const umber_command *c, const float clip[4], const turn *turned, float cover[2]) {
+    if (turned != NULL || c->kind != UMBER_FILL || (c->colour >> 24) != 255u) {
+        return false;
+    }
+    if (!isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || !isfinite(c->radii[0]) ||
+        !isfinite(c->radii[1]) || !isfinite(c->radii[2]) || !isfinite(c->radii[3]) || !isfinite(clip[0]) ||
+        !isfinite(clip[1]) || !isfinite(clip[2]) || !isfinite(clip[3])) {
+        return false;
+    }
+    if (!(c->radii[0] == 0.0f && c->radii[1] == 0.0f && c->radii[2] == 0.0f && c->radii[3] == 0.0f && c->x <= 0.0f &&
+          c->y <= 0.0f && c->x >= -16384.0f && c->y >= -16384.0f && c->w > 0.0f && c->h > 0.0f && c->w <= 16384.0f &&
+          c->h <= 16384.0f && clip[0] <= 0.0f && clip[1] <= 0.0f)) {
+        return false;
+    }
+    float x1 = c->x + c->w;
+    float y1 = c->y + c->h;
+    if (!isfinite(x1) || !isfinite(y1)) {
+        return false;
+    }
+    cover[0] = fminf(x1, clip[2]);
+    cover[1] = fminf(y1, clip[3]);
+    return isfinite(cover[0]) && isfinite(cover[1]) && cover[0] > 0.0f && cover[1] > 0.0f;
 }
 
 static intake_status overlay_made(umber *g, const umber_overlay_view *view);
@@ -981,11 +1068,11 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
 }
 
 static intake_status intake_frame_commands(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov,
-                                           const planned *lenses, uint32_t *first, bool *punching) {
-    uint32_t taken = 0;
-    uint32_t skip = 0;
-    uint32_t unturned = 0;
+                                           const planned *lenses, bool split, uint32_t *first, umber_pipeline *pipe,
+                                           int tw, int th, bool defer_fold, clear_fold *cf) {
+    uint32_t taken = 0, skip = 0, unturned = 0;
     turn turning = {0};
+    bool folded = false;
     bool timed = (r->recorded & UMBER_RECORD_ELEMENTS) != 0;
     umber_element_cost *timing = NULL;
     uint64_t since = timed ? now_ns() : 0;
@@ -994,7 +1081,7 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
             if (lenses->backdrop[l] != k || (taken & (1u << l))) {
                 continue;
             }
-            if (!end_draw(g, first, *punching)) {
+            if (!end_draw_to(g, first, g->instance_count, *pipe)) {
                 return starved(g, "passes");
             }
             umber_op *o = op(g);
@@ -1010,12 +1097,6 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
         const umber_command *c = &frame->commands[k];
         if (k < skip) {
             continue;
-        }
-        if ((c->kind == UMBER_PUNCH) != *punching) {
-            if (!end_draw(g, first, *punching)) {
-                return starved(g, "passes");
-            }
-            *punching = c->kind == UMBER_PUNCH;
         }
         umber_element_cost *ec = cost_of(r, ov, c->element);
         if (timed && ec != timing) {
@@ -1049,9 +1130,30 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
                 grow_box(ec, fmaxf(b[0], clip[0]), fmaxf(b[1], clip[1]), fminf(b[2], clip[2]), fminf(b[3], clip[3]));
             }
         }
-        intake_status took = take_in(g, k, c, clip, ec, r, frame, lenses, &skip, true, turned);
+        float cover[2];
+        bool fold_ok = tw > 0 && th > 0 && !folded && g->instance_count == 0 && g->op_count == 0 &&
+                       is_foldable_fill(c, clip, turned, cover);
+        if (fold_ok && !defer_fold && cover[0] >= (float)tw && cover[1] >= (float)th) {
+            cf->clear_rgba = c->colour;
+            folded = true;
+            continue;
+        }
+        uint32_t before = g->instance_count;
+        bool defer_this = fold_ok && defer_fold;
+        intake_status took = take_in(g, k, c, clip, ec, r, frame, lenses, &skip, true, cf, turned);
         if (took != INTAKE_DONE) {
             return took;
+        }
+        if (defer_this && g->instance_count == 1) {
+            cf->defer = true;
+            cf->deferred_rgba = c->colour;
+            cf->cover[0] = cover[0];
+            cf->cover[1] = cover[1];
+            cf->ec = ec;
+            folded = true;
+        }
+        if (!switch_pipe(g, split, first, before, pipe, c->kind)) {
+            return starved(g, "passes");
         }
     }
     if (timing != NULL) {
@@ -1061,11 +1163,7 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
 }
 
 static intake_status intake_overlay_commands(umber *g, const umber_frame *frame, umber_record *r, frame_overlay *over,
-                                             uint32_t *first, bool *punching) {
-    if (*punching && !end_draw(g, first, *punching)) {
-        return starved(g, "passes");
-    }
-    *punching = false;
+                                             bool split, uint32_t *first, umber_pipeline *pipe) {
     uint64_t t0 = now_ns();
     intake_status made = overlay_made(g, &over->view);
     if (made != INTAKE_DONE) {
@@ -1086,9 +1184,13 @@ static intake_status intake_overlay_commands(umber *g, const umber_frame *frame,
         float clip[4];
         clip_of(o->clips, o->clip_count, c->clip, clip);
         const turn *turned = k < turning.until && turns(c) ? &turning : NULL;
-        intake_status took = take_in(g, k, c, clip, NULL, r, frame, NULL, &skip, false, turned);
+        uint32_t before = g->instance_count;
+        intake_status took = take_in(g, k, c, clip, NULL, r, frame, NULL, &skip, false, NULL, turned);
         if (took != INTAKE_DONE) {
             return took;
+        }
+        if (!switch_pipe(g, split, first, before, pipe, c->kind)) {
+            return starved(g, "passes");
         }
     }
     r->overlay_commands = o->count;
@@ -1098,8 +1200,8 @@ static intake_status intake_overlay_commands(umber *g, const umber_frame *frame,
     return INTAKE_DONE;
 }
 
-static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov,
-                            frame_overlay *over) {
+static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
+                            bool split, int tw, int th, bool defer_fold, clear_fold *cf) {
     g->instance_count = 0;
     g->op_count = 0;
     r->instances = 0;
@@ -1123,32 +1225,34 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     if (over != NULL) {
         over->intake_ns = 0;
     }
+    *cf = (clear_fold){.clear_rgba = frame->clear};
     planned lenses = {0};
     plan_frame_lenses(g, frame, r, &lenses);
     uint32_t first = 0;
-    bool punching = false;
-    intake_status status = intake_frame_commands(g, frame, r, ov, &lenses, &first, &punching);
+    umber_pipeline pipe = UMBER_PIPE_FLAT;
+    intake_status status =
+        intake_frame_commands(g, frame, r, ov, &lenses, split, &first, &pipe, tw, th, defer_fold, cf);
     if (status != INTAKE_DONE) {
         return status;
     }
     if (over != NULL) {
-        status = intake_overlay_commands(g, frame, r, over, &first, &punching);
+        status = intake_overlay_commands(g, frame, r, over, split, &first, &pipe);
         if (status != INTAKE_DONE) {
             return status;
         }
     }
-    if (!end_draw(g, &first, punching)) {
+    if (!end_draw_to(g, &first, g->instance_count, pipe)) {
         return starved(g, "passes");
     }
     return INTAKE_DONE;
 }
 
 static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
-                        bool reset_text_counters) {
+                        bool reset_text_counters, bool split, int tw, int th, bool defer_fold, clear_fold *cf) {
     umber_text_begin(g->text, reset_text_counters);
     intake_status taken;
     do {
-        taken = intake(g, frame, r, ov, over);
+        taken = intake(g, frame, r, ov, over, split, tw, th, defer_fold, cf);
     } while (taken == INTAKE_FAILED && umber_text_retry(g->text));
     umber_text_end(g->text);
     return taken == INTAKE_DONE;
@@ -1158,40 +1262,66 @@ static void overlay_keep(umber *g, const umber_record *r);
 static const umber_record *overlay_finished(umber *g);
 static uint64_t overlay_before_frame(umber *g, umber_target *target, uint64_t *polled);
 
-static umber_plan frame_plan(umber *g, const umber_frame *frame, const umber_record *r, bool background,
-                             bool no_lenses) {
+static void premul_rgba(uint32_t rgba, float out[4]) {
+    float c[4];
+    straight(rgba, c);
+    for (int k = 0; k < 3; k++) {
+        out[k] = c[k] * c[3];
+    }
+    out[3] = c[3];
+}
+
+static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record *r, bool background, bool no_lenses,
+                             bool split) {
     umber_plan plan = {
         .frame = r->frame,
         .recording = r->recorded,
         .no_lenses = no_lenses,
+        .split_pipelines = split,
+        .fold_first_fill = cf->defer,
+        .fold_cover = {cf->cover[0], cf->cover[1]},
         .instances = g->instances,
         .instance_count = g->instance_count,
         .ops = g->ops,
         .op_count = g->op_count,
     };
-    float clear[4];
-    straight(frame->clear, clear);
-    for (int k = 0; k < 3; k++) {
-        plan.clear[k] = clear[k] * clear[3];
+    premul_rgba(cf->clear_rgba, plan.clear);
+    if (cf->defer) {
+        premul_rgba(cf->deferred_rgba, plan.folded_clear);
     }
-    plan.clear[3] = clear[3];
     if (!background) {
         plan.atlas = umber_text_atlas(g->text, plan.atlas_dirty);
     }
     return plan;
 }
 
+static void omit_folded_fill(umber_record *r, const clear_fold *cf) {
+    if (r->instances > 0) {
+        r->instances--;
+    }
+    if ((r->recorded & UMBER_RECORD_KINDS) != 0 && r->kind_instances[UMBER_STAT_FILL] > 0) {
+        r->kind_instances[UMBER_STAT_FILL]--;
+        r->kind_pixels[UMBER_STAT_FILL] = cf->other_fill_pixels;
+    }
+    if ((r->recorded & UMBER_RECORD_ELEMENTS) != 0 && cf->ec != NULL && cf->ec->instances > 0) {
+        cf->ec->instances--;
+        cf->ec->pixels = cf->other_ec_pixels;
+    }
+}
+
 static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *frame, umber_record *r,
-                             frame_overlay *over, bool preparing) {
+                             frame_overlay *over, bool preparing, int tw, int th) {
     for (int attempt = 0; attempt < 2; attempt++) {
         bool no_lenses = g->backend->no_lenses;
+        bool split = g->backend->split_pipelines;
         uint64_t t0 = now_ns();
         overflow_set *ov = preparing ? NULL : &g->overflow_staging;
-        if (!intake_whole(g, frame, r, ov, over, attempt == 0)) {
+        clear_fold cf = {0};
+        if (!intake_whole(g, frame, r, ov, over, attempt == 0, split, tw, th, target->dynamic_extent, &cf)) {
             return 0;
         }
         uint64_t t1 = now_ns();
-        umber_plan plan = frame_plan(g, frame, r, target->background != 0, no_lenses);
+        umber_plan plan = frame_plan(g, &cf, r, target->background != 0, no_lenses, split);
         uint64_t t2 = now_ns();
         uint64_t overlay_ns = over != NULL ? over->intake_ns : 0;
         r->cpu_ns[UMBER_SPAN_INTAKE] += t1 - t0;
@@ -1202,6 +1332,9 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
         r->overlay_ns = over != NULL ? overlay_ns + over->polled_ns : 0;
         int drawn = g->backend->ops->frame(g->backend, target, &plan, r);
         if (drawn != UMBER_FRAME_REPLAN) {
+            if (cf.defer && umber_frame_submitted(drawn) && target->folded_clear) {
+                omit_folded_fill(r, &cf);
+            }
             r->cpu_ns[UMBER_SPAN_INTAKE] -= overlay_ns;
             if (!target->background) {
                 umber_text_take(g->text, r);
@@ -1217,7 +1350,7 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
             return drawn;
         }
     }
-    snprintf(g->error, sizeof g->error, "lens capability changed again while drawing the frame");
+    snprintf(g->error, sizeof g->error, "backend capability changed again while drawing the frame");
     return 0;
 }
 
@@ -1243,18 +1376,20 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
             return 0;
         }
     }
+    int tw = 0, th = 0;
+    if (target->backend->ops->size != NULL) {
+        target->backend->ops->size(target, &tw, &th);
+    }
     frame_overlay overlay_state = {0};
     frame_overlay *over = NULL;
     if (g->over.draw != NULL && !background && !preparing) {
         uint64_t p0 = now_ns();
-        overlay_state.view = (umber_overlay_view){.frame = frame, .record = r, .finished = overlay_finished(g)};
-        if (target->backend->ops->size != NULL) {
-            target->backend->ops->size(target, &overlay_state.view.width, &overlay_state.view.height);
-        }
+        overlay_state.view = (umber_overlay_view){
+            .frame = frame, .record = r, .finished = overlay_finished(g), .width = tw, .height = th};
         over = &overlay_state;
         over->polled_ns = now_ns() - p0;
     }
-    int drawn = submit_frame_plan(g, target, frame, r, over, preparing);
+    int drawn = submit_frame_plan(g, target, frame, r, over, preparing, preparing ? 0 : tw, preparing ? 0 : th);
     if (!drawn) {
         return 0;
     }
@@ -1302,7 +1437,8 @@ int umber_prepare(umber *g, const umber_frame *frame) {
         return 0;
     }
     if (g->backend == NULL || g->backend->ops->prepare == NULL) {
-        int made = intake_whole(g, frame, scratch, NULL, NULL, true);
+        clear_fold cf = {0};
+        int made = intake_whole(g, frame, scratch, NULL, NULL, true, false, 0, 0, false, &cf);
         umber_text_take(g->text, scratch);
         g->instance_count = 0;
         g->op_count = 0;

@@ -319,7 +319,7 @@ def check_webgpu_layout(errors: list[str]) -> None:
 
     field_map = {
         ("draw", "count"): "DRAW_COUNT",
-        ("draw", "punch"): "DRAW_PUNCH",
+        ("draw", "pipe"): "DRAW_PIPE",
         ("draw", "pages"): "DRAW_PAGES",
         ("take", "lens"): "TAKE_LENS",
         ("take", "width"): "TAKE_WIDTH",

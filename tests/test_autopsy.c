@@ -453,6 +453,138 @@ static void test_capture_roundtrip_and_validation(const char *font_path, const c
     write_rehashed_umbf(bad_path, tbuf, sizeof tbuf);
     assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "UTF-8") != NULL);
 
+    /* 5k. .umbf v1/v2 lens rim_curve compatibility: zero writes v1, non-zero writes v2 and round-trips cleanly. */
+    umber_lens v1_lens = {.deviation = 6.0f,
+                          .reach = 4.0f,
+                          .band = 10.0f,
+                          .scatter = 1.0f,
+                          .vivid = 0.1f,
+                          .opacity = 1.0f,
+                          .tint = {1.0f, 1.0f, 1.0f, 0.2f},
+                          .backdrop = 0,
+                          .fallbacks = 0,
+                          .rim_curve = 0.0f};
+    umber_command lens_cmd = {
+        .kind = UMBER_LENS, .element = 1, .x = 8, .y = 8, .w = 48, .h = 24, .radii = {12, 12, 12, 12}, .ref = 0};
+    umber_frame lens_fr = {.commands = &lens_cmd, .count = 1, .lenses = &v1_lens, .lens_count = 1};
+    umber_capture lens_cap = {.width = 64, .height = 64, .frames = &lens_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &lens_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL);
+    uint8_t ver_hdr[8] = {0};
+    assert(fread(ver_hdr, 1, sizeof ver_hdr, fp) == sizeof ver_hdr);
+    fclose(fp);
+    assert(ver_hdr[4] == 1u && ver_hdr[5] == 0u && ver_hdr[6] == 0u && ver_hdr[7] == 0u);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frames[0].lens_count == 1 && loaded.frames[0].lenses[0].rim_curve == 0.0f);
+    umber_capture_free(&loaded);
+
+    v1_lens.rim_curve = 0.75f;
+    assert(umber_capture_write(bad_path, &lens_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL);
+    assert(fread(ver_hdr, 1, sizeof ver_hdr, fp) == sizeof ver_hdr);
+    fclose(fp);
+    assert(ver_hdr[4] == 2u && ver_hdr[5] == 0u && ver_hdr[6] == 0u && ver_hdr[7] == 0u);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frames[0].lens_count == 1 && loaded.frames[0].lenses[0].rim_curve == 0.75f);
+    umber_capture_free(&loaded);
+
+    v1_lens.rim_curve = -0.1f;
+    assert(umber_capture_write(bad_path, &lens_cap, why, sizeof why) == 0 && strstr(why, "lens") != NULL);
+    v1_lens.rim_curve = 1.25f;
+    assert(umber_capture_write(bad_path, &lens_cap, why, sizeof why) == 0 && strstr(why, "lens") != NULL);
+    v1_lens.rim_curve = NAN;
+    assert(umber_capture_write(bad_path, &lens_cap, why, sizeof why) == 0 && strstr(why, "lens") != NULL);
+
+    /* 5l. Later-frame NULL lenses/commands rejected cleanly before any v2 inspection (no deref). */
+    umber_frame late_null[2] = {
+        {.commands = &base_cmd, .count = 1},
+        {.lenses = NULL, .lens_count = 1},
+    };
+    umber_capture late_null_cap = {.width = 64, .height = 64, .frames = late_null, .frame_count = 2};
+    assert(umber_capture_write(bad_path, &late_null_cap, why, sizeof why) == 0 && strstr(why, "frame 1") != NULL);
+    late_null[1] = (umber_frame){.commands = NULL, .count = 1};
+    assert(umber_capture_write(bad_path, &late_null_cap, why, sizeof why) == 0 && strstr(why, "frame 1") != NULL);
+
+    /* 5m. Single-pass linear validation handles 4,096 frames cleanly. */
+    enum { MANY_FRAMES = 4096 };
+    umber_frame *many_frs = calloc(MANY_FRAMES, sizeof *many_frs);
+    assert(many_frs != NULL);
+    for (uint32_t i = 0; i < MANY_FRAMES; i++) {
+        many_frs[i] = (umber_frame){.commands = &base_cmd, .count = 1};
+    }
+    umber_capture many_cap = {.width = 64, .height = 64, .frames = many_frs, .frame_count = MANY_FRAMES};
+    assert(umber_capture_write(bad_path, &many_cap, why, sizeof why) == 1);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1 && loaded.frame_count == MANY_FRAMES);
+    umber_capture_free(&loaded);
+    free(many_frs);
+
+    /* 5n. Legacy v1 UMBER_BORDER keeps flat semantics; directional/specular borders write v2 and round-trip. */
+    umber_command flat_bdr = {.kind = UMBER_BORDER,
+                              .x = 0,
+                              .y = 0,
+                              .w = 32,
+                              .h = 16,
+                              .colour = RGBA(255, 0, 0, 255),
+                              .colour2 = RGBA(0, 0, 0, 255),
+                              .p = {3.0f, 0.0f, 0.0f, 0.0f}};
+    umber_frame bdr_fr = {.commands = &flat_bdr, .count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_capture bdr_cap = {.width = 32, .height = 16, .frames = &bdr_fr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &bdr_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0 && ftell(fp) == 144);
+    rewind(fp);
+    uint8_t bbuf[144];
+    assert(fread(bbuf, 1, sizeof bbuf, fp) == sizeof bbuf && fclose(fp) == 0);
+    assert(bbuf[4] == 1u);
+    /* Patch p[2] = 1.0f in the v1 file (offset 68 + 56 = 124) to emulate a legacy v1 file with unused p[2]. */
+    put_le32(bbuf + 124, 0x3f800000u);
+    write_rehashed_umbf(bad_path, bbuf, sizeof bbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frames[0].commands[0].p[1] == 0.0f && loaded.frames[0].commands[0].p[2] == 0.0f &&
+           loaded.frames[0].commands[0].p[3] == 0.0f);
+
+    umber_vulkan_options bopts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+    umber_backend *bb = umber_vulkan_open(&bopts, why, sizeof why);
+    assert(bb != NULL);
+    umber *bg = umber_open(bb, NULL, 0, why, sizeof why);
+    umber_target *bt = umber_offscreen_target(bb, 32, 16, why, sizeof why);
+    assert(bg != NULL && bt != NULL);
+    uint8_t bpixels[32 * 16 * 4];
+    umber_target_capture(bt);
+    assert(umber_draw(bg, bt, &loaded.frames[0], NULL) && umber_target_read(bt, bpixels, sizeof bpixels));
+    assert(bpixels[(1 * 32 + 30) * 4 + 0] == 255u && bpixels[(1 * 32 + 30) * 4 + 1] == 0u);
+    umber_capture_free(&loaded);
+
+    flat_bdr.p[2] = (float)UMBER_BORDER_GRADIENT;
+    assert(umber_capture_write(bad_path, &bdr_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fread(ver_hdr, 1, sizeof ver_hdr, fp) == sizeof ver_hdr && fclose(fp) == 0);
+    assert(ver_hdr[4] == 2u);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frames[0].commands[0].p[2] == (float)UMBER_BORDER_GRADIENT);
+    umber_target_capture(bt);
+    assert(umber_draw(bg, bt, &loaded.frames[0], NULL) && umber_target_read(bt, bpixels, sizeof bpixels));
+    assert(bpixels[(1 * 32 + 30) * 4 + 0] < 40u);
+    umber_capture_free(&loaded);
+
+    flat_bdr.p[1] = 150.0f;
+    flat_bdr.p[2] = (float)UMBER_BORDER_SPECULAR;
+    flat_bdr.p[3] = 0.55f;
+    assert(umber_capture_write(bad_path, &bdr_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fread(ver_hdr, 1, sizeof ver_hdr, fp) == sizeof ver_hdr && fclose(fp) == 0);
+    assert(ver_hdr[4] == 2u);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frames[0].commands[0].p[1] == 150.0f &&
+           loaded.frames[0].commands[0].p[2] == (float)UMBER_BORDER_SPECULAR &&
+           loaded.frames[0].commands[0].p[3] == 0.55f);
+    umber_capture_free(&loaded);
+    umber_target_close(bt);
+    umber_close(bg);
+    umber_backend_close(bb);
+
     free(raw);
     puts("test_capture_roundtrip_and_validation OK");
 }
@@ -473,11 +605,11 @@ static void test_recording_off_and_pixel_accuracy(const char *font_path) {
     assert(g != NULL && t != NULL);
 
     /* 1. Recording off leaves kind_instances, kind_pixels and pass_count zero. */
-    int32_t clip[4] = {0, 0, 4097, 4097};
+    int32_t clip[4] = {1, 0, 4097, 4097};
     umber_command cmd = {.kind = UMBER_FILL,
                          .clip = 1,
                          .element = 1,
-                         .x = 0,
+                         .x = 1,
                          .y = 0,
                          .w = 4097.0f,
                          .h = 4097.0f,
@@ -1006,6 +1138,8 @@ typedef struct mock_backend {
 
 typedef struct mock_target {
     umber_target base;
+    int width;
+    int height;
 } mock_target;
 
 static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) {
@@ -1013,24 +1147,23 @@ static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8
 }
 static void mock_drop_image(umber_backend *b, uint32_t slot) {}
 static umber_target *mock_offscreen(umber_backend *b, int w, int h, int bg, char *why, size_t why_size) {
-    mock_backend *m = (mock_backend *)b;
     mock_target *t = calloc(1, sizeof *t);
     t->base.backend = b;
     t->base.background = bg;
-    m->width = w;
-    m->height = h;
+    t->width = w;
+    t->height = h;
     return &t->base;
 }
-static int mock_resize(umber_target *t, int w, int h) {
-    mock_backend *m = (mock_backend *)t->backend;
-    m->width = w;
-    m->height = h;
+static int mock_resize(umber_target *base, int w, int h) {
+    mock_target *t = (mock_target *)base;
+    t->width = w;
+    t->height = h;
     return 1;
 }
-static void mock_size(const umber_target *t, int *w, int *h) {
-    mock_backend *m = (mock_backend *)t->backend;
-    *w = m->width;
-    *h = m->height;
+static void mock_size(const umber_target *base, int *w, int *h) {
+    const mock_target *t = (const mock_target *)base;
+    *w = t->width;
+    *h = t->height;
 }
 static void mock_capture(umber_target *t) {}
 static int mock_captured(const umber_target *t, int *w, int *h) {

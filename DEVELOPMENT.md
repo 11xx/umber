@@ -72,7 +72,22 @@ the outline, less its length within the band's open middle `[wide, thick - wide]
 outer edge therefore falls where its fill's does, its inner edge blends into the fill, and a border
 under a pixel wide draws at the share it covers. Depth comes from the rounded box's signed
 distance, whose level sets are the outline grown and shrunk with each corner's radius grown and
-shrunk with it.
+shrunk with it. A border with `p[2] == 0` (`UMBER_BORDER_FLAT`) draws flat in `colour`;
+`UMBER_BORDER_GRADIENT` (`1`) blends `colour` to `colour2` along angle `p[1]` degrees (0 right, 90
+down) across the box using the gradient projection `t = clamp(dot(p - centre, dir) + 0.5, 0, 1)`;
+and `UMBER_BORDER_SPECULAR` (`2`) evaluates a symmetric directional specular rim along `p[1]`
+(`colour` to `colour2` over `[0, 0.38]`, `colour2` over `[0.38, 0.62]`, and `colour2` to
+`lerp(colour2, colour, clamp(p[3], 0, 1))` over `[0.62, 1]`).
+
+When the very first visible command of a frame is an unturned, sharp-cornered, fully opaque
+`UMBER_FILL` (`alpha == 255`, all corner radii `== 0`, finite origin in `[-16384, 0]` and extent
+in `(0, 16384]`) whose box and clip cover the full target viewport `[0, 0, w, h]`, its
+premultiplied colour folds directly into the pass clear colour and the redundant full-viewport fill
+draw is skipped; the command still counts in its element row while emitting zero drawn instances.
+On fixed-extent targets the core performs this fold at intake; on window targets whose swapchain
+extent may change during acquisition, the core keeps instance 0 with its covered extent so the
+backend folds it only when the acquired swapchain fits within that cover and falls back to the
+original clear plus drawing instance 0 if the swapchain grew.
 
 A shadow is the rounded box blurred analytically: its alpha at a point is the Gaussian's integral
 past the point's distance from the box, the deviation half the blur. Text at whole pixel sizes is
@@ -191,7 +206,15 @@ as far as its rim may read there, and by the blur's own taps. The rim reads outw
 that is positive; read inward, at a depth `d` inside the edge, it reads `-reach k^2 + scatter k`
 further in, `k = 1 - d / band`, which passes the lens's far side only where the lens is thinner than
 that and `d` together. Each lens's region takes its own such reach; a lens drawn in at a fold, whose
-outline is no box, takes the whole of its reach and scatter.
+outline is no box, takes the whole of its reach and scatter. Setting `umber_lens.rim_curve` in
+`(0, 1]` shapes the rim into a curved-edge optical meniscus tapered along straight sides: let
+`local = p - centre` and `inner = max(half_size - min(r_corner, min(half_size.x, half_size.y)), 0)`
+using the quadrant's corner radius `r_corner`; along the longer straight edge (`inner.x >= inner.y`
+and `abs(local.x) < inner.x`, or symmetrically along `y`), let
+`edge_pos = clamp(1 - abs(local.x) / max(inner.x, 1), 0, 1)` (0 on curved ends, 1 at straight-edge
+midpoints) and `taper = 1 - 0.45 * rim_curve * (edge_pos^2 * (3 - 2 * edge_pos))`, giving
+`bend_k = lerp(k^2, k^3, rim_curve) * taper` and `scatter_k = lerp(k, k^2, 0.5 * rim_curve) * taper`
+(`rim_curve == 0` leaves `k^2` and `k` unchanged).
 The host chooses a tier with `umber_glass_mode` for subsequent Vulkan and WebGPU frames. Full
 is the default and samples out to four Gaussian standard deviations on each axis. Reduced
 keeps the same downsampling and refraction, and truncates the Gaussian at two standard
@@ -212,12 +235,18 @@ in a frame draw their fallbacks. `umber_faults` draws lenses with deliberate fau
 their quality can be shown catching each: the dither left out, averaging down four times too far,
 averaging down by one read a texel without the tent, and the blur left out.
 
-All instances of a frame come from one shader: a quad per instance, its shape decided in the
-fragment shader from the instance's kind, its textures indexed from one array (in WGSL, from a page
-of them; see [The backend contract](#the-backend-contract)). A frame is one draw
-call per stretch between lens backdrops and punches. A punch, as a transparent window's see-through
-region is cleared, takes away what lies beneath by its rounded box's coverage, colour and alpha
-alike, through a pipeline of the same shader whose blend keeps only what the coverage leaves.
+All instances of a frame share one vertex shader and instance buffer. Backends declare whether they
+split draw ops by primitive kind (`split_pipelines`) while preserving strict painter's order: on
+paged Vulkan and WebGPU (`split_pipelines = true`), draws split across `flat` (`UMBER_FILL`,
+`UMBER_GRADIENT`, `UMBER_BORDER`, plus unblurred shadows), `solid` (`UMBER_ARC`, blurred
+`UMBER_SHADOW`), `textured` (`UMBER_IMAGE`, `UMBER_GLYPH`), `lens` (`UMBER_LENS`), and `punch`
+(`UMBER_PUNCH`, sharing `flat`'s shader with punch blending) so untextured pipelines declare no
+texture bindings for peak occupancy on tile-based GPUs; on bindless Vulkan (`split_pipelines =
+false`), standard shapes and lenses plan directly into one bindless draw run and split only at
+directional/specular borders, punches, and backdrop takes.
+A punch, as a transparent window's see-through region is cleared, takes away what lies beneath by
+its rounded box's coverage, colour and alpha alike, through the punch pipeline whose blend keeps
+only what the coverage leaves.
 
 ## Targets and lifetimes
 
@@ -446,13 +475,20 @@ for direct parity checks and profiling; `0` selects the automatic best path. Vul
   its image through resize, retirement and device recovery.
 * Legacy synchronization uses pipeline barriers, timestamps and queue submissions with timeline
   values for the same frame dependencies.
-* Without bindless indexing, each shape draw binds its instance buffer and sampler in set 0 and up
-  to 16 sampled images in set 1. Its 80-byte push constants map image, glyph and lens slots to the
-  current page. A seventeenth distinct texture starts another draw in the same order. Shape and
+* Without bindless indexing, untextured draws (`flat`, `solid`, `punch`) statically reference no
+  texture bindings; `lens` draws bind their single backdrop texture in set 1 with no page switch;
+  and `textured` draws bind a shared 16-image set 1 page (placing the glyph atlas in slot 0 whenever
+  present so glyphs sample it directly) pre-filled across consecutive textured draws in the stretch
+  and reused across intervening untextured draws, with 80-byte push constants mapping image slots to
+  the current page. A seventeenth distinct texture starts another draw in the same order. Shape and
   glass shading come from the same Slang entry points on both paths.
 * Each in-flight slot recycles a descriptor pool after its submission fence signals. Paged draws
-  allocate a set per page. Lens passes allocate a set per source image when push descriptors are
-  unavailable.
+  allocate a set per page or per lens run. Lens passes allocate a set per source image when push
+  descriptors are unavailable.
+* After a backdrop take breaks the main pass, the resumed `VK_ATTACHMENT_LOAD_OP_LOAD` pass scopes
+  its `renderArea` and scissor to the clamped pixel bounding box of the upcoming draw stretch
+  (keeping the full viewport) and skips opening an empty `LOAD` pass when no visible instances
+  follow.
 
 The front ring holds up to three frames in flight and the background ring holds two. A frame takes a slot of its lane's ring whose
 frame has finished where one has, so it waits for an earlier frame only when every slot it may take
@@ -461,9 +497,13 @@ its frames' serials, which the other lane's frames wait on where they must. Imag
 staged in pages of host memory, 4 MiB or one upload where that is more, a stretch an upload one after
 another; a page starts again once its uploads have finished, and four are kept, so allocating and
 freeing host memory, either of which can stall a frame, happens only as the most staged at once grows.
-Each target is an image of its own the frame draws into (RGBA8, blended in the target's own values,
-as an sRGB-unaware 2D renderer does), which is blitted to a swapchain image or copied out for
-readback. A window target's swapchain is its own: the format asked for, else RGBA8, the target's
+Each target holds an offscreen RGBA8 image (blended in the target's own values, as an sRGB-unaware
+2D renderer does) for backdrop sampling, captures, and non-RGBA8 swapchains. On a window target
+whose swapchain format is `VK_FORMAT_R8G8B8A8_UNORM` with `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`, a
+frame with no backdrop takes and no capture renders directly into the acquired swapchain image and
+transitions it straight to `VK_IMAGE_LAYOUT_PRESENT_SRC_KHR`, bypassing the offscreen image and
+fullscreen blit; frames with lenses, captures, or other swapchain formats render into the offscreen
+image and blit to the swapchain image or copy out for readback. A window target's swapchain is its own: the format asked for, else RGBA8, the target's
 own, then BGRA8; composite alpha premultiplied where the surface offers it and the window is
 transparent, else opaque (`umber_vulkan_window_alpha` says whether the surface offers it), since
 post-multiplied alpha composites straight colour and the target holds premultiplied; present mode
@@ -530,8 +570,9 @@ made outside umber's core: a backend of the application's own through the backen
   Preparation warms lens slots only on devices that support glass. A capture lost with its device
   is drawn again before `umber_target_read` or `umber_target_done` answers. A capture is lost if it draws an image given again or
   dropped since it was kept, if it draws glyphs and an atlas tile was evicted or its text state
-  replaced or closed, or if its lens backdrops are unavailable on the recovered device. A lost
-  capture fails readback and the target reports no captured frame. A replay uses the capture mode
+  replaced or closed, if the target's size or presented swapchain format or readability changed,
+  or if its lens backdrops are unavailable on the recovered device. A lost capture fails readback
+  and the target reports no captured frame. A replay uses the capture mode
   and commands of the original frame and preserves requests armed for the next draw. The Vulkan
   backend borrows atlas pixels only while recording uploads from the attached core. If no device
   opens, or the recovered device cannot present to a window target's surface, the backend is lost

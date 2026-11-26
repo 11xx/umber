@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <threads.h>
 #include <time.h>
 #include <unistd.h>
@@ -22,23 +23,361 @@
 enum { WIDTH = 80, HEIGHT = 42, CHURN = 64, REOPENS = 8 };
 
 static bool zero_extent;
+static bool fail_surface_caps;
+static bool strip_transfer_src;
+static bool force_bgra_only;
+static VkExtent2D forced_extent;
 static bool present_out_of_date;
 static bool lose_device_on_fence_status;
+static int fail_frame_submits;
+static bool fail_all_submits;
+static bool fail_wait_idle;
+static bool force_fence_not_ready;
+static bool fail_wait_fences;
+static VkFence held_fences[16];
+static unsigned held_fence_count;
+static VkFence last_present_fence;
+static bool fail_create_pipelines;
+static bool fail_reset_fences;
+static bool fail_create_fences;
+static bool verify_submit_fences_unsignaled;
+static unsigned destroy_sem_while_wait_failed;
+static unsigned destroyed_sems_count;
+static unsigned acquire_calls;
+static unsigned copy_to_buffer_calls;
+static VkFence last_acquire_fence;
+static VkSemaphore last_acquire_sem;
+static VkFence last_cleanup_fence;
+static VkSemaphore last_cleanup_sem;
+static VkSwapchainKHR last_created_swapchain;
+static VkSwapchainKHR tracked_swapchain;
+static bool track_unconfirmed_destroys;
+static unsigned destroyed_unconfirmed;
+#ifdef UMBER_TEST_WRAP_REALLOC
+static unsigned present_calls;
+static unsigned destroyed_images_buffers;
+static bool fail_all_realloc;
+static unsigned realloc_failures;
+void *__real_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size) {
+    if (fail_all_realloc) {
+        realloc_failures++;
+        return NULL;
+    }
+    return __real_realloc(ptr, size);
+}
+#endif
 
-VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice device,
-                                                                         VkSurfaceKHR surface,
-                                                                         VkSurfaceCapabilitiesKHR *caps) {
-    VkResult result = REAL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(device, surface, caps);
-    if (result == VK_SUCCESS && zero_extent) {
-        caps->currentExtent = (VkExtent2D){0, 0};
-        caps->minImageExtent = (VkExtent2D){0, 0};
+static bool is_held_fence(VkFence fence) {
+    for (unsigned i = 0; i < held_fence_count; i++) {
+        if (held_fences[i] == fence) {
+            return true;
+        }
+    }
+    return false;
+}
+static struct {
+    VkSwapchainKHR swapchain;
+    VkSurfaceKHR surface;
+} live_swapchains[32];
+static unsigned live_swapchain_count;
+static unsigned surface_destroyed_with_live_swapchain;
+static unsigned surfaces_destroyed_count;
+static struct {
+    VkFence fence;
+    VkDevice device;
+} fence_devices[64];
+static unsigned fence_device_count;
+static uint32_t swapchain_gen;
+static uint32_t last_present_gen;
+static uint32_t last_present_index = UINT32_MAX;
+
+static VkDevice device_for_fence(VkFence fence) {
+    for (unsigned i = 0; i < fence_device_count; i++) {
+        if (fence_devices[i].fence == fence) {
+            return fence_devices[i].device;
+        }
+    }
+    return VK_NULL_HANDLE;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
+                                                    const VkAllocationCallbacks *allocator, VkSwapchainKHR *out) {
+    VkResult result = REAL(vkCreateSwapchainKHR)(device, info, allocator, out);
+    if (result == VK_SUCCESS) {
+        swapchain_gen++;
+        last_created_swapchain = *out;
+        if (live_swapchain_count < sizeof live_swapchains / sizeof *live_swapchains) {
+            live_swapchains[live_swapchain_count].swapchain = *out;
+            live_swapchains[live_swapchain_count].surface = info->surface;
+            live_swapchain_count++;
+        }
     }
     return result;
 }
 
+VKAPI_ATTR void VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
+                                                 const VkAllocationCallbacks *allocator) {
+    if (track_unconfirmed_destroys && swapchain == tracked_swapchain) {
+        destroyed_unconfirmed++;
+    }
+    for (unsigned i = 0; i < live_swapchain_count; i++) {
+        if (live_swapchains[i].swapchain == swapchain) {
+            live_swapchains[i] = live_swapchains[--live_swapchain_count];
+            break;
+        }
+    }
+    REAL(vkDestroySwapchainKHR)(device, swapchain, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
+                                               const VkAllocationCallbacks *allocator) {
+    surfaces_destroyed_count++;
+    for (unsigned i = 0; i < live_swapchain_count; i++) {
+        if (live_swapchains[i].surface == surface) {
+            surface_destroyed_with_live_swapchain++;
+            break;
+        }
+    }
+    REAL(vkDestroySurfaceKHR)(instance, surface, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                         const VkGraphicsPipelineCreateInfo *infos,
+                                                         const VkAllocationCallbacks *allocator,
+                                                         VkPipeline *pipelines) {
+    if (fail_create_pipelines) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return REAL(vkCreateGraphicsPipelines)(device, cache, count, infos, allocator, pipelines);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                                                     VkSemaphore semaphore, VkFence fence, uint32_t *index) {
+    acquire_calls++;
+    if (verify_submit_fences_unsignaled && fence != VK_NULL_HANDLE) {
+        assert(REAL(vkGetFenceStatus)(device, fence) == VK_NOT_READY);
+    }
+    VkResult r = REAL(vkAcquireNextImageKHR)(device, swapchain, timeout, semaphore, fence, index);
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+        last_acquire_sem = semaphore;
+        last_acquire_fence = fence;
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice device,
+                                                                         VkSurfaceKHR surface,
+                                                                         VkSurfaceCapabilitiesKHR *caps) {
+    if (fail_surface_caps) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    VkResult result = REAL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(device, surface, caps);
+    if (result == VK_SUCCESS && zero_extent) {
+        caps->currentExtent = (VkExtent2D){0, 0};
+        caps->minImageExtent = (VkExtent2D){0, 0};
+    } else if (result == VK_SUCCESS && forced_extent.width > 0 && forced_extent.height > 0) {
+        caps->currentExtent = forced_extent;
+    }
+    if (result == VK_SUCCESS && strip_transfer_src) {
+        caps->supportedUsageFlags &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice device, VkSurfaceKHR surface,
+                                                                    uint32_t *count, VkSurfaceFormatKHR *formats) {
+    if (!force_bgra_only) {
+        return REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(device, surface, count, formats);
+    }
+    uint32_t n = 0;
+    VkResult r = REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(device, surface, &n, NULL);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    VkSurfaceFormatKHR all[32];
+    if (n > 32) {
+        n = 32;
+    }
+    r = REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(device, surface, &n, all);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+        return r;
+    }
+    VkSurfaceFormatKHR filtered[32];
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (all[i].format != VK_FORMAT_R8G8B8A8_UNORM) {
+            filtered[out++] = all[i];
+        }
+    }
+    if (formats == NULL) {
+        *count = out;
+        return VK_SUCCESS;
+    }
+    uint32_t copy = out < *count ? out : *count;
+    memcpy(formats, filtered, copy * sizeof *formats);
+    *count = copy;
+    return copy < out ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits,
+                                             VkFence fence) {
+    if (verify_submit_fences_unsignaled && fence != VK_NULL_HANDLE) {
+        VkDevice dev = device_for_fence(fence);
+        assert(dev != VK_NULL_HANDLE && REAL(vkGetFenceStatus)(dev, fence) == VK_NOT_READY);
+    }
+    if (fail_all_submits) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (fail_frame_submits > 0 && count > 0 && submits[0].commandBufferCount > 0) {
+        fail_frame_submits--;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    VkResult r = REAL(vkQueueSubmit)(queue, count, submits, fence);
+    if (r == VK_SUCCESS && count > 0 && submits[0].commandBufferCount == 0 && submits[0].waitSemaphoreCount == 1) {
+        last_cleanup_fence = fence;
+        last_cleanup_sem = submits[0].pWaitSemaphores[0];
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits,
+                                              VkFence fence) {
+    if (verify_submit_fences_unsignaled && fence != VK_NULL_HANDLE) {
+        VkDevice dev = device_for_fence(fence);
+        assert(dev != VK_NULL_HANDLE && REAL(vkGetFenceStatus)(dev, fence) == VK_NOT_READY);
+    }
+    if (fail_all_submits) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (fail_frame_submits > 0 && count > 0 && submits[0].commandBufferInfoCount > 0) {
+        fail_frame_submits--;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    VkResult r = REAL(vkQueueSubmit2)(queue, count, submits, fence);
+    if (r == VK_SUCCESS && count > 0 && submits[0].commandBufferInfoCount == 0 &&
+        submits[0].waitSemaphoreInfoCount == 1) {
+        last_cleanup_fence = fence;
+        last_cleanup_sem = submits[0].pWaitSemaphoreInfos[0].semaphore;
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateFence(VkDevice device, const VkFenceCreateInfo *info,
+                                             const VkAllocationCallbacks *allocator, VkFence *fence) {
+    if (fail_create_fences) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    VkResult r = REAL(vkCreateFence)(device, info, allocator, fence);
+    if (r == VK_SUCCESS && fence != NULL && *fence != VK_NULL_HANDLE) {
+        for (unsigned i = 0; i < fence_device_count; i++) {
+            if (fence_devices[i].fence == *fence) {
+                fence_devices[i].device = device;
+                return r;
+            }
+        }
+        if (fence_device_count < sizeof fence_devices / sizeof *fence_devices) {
+            fence_devices[fence_device_count].fence = *fence;
+            fence_devices[fence_device_count].device = device;
+            fence_device_count++;
+        }
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice device, uint32_t count, const VkFence *fences) {
+    if (fail_reset_fences) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return REAL(vkResetFences)(device, count, fences);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all,
+                                               uint64_t timeout) {
+    if (fail_wait_fences) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (is_held_fence(fences[i])) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
+    return REAL(vkWaitForFences)(device, count, fences, all, timeout);
+}
+
+#ifdef UMBER_TEST_WRAP_REALLOC
+VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice device, VkImage img, const VkAllocationCallbacks *allocator) {
+    if (track_unconfirmed_destroys) {
+        destroyed_images_buffers++;
+    }
+    REAL(vkDestroyImage)(device, img, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buf, const VkAllocationCallbacks *allocator) {
+    if (track_unconfirmed_destroys) {
+        destroyed_images_buffers++;
+    }
+    REAL(vkDestroyBuffer)(device, buf, allocator);
+}
+#endif
+
+VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) {
+    if (fail_wait_idle) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return REAL(vkDeviceWaitIdle)(device);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks *allocator) {
+    if (track_unconfirmed_destroys &&
+        (fence == last_cleanup_fence || fence == last_acquire_fence)) {
+        destroyed_unconfirmed++;
+    }
+    for (unsigned i = 0; i < fence_device_count; i++) {
+        if (fence_devices[i].fence == fence) {
+            fence_devices[i] = fence_devices[--fence_device_count];
+            break;
+        }
+    }
+    REAL(vkDestroyFence)(device, fence, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(VkDevice device, VkSemaphore semaphore,
+                                              const VkAllocationCallbacks *allocator) {
+    destroyed_sems_count++;
+    if (fail_wait_idle) {
+        destroy_sem_while_wait_failed++;
+    }
+    if (track_unconfirmed_destroys &&
+        (semaphore == last_cleanup_sem || semaphore == last_acquire_sem)) {
+        destroyed_unconfirmed++;
+    }
+    REAL(vkDestroySemaphore)(device, semaphore, allocator);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator) {
+    if (track_unconfirmed_destroys) {
+        destroyed_unconfirmed++;
+    }
+    REAL(vkDestroyDevice)(device, allocator);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info) {
+#ifdef UMBER_TEST_WRAP_REALLOC
+    present_calls++;
+#endif
     assert((info->pNext == NULL) == (test_profile == NOTE_10));
     if (!present_out_of_date) {
+        if (info->swapchainCount > 0 && info->pImageIndices != NULL) {
+            last_present_gen = swapchain_gen;
+            last_present_index = info->pImageIndices[0];
+        }
+        const VkSwapchainPresentFenceInfoKHR *fenced = info->pNext;
+        if (fenced != NULL && fenced->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR &&
+            fenced->swapchainCount > 0 && fenced->pFences != NULL) {
+            last_present_fence = fenced->pFences[0];
+        }
         return REAL(vkQueuePresentKHR)(queue, info);
     }
     present_out_of_date = false;
@@ -70,6 +409,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) {
+    if (force_fence_not_ready || is_held_fence(fence)) {
+        return VK_NOT_READY;
+    }
     if (!lose_device_on_fence_status) {
         return REAL(vkGetFenceStatus)(device, fence);
     }
@@ -79,17 +421,20 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) 
 }
 
 static VkImage blit_destination;
+static unsigned blit_calls;
 static bool read_from_swapchain;
 
 VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout,
                                          VkImage dst, VkImageLayout dst_layout, uint32_t count,
                                          const VkImageBlit *regions, VkFilter filter) {
     blit_destination = dst;
+    blit_calls++;
     REAL(vkCmdBlitImage)(cmd, src, src_layout, dst, dst_layout, count, regions, filter);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer cmd, VkImage src, VkImageLayout layout,
                                                  VkBuffer dst, uint32_t count, const VkBufferImageCopy *regions) {
+    copy_to_buffer_calls++;
     read_from_swapchain = src == blit_destination;
     REAL(vkCmdCopyImageToBuffer)(cmd, src, layout, dst, count, regions);
 }
@@ -98,10 +443,16 @@ typedef struct {
     struct wl_display *server;
     struct wl_listener disconnect;
     thrd_t thread;
+    mtx_t lock;
     struct wl_display *display;
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     unsigned resized_surfaces;
+    uint8_t *pixels;
+    size_t pixel_cap;
+    int32_t pixel_w;
+    int32_t pixel_h;
+    uint32_t pixel_format;
 } wayland;
 
 typedef struct {
@@ -109,7 +460,7 @@ typedef struct {
     struct wl_resource *buffer;
     struct wl_listener buffer_destroyed;
     struct wl_list callbacks;
-    int32_t committed[2][2];
+    int32_t committed[32][2];
     unsigned commits;
 } pending_surface;
 
@@ -166,10 +517,33 @@ static void commit(struct wl_client *client, struct wl_resource *resource) {
     pending_surface *pending = wl_resource_get_user_data(resource);
     if (pending->buffer != NULL) {
         struct wl_shm_buffer *shm = wl_shm_buffer_get(pending->buffer);
-        assert(shm != NULL && pending->commits < 2);
-        pending->committed[pending->commits][0] = wl_shm_buffer_get_width(shm);
-        pending->committed[pending->commits][1] = wl_shm_buffer_get_height(shm);
+        assert(shm != NULL && pending->commits < 32);
+        int32_t w = wl_shm_buffer_get_width(shm);
+        int32_t h = wl_shm_buffer_get_height(shm);
+        int32_t stride = wl_shm_buffer_get_stride(shm);
+        uint32_t fmt = wl_shm_buffer_get_format(shm);
+        pending->committed[pending->commits][0] = w;
+        pending->committed[pending->commits][1] = h;
         pending->commits++;
+        wl_shm_buffer_begin_access(shm);
+        const uint8_t *src = wl_shm_buffer_get_data(shm);
+        wayland *wl = pending->wl;
+        mtx_lock(&wl->lock);
+        size_t need = (size_t)w * (size_t)h * 4;
+        if (need > wl->pixel_cap) {
+            uint8_t *grown = realloc(wl->pixels, need);
+            assert(grown != NULL);
+            wl->pixels = grown;
+            wl->pixel_cap = need;
+        }
+        for (int32_t row = 0; row < h; row++) {
+            memcpy(wl->pixels + (size_t)row * (size_t)w * 4, src + (size_t)row * (size_t)stride, (size_t)w * 4);
+        }
+        wl->pixel_w = w;
+        wl->pixel_h = h;
+        wl->pixel_format = fmt;
+        mtx_unlock(&wl->lock);
+        wl_shm_buffer_end_access(shm);
         wl_buffer_send_release(pending->buffer);
         clear_buffer(pending);
         finish_callbacks(pending, true);
@@ -192,8 +566,7 @@ static void destroy_surface(struct wl_resource *resource) {
     if (pending->commits > 0) {
         assert(pending->committed[0][0] == WIDTH && pending->committed[0][1] == HEIGHT);
     }
-    if (pending->commits == 2) {
-        assert(pending->committed[1][0] == WIDTH + 3 && pending->committed[1][1] == HEIGHT + 2);
+    if (pending->commits == 2 && pending->committed[1][0] == WIDTH + 3 && pending->committed[1][1] == HEIGHT + 2) {
         pending->wl->resized_surfaces++;
     }
     clear_buffer(pending);
@@ -241,10 +614,13 @@ static void global(void *data, struct wl_registry *registry, uint32_t name, cons
 static void global_remove(void *data, struct wl_registry *registry, uint32_t name) {}
 
 static void wayland_open(wayland *wl) {
+    assert(mtx_init(&wl->lock, mtx_plain) == thrd_success);
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
     wl->server = wl_display_create();
     assert(wl->server != NULL && wl_display_init_shm(wl->server) == 0);
+    assert(wl_display_add_shm_format(wl->server, WL_SHM_FORMAT_ABGR8888) != NULL);
+    assert(wl_display_add_shm_format(wl->server, WL_SHM_FORMAT_XBGR8888) != NULL);
     assert(wl_global_create(wl->server, &wl_compositor_interface, 4, wl, bind_compositor) != NULL);
     struct wl_client *client = wl_client_create(wl->server, sockets[0]);
     assert(client != NULL);
@@ -266,6 +642,26 @@ static void wayland_close(wayland *wl) {
     wl_display_disconnect(wl->display);
     assert(thrd_join(wl->thread, NULL) == thrd_success);
     wl_display_destroy(wl->server);
+    free(wl->pixels);
+    mtx_destroy(&wl->lock);
+}
+
+static void read_shm_pixel(wayland *wl, int x, int y, uint8_t rgba[4]) {
+    mtx_lock(&wl->lock);
+    assert(wl->pixels != NULL && x >= 0 && x < wl->pixel_w && y >= 0 && y < wl->pixel_h);
+    const uint8_t *p = wl->pixels + ((size_t)y * (size_t)wl->pixel_w + (size_t)x) * 4;
+    if (wl->pixel_format == WL_SHM_FORMAT_ABGR8888 || wl->pixel_format == WL_SHM_FORMAT_XBGR8888) {
+        rgba[0] = p[0];
+        rgba[1] = p[1];
+        rgba[2] = p[2];
+        rgba[3] = p[3];
+    } else {
+        rgba[0] = p[2];
+        rgba[1] = p[1];
+        rgba[2] = p[0];
+        rgba[3] = p[3];
+    }
+    mtx_unlock(&wl->lock);
 }
 
 static void check_destroyed_attachment(wayland *wl) {
@@ -406,6 +802,1011 @@ static void check_skipped_present(wayland *wl, umber_backend *b, umber *g) {
     wl_surface_destroy(win.surface);
     assert(wl_display_roundtrip(wl->display) >= 0);
     puts("Wayland frame callback re-arm OK (zero extent and out-of-date present)");
+}
+
+static bool draw_frame(umber *g, umber_target *t, window *win, const umber_frame *fr, umber_record *rec, bool *done) {
+    static const struct wl_callback_listener listener = {frame_done};
+    struct wl_callback *callback = wl_surface_frame(win->surface);
+    assert(wl_callback_add_listener(callback, &listener, done) == 0);
+    if (umber_draw(g, t, fr, rec) != 1) {
+        fprintf(stderr, "draw: %s\n", umber_error(g));
+        assert(false);
+    }
+    if (!umber_vulkan_window_presented(t)) {
+        wl_callback_destroy(callback);
+        return false;
+    }
+    return true;
+}
+
+static void check_direct_and_lens_transitions(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    const umber_lens lens = {.deviation = 4.0f,
+                             .reach = 4.0f,
+                             .band = 6.0f,
+                             .scatter = 0.5f,
+                             .opacity = 1.0f,
+                             .tint = {1.0f, 1.0f, 1.0f, 0.2f},
+                             .backdrop = 1,
+                             .fallbacks = 1};
+    const umber_command lensed_cmds[] = {
+        {.kind = UMBER_GRADIENT,
+         .x = 0,
+         .y = 0,
+         .w = WIDTH,
+         .h = HEIGHT,
+         .colour = RGBA(40, 80, 200, 255),
+         .colour2 = RGBA(200, 80, 40, 255)},
+        {.kind = UMBER_LENS, .x = 12, .y = 8, .w = 48, .h = 24, .radii = {12, 12, 12, 12}, .ref = 0},
+        {.kind = UMBER_FILL, .x = 12, .y = 8, .w = 48, .h = 24, .colour = RGBA(255, 0, 255, 255)},
+    };
+    const umber_frame lensed = {.commands = lensed_cmds, .count = 3, .lenses = &lens, .lens_count = 1};
+    bool is_rgba8 = strstr(umber_vulkan_describe_target(t), "format=37 ") != NULL;
+    assert(is_rgba8);
+    uint32_t gen = swapchain_gen;
+    uint32_t direct_mask = 0, lensed_mask = 0;
+    unsigned direct_reused = 0, lensed_reused = 0;
+    /* Groups of 3 plus alternating frames exercise same-generation index reuse within and across modes. */
+    static const bool IS_LENSED[16] = {
+        false, false, false, true,  true,  true,  false, true,
+        false, true,  false, false, false, true,  true,  true,
+    };
+    for (size_t step = 0; step < sizeof IS_LENSED / sizeof *IS_LENSED; step++) {
+        unsigned blits = blit_calls;
+        bool done = false;
+        if (!IS_LENSED[step]) {
+            assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+            assert(blit_calls == blits);
+            assert(last_present_gen == gen && last_present_index < 32u);
+            uint32_t bit = 1u << last_present_index;
+            if (direct_mask & bit) {
+                direct_reused++;
+            }
+            direct_mask |= bit;
+            uint8_t corner[4], fill_px[4], border_px[4];
+            read_shm_pixel(wl, 0, 0, corner);
+            read_shm_pixel(wl, 30, 14, fill_px);
+            read_shm_pixel(wl, 64, 10, border_px);
+            assert(corner[0] == 0 && corner[1] == 0 && corner[2] == 0 && corner[3] == 0);
+            assert(fill_px[0] == 110 && fill_px[1] == 40 && fill_px[2] == 20 && fill_px[3] == 128);
+            assert(border_px[0] == 0 && border_px[1] > 150 && border_px[2] == 0 && border_px[3] > 150);
+        } else {
+            assert(draw_frame(g, t, &win, &lensed, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+            assert(blit_calls == blits + 1);
+            assert(last_present_gen == gen && last_present_index < 32u);
+            uint32_t bit = 1u << last_present_index;
+            if (lensed_mask & bit) {
+                lensed_reused++;
+            }
+            lensed_mask |= bit;
+            uint8_t lens_px[4];
+            read_shm_pixel(wl, 36, 20, lens_px);
+            assert(lens_px[3] == 255 && lens_px[0] > 80 && lens_px[2] > 80 && !(lens_px[0] == 255 && lens_px[1] == 0));
+        }
+    }
+    assert(swapchain_gen == gen && direct_reused > 0 && lensed_reused > 0 && (direct_mask & lensed_mask) != 0);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland direct-to-swapchain <-> lensed transitions OK (pixels + same-generation index reuse verified)");
+}
+
+static void check_swapchain_growth_clear_fold(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS);
+    const umber_command red_fill = {
+        .kind = UMBER_FILL, .element = 0, .x = 0, .y = 0, .w = 81, .h = 42, .colour = RGBA(255, 0, 0, 255)};
+    const umber_frame fr = {.commands = &red_fill, .count = 1, .clear = RGBA(0, 0, 255, 255)};
+
+    /* Steady-state matching extent folds the opaque red fill (including element 0) with zero draws/pixels. */
+    bool done = false;
+    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(rec->draws == 0 && rec->instances == 0 && rec->kind_instances[UMBER_STAT_FILL] == 0 &&
+           rec->kind_pixels[UMBER_STAT_FILL] == 0);
+    assert(rec->element_count == 1 && rec->elements[0].element == 0 && rec->elements[0].commands == 1 &&
+           rec->elements[0].instances == 0 && rec->elements[0].pixels == 0);
+    uint8_t p[4];
+    read_shm_pixel(wl, 40, 20, p);
+    assert(p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255);
+    read_shm_pixel(wl, 79, 41, p);
+    assert(p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255);
+
+    /* Surface growth during acquire (81x42 -> 128x64) falls back to blue clear + drawing the 81x42 red fill. */
+    assert(umber_target_resize(t, 81, 42));
+    forced_extent = (VkExtent2D){128, 64};
+    done = false;
+    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    forced_extent = (VkExtent2D){0, 0};
+    assert(rec->draws == 1 && rec->instances == 1 && rec->kind_instances[UMBER_STAT_FILL] == 1);
+    assert(rec->element_count == 1 && rec->elements[0].element == 0 && rec->elements[0].commands == 1 &&
+           rec->elements[0].instances == 1 && rec->elements[0].pixels > 0);
+    mtx_lock(&wl->lock);
+    assert(wl->pixel_w == 128 && wl->pixel_h == 64);
+    mtx_unlock(&wl->lock);
+    read_shm_pixel(wl, 40, 20, p);
+    assert(p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255);
+    read_shm_pixel(wl, 100, 20, p);
+    assert(p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255);
+
+    /* Same swapchain growth on the offscreen/captured path preserves blue outside the 81x42 fill. */
+    assert(umber_target_resize(t, 81, 42));
+    umber_target_capture(t);
+    forced_extent = (VkExtent2D){128, 64};
+    done = false;
+    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    forced_extent = (VkExtent2D){0, 0};
+    assert(rec->draws == 1 && rec->instances == 1);
+    int cw = 0, ch = 0;
+    assert(umber_target_captured(t, &cw, &ch) == 1 && cw == 128 && ch == 64);
+    uint8_t cap_buf[128 * 64 * 4];
+    assert(umber_target_read(t, cap_buf, sizeof cap_buf) == 1);
+    assert(memcmp(cap_buf + (20 * 128 + 40) * 4, (uint8_t[]){255, 0, 0, 255}, 4) == 0);
+    assert(memcmp(cap_buf + (20 * 128 + 100) * 4, (uint8_t[]){0, 0, 255, 255}, 4) == 0);
+
+    umber_recording(g, 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland swapchain-growth clear folding OK (steady fold + element 0 + resize fallback)");
+}
+
+static void check_window_clear_fold_nan_and_saturation(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    char why[256] = "";
+    umber_target *fixed = umber_offscreen_target(b, WIDTH, HEIGHT, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    umber_record *frec = calloc(1, sizeof *frec);
+    assert(fixed != NULL && rec != NULL && frec != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS);
+
+    /* NaN geometry/radii fills must never fold into clear on window targets. */
+    umber_command nan_cmds[3] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = NAN, .h = HEIGHT, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = NAN, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_FILL,
+         .x = 0,
+         .y = 0,
+         .w = WIDTH,
+         .h = HEIGHT,
+         .radii = {NAN, 0, 0, 0},
+         .colour = RGBA(255, 0, 0, 255)},
+    };
+    for (int k = 0; k < 3; k++) {
+        umber_frame nf = {.commands = &nan_cmds[k], .count = 1, .clear = RGBA(0, 0, 255, 255)};
+        bool done = false;
+        assert(draw_frame(g, t, &win, &nf, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(rec->instances == (k == 2 ? 1u : 0u) && rec->draws == (k == 2 ? 1u : 0u));
+        if (k < 2) {
+            uint8_t p[4];
+            read_shm_pixel(wl, 40, 20, p);
+            assert(p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255);
+        }
+    }
+
+    /* Extreme finite coordinates and negative radii must never fold on window targets. */
+    umber_command extreme_cmds[2] = {
+        {.kind = UMBER_FILL, .x = -1e9f, .y = -1e9f, .w = 2e9f, .h = 2e9f, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_FILL,
+         .x = 0,
+         .y = 0,
+         .w = WIDTH,
+         .h = HEIGHT,
+         .radii = {-16777216.0f, -16777216.0f, -16777216.0f, -16777216.0f},
+         .colour = RGBA(255, 0, 0, 255)},
+    };
+    for (int k = 0; k < 2; k++) {
+        umber_frame ef = {.commands = &extreme_cmds[k], .count = 1, .clear = RGBA(0, 0, 255, 255)};
+        bool done = false;
+        assert(draw_frame(g, t, &win, &ef, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(rec->instances == 1 && rec->draws == 1 && rec->kind_instances[UMBER_STAT_FILL] == 1);
+        if (k == 0) {
+            uint8_t p[4];
+            read_shm_pixel(wl, 40, 20, p);
+            assert(p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255);
+        }
+    }
+
+    /* Foldable 80x42 fill + four 2e9x2e9 fills (16e18 px) must report exact unsaturated pixels. */
+    umber_command huge[5];
+    huge[0] = (umber_command){
+        .kind = UMBER_FILL, .element = 5, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(200, 40, 40, 255)};
+    for (int i = 1; i < 5; i++) {
+        huge[i] = (umber_command){
+            .kind = UMBER_FILL, .element = 5, .x = -1e9f, .y = -1e9f, .w = 2e9f, .h = 2e9f, .colour = RGBA(200, 40, 40, 255)};
+    }
+    umber_frame hfr = {.commands = huge, .count = 5, .clear = RGBA(0, 0, 0, 255)};
+    bool done = false;
+    assert(draw_frame(g, t, &win, &hfr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(umber_draw(g, fixed, &hfr, frec) && umber_finish(g, frec));
+    assert(rec->instances == 4 && rec->kind_instances[UMBER_STAT_FILL] == 4);
+    assert(rec->kind_pixels[UMBER_STAT_FILL] == UINT64_C(16000000000000000000));
+    assert(rec->elements[0].instances == 4 && rec->elements[0].pixels == UINT64_C(16000000000000000000));
+    assert(rec->kind_pixels[UMBER_STAT_FILL] == frec->kind_pixels[UMBER_STAT_FILL]);
+    assert(rec->elements[0].pixels == frec->elements[0].pixels);
+
+    /* Foldable 16384x16384 fill + fills crossing UINT64_MAX only with fill 0 must omit fill 0 without saturation. */
+    umber_command sat[7];
+    sat[0] = (umber_command){
+        .kind = UMBER_FILL, .element = 5, .x = 0, .y = 0, .w = 16384, .h = 16384, .colour = RGBA(200, 40, 40, 255)};
+    for (int i = 1; i < 5; i++) {
+        sat[i] = huge[i];
+    }
+    sat[5] = (umber_command){.kind = UMBER_FILL,
+                             .element = 5,
+                             .x = -1e9f,
+                             .y = -611685952.0f,
+                             .w = 2e9f,
+                             .h = 1223371904.0f,
+                             .colour = RGBA(200, 40, 40, 255)};
+    sat[6] = (umber_command){
+        .kind = UMBER_FILL, .element = 5, .x = 0, .y = 0, .w = 1000000, .h = 265600, .colour = RGBA(200, 40, 40, 255)};
+    umber_frame sfr = {.commands = sat, .count = 7, .clear = RGBA(0, 0, 0, 255)};
+    done = false;
+    assert(draw_frame(g, t, &win, &sfr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(umber_draw(g, fixed, &sfr, frec) && umber_finish(g, frec));
+    const uint64_t want_sat = UINT64_C(18446744073602531204);
+    assert(rec->instances == 6 && rec->kind_instances[UMBER_STAT_FILL] == 6);
+    assert(rec->kind_pixels[UMBER_STAT_FILL] == want_sat && rec->elements[0].pixels == want_sat);
+    assert(rec->kind_pixels[UMBER_STAT_FILL] == frec->kind_pixels[UMBER_STAT_FILL]);
+    assert(rec->elements[0].pixels == frec->elements[0].pixels);
+
+    umber_recording(g, 0);
+    umber_forget_record(g, rec);
+    umber_forget_record(g, frec);
+    free(rec);
+    free(frec);
+    umber_target_close(fixed);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland clear-fold NaN rejection and unsaturated pixel accounting OK");
+}
+
+typedef struct {
+    unsigned calls;
+    uint32_t instances;
+    uint32_t fill_instances;
+    uint32_t elem_instances;
+} overlay_probe;
+
+static void record_overlay_probe(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    (void)sink;
+    overlay_probe *p = data;
+    p->calls++;
+    p->instances = view->record->instances;
+    p->fill_instances = view->record->kind_instances[UMBER_STAT_FILL];
+    p->elem_instances = view->record->element_count > 0 ? view->record->elements[0].instances : 0;
+}
+
+static void check_window_clear_fold_overlay_and_skip(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS);
+    overlay_probe probe = {0};
+    assert(umber_overlay(g, record_overlay_probe, &probe));
+
+    /* Ordinary 5x5 fill at (0,0) on 80x42 window: overlay callback and returned record both see 1 instance. */
+    const umber_command small_cmd = {
+        .kind = UMBER_FILL, .element = 9, .x = 0, .y = 0, .w = 5, .h = 5, .colour = RGBA(255, 0, 0, 255)};
+    const umber_frame small_fr = {.commands = &small_cmd, .count = 1, .clear = RGBA(0, 0, 255, 255)};
+    bool done = false;
+    assert(draw_frame(g, t, &win, &small_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(probe.calls == 1 && probe.instances == 1 && probe.fill_instances == 1 && probe.elem_instances == 1);
+    assert(rec->draws == 1 && rec->instances == 1 && rec->kind_instances[UMBER_STAT_FILL] == 1);
+    assert(rec->element_count == 1 && rec->elements[0].instances == 1 && rec->elements[0].pixels > 0);
+
+    /* Skipped (zero extent) and failed (surface caps error) frames must preserve the planned fill count. */
+    const umber_command full81 = {
+        .kind = UMBER_FILL, .element = 11, .x = 0, .y = 0, .w = 81, .h = 42, .colour = RGBA(255, 0, 0, 255)};
+    const umber_frame fr81 = {.commands = &full81, .count = 1, .clear = RGBA(0, 0, 255, 255)};
+    assert(umber_target_resize(t, 81, 42));
+    zero_extent = true;
+    assert(umber_draw(g, t, &fr81, rec) == 1 && !umber_vulkan_window_presented(t));
+    zero_extent = false;
+    assert((rec->flags & UMBER_RECORD_SKIPPED) != 0);
+    assert(probe.calls == 2 && probe.instances == 1 && probe.fill_instances == 1 && probe.elem_instances == 1);
+    assert(rec->instances == 1 && rec->kind_instances[UMBER_STAT_FILL] == 1 && rec->elements[0].instances == 1 &&
+           rec->elements[0].pixels > 0);
+
+    fail_surface_caps = true;
+    assert(umber_draw(g, t, &fr81, rec) == 0 && !umber_vulkan_window_presented(t));
+    fail_surface_caps = false;
+    assert(probe.calls == 3 && probe.instances == 1 && probe.fill_instances == 1 && probe.elem_instances == 1);
+    assert(rec->instances == 1 && rec->kind_instances[UMBER_STAT_FILL] == 1 && rec->elements[0].instances == 1 &&
+           rec->elements[0].pixels > 0);
+
+    assert(umber_overlay(g, NULL, NULL));
+    umber_recording(g, 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland clear-fold overlay visibility and skipped/failed count preservation OK");
+}
+
+static void check_recovered_capture_size_change(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    const umber_command red_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(255, 0, 0, 255)};
+    const umber_frame red_fr = {.commands = &red_cmd, .count = 1, .clear = RGBA(0, 0, 255, 255)};
+    uint8_t buf[WIDTH * HEIGHT * 4];
+    int w = 0, h = 0;
+
+    for (int mode = 0; mode < 3; mode++) {
+        assert(umber_target_resize(t, WIDTH, HEIGHT));
+        if (mode == 1) {
+            assert(umber_vulkan_capture_presented(t) == VK_FORMAT_R8G8B8A8_UNORM);
+        } else {
+            umber_target_capture(t);
+        }
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(umber_target_captured(t, &w, &h) == 1 && w == WIDTH && h == HEIGHT);
+
+        /* Surface reports swapped 42x80 (identical byte count!) during recovery -> invalidate before acquire. */
+        forced_extent = (VkExtent2D){HEIGHT, WIDTH};
+        lose_device_on_fence_status = true;
+        unsigned acquires_before = acquire_calls;
+        if (mode == 2) {
+            assert(umber_target_done(t) == 0 && !lose_device_on_fence_status);
+        } else {
+            assert(umber_target_read(t, buf, sizeof buf) == 0 && !lose_device_on_fence_status);
+        }
+        forced_extent = (VkExtent2D){0, 0};
+        assert(acquire_calls == acquires_before);
+        assert(umber_target_captured(t, &w, &h) == 0 && w == 0 && h == 0);
+        assert(umber_target_done(t) == 0);
+        assert(umber_target_read(t, buf, sizeof buf) == 0);
+    }
+
+    /* Target remains healthy for subsequent draws after invalidated capture recovery. */
+    assert(umber_target_resize(t, WIDTH, HEIGHT));
+    bool done = false;
+    assert(draw_frame(g, t, &win, &red_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland recovered capture size-change invalidation OK (80x42 -> 42x80)");
+}
+
+static void check_recovered_presented_format_change(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    const umber_command red_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(255, 0, 0, 255)};
+    const umber_frame red_fr = {.commands = &red_cmd, .count = 1, .clear = RGBA(0, 0, 255, 255)};
+    uint8_t buf[WIDTH * HEIGHT * 4];
+    int w = 0, h = 0;
+
+    for (int mode = 0; mode < 3; mode++) {
+        assert(umber_target_resize(t, WIDTH, HEIGHT));
+        assert(umber_vulkan_capture_presented(t) == VK_FORMAT_R8G8B8A8_UNORM);
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(umber_target_captured(t, &w, &h) == 1 && w == WIDTH && h == HEIGHT);
+
+        /* Same 80x42 extent, but recovery changes format RGBA8->BGRA8 (modes 0/1) or drops TRANSFER_SRC (mode 2). */
+        force_bgra_only = mode < 2;
+        strip_transfer_src = mode == 2;
+        lose_device_on_fence_status = true;
+        unsigned acquires_before = acquire_calls;
+        if (mode == 1) {
+            assert(umber_target_done(t) == 0 && !lose_device_on_fence_status);
+        } else {
+            assert(umber_target_read(t, buf, sizeof buf) == 0 && !lose_device_on_fence_status);
+        }
+        force_bgra_only = false;
+        strip_transfer_src = false;
+        assert(acquire_calls == acquires_before);
+        assert(umber_target_captured(t, &w, &h) == 0 && w == 0 && h == 0);
+        assert(umber_target_done(t) == 0);
+        assert(umber_target_read(t, buf, sizeof buf) == 0);
+        /* Recover swapchain back to RGBA8 + TRANSFER_SRC before next iteration. */
+        assert(umber_target_resize(t, WIDTH + 1, HEIGHT));
+        assert(umber_target_resize(t, WIDTH, HEIGHT));
+        done = false;
+        assert(draw_frame(g, t, &win, &red_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    }
+
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland recovered presented-capture format/readability invalidation OK (RGBA8 -> BGRA8 / !TRANSFER_SRC)");
+}
+
+static void check_live_presented_capture_recovery_format_change(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    const umber_command red_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(255, 0, 0, 255)};
+    const umber_frame red_fr = {.commands = &red_cmd, .count = 1, .clear = RGBA(0, 0, 255, 255)};
+    uint8_t buf[WIDTH * HEIGHT * 4];
+    int w = 0, h = 0;
+
+    for (int i = 0; i < 2; i++) {
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    }
+
+    for (int mode = 0; mode < 2; mode++) {
+        assert(umber_vulkan_capture_presented(t) == VK_FORMAT_R8G8B8A8_UNORM);
+        force_bgra_only = mode == 0;
+        strip_transfer_src = mode == 1;
+        lose_device_on_fence_status = true;
+        unsigned acquires_before = acquire_calls;
+        unsigned copies_before = copy_to_buffer_calls;
+        assert(umber_draw(g, t, &red_fr, NULL) == 0);
+        force_bgra_only = false;
+        strip_transfer_src = false;
+        assert(!lose_device_on_fence_status);
+        assert(acquire_calls == acquires_before && copy_to_buffer_calls == copies_before);
+        assert(strstr(umber_error(g), "format or readability") != NULL);
+        assert(umber_target_captured(t, &w, &h) == 0 && w == 0 && h == 0);
+        assert(umber_target_done(t) == 0 && umber_target_read(t, buf, sizeof buf) == 0);
+        assert(umber_target_resize(t, WIDTH + 1, HEIGHT) && umber_target_resize(t, WIDTH, HEIGHT));
+        for (int i = 0; i < 2; i++) {
+            bool done = false;
+            assert(draw_frame(g, t, &win, &red_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        }
+    }
+
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland live armed presented-capture recovery format/readability invalidation OK");
+}
+
+static void check_unsubmit_rejected_wait_and_reset_fence(wayland *wl, umber_backend *b, umber *g, const char *font,
+                                                         const char *cache) {
+    /* Part A: Reject both frame submit and cleanup wait submit while vkDeviceWaitIdle succeeds. */
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    bool done = false;
+    assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+    /* With acquire_fence unconfirmed, vkDeviceWaitIdle succeeding must NOT destroy r->acquired. */
+    fail_all_submits = true;
+    force_fence_not_ready = true;
+    fail_wait_fences = true;
+    unsigned sems_before = destroyed_sems_count;
+    assert(umber_draw(g, t, &FRAME, NULL) == 0);
+    assert(destroyed_sems_count == sems_before);
+    fail_all_submits = false;
+    force_fence_not_ready = false;
+    fail_wait_fences = false;
+    /* Once waits succeed again, settle establishes acquire_fence completion, replaces r->acquired, and draws cleanly. */
+    for (int i = 0; i < 3; i++) {
+        done = false;
+        assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    }
+    assert(destroyed_sems_count > sems_before);
+
+    /* When acquire_fence completes immediately during rejected wait submit, replacement succeeds cleanly. */
+    fail_all_submits = true;
+    sems_before = destroyed_sems_count;
+    assert(umber_draw(g, t, &FRAME, NULL) == 0);
+    fail_all_submits = false;
+    assert(destroyed_sems_count == sems_before + 1);
+    done = false;
+    assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+
+    /* Part B: Failed vkResetFences on 1-frame-in-flight backend must never submit a signaled fence. */
+    const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+    const umber_vulkan_options opts = {
+        .frames_in_flight = 1,
+        .validation = true,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .instance_extensions = extensions,
+        .instance_extension_count = sizeof extensions / sizeof *extensions,
+        .pipeline_cache_dir = cache,
+        .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+    };
+    const umber_face face = {.path = font, .weight = 400};
+    char why[512] = "";
+    umber_backend *b1 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b1 != NULL);
+    umber *g1 = umber_open(b1, &face, 1, why, sizeof why);
+    assert(g1 != NULL);
+    window win1 = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t1 = open_target(b1, &win1);
+    verify_submit_fences_unsignaled = true;
+    done = false;
+    assert(draw_frame(g1, t1, &win1, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+    /* Subcase 1: vkResetFences fails inside unsubmit(), vkCreateFence replaces it -> next draw uses unsignaled fence. */
+    assert(umber_finish(g1, NULL));
+    fail_frame_submits = 2;
+    fail_reset_fences = true;
+    assert(umber_draw(g1, t1, &FRAME, NULL) == 0);
+    fail_frame_submits = 0;
+    fail_reset_fences = false;
+    done = false;
+    assert(draw_frame(g1, t1, &win1, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+    /* Subcase 2: both vkResetFences and vkCreateFence fail inside unsubmit() -> next draw fails without signaled submit. */
+    assert(umber_finish(g1, NULL));
+    fail_frame_submits = 2;
+    fail_reset_fences = true;
+    fail_create_fences = true;
+    assert(umber_draw(g1, t1, &FRAME, NULL) == 0);
+    fail_frame_submits = 0;
+    assert(umber_draw(g1, t1, &FRAME, NULL) == 0);
+    fail_reset_fences = false;
+    fail_create_fences = false;
+    done = false;
+    assert(draw_frame(g1, t1, &win1, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    verify_submit_fences_unsignaled = false;
+
+    umber_target_close(t1);
+    wl_surface_destroy(win1.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    umber_close(g1);
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b1, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_backend_close(b1);
+    puts("Wayland unsubmit rejected-wait semaphore retention and failed vkResetFences guard OK");
+}
+
+static void check_retired_swapchain_surface_order(wayland *wl, umber_backend *b, umber *g) {
+    if (test_profile == NOTE_10) {
+        return;
+    }
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    last_present_fence = VK_NULL_HANDLE;
+    bool done = false;
+    assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(last_present_fence != VK_NULL_HANDLE);
+    VkFence gen1_fence = last_present_fence;
+    VkSwapchainKHR gen1_swapchain = last_created_swapchain;
+
+    /* Hold gen 1's present fence, resize to gen 2, present cleanly, then close target. */
+    held_fences[0] = gen1_fence;
+    held_fence_count = 1;
+    assert(umber_target_resize(t, WIDTH + 2, HEIGHT + 2));
+    done = false;
+    assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(last_created_swapchain != gen1_swapchain);
+
+    unsigned destroyed_before = surfaces_destroyed_count;
+    surface_destroyed_with_live_swapchain = 0;
+    umber_target_close(t);
+    /* Gen 1 is still live, so its VkSurfaceKHR must NOT have been destroyed yet. */
+    assert(surface_destroyed_with_live_swapchain == 0);
+    assert(surfaces_destroyed_count == destroyed_before);
+
+    /* Release gen 1's fence and draw on another target -> gen 1 destroys first, then its surface. */
+    held_fence_count = 0;
+    window win2 = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t2 = open_target(b, &win2);
+    done = false;
+    assert(draw_frame(g, t2, &win2, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(surface_destroyed_with_live_swapchain == 0);
+    assert(surfaces_destroyed_count == destroyed_before + 1);
+    umber_target_close(t2);
+    wl_surface_destroy(win2.surface);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland retired swapchain-generation surface destruction order OK");
+}
+
+static void check_unconfirmed_teardown_keeps_handles(const char *font, const char *cache) {
+    for (int scenario = 0; scenario < 4; scenario++) {
+        if ((scenario == 2 && test_profile == NOTE_10) || (scenario == 3 && test_profile != NOTE_10)) {
+            continue;
+        }
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            wayland wl = {0};
+            wayland_open(&wl);
+            const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+            const umber_vulkan_options opts = {
+                .frames_in_flight = 2,
+                .validation = true,
+                .cpu = test_profile == NATIVE,
+                .cpu_lenses = true,
+                .instance_extensions = extensions,
+                .instance_extension_count = sizeof extensions / sizeof *extensions,
+                .pipeline_cache_dir = cache,
+                .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+            };
+            const umber_face face = {.path = font, .weight = 400};
+            char why[512] = "";
+            if (test_profile == NATIVE) {
+                assert(umber_vulkan_load(why, sizeof why));
+            }
+            umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+            assert(b != NULL);
+            umber *g = umber_open(b, &face, 1, why, sizeof why);
+            assert(g != NULL);
+            window win = {wl.display, wl_compositor_create_surface(wl.compositor)};
+            umber_target *t = open_target(b, &win);
+            bool done = false;
+            assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+
+            if (scenario == 2) {
+                /* Persistent OOM on gen 1 present fence through target + backend close must never destroy surface. */
+                VkFence gen1_fence = last_present_fence;
+                VkSwapchainKHR gen1_swap = last_created_swapchain;
+                held_fences[0] = gen1_fence;
+                held_fence_count = 1;
+                last_cleanup_fence = gen1_fence;
+                tracked_swapchain = gen1_swap;
+                assert(umber_target_resize(t, WIDTH + 2, HEIGHT + 2));
+                done = false;
+                assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+                destroyed_unconfirmed = 0;
+                surface_destroyed_with_live_swapchain = 0;
+                track_unconfirmed_destroys = true;
+                umber_target_close(t);
+                assert(destroyed_unconfirmed == 0 && surface_destroyed_with_live_swapchain == 0);
+                umber_close(g);
+                uint32_t errs = 0, warns = 0;
+                umber_vulkan_validation(b, &errs, &warns);
+                assert(errs == 0 && warns == 0);
+                umber_backend_close(b);
+                assert(destroyed_unconfirmed == 0 && surface_destroyed_with_live_swapchain == 0);
+                _exit(0);
+            }
+
+            if (scenario == 3) {
+                /* Note 10+ (present_fences=off): make_swapchain() retirement OOM abandons before acquire. */
+                assert(umber_target_resize(t, WIDTH + 2, HEIGHT + 2));
+                fail_wait_idle = true;
+                unsigned acquires_before = acquire_calls;
+                assert(umber_draw(g, t, &FRAME, NULL) == 0);
+                assert(umber_backend_lost(b) == 1);
+                assert(acquire_calls == acquires_before);
+                assert(umber_draw(g, t, &FRAME, NULL) == 0);
+                assert(acquire_calls == acquires_before);
+                umber_target_close(t);
+                umber_close(g);
+                uint32_t errs = 0, warns = 0;
+                umber_vulkan_validation(b, &errs, &warns);
+                assert(errs == 0 && warns == 0);
+                umber_backend_close(b);
+                _exit(0);
+            }
+
+            /* Accepted cleanup wait submit, followed by persistently failing idle/status/wait checks. */
+            last_cleanup_fence = VK_NULL_HANDLE;
+            last_cleanup_sem = VK_NULL_HANDLE;
+            last_acquire_fence = VK_NULL_HANDLE;
+            last_acquire_sem = VK_NULL_HANDLE;
+            fail_frame_submits = 2;
+            fail_wait_idle = true;
+            assert(umber_draw(g, t, &FRAME, NULL) == 0);
+            fail_frame_submits = 0;
+            assert(last_cleanup_fence != VK_NULL_HANDLE && last_cleanup_sem != VK_NULL_HANDLE &&
+                   last_acquire_fence != VK_NULL_HANDLE);
+            tracked_swapchain = last_created_swapchain;
+
+            force_fence_not_ready = true;
+            fail_wait_fences = true;
+            destroyed_unconfirmed = 0;
+            surface_destroyed_with_live_swapchain = 0;
+            track_unconfirmed_destroys = true;
+
+            if (scenario == 1) {
+                /* Trigger non-DEVICE_LOST recover() via first-use punch pipeline failure -> must not release target. */
+                const umber_command punch = {.kind = UMBER_PUNCH, .x = 4, .y = 4, .w = 10, .h = 10};
+                const umber_frame pfr = {.commands = &punch, .count = 1};
+                fail_create_pipelines = true;
+                assert(umber_draw(g, t, &pfr, NULL) == 0);
+                fail_create_pipelines = false;
+                assert(umber_backend_lost(b) == 1);
+                assert(destroyed_unconfirmed == 0 && surface_destroyed_with_live_swapchain == 0);
+            }
+
+            umber_target_close(t);
+            assert(destroyed_unconfirmed == 0 && surface_destroyed_with_live_swapchain == 0);
+            umber_close(g);
+            uint32_t errs = 0, warns = 0;
+            umber_vulkan_validation(b, &errs, &warns);
+            assert(errs == 0 && warns == 0);
+            umber_backend_close(b);
+            assert(destroyed_unconfirmed == 0 && surface_destroyed_with_live_swapchain == 0);
+            track_unconfirmed_destroys = false;
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    puts("Wayland unconfirmed teardown and recover() guard preserve active handles OK");
+}
+
+#ifdef UMBER_TEST_WRAP_REALLOC
+static void check_realloc_oom_teardown_guards(const char *font, const char *cache) {
+    for (int scenario = 0; scenario < 5; scenario++) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            if (scenario == 2) {
+                test_profile = NOTE_10;
+            }
+            wayland wl = {0};
+            wayland_open(&wl);
+            const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+            const umber_vulkan_options opts = {
+                .frames_in_flight = 2,
+                .validation = true,
+                .cpu = test_profile == NATIVE,
+                .cpu_lenses = true,
+                .instance_extensions = extensions,
+                .instance_extension_count = sizeof extensions / sizeof *extensions,
+                .pipeline_cache_dir = cache,
+                .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+            };
+            const umber_face face = {.path = font, .weight = 400};
+            char why[512] = "";
+            if (test_profile == NATIVE) {
+                assert(umber_vulkan_load(why, sizeof why));
+            }
+            umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+            assert(b != NULL);
+            umber *g = umber_open(b, &face, 1, why, sizeof why);
+            assert(g != NULL);
+            window win = {wl.display, wl_compositor_create_surface(wl.compositor)};
+            umber_target *t = open_target(b, &win);
+            bool done = false;
+
+            if (scenario == 0) {
+                /* Scenario 0: retire_both() realloc OOM + vkDeviceWaitIdle OOM must not destroy target image/readback. */
+                umber_target_capture(t);
+                present_out_of_date = true;
+                assert(umber_draw(g, t, &FRAME, NULL) == 1 && !present_out_of_date);
+                /* Stale swapchain rebuild pre-warms v->presented while v->retired stays capacity 0. */
+                done = false;
+                assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+
+                fail_frame_submits = 2;
+                fail_wait_idle = true;
+                assert(umber_draw(g, t, &FRAME, NULL) == 0);
+                fail_frame_submits = 0;
+
+                force_fence_not_ready = true;
+                fail_wait_fences = true;
+                destroyed_unconfirmed = 0;
+                destroyed_images_buffers = 0;
+                realloc_failures = 0;
+                track_unconfirmed_destroys = true;
+                fail_all_realloc = true;
+                umber_target_close(t);
+                fail_all_realloc = false;
+                assert(realloc_failures >= 1);
+                assert(destroyed_images_buffers == 0 && destroyed_unconfirmed == 0);
+                assert(umber_backend_lost(b) == 1);
+                umber_close(g);
+                uint32_t errs = 0, warns = 0;
+                umber_vulkan_validation(b, &errs, &warns);
+                assert(errs == 0 && warns == 0);
+                umber_backend_close(b);
+                assert(destroyed_images_buffers == 0 && destroyed_unconfirmed == 0);
+                _exit(0);
+            }
+
+            if (scenario == 2) {
+                /* Scenario 2: legacy rebuild abandons old gen; later close with working idle + realloc OOM skips spare drop. */
+                assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+                assert(umber_target_resize(t, WIDTH + 2, HEIGHT + 2));
+                fail_wait_idle = true;
+                assert(umber_draw(g, t, &FRAME, NULL) == 0 && umber_backend_lost(b) == 1);
+                fail_wait_idle = false;
+                surfaces_destroyed_count = 0;
+                surface_destroyed_with_live_swapchain = 0;
+                realloc_failures = 0;
+                fail_all_realloc = true;
+                umber_target_close(t);
+                fail_all_realloc = false;
+                assert(realloc_failures >= 1);
+                assert(surfaces_destroyed_count == 0 && surface_destroyed_with_live_swapchain == 0);
+                umber_close(g);
+                uint32_t errs = 0, warns = 0;
+                umber_vulkan_validation(b, &errs, &warns);
+                assert(errs == 0 && warns == 0);
+                umber_backend_close(b);
+                assert(surfaces_destroyed_count == 0 && surface_destroyed_with_live_swapchain == 0);
+                _exit(0);
+            }
+
+            if (scenario == 3) {
+                /* Scenario 3: present_fence() retirement abandonment must abort before vkQueuePresentKHR. */
+                held_fence_count = 0;
+                for (int gen = 0; gen < 8; gen++) {
+                    done = false;
+                    assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+                    held_fences[held_fence_count++] = last_present_fence;
+                    assert(umber_target_resize(t, WIDTH + gen + 1, HEIGHT));
+                }
+                done = false;
+                assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+                held_fences[held_fence_count++] = last_present_fence;
+                bool aborted = false;
+                for (int step = 0; step < 8 && !aborted; step++) {
+                    unsigned presents_before = present_calls;
+                    realloc_failures = 0;
+                    fail_all_realloc = true;
+                    int ok = umber_draw(g, t, &FRAME, NULL);
+                    fail_all_realloc = false;
+                    if (!ok) {
+                        assert(realloc_failures >= 1 && present_calls == presents_before && umber_backend_lost(b) == 1);
+                        aborted = true;
+                    } else {
+                        assert(wl_display_roundtrip(wl.display) >= 0);
+                    }
+                }
+                assert(aborted);
+                umber_target_close(t);
+                umber_close(g);
+                uint32_t errs = 0, warns = 0;
+                umber_vulkan_validation(b, &errs, &warns);
+                assert(errs == 0 && warns == 0);
+                umber_backend_close(b);
+                _exit(0);
+            }
+
+            if (scenario == 4) {
+                /* Scenario 4: make_target_image() aborts and keeps size when retire() abandons on realloc+idle OOM. */
+                assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+                fail_frame_submits = 2;
+                fail_wait_idle = true;
+                assert(umber_draw(g, t, &FRAME, NULL) == 0);
+                fail_frame_submits = 0;
+
+                destroyed_images_buffers = 0;
+                realloc_failures = 0;
+                track_unconfirmed_destroys = true;
+                fail_all_realloc = true;
+                assert(umber_target_resize(t, WIDTH + 10, HEIGHT + 10) == 0);
+                fail_all_realloc = false;
+                assert(realloc_failures >= 1 && destroyed_images_buffers == 0 && umber_backend_lost(b) == 1);
+                int tw = 0, th = 0;
+                umber_target_size(t, &tw, &th);
+                assert(tw == WIDTH && th == HEIGHT);
+                umber_target_close(t);
+                umber_close(g);
+                uint32_t errs = 0, warns = 0;
+                umber_vulkan_validation(b, &errs, &warns);
+                assert(errs == 0 && warns == 0);
+                umber_backend_close(b);
+                _exit(0);
+            }
+
+            /* Scenario 1: full v->presented (8 held gens) + realloc OOM + held gen 9 -> spare must NOT hand surface to older gen. */
+            held_fence_count = 0;
+            for (int gen = 0; gen < 8; gen++) {
+                done = false;
+                assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+                assert(last_present_fence != VK_NULL_HANDLE);
+                held_fences[held_fence_count++] = last_present_fence;
+                assert(umber_target_resize(t, WIDTH + gen + 1, HEIGHT));
+            }
+            done = false;
+            assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+            assert(last_present_fence != VK_NULL_HANDLE);
+            VkFence gen9_fence = last_present_fence;
+            held_fences[held_fence_count++] = gen9_fence;
+
+            surfaces_destroyed_count = 0;
+            surface_destroyed_with_live_swapchain = 0;
+            realloc_failures = 0;
+            fail_all_realloc = true;
+            umber_target_close(t);
+            fail_all_realloc = false;
+            assert(realloc_failures >= 1);
+            assert(surfaces_destroyed_count == 0 && surface_destroyed_with_live_swapchain == 0);
+            assert(umber_backend_lost(b) == 1);
+
+            /* Release gen 1..8 fences while keeping gen 9 held -> surface must STILL never be destroyed. */
+            held_fences[0] = gen9_fence;
+            held_fence_count = 1;
+            umber_close(g);
+            uint32_t errs = 0, warns = 0;
+            umber_vulkan_validation(b, &errs, &warns);
+            assert(errs == 0 && warns == 0);
+            umber_backend_close(b);
+            assert(surfaces_destroyed_count == 0 && surface_destroyed_with_live_swapchain == 0);
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    puts("Wayland realloc-OOM retire_both, spare-surface, present_fence and resize abandonment guards OK");
+}
+#endif
+
+static void check_unsubmit_failed_wait_keeps_semaphore(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    bool done = false;
+    assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+    /* Fail frame submit to enter unsubmit(), allow wait submit to succeed, fail vkDeviceWaitIdle. */
+    fail_frame_submits = 2;
+    fail_wait_idle = true;
+    destroy_sem_while_wait_failed = 0;
+    assert(umber_draw(g, t, &FRAME, NULL) == 0);
+    assert(destroy_sem_while_wait_failed == 0);
+    fail_wait_idle = false;
+    fail_frame_submits = 0;
+
+    /* Subsequent frames settle the unsubmit fence, reuse the kept semaphore, and present cleanly. */
+    for (int i = 0; i < 3; i++) {
+        done = false;
+        assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    }
+    uint8_t fill_px[4];
+    read_shm_pixel(wl, 30, 14, fill_px);
+    assert(fill_px[0] == 110 && fill_px[1] == 40 && fill_px[2] == 20 && fill_px[3] == 128);
+
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland unsubmit failed vkDeviceWaitIdle keeps semaphore alive OK");
+}
+
+static void check_direct_capture_bookkeeping(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    assert(strstr(umber_vulkan_describe_target(t), "format=37 ") != NULL);
+    const umber_command red_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(220, 20, 30, 255)};
+    const umber_command green_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(20, 220, 30, 255)};
+    const umber_frame red_fr = {.commands = &red_cmd, .count = 1};
+    const umber_frame green_fr = {.commands = &green_cmd, .count = 1};
+    uint8_t buf[WIDTH * HEIGHT * 4];
+    int w = 0, h = 0;
+
+    for (int mode = 0; mode < 2; mode++) {
+        if (mode == 0) {
+            umber_target_capture(t);
+        } else {
+            assert(umber_vulkan_capture_presented(t) == VK_FORMAT_R8G8B8A8_UNORM);
+        }
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(umber_target_captured(t, &w, &h) == 1 && w == WIDTH && h == HEIGHT);
+        assert(umber_target_read(t, buf, sizeof buf) == 1);
+        const uint8_t *rp = buf + (20 * WIDTH + 40) * 4;
+        assert(rp[0] == 220 && rp[1] == 20 && rp[2] == 30 && rp[3] == 255);
+
+        /* Uncaptured direct frame clears capture state identically to uncaptured offscreen frames. */
+        unsigned blits = blit_calls;
+        done = false;
+        assert(draw_frame(g, t, &win, &green_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(blit_calls == blits);
+        uint8_t gp[4];
+        read_shm_pixel(wl, 40, 20, gp);
+        assert(gp[0] == 20 && gp[1] == 220 && gp[2] == 30 && gp[3] == 255);
+        assert(umber_target_captured(t, &w, &h) == 0 && w == 0 && h == 0);
+        assert(umber_target_done(t) == 0);
+        assert(umber_target_read(t, buf, sizeof buf) == 0);
+    }
+
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland direct-frame capture bookkeeping OK");
 }
 
 static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
@@ -598,6 +1999,17 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
     if (exercise_churn) {
         check_destroyed_attachment(wl);
         check_skipped_present(wl, b, g);
+        check_direct_and_lens_transitions(wl, b, g);
+        check_swapchain_growth_clear_fold(wl, b, g);
+        check_window_clear_fold_nan_and_saturation(wl, b, g);
+        check_window_clear_fold_overlay_and_skip(wl, b, g);
+        check_recovered_capture_size_change(wl, b, g);
+        check_recovered_presented_format_change(wl, b, g);
+        check_live_presented_capture_recovery_format_change(wl, b, g);
+        check_unsubmit_failed_wait_keeps_semaphore(wl, b, g);
+        check_unsubmit_rejected_wait_and_reset_fence(wl, b, g, font, cache);
+        check_retired_swapchain_surface_order(wl, b, g);
+        check_direct_capture_bookkeeping(wl, b, g);
         check_submitted_capture(wl, b, g);
         puts("Wayland sanitized target churn starting");
         fflush(stdout);
@@ -617,9 +2029,15 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
 
 int main(int argc, char **argv) {
     if (argc < 4 || argc > 5) {
-        fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR seed|reopen|latency [ICD_LIBRARY]\n", argv[0]);
+        fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR seed|reopen|latency|note10|oom [ICD_LIBRARY]\n", argv[0]);
         return 2;
     }
+#ifdef UMBER_TEST_WRAP_REALLOC
+    if (strcmp(argv[3], "oom") == 0) {
+        check_realloc_oom_teardown_guards(argv[1], argv[2]);
+        return 0;
+    }
+#endif
     bool seed = strcmp(argv[3], "seed") == 0;
     if (strcmp(argv[3], "note10") == 0) {
         test_profile = NOTE_10;
@@ -636,6 +2054,9 @@ int main(int argc, char **argv) {
         assert(icd != NULL && dlclose(icd) == 0);
     }
     unsigned process_fds = fd_count();
+    if (reopen) {
+        check_unconfirmed_teardown_keeps_handles(argv[1], argv[2]);
+    }
     wayland wl = {0};
     wayland_open(&wl);
     unsigned starting_fds = fd_count();

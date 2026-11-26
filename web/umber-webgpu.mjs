@@ -11,7 +11,7 @@ const LAYOUT = Object.freeze({
   INSTANCE_BYTES: 160,
   DRAW_BYTES: 76,
   DRAW_COUNT: 4,
-  DRAW_PUNCH: 8,
+  DRAW_PIPE: 8,
   DRAW_PAGES: 12,
   LENS_BASE: 2049,
   MAX_LENSES: 32,
@@ -123,18 +123,25 @@ export class UmberWebGPU {
         texture: { sampleType: "float" },
       })),
     });
-    const layout = d.createPipelineLayout({ bindGroupLayouts: [this.frameLayout, this.pageLayout] });
+    const untexturedLayout = d.createPipelineLayout({ bindGroupLayouts: [this.frameLayout] });
+    const texturedLayout = d.createPipelineLayout({ bindGroupLayouts: [this.frameLayout, this.pageLayout] });
     const blend = (src) => ({
       color: { srcFactor: src, dstFactor: "one-minus-src-alpha", operation: "add" },
       alpha: { srcFactor: src, dstFactor: "one-minus-src-alpha", operation: "add" },
     });
-    const pipeline = (src) => d.createRenderPipelineAsync({
+    const pipeline = (layout, entryPoint, src) => d.createRenderPipelineAsync({
       layout,
       vertex: { module, entryPoint: "vertex_main" },
-      fragment: { module, entryPoint: "fragment_main", targets: [{ format: "rgba8unorm", blend: blend(src) }] },
+      fragment: { module, entryPoint, targets: [{ format: "rgba8unorm", blend: blend(src) }] },
       primitive: { topology: "triangle-list" },
     });
-    [this.over, this.punch] = await Promise.all([pipeline("one"), pipeline("zero")]);
+    this.pipelines = await Promise.all([
+      pipeline(untexturedLayout, "flat_main", "one"),
+      pipeline(untexturedLayout, "solid_main", "one"),
+      pipeline(texturedLayout, "textured_main", "one"),
+      pipeline(texturedLayout, "lens_main", "one"),
+      pipeline(untexturedLayout, "flat_main", "zero"),
+    ]);
     this.sampler = d.createSampler({
       magFilter: "linear",
       minFilter: "linear",
@@ -388,7 +395,7 @@ export class UmberWebGPU {
       describedSize,
       `adapter=${name.replaceAll(" ", "/")} fallback=${info.isFallbackAdapter ? "yes" : "no"} timestamps=${this.timestamps ? "on" : "none"} lenses=${this.declined === null ? "glass" : "fallback"}`,
     );
-    const refused = this.over === undefined
+    const refused = this.pipelines === undefined
       ? "UmberWebGPU.create was not awaited before the backend opened"
       : this.opened !== null
         ? "this module's WebGPU side serves an open backend already; close it first"
@@ -695,15 +702,17 @@ export class UmberWebGPU {
       }
       const at = f.draws + step * LAYOUT.DRAW_BYTES;
       const count = v.getUint32(at + LAYOUT.DRAW_COUNT, true);
-      const punch = v.getUint32(at + LAYOUT.DRAW_PUNCH, true) !== 0;
-      const slots = Array.from({ length: LAYOUT.PAGE }, (_, k) => v.getUint32(at + LAYOUT.DRAW_PAGES + 4 * k, true));
-      const wanted = punch ? this.punch : this.over;
+      const pipe = v.getUint32(at + LAYOUT.DRAW_PIPE, true);
+      const wanted = this.pipelines[pipe];
       if (bound !== wanted) {
         pass.setPipeline(wanted);
         bound = wanted;
       }
       pass.setBindGroup(0, this.frameGroup, [step * LAYOUT.UNIFORM_STRIDE]);
-      pass.setBindGroup(1, this.page(slots));
+      if (pipe === 2 || pipe === 3) {
+        const slots = Array.from({ length: LAYOUT.PAGE }, (_, k) => v.getUint32(at + LAYOUT.DRAW_PAGES + 4 * k, true));
+        pass.setBindGroup(1, this.page(slots));
+      }
       pass.draw(6, count);
     }
     pass.end();

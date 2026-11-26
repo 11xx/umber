@@ -24,7 +24,7 @@ typedef struct umber_target umber_target;
 typedef enum umber_kind {
     UMBER_FILL = 1, /* rounded box in colour */
     UMBER_GRADIENT, /* colour to colour2 at p[0] degrees (0 right, 90 down) */
-    UMBER_BORDER, /* band p[0] px wide inside the rounded box outline */
+    UMBER_BORDER, /* band p[0] px wide; p[2] mode (0 flat, 1 gradient, 2 specular), p[1] deg, p[3] tail */
     UMBER_ARC, /* band p[0] px wide in circle, p[1] start turns, p[2] sweep turns */
     UMBER_SHADOW, /* rounded box blurred with Gaussian sigma p[0] / 2 */
     UMBER_TEXT, /* UTF-8 text at p[0] px, weight p[1], pen-on-edge if p[2] != 0 */
@@ -34,6 +34,12 @@ typedef enum umber_kind {
     UMBER_TURN, /* rotates the next ref commands p[0] deg clockwise around box centre */
 } umber_kind;
 
+enum {
+    UMBER_BORDER_FLAT = 0, /* uniform colour (default when p[2] == 0) */
+    UMBER_BORDER_GRADIENT = 1, /* linear colour to colour2 at p[1] degrees */
+    UMBER_BORDER_SPECULAR = 2, /* symmetric rim: colour to colour2 (0..0.38..0.62) to lerp(colour2, colour, p[3]) */
+};
+
 /* Lens parameters referenced by UMBER_LENS; fallbacks follow the lens command. */
 typedef struct umber_lens {
     float deviation, reach, band, scatter, vivid, opacity;
@@ -41,6 +47,7 @@ typedef struct umber_lens {
     float tint[4];
     uint32_t backdrop;
     uint32_t fallbacks;
+    float rim_curve; /* 0: uniform k^2 rim; (0..1]: convex meniscus with straight-edge taper */
 } umber_lens;
 
 /* One drawing command; positions are target pixels, colours straight RGBA (red low). */

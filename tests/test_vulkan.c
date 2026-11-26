@@ -9,6 +9,7 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -422,8 +423,8 @@ static void test_reused_atlas_padding(void) {
 
     umber_instance glyph = {.quad = {0.75f, 0.75f, 6.75f, 6.75f}, .clip = {0, 0, IMAGE, IMAGE},
                             .c0 = {1, 1, 1, 1}, .meta = {UMBER_I_GLYPH, UMBER_ATLAS}};
-    umber_op op = {.kind = UMBER_OP_DRAW, .count = 1};
-    umber_plan plan = {.instances = &glyph, .instance_count = 1, .ops = &op, .op_count = 1, .atlas = atlas, .no_lenses = b->no_lenses};
+    umber_op op = {.kind = UMBER_OP_DRAW, .pipe = UMBER_PIPE_TEXTURED, .count = 1};
+    umber_plan plan = {.instances = &glyph, .instance_count = 1, .ops = &op, .op_count = 1, .atlas = atlas, .no_lenses = b->no_lenses, .split_pipelines = b->split_pipelines};
     for (int colour = 0; colour <= 1; colour++) {
         int x = colour ? 2 * PLANE : 0, y = x;
         int planes = colour ? 4 : 1;
@@ -551,10 +552,11 @@ static void test_clipped_glyph_parity_and_no_opkill(const char *font_path) {
         .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 0, UMBER_COLOUR_GLYPH},
     };
     memcpy(full_emoji.p1, uv, sizeof uv);
-    umber_op draw_op = {.kind = UMBER_OP_DRAW, .count = 1};
+    umber_op draw_op = {.kind = UMBER_OP_DRAW, .pipe = UMBER_PIPE_TEXTURED, .count = 1};
     umber_plan plan = {
         .frame = 100,
         .no_lenses = b->no_lenses,
+        .split_pipelines = b->split_pipelines,
         .instances = &full_emoji,
         .instance_count = 1,
         .ops = &draw_op,
@@ -720,6 +722,392 @@ static void test_coalesced_takes_and_lens_parity(void) {
     umber_backend_close(b);
 }
 
+static void test_clear_folding_and_border_polish(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    const int W = 128, H = 96;
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    size_t bytes = (size_t)W * H * 4;
+    uint8_t *buf = calloc(bytes, 1);
+    uint8_t *ref = calloc(bytes, 1);
+    assert(g != NULL && t != NULL && rec != NULL && buf != NULL && ref != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS);
+
+    /* Opaque full-viewport UMBER_FILL folds into clear and matches drawn readback byte-for-byte. */
+    umber_command fold_cmd = {
+        .kind = UMBER_FILL, .element = 7, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = RGBA(44, 88, 132, 255)};
+    umber_frame fold_fr = {.commands = &fold_cmd, .count = 1, .clear = RGBA(1, 2, 3, 255)};
+    umber_command drawn_pair[2] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 1, .h = 1, .colour = RGBA(0, 0, 0, 0)},
+        fold_cmd,
+    };
+    umber_frame drawn_fr = {.commands = drawn_pair, .count = 2, .clear = RGBA(1, 2, 3, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &drawn_fr, NULL) && umber_target_read(t, ref, bytes));
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fold_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->instances == 0 && rec->kind_instances[UMBER_STAT_FILL] == 0);
+    assert(rec->element_count == 1 && rec->elements[0].element == 7 && rec->elements[0].commands == 1 &&
+           rec->elements[0].instances == 0);
+    const uint8_t want_fold[4] = {44, 88, 132, 255};
+    assert(memcmp(px(buf, W, 0, 0), want_fold, 4) == 0 && memcmp(px(buf, W, 64, 48), want_fold, 4) == 0);
+    assert(memcmp(buf, ref, bytes) == 0);
+
+    /* Extreme finite coordinates and negative radii lose float32 shader precision and must never fold. */
+    umber_command extreme_fills[2] = {
+        {.kind = UMBER_FILL, .x = -1e9f, .y = -1e9f, .w = 2e9f, .h = 2e9f, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_FILL,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .radii = {-16777216.0f, -16777216.0f, -16777216.0f, -16777216.0f},
+         .colour = RGBA(255, 0, 0, 255)},
+    };
+    const uint8_t want_blue[4] = {0, 0, 255, 255};
+    for (int k = 0; k < 2; k++) {
+        umber_frame ef = {.commands = &extreme_fills[k], .count = 1, .clear = RGBA(0, 0, 255, 255)};
+        umber_command ref_pair[2] = {drawn_pair[0], extreme_fills[k]};
+        umber_frame erf = {.commands = ref_pair, .count = 2, .clear = RGBA(0, 0, 255, 255)};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &erf, NULL) && umber_target_read(t, ref, bytes));
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &ef, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+        assert(rec->instances == 1 && rec->kind_instances[UMBER_STAT_FILL] == 1);
+        assert(memcmp(buf, ref, bytes) == 0);
+        if (k == 0) {
+            assert(memcmp(px(buf, W, 64, 48), want_blue, 4) == 0);
+        } else {
+            assert(memcmp(px(buf, W, 0, 0), (uint8_t[]){255, 0, 0, 255}, 4) != 0);
+        }
+    }
+
+    /* Translucent, rounded, or partially clipped full-viewport fills do not fold. */
+    const int32_t partial_clip[4] = {4, 0, W - 4, H};
+    umber_command nonfold[3] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = RGBA(44, 88, 132, 200)},
+        {.kind = UMBER_FILL,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .radii = {4, 0, 0, 0},
+         .colour = RGBA(44, 88, 132, 255)},
+        {.kind = UMBER_FILL,
+         .clip = 1,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .colour = RGBA(44, 88, 132, 255)},
+    };
+    for (int k = 0; k < 3; k++) {
+        umber_frame nf = {.commands = &nonfold[k], .count = 1, .clips = partial_clip, .clip_count = 1};
+        assert(umber_draw(g, t, &nf, rec) && umber_finish(g, rec));
+        assert(rec->instances == 1 && rec->kind_instances[UMBER_STAT_FILL] == 1);
+    }
+
+    /* NaN geometry or corner radii must never fold into clear on fixed targets. */
+    umber_command nan_fills[3] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = NAN, .h = (float)H, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = (float)W, .h = NAN, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_FILL,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .radii = {NAN, 0, 0, 0},
+         .colour = RGBA(255, 0, 0, 255)},
+    };
+    for (int k = 0; k < 3; k++) {
+        umber_frame nf = {.commands = &nan_fills[k], .count = 1, .clear = RGBA(0, 0, 255, 255)};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &nf, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+        assert(rec->instances == (k == 2 ? 1u : 0u));
+        if (k < 2) {
+            assert(memcmp(px(buf, W, 64, 48), want_blue, 4) == 0);
+        }
+    }
+
+    /* Flat UMBER_BORDER (p[2]==0) stays byte-identical even with unused colour2/p[1]/p[3] set. */
+    umber_command b_flat_a = {.kind = UMBER_BORDER,
+                              .x = 16,
+                              .y = 16,
+                              .w = 64,
+                              .h = 64,
+                              .radii = {12, 12, 12, 12},
+                              .colour = RGBA(20, 40, 200, 255),
+                              .p = {4.0f, 0.0f, 0.0f, 0.0f}};
+    umber_command b_flat_b = b_flat_a;
+    b_flat_b.colour2 = RGBA(255, 255, 255, 255);
+    b_flat_b.p[1] = 90.0f;
+    b_flat_b.p[3] = 0.8f;
+    umber_frame fa = {.commands = &b_flat_a, .count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_frame fb = {.commands = &b_flat_b, .count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fa, NULL) && umber_target_read(t, ref, bytes));
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fb, NULL) && umber_target_read(t, buf, bytes));
+    assert(memcmp(buf, ref, bytes) == 0);
+
+    /* Mode 1 (UMBER_BORDER_GRADIENT) blends c0 -> c1 along angle p[1]. */
+    umber_command b_grad = {.kind = UMBER_BORDER,
+                            .x = 16,
+                            .y = 16,
+                            .w = 64,
+                            .h = 64,
+                            .colour = RGBA(255, 255, 255, 255),
+                            .colour2 = RGBA(10, 10, 10, 255),
+                            .p = {4.0f, 90.0f, (float)UMBER_BORDER_GRADIENT, 0.0f}};
+    umber_frame fg = {.commands = &b_grad, .count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fg, NULL) && umber_target_read(t, buf, bytes));
+    assert(px(buf, W, 48, 18)[0] > 210 && px(buf, W, 48, 78)[0] < 45);
+
+    /* Mode 2 (UMBER_BORDER_SPECULAR) produces bright top-left/right, dim waist, and tail-blended opposite end. */
+    umber_command b_spec = {.kind = UMBER_BORDER,
+                            .x = 20,
+                            .y = 24,
+                            .w = 88,
+                            .h = 44,
+                            .radii = {22, 22, 22, 22},
+                            .colour = RGBA(255, 255, 255, 255),
+                            .colour2 = RGBA(24, 24, 24, 255),
+                            .p = {4.0f, 150.0f, (float)UMBER_BORDER_SPECULAR, 0.55f}};
+    umber_frame fs = {.commands = &b_spec, .count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fs, NULL) && umber_target_read(t, buf, bytes));
+    assert(px(buf, W, 103, 35)[0] > 180);
+    assert(px(buf, W, 64, 26)[0] < 60 && px(buf, W, 64, 66)[0] < 60);
+    assert(px(buf, W, 25, 57)[0] > 100 && px(buf, W, 25, 57)[0] < 160);
+    assert(px(buf, W, 103, 35)[0] > px(buf, W, 25, 57)[0] + 40);
+    static uint8_t spec_reference[128 * 96 * 4];
+    compare_reference(spec_reference, buf, bytes);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(buf);
+    free(ref);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_lens_rim_curve_and_tight_load(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    const int W = 160, H = 100;
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    size_t bytes = (size_t)W * H * 4;
+    uint8_t *flat_rim = calloc(bytes, 1);
+    uint8_t *curved_rim = calloc(bytes, 1);
+    uint8_t *tight_buf = calloc(bytes, 1);
+    assert(g != NULL && t != NULL && flat_rim != NULL && curved_rim != NULL && tight_buf != NULL);
+
+    /* High-contrast horizontal band along the top straight edge of a capsule lens exposes rim_curve taper. */
+    umber_lens lens = {.deviation = 4.0f,
+                       .reach = 10.0f,
+                       .band = 12.0f,
+                       .scatter = 0.0f,
+                       .vivid = 0.0f,
+                       .opacity = 1.0f,
+                       .backdrop = 2,
+                       .fallbacks = 1,
+                       .rim_curve = 0.0f};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = (float)W, .h = 26, .colour = RGBA(240, 20, 20, 255)},
+        {.kind = UMBER_FILL, .x = 0, .y = 26, .w = (float)W, .h = (float)(H - 26), .colour = RGBA(20, 40, 230, 255)},
+        {.kind = UMBER_LENS, .x = 20, .y = 24, .w = 120, .h = 48, .radii = {24, 24, 24, 24}, .ref = 0},
+        {.kind = UMBER_FILL, .x = 20, .y = 24, .w = 120, .h = 48, .colour = RGBA(255, 0, 255, 255)},
+    };
+    umber_frame fr = {.commands = cmds, .count = 4, .lenses = &lens, .lens_count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, flat_rim, bytes));
+    static uint8_t flat_ref[160 * 100 * 4];
+    compare_reference(flat_ref, flat_rim, bytes);
+
+    lens.rim_curve = 1.0f;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, curved_rim, bytes));
+    static uint8_t curved_ref[160 * 100 * 4];
+    compare_reference(curved_ref, curved_rim, bytes);
+
+    /* Along the straight top edge midpoint (x=80, y=28), rim_curve=1 bends less outward into the red band. */
+    int flat_red = 0, curved_red = 0;
+    for (int y = 26; y <= 31; y++) {
+        flat_red += px(flat_rim, W, 80, y)[0];
+        curved_red += px(curved_rim, W, 80, y)[0];
+    }
+    assert(curved_red < flat_red - 20);
+
+    /* Tight LOAD renderArea preserves untouched pre-take pixels and renders small post-take draws accurately. */
+    umber_command tight_cmds[] = {
+        cmds[0],
+        cmds[1],
+        cmds[2],
+        cmds[3],
+        {.kind = UMBER_FILL, .x = 136, .y = 78, .w = 16, .h = 16, .colour = RGBA(255, 255, 255, 255)},
+    };
+    umber_frame tight_fr = {
+        .commands = tight_cmds, .count = 5, .lenses = &lens, .lens_count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &tight_fr, NULL) && umber_target_read(t, tight_buf, bytes));
+    assert(memcmp(px(tight_buf, W, 5, 5), (uint8_t[]){240, 20, 20, 255}, 4) == 0);
+    assert(memcmp(px(tight_buf, W, 10, 90), (uint8_t[]){20, 40, 230, 255}, 4) == 0);
+    assert(memcmp(px(tight_buf, W, 144, 86), (uint8_t[]){255, 255, 255, 255}, 4) == 0);
+    assert(memcmp(px(tight_buf, W, 80, 48), px(curved_rim, W, 80, 48), 4) == 0);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(flat_rim);
+    free(curved_rim);
+    free(tight_buf);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static uint64_t fnv1a64(const uint8_t *p, size_t n) {
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ p[i]) * UINT64_C(0x100000001b3);
+    }
+    return h;
+}
+
+static void test_lens_noise_exact_and_bindless_batch(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    const int W = 193, H = 127;
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    size_t bytes = (size_t)W * H * 4;
+    uint8_t *noise = calloc(bytes, 1);
+    uint8_t *buf = calloc(bytes, 1);
+    assert(g != NULL && t != NULL && noise != NULL && buf != NULL);
+
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0; i < (size_t)W * H; i++) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        noise[4 * i + 0] = (uint8_t)(rng & 0xffu);
+        noise[4 * i + 1] = (uint8_t)((rng >> 8) & 0xffu);
+        noise[4 * i + 2] = (uint8_t)((rng >> 16) & 0xffu);
+        noise[4 * i + 3] = 255u;
+    }
+    assert(umber_image(g, 1, W, H, noise) == 1);
+
+    const float devs[2] = {2.1f, 5.5f};
+    const uint64_t dev_golden[2] = {UINT64_C(0x26c28d11fb22452f), UINT64_C(0xccdef87cc8d620b6)};
+    static uint8_t refs[2][193 * 127 * 4];
+    for (int d = 0; d < 2; d++) {
+        umber_lens lens = {.deviation = devs[d],
+                           .reach = 8.0f,
+                           .band = 12.0f,
+                           .scatter = 1.5f,
+                           .vivid = 0.15f,
+                           .opacity = 1.0f,
+                           .tint = {1.0f, 1.0f, 1.0f, 0.2f},
+                           .backdrop = 1,
+                           .fallbacks = 1,
+                           .rim_curve = 0.0f};
+        umber_command cmds[] = {
+            {.kind = UMBER_IMAGE, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = UINT32_MAX, .ref = 1},
+            {.kind = UMBER_LENS, .x = 24, .y = 18, .w = 145, .h = 91, .radii = {20, 20, 20, 20}, .ref = 0},
+            {.kind = UMBER_FILL, .x = 24, .y = 18, .w = 145, .h = 91, .colour = RGBA(255, 0, 255, 255)},
+        };
+        umber_frame fr = {.commands = cmds, .count = 3, .lenses = &lens, .lens_count = 1, .clear = RGBA(0, 0, 0, 255)};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, buf, bytes));
+        assert(fnv1a64(buf, bytes) == dev_golden[d]);
+        compare_reference(refs[d], buf, bytes);
+    }
+
+    /* Fractional asymmetric lenses with rim_curve == 0 match the exact baseline rim-bend rounding order. */
+    const float asym_reach[2] = {-12.38f, -17.73f};
+    const float asym_band[2] = {59.125f, 31.625f};
+    const uint64_t asym_golden[2] = {UINT64_C(0x979493bac949a059), UINT64_C(0x33fb9fc9dbde1733)};
+    static uint8_t asym_refs[2][193 * 127 * 4];
+    for (int c = 0; c < 2; c++) {
+        umber_lens asym = {.deviation = 0.5f,
+                           .reach = asym_reach[c],
+                           .band = asym_band[c],
+                           .scatter = 0.0f,
+                           .vivid = 0.0f,
+                           .opacity = 1.0f,
+                           .backdrop = 1,
+                           .fallbacks = 1,
+                           .rim_curve = 0.0f};
+        umber_command acmds[] = {
+            {.kind = UMBER_IMAGE, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = UINT32_MAX, .ref = 1},
+            {.kind = UMBER_LENS,
+             .x = 7.3f,
+             .y = 5.7f,
+             .w = 179.4f,
+             .h = 115.6f,
+             .radii = {17.3f, 29.7f, 11.1f, 37.9f},
+             .ref = 0},
+            {.kind = UMBER_FILL, .x = 7.3f, .y = 5.7f, .w = 179.4f, .h = 115.6f, .colour = RGBA(255, 0, 255, 255)},
+        };
+        umber_frame afr = {.commands = acmds, .count = 3, .lenses = &asym, .lens_count = 1};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &afr, NULL) && umber_target_read(t, buf, bytes));
+        assert(fnv1a64(buf, bytes) == asym_golden[c]);
+        compare_reference(asym_refs[c], buf, bytes);
+    }
+
+    /* Bindless plans alternating fills and arcs into a single draw op with no backend coalescing walk. */
+    if (!b->split_pipelines) {
+        enum { N = 4096 };
+        umber_command *alt = calloc(N, sizeof *alt);
+        umber_record *rec = calloc(1, sizeof *rec);
+        assert(alt != NULL && rec != NULL);
+        for (int i = 0; i < N; i++) {
+            float x = (float)((i % 64) * 3);
+            float y = (float)((i / 64) * 2);
+            if ((i & 1) == 0) {
+                alt[i] = (umber_command){
+                    .kind = UMBER_FILL, .x = x, .y = y, .w = 2, .h = 2, .colour = RGBA(200, 80, 40, 255)};
+            } else {
+                alt[i] = (umber_command){
+                    .kind = UMBER_ARC, .x = x, .y = y, .w = 4, .h = 4, .p = {1.0f, 0.0f, 0.5f},
+                    .colour = RGBA(40, 200, 120, 255)};
+            }
+        }
+        umber_frame afr = {.commands = alt, .count = N, .clear = RGBA(0, 0, 0, 255)};
+        assert(umber_draw(g, t, &afr, rec) && umber_finish(g, rec));
+        assert(rec->instances == N && rec->draws == 1 && rec->pipeline_binds == 1);
+        umber_forget_record(g, rec);
+        free(rec);
+        free(alt);
+    }
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(noise);
+    free(buf);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -734,6 +1122,9 @@ int main(int argc, char **argv) {
     test_reused_atlas_padding();
     test_clipped_glyph_parity_and_no_opkill(argv[1]);
     test_coalesced_takes_and_lens_parity();
+    test_clear_folding_and_border_polish();
+    test_lens_rim_curve_and_tight_load();
+    test_lens_noise_exact_and_bindless_batch();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -747,6 +1138,9 @@ int main(int argc, char **argv) {
     test_reused_atlas_padding();
     test_clipped_glyph_parity_and_no_opkill(argv[1]);
     test_coalesced_takes_and_lens_parity();
+    test_clear_folding_and_border_polish();
+    test_lens_rim_curve_and_tight_load();
+    test_lens_noise_exact_and_bindless_batch();
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n", max_channel_delta);
     test_profile = EXTENSIONS_11;

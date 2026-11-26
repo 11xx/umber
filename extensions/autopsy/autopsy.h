@@ -15,6 +15,7 @@ extern "C" {
 
 #define UMBER_CAPTURE_MAGIC "UMBF"
 #define UMBER_CAPTURE_VERSION 1u
+#define UMBER_CAPTURE_VERSION_V2 2u
 
 typedef enum umber_autopsy_pass_kind {
     UMBER_AUTOPSY_PASS_UPLOAD = 0,

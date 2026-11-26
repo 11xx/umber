@@ -57,10 +57,20 @@ typedef struct umber_take {
     bool aliased;
 } umber_take;
 
+typedef enum umber_pipeline {
+    UMBER_PIPE_FLAT = 0, /* UMBER_I_FILL, UMBER_I_GRADIENT, flat UMBER_I_BORDER */
+    UMBER_PIPE_SOLID, /* UMBER_I_ARC, UMBER_I_SHADOW */
+    UMBER_PIPE_TEXTURED, /* UMBER_I_IMAGE, UMBER_I_GLYPH */
+    UMBER_PIPE_LENS, /* UMBER_I_LENS */
+    UMBER_PIPE_PUNCH, /* UMBER_PUNCH (UMBER_I_FILL with PUNCH blend) */
+    UMBER_PIPE_LIT_BORDER, /* directional/specular UMBER_I_BORDER (p[2] > 0) */
+    UMBER_PIPE_COUNT,
+} umber_pipeline;
+
 typedef struct umber_op {
     enum { UMBER_OP_DRAW, UMBER_OP_TAKE } kind;
     uint32_t first, count;
-    bool punch;
+    umber_pipeline pipe;
     umber_take take;
 } umber_op;
 
@@ -68,12 +78,20 @@ typedef struct umber_plan {
     uint64_t frame;
     uint32_t recording;
     bool no_lenses; /* capability used when planning a live frame */
+    bool split_pipelines; /* pipeline split mode used when planning a live frame */
     bool replay; /* uses the kept frame's original ops */
+    bool replay_presented; /* replay captures the presented swapchain image */
+    bool fold_first_fill; /* instance 0 is an opaque sharp fill covering [0, 0, fold_cover] */
+    int replay_w; /* exact target width required for replay */
+    int replay_h; /* exact target height required for replay */
+    uint32_t replay_swap_format; /* exact swapchain VkFormat required for presented replay */
     const umber_instance *instances;
     uint32_t instance_count;
     const umber_op *ops;
     uint32_t op_count;
     float clear[4]; /* premultiplied RGBA */
+    float folded_clear[4]; /* premultiplied RGBA when instance 0 folds into clear */
+    float fold_cover[2]; /* max [x1, y1] extent covered by instance 0 and its clip */
     const uint8_t *atlas; /* R8, UMBER_ATLAS_SIDE bytes per row */
     int32_t atlas_dirty[4];
 } umber_plan;
@@ -118,6 +136,7 @@ struct umber_backend {
     uint64_t next_frame;
     uint64_t atlas_generation;
     bool no_lenses; /* skips UMBER_OP_TAKE and draws lens fallbacks */
+    bool split_pipelines; /* splits flat/solid/textured/lens into separate draw ops */
 };
 
 uint64_t umber_atlas_generation(umber_backend *b);
@@ -126,6 +145,8 @@ const uint8_t *umber_atlas_pixels(umber_backend *b, int32_t dirty[4]);
 struct umber_target {
     umber_backend *backend;
     int background;
+    bool dynamic_extent; /* extent may change during swapchain acquire */
+    bool folded_clear; /* backend applied deferred fold_first_fill on last frame */
     bool last_drawn;
 };
 

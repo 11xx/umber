@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -230,11 +231,18 @@ typedef struct vk vk;
 
 typedef struct presented {
     VkSwapchainKHR swapchain;
+    VkSurfaceKHR surface;
+    VkSurfaceKHR parent_surface;
+    VkImageView views[MAX_SWAP];
+    VkFramebuffer framebuffers[MAX_SWAP];
     VkSemaphore semaphores[MAX_SWAP];
     VkFence fences[MAX_SWAP];
+    uint32_t view_count;
+    uint32_t framebuffer_count;
     uint32_t semaphore_count;
     uint32_t fence_count;
     uint64_t serial;
+    bool needs_idle;
 } presented;
 
 typedef struct lane {
@@ -252,9 +260,16 @@ typedef struct kept_frame {
     umber_op *ops;
     uint32_t instance_count;
     uint32_t op_count;
+    int w;
+    int h;
     float clear[4];
+    float folded_clear[4];
+    float fold_cover[2];
     uint64_t frame;
     bool presented;
+    VkFormat swap_format;
+    bool split_pipelines;
+    bool fold_first_fill;
     uint64_t images_given;
     uint64_t atlas_generation;
     bool draws_glyphs;
@@ -270,6 +285,7 @@ typedef struct target {
     buffer readback;
     bool capture;
     bool capture_presented;
+    VkFormat capture_presented_format;
     bool captured;
     int captured_w;
     int captured_h;
@@ -279,6 +295,8 @@ typedef struct target {
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
     VkImage swap_images[MAX_SWAP];
+    VkImageView swap_views[MAX_SWAP];
+    VkFramebuffer swap_framebuffers[MAX_SWAP];
     VkSemaphore rendered[MAX_SWAP];
     VkFence presented[MAX_SWAP];
     uint32_t swap_count;
@@ -287,6 +305,7 @@ typedef struct target {
     bool vsync;
     bool transparent;
     bool swap_readable;
+    bool swap_direct;
     bool alpha_offered;
     bool surface_lost;
     bool stale;
@@ -303,13 +322,19 @@ typedef struct slot {
     VkCommandPool pool;
     VkCommandBuffer cmd;
     VkFence fence;
+    VkFence acquire_fence;
     VkSemaphore acquired;
     bool submitted;
+    bool fence_signaled;
+    bool acquire_pending;
+    bool acquire_fence_signaled;
+    bool acquired_unwaited;
     uint64_t serial;
     uint64_t frame;
     VkDescriptorSet set;
     VkDescriptorPool draw_pool;
     uint32_t page_capacity;
+    uint32_t lens_image_capacity;
     uint32_t lens_capacity;
     buffer instances;
     VkBuffer instances_bound;
@@ -344,6 +369,7 @@ struct vk {
     PFN_vkQueueSubmit2 submit2;
     PFN_vkResetQueryPool reset_queries;
     VkDescriptorSetLayout page_layout;
+    VkDescriptorSetLayout lens_image_layout;
     VkRenderPass clear_pass;
     VkRenderPass load_pass;
     VkRenderPass lens_pass;
@@ -359,6 +385,7 @@ struct vk {
     bool present_fences;
     PFN_vkReleaseSwapchainImagesKHR release_images;
     bool lost;
+    bool device_lost;
     presented *presented;
     uint32_t presented_count;
     uint32_t presented_capacity;
@@ -383,9 +410,9 @@ struct vk {
     VkDescriptorSetLayout lens_layout;
     VkDescriptorPool pool;
     VkPipelineLayout shapes_layout;
+    VkPipelineLayout lens_shape_layout;
     VkPipelineLayout lens_pipeline_layout;
-    VkPipeline shapes;
-    VkPipeline punch;
+    VkPipeline pipes[UMBER_PIPE_COUNT];
     VkPipeline down;
     VkPipeline blur;
     VkPipelineCache cache;
@@ -413,6 +440,7 @@ struct vk {
     char *cache_dir;
     bool cache_kept;
     bool unrecoverable;
+    bool abandoned_device;
     bool unproven;
     char retried[384];
     uint32_t recovered[4];
@@ -464,6 +492,11 @@ static const char *result_meaning(VkResult r) {
     }
 }
 
+static void mark_device_lost(vk *v) {
+    v->lost = true;
+    v->device_lost = true;
+}
+
 static bool check(vk *v, VkResult r, const char *what) {
     if (r == VK_ERROR_DEVICE_LOST) {
         bool *lost = on_maker ? &v->maker_lost : &v->lost;
@@ -472,6 +505,9 @@ static bool check(vk *v, VkResult r, const char *what) {
                      "%s: the device was lost (VkResult %d)", what, r);
         }
         *lost = true;
+        if (!on_maker) {
+            v->device_lost = true;
+        }
         return false;
     }
     if (r != VK_SUCCESS) {
@@ -1119,23 +1155,96 @@ static VkPipeline pipeline(vk *v, VkPipelineLayout layout, VkShaderModule m, con
     return p;
 }
 
-static bool settle(vk *v, int s) {
+static VkResult check_fence_done(vk *v, VkFence fence, bool wait) {
+    VkResult done = vkGetFenceStatus(v->device, fence);
+    if (done == VK_NOT_READY && wait) {
+        done = vkWaitForFences(v->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+    if (done == VK_ERROR_DEVICE_LOST) {
+        check(v, done, wait ? "vkWaitForFences" : "vkGetFenceStatus");
+    }
+    return done;
+}
+
+static bool reset_or_replace_fence(vk *v, VkFence *fence, bool *signaled) {
+    VkResult res = vkResetFences(v->device, 1, fence);
+    if (res == VK_SUCCESS) {
+        *signaled = false;
+        return true;
+    }
+    if (res == VK_ERROR_DEVICE_LOST) {
+        check(v, res, "vkResetFences");
+        return false;
+    }
+    /* The completed fence is idle, so replacing it avoids passing a signaled fence again. */
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fresh = VK_NULL_HANDLE;
+    if (vkCreateFence(v->device, &fi, NULL, &fresh) == VK_SUCCESS) {
+        vkDestroyFence(v->device, *fence, NULL);
+        *fence = fresh;
+        *signaled = false;
+        return true;
+    }
+    *signaled = true;
+    check(v, res, "vkResetFences");
+    return false;
+}
+
+static bool settle_slot(vk *v, int s, bool wait) {
     slot *r = &v->slots[s];
     lane *l = &v->lanes[r->lane];
     if (r->submitted) {
-        VkResult done = vkGetFenceStatus(v->device, r->fence);
-        if (done != VK_SUCCESS && done != VK_ERROR_DEVICE_LOST) {
-            done = vkWaitForFences(v->device, 1, &r->fence, VK_TRUE, UINT64_MAX);
-        }
-        /* driver: a lost device runs no further work, so its slot resources may be freed */
-        if (!check(v, done, "vkWaitForFences") && done != VK_ERROR_DEVICE_LOST) {
+        VkResult done = check_fence_done(v, r->fence, wait);
+        if (done == VK_NOT_READY) {
             return false;
         }
-        vkResetFences(v->device, 1, &r->fence);
+        /* driver: a lost device runs no further work, so its slot resources may be freed */
+        if (done != VK_SUCCESS && done != VK_ERROR_DEVICE_LOST) {
+            if (wait) {
+                check(v, done, "vkWaitForFences");
+            }
+            return false;
+        }
         r->submitted = false;
         if (r->serial > l->completed) {
             l->completed = r->serial;
         }
+        if (done == VK_SUCCESS) {
+            r->fence_signaled = true;
+        }
+    }
+    if (r->fence_signaled && !v->lost && !reset_or_replace_fence(v, &r->fence, &r->fence_signaled)) {
+        return false;
+    }
+    if (r->acquire_pending) {
+        VkResult done = check_fence_done(v, r->acquire_fence, wait);
+        if (done == VK_NOT_READY) {
+            return false;
+        }
+        if (done != VK_SUCCESS && done != VK_ERROR_DEVICE_LOST) {
+            if (wait) {
+                check(v, done, "vkWaitForFences");
+            }
+            return false;
+        }
+        r->acquire_pending = false;
+        if (done == VK_SUCCESS) {
+            r->acquire_fence_signaled = true;
+        }
+    }
+    if (r->acquire_fence_signaled && !v->lost &&
+        !reset_or_replace_fence(v, &r->acquire_fence, &r->acquire_fence_signaled)) {
+        return false;
+    }
+    if (r->acquired_unwaited && !v->lost) {
+        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkSemaphore fresh = VK_NULL_HANDLE;
+        if (!check(v, vkCreateSemaphore(v->device, &sci, NULL, &fresh), "vkCreateSemaphore")) {
+            return false;
+        }
+        vkDestroySemaphore(v->device, r->acquired, NULL);
+        r->acquired = fresh;
+        r->acquired_unwaited = false;
     }
     for (uint32_t i = 0; i < r->done_count; i++) {
         let_staging_go(v, &r->done[i]);
@@ -1156,6 +1265,10 @@ static bool settle(vk *v, int s) {
     return true;
 }
 
+static bool settle(vk *v, int s) {
+    return settle_slot(v, s, true);
+}
+
 static void retire_both(vk *v, image *im, buffer *buf) {
     bool has_image = im != NULL && im->image != VK_NULL_HANDLE;
     bool has_buffer = buf != NULL && buf->buffer != VK_NULL_HANDLE;
@@ -1166,12 +1279,30 @@ static void retire_both(vk *v, image *im, buffer *buf) {
         uint32_t capacity = v->retired_capacity ? 2 * v->retired_capacity : 64;
         retired *grown = realloc(v->retired, capacity * sizeof *grown);
         if (grown == NULL) {
-            vkDeviceWaitIdle(v->device);
-            if (has_image) {
-                free_image(v, im);
+            VkResult idle = v->abandoned_device ? VK_ERROR_OUT_OF_HOST_MEMORY : vkDeviceWaitIdle(v->device);
+            if (idle == VK_ERROR_DEVICE_LOST) {
+                mark_device_lost(v);
             }
-            if (has_buffer) {
-                free_buffer(v, buf);
+            if (idle == VK_SUCCESS || v->device_lost) {
+                if (has_image) {
+                    free_image(v, im);
+                }
+                if (has_buffer) {
+                    free_buffer(v, buf);
+                }
+            } else {
+                v->abandoned_device = true;
+                v->unrecoverable = true;
+                v->lost = true;
+                if (v->error[0] == '\0') {
+                    snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
+                }
+                if (has_image) {
+                    memset(im, 0, sizeof *im);
+                }
+                if (has_buffer) {
+                    memset(buf, 0, sizeof *buf);
+                }
             }
             return;
         }
@@ -1192,7 +1323,7 @@ static void retire_both(vk *v, image *im, buffer *buf) {
 }
 
 static void retire(vk *v, image *im) {
-    if (v->lanes[FRONT].submitted == v->lanes[FRONT].completed &&
+    if (!v->abandoned_device && v->lanes[FRONT].submitted == v->lanes[FRONT].completed &&
         v->lanes[BACKGROUND].submitted == v->lanes[BACKGROUND].completed) {
         free_image(v, im);
     } else {
@@ -1209,11 +1340,7 @@ static bool signalled(vk *v, VkFence fence) {
 }
 
 static bool finished(vk *v, int s) {
-    slot *r = &v->slots[s];
-    if (r->submitted && !signalled(v, r->fence)) {
-        return false;
-    }
-    return settle(v, s);
+    return settle_slot(v, s, false);
 }
 
 static bool surface_check(vk *v, target *t, VkResult r, const char *what) {
@@ -1228,6 +1355,12 @@ static bool surface_check(vk *v, target *t, VkResult r, const char *what) {
 }
 
 static void drop_presentation(vk *v, const presented *g) {
+    for (uint32_t k = 0; k < g->framebuffer_count; k++) {
+        vkDestroyFramebuffer(v->device, g->framebuffers[k], NULL);
+    }
+    for (uint32_t k = 0; k < g->view_count; k++) {
+        vkDestroyImageView(v->device, g->views[k], NULL);
+    }
     for (uint32_t f = 0; f < g->fence_count; f++) {
         vkDestroyFence(v->device, g->fences[f], NULL);
     }
@@ -1237,11 +1370,36 @@ static void drop_presentation(vk *v, const presented *g) {
     if (g->swapchain != VK_NULL_HANDLE) {
         vkDestroySwapchainKHR(v->device, g->swapchain, NULL);
     }
+    if (g->surface != VK_NULL_HANDLE) {
+        vkDestroySurfaceKHR(v->instance, g->surface, NULL);
+    }
+}
+
+static void transfer_surface_if_referenced(vk *v, presented *g) {
+    if (g->surface == VK_NULL_HANDLE) {
+        return;
+    }
+    for (uint32_t j = 0; j < v->presented_count; j++) {
+        presented *other = &v->presented[j];
+        if (other != g && other->parent_surface == g->surface && other->swapchain != VK_NULL_HANDLE) {
+            other->surface = g->surface;
+            g->surface = VK_NULL_HANDLE;
+            return;
+        }
+    }
 }
 
 static void drop_all_presentation(vk *v) {
     for (uint32_t i = 0; i < v->presented_count; i++) {
+        VkSurfaceKHR surface = v->presented[i].surface;
+        v->presented[i].surface = VK_NULL_HANDLE;
         drop_presentation(v, &v->presented[i]);
+        v->presented[i].surface = surface;
+    }
+    for (uint32_t i = 0; i < v->presented_count; i++) {
+        if (v->presented[i].surface != VK_NULL_HANDLE) {
+            vkDestroySurfaceKHR(v->instance, v->presented[i].surface, NULL);
+        }
     }
     v->presented_count = 0;
 }
@@ -1265,67 +1423,124 @@ static presented *let_presentation_go(vk *v, presented *at) {
 }
 
 static void let_presentation_now(vk *v, presented *g) {
-    vkDeviceWaitIdle(v->device);
-    if (!v->lost && g->fence_count > 0) {
-        check(v, vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, UINT64_MAX),
-              "a present's vkWaitForFences");
+    if (v->abandoned_device) {
+        return;
     }
+    VkResult idle = vkDeviceWaitIdle(v->device);
+    if (idle == VK_ERROR_DEVICE_LOST) {
+        mark_device_lost(v);
+    }
+    bool settled = idle == VK_SUCCESS || v->device_lost;
+    if (!v->device_lost && g->fence_count > 0) {
+        VkResult wf = vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, UINT64_MAX);
+        if (wf == VK_ERROR_DEVICE_LOST) {
+            mark_device_lost(v);
+            settled = true;
+        } else if (wf != VK_SUCCESS) {
+            check(v, wf, "a present's vkWaitForFences");
+            settled = false;
+        }
+    }
+    if (!settled) {
+        v->abandoned_device = true;
+        v->unrecoverable = true;
+        v->lost = true;
+        if (v->error[0] == '\0') {
+            snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
+        }
+        return;
+    }
+    transfer_surface_if_referenced(v, g);
     drop_presentation(v, g);
 }
 
-static void retire_presentation(vk *v, target *t, VkSwapchainKHR swapchain) {
+static void retire_presentation_surface(vk *v, target *t, VkSwapchainKHR swapchain, VkSurfaceKHR surface, bool defer) {
     presented spare = {0};
-    presented *g = v->present_fences ? let_presentation_go(v, &spare) : &spare;
+    presented *g = defer ? let_presentation_go(v, &spare) : &spare;
     g->swapchain = swapchain;
+    g->surface = surface;
+    g->parent_surface = surface != VK_NULL_HANDLE ? surface : t->surface;
+    g->needs_idle = !v->present_fences;
     for (uint32_t i = 0; i < t->swap_count; i++) {
+        if (t->swap_framebuffers[i] != VK_NULL_HANDLE) {
+            g->framebuffers[g->framebuffer_count++] = t->swap_framebuffers[i];
+        }
+        if (t->swap_views[i] != VK_NULL_HANDLE) {
+            g->views[g->view_count++] = t->swap_views[i];
+        }
         if (t->rendered[i] != VK_NULL_HANDLE) {
             g->semaphores[g->semaphore_count++] = t->rendered[i];
         }
         if (t->presented[i] != VK_NULL_HANDLE) {
             g->fences[g->fence_count++] = t->presented[i];
         }
+        t->swap_framebuffers[i] = VK_NULL_HANDLE;
+        t->swap_views[i] = VK_NULL_HANDLE;
         t->rendered[i] = VK_NULL_HANDLE;
         t->presented[i] = VK_NULL_HANDLE;
     }
     t->swap_count = 0;
+    t->swap_direct = false;
     if (g == &spare) {
         let_presentation_now(v, g);
     }
 }
 
+static void retire_presentation(vk *v, target *t, VkSwapchainKHR swapchain) {
+    retire_presentation_surface(v, t, swapchain, VK_NULL_HANDLE, v->present_fences);
+}
+
 static void reclaim_presentation(vk *v, bool idle) {
+    if (v->abandoned_device) {
+        return;
+    }
     for (uint32_t i = 0; i < v->presented_count;) {
         presented *g = &v->presented[i];
-        if (idle && !v->lost && g->fence_count > 0) {
-            check(v, vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, UINT64_MAX),
-                  "a present's vkWaitForFences");
+        if (idle && !v->device_lost && g->fence_count > 0) {
+            VkResult wf = vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, UINT64_MAX);
+            if (wf == VK_ERROR_DEVICE_LOST) {
+                mark_device_lost(v);
+            } else if (wf != VK_SUCCESS) {
+                check(v, wf, "a present's vkWaitForFences");
+            }
         }
-        bool done = v->lost || idle || v->lanes[FRONT].completed >= g->serial;
-        for (uint32_t f = 0; f < g->fence_count && done && !v->lost; f++) {
+        bool done = v->device_lost || (idle && !v->abandoned_device) ||
+                    (!g->needs_idle && v->lanes[FRONT].completed >= g->serial);
+        for (uint32_t f = 0; f < g->fence_count && done && !v->device_lost; f++) {
             done = signalled(v, g->fences[f]);
         }
         if (!done) {
             i++;
             continue;
         }
+        transfer_surface_if_referenced(v, g);
         drop_presentation(v, g);
         v->presented[i] = v->presented[--v->presented_count];
     }
 }
 
 static VkFence present_fence(vk *v, target *t, uint32_t swap) {
+    if (v->abandoned_device) {
+        return VK_NULL_HANDLE;
+    }
     VkFence *f = &t->presented[swap];
     if (*f != VK_NULL_HANDLE && vkGetFenceStatus(v->device, *f) == VK_SUCCESS) {
-        vkResetFences(v->device, 1, f);
-        return *f;
+        if (vkResetFences(v->device, 1, f) == VK_SUCCESS) {
+            return *f;
+        }
+        vkDestroyFence(v->device, *f, NULL);
+        *f = VK_NULL_HANDLE;
     }
     if (*f != VK_NULL_HANDLE) {
-        presented spare;
+        presented spare = {0};
         presented *g = let_presentation_go(v, &spare);
         g->fences[g->fence_count++] = *f;
         *f = VK_NULL_HANDLE;
         if (g == &spare) {
             let_presentation_now(v, g);
+        }
+        if (v->abandoned_device) {
+            return VK_NULL_HANDLE;
         }
     }
     VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -1336,7 +1551,7 @@ static VkFence present_fence(vk *v, target *t, uint32_t swap) {
 }
 
 static void abandon_present(vk *v, target *t, uint32_t swap) {
-    if (t->presented[swap] != VK_NULL_HANDLE) {
+    if (!v->abandoned_device && t->presented[swap] != VK_NULL_HANDLE) {
         vkDestroyFence(v->device, t->presented[swap], NULL);
     }
     t->presented[swap] = VK_NULL_HANDLE;
@@ -1350,7 +1565,13 @@ static bool present_wait_enqueued(VkResult result) {
 }
 
 static bool make_target_image(vk *v, target *t, int w, int h) {
+    if (v->abandoned_device) {
+        return false;
+    }
     retire(v, &t->image);
+    if (v->abandoned_device) {
+        return false;
+    }
     if (!make_image(v, &t->image, w, h, VK_FORMAT_R8G8B8A8_UNORM,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
@@ -1362,7 +1583,7 @@ static bool make_target_image(vk *v, target *t, int w, int h) {
 }
 
 static bool choose_surface_format(vk *v, target *t, const VkSurfaceCapabilitiesKHR *caps, VkSurfaceFormatKHR *chosen,
-                                  char *offered, size_t offered_size) {
+                                  bool *direct_out, char *offered, size_t offered_size) {
     uint32_t n = 64;
     VkSurfaceFormatKHR formats[64];
     VkResult listed = vkGetPhysicalDeviceSurfaceFormatsKHR(v->physical, t->surface, &n, formats);
@@ -1389,6 +1610,10 @@ static bool choose_surface_format(vk *v, target *t, const VkSurfaceCapabilitiesK
         snprintf(v->error, sizeof v->error, "the swapchain's images (format %d) cannot be blitted to", chosen->format);
         return false;
     }
+    *direct_out = chosen->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                  (caps->supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+                  (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0 &&
+                  (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
     offered[0] = '\0';
     for (uint32_t i = 0; i < n; i++) {
         size_t used = strlen(offered);
@@ -1429,30 +1654,79 @@ static VkCompositeAlphaFlagBitsKHR choose_composite_alpha(target *t, const VkSur
     return VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 }
 
+static bool make_swap_resources(vk *v, target *t, VkFormat format, VkExtent2D extent, bool direct) {
+    VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (uint32_t i = 0; i < t->swap_count; i++) {
+        if (!check(v, vkCreateSemaphore(v->device, &si, NULL, &t->rendered[i]), "vkCreateSemaphore")) {
+            return false;
+        }
+        if (!direct) {
+            continue;
+        }
+        VkImageViewCreateInfo view = {
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = t->swap_images[i],
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        if (!check(v, vkCreateImageView(v->device, &view, NULL, &t->swap_views[i]), "swapchain vkCreateImageView")) {
+            t->swap_views[i] = VK_NULL_HANDLE;
+            return false;
+        }
+        if (!v->begin_rendering) {
+            VkFramebufferCreateInfo fb = {
+                VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                .renderPass = v->clear_pass,
+                .attachmentCount = 1,
+                .pAttachments = &t->swap_views[i],
+                .width = extent.width,
+                .height = extent.height,
+                .layers = 1,
+            };
+            if (!check(v, vkCreateFramebuffer(v->device, &fb, NULL, &t->swap_framebuffers[i]),
+                       "swapchain vkCreateFramebuffer")) {
+                t->swap_framebuffers[i] = VK_NULL_HANDLE;
+                return false;
+            }
+        }
+    }
+    t->swap_direct = direct;
+    return true;
+}
+
+static VkExtent2D swapchain_extent(const target *t, const VkSurfaceCapabilitiesKHR *caps) {
+    VkExtent2D extent =
+        caps->currentExtent.width != UINT32_MAX ? caps->currentExtent : (VkExtent2D){(uint32_t)t->w, (uint32_t)t->h};
+    if (extent.width < caps->minImageExtent.width) {
+        extent.width = caps->minImageExtent.width;
+    }
+    if (extent.height < caps->minImageExtent.height) {
+        extent.height = caps->minImageExtent.height;
+    }
+    if (caps->maxImageExtent.width > 0) {
+        if (extent.width > caps->maxImageExtent.width) {
+            extent.width = caps->maxImageExtent.width;
+        }
+        if (extent.height > caps->maxImageExtent.height) {
+            extent.height = caps->maxImageExtent.height;
+        }
+    }
+    return extent;
+}
+
 /* Rebuilds T's swapchain without waiting; returns true with *EMPTY set when the surface has no area. */
 static bool make_swapchain(vk *v, target *t, bool *empty) {
     *empty = false;
+    if (v->abandoned_device || v->unrecoverable) {
+        return false;
+    }
     VkSurfaceCapabilitiesKHR caps;
     if (!surface_check(v, t, vkGetPhysicalDeviceSurfaceCapabilitiesKHR(v->physical, t->surface, &caps),
                        "surface capabilities")) {
         return false;
     }
-    VkExtent2D extent =
-        caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)t->w, (uint32_t)t->h};
-    if (extent.width < caps.minImageExtent.width) {
-        extent.width = caps.minImageExtent.width;
-    }
-    if (extent.height < caps.minImageExtent.height) {
-        extent.height = caps.minImageExtent.height;
-    }
-    if (caps.maxImageExtent.width > 0) {
-        if (extent.width > caps.maxImageExtent.width) {
-            extent.width = caps.maxImageExtent.width;
-        }
-        if (extent.height > caps.maxImageExtent.height) {
-            extent.height = caps.maxImageExtent.height;
-        }
-    }
+    VkExtent2D extent = swapchain_extent(t, &caps);
     if (extent.width == 0 || extent.height == 0) {
         *empty = true;
         return true;
@@ -1462,9 +1736,11 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
         return false;
     }
     VkSurfaceFormatKHR chosen;
+    bool can_direct = false;
     char offered[256];
     VkPresentModeKHR mode;
-    if (!choose_surface_format(v, t, &caps, &chosen, offered, sizeof offered) || !choose_present_mode(v, t, &mode)) {
+    if (!choose_surface_format(v, t, &caps, &chosen, &can_direct, offered, sizeof offered) ||
+        !choose_present_mode(v, t, &mode)) {
         return false;
     }
     VkCompositeAlphaFlagBitsKHR alpha = choose_composite_alpha(t, &caps);
@@ -1488,7 +1764,8 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
         .imageColorSpace = chosen.colorSpace,
         .imageExtent = extent,
         .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) |
+                      (can_direct ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = transform,
         .compositeAlpha = alpha,
@@ -1499,6 +1776,9 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
     VkResult made = vkCreateSwapchainKHR(v->device, &info, NULL, &t->swapchain);
     if (old != VK_NULL_HANDLE || t->swap_count > 0) {
         retire_presentation(v, t, old);
+    }
+    if (v->abandoned_device || v->unrecoverable) {
+        return false;
     }
     if (made != VK_SUCCESS) {
         t->swapchain = VK_NULL_HANDLE;
@@ -1511,11 +1791,8 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
     }
     t->swap_format = chosen.format;
     t->swap_readable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
-    VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    for (uint32_t i = 0; i < t->swap_count; i++) {
-        if (!check(v, vkCreateSemaphore(v->device, &si, NULL, &t->rendered[i]), "vkCreateSemaphore")) {
-            return false;
-        }
+    if (!make_swap_resources(v, t, chosen.format, extent, can_direct)) {
+        return false;
     }
     t->stale = false;
     t->made++;
@@ -1750,6 +2027,7 @@ static bool query_features(vk *v, device_features *f, void **features) {
                   i->shaderSampledImageArrayNonUniformIndexing && i->descriptorBindingPartiallyBound &&
                   i->descriptorBindingSampledImageUpdateAfterBind && i->descriptorBindingUpdateUnusedWhilePending &&
                   bindless_limits(v);
+    v->base.split_pipelines = !v->bindless;
     *i = (VkPhysicalDeviceDescriptorIndexingFeatures){.sType = i->sType,
                                                       .runtimeDescriptorArray = v->bindless,
                                                       .shaderSampledImageArrayNonUniformIndexing = v->bindless,
@@ -1926,6 +2204,32 @@ static bool create_lens_layout(vk *v) {
     return true;
 }
 
+static bool create_paged_layouts(vk *v, const VkPushConstantRange *shapes_push) {
+    VkDescriptorSetLayoutBinding images[TEXTURE_PAGE];
+    for (uint32_t i = 0; i < TEXTURE_PAGE; i++) {
+        images[i] =
+            (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+    }
+    VkDescriptorSetLayoutCreateInfo page_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                 .bindingCount = TEXTURE_PAGE, .pBindings = images};
+    VkDescriptorSetLayoutCreateInfo lens_im_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                    .bindingCount = 1, .pBindings = images};
+    if (!check(v, vkCreateDescriptorSetLayout(v->device, &page_info, NULL, &v->page_layout), "texture page layout") ||
+        !check(v, vkCreateDescriptorSetLayout(v->device, &lens_im_info, NULL, &v->lens_image_layout),
+               "lens image layout")) {
+        return false;
+    }
+    VkDescriptorSetLayout lens_sets[2] = {v->set_layout, v->lens_image_layout};
+    VkPipelineLayoutCreateInfo lsi = {
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 2,
+        .pSetLayouts = lens_sets,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = shapes_push,
+    };
+    return check(v, vkCreatePipelineLayout(v->device, &lsi, NULL, &v->lens_shape_layout), "lens shape layout");
+}
+
 static bool create_device_layouts(vk *v) {
     VkSamplerCreateInfo si = {
         VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -1982,22 +2286,12 @@ static bool create_device_layouts(vk *v) {
     if (!check(v, vkCreateDescriptorPool(v->device, &pi, NULL, &v->pool), "pool")) {
         return fail_error(v, "pool");
     }
-    if (!v->bindless) {
-        VkDescriptorSetLayoutBinding images[TEXTURE_PAGE];
-        for (uint32_t i = 0; i < TEXTURE_PAGE; i++) {
-            images[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
-                                                       VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
-        }
-        VkDescriptorSetLayoutCreateInfo page_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                                     .bindingCount = TEXTURE_PAGE, .pBindings = images};
-        if (!check(v, vkCreateDescriptorSetLayout(v->device, &page_info, NULL, &v->page_layout),
-                   "texture page layout")) {
-            return false;
-        }
-    }
-    VkDescriptorSetLayout layouts[] = {v->set_layout, v->page_layout};
     VkPushConstantRange shapes_push = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                        v->bindless ? 16 : 16 + 4 * TEXTURE_PAGE};
+    if (!v->bindless && !create_paged_layouts(v, &shapes_push)) {
+        return false;
+    }
+    VkDescriptorSetLayout layouts[] = {v->set_layout, v->page_layout};
     VkPipelineLayoutCreateInfo pli = {
         VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = v->bindless ? 1 : 2,
@@ -2071,7 +2365,8 @@ static bool create_frame_slots(vk *v) {
             return fail_error(v, "commands");
         }
         VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (!check(v, vkCreateFence(v->device, &fi, NULL, &r->fence), "vkCreateFence")) {
+        if (!check(v, vkCreateFence(v->device, &fi, NULL, &r->fence), "vkCreateFence") ||
+            !check(v, vkCreateFence(v->device, &fi, NULL, &r->acquire_fence), "vkCreateFence")) {
             return fail_error(v, "fence");
         }
         VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -2162,10 +2457,21 @@ static void describe(vk *v) {
              v->bindless ? "bindless" : "paged", v->push_descriptor ? "push" : "sets");
 }
 
+static bool device_teardown_idle(vk *v, VkResult *idle_out);
 static void close_device(vk *v);
 
 static bool reopen(vk *v, bool cpu) {
+    if (v->abandoned_device) {
+        v->unrecoverable = true;
+        v->lost = true;
+        return false;
+    }
     close_device(v);
+    if (v->abandoned_device) {
+        v->unrecoverable = true;
+        v->lost = true;
+        return false;
+    }
     v->error[0] = '\0';
     if (open_device(v, cpu, false)) {
         return true;
@@ -2418,12 +2724,20 @@ static void release_target(vk *v, target *t) {
     free_image(v, &t->image);
     free_buffer(v, &t->readback);
     for (uint32_t i = 0; i < t->swap_count; i++) {
+        if (t->swap_framebuffers[i] != VK_NULL_HANDLE) {
+            vkDestroyFramebuffer(v->device, t->swap_framebuffers[i], NULL);
+        }
+        if (t->swap_views[i] != VK_NULL_HANDLE) {
+            vkDestroyImageView(v->device, t->swap_views[i], NULL);
+        }
         if (t->rendered[i] != VK_NULL_HANDLE) {
             vkDestroySemaphore(v->device, t->rendered[i], NULL);
         }
         if (t->presented[i] != VK_NULL_HANDLE) {
             vkDestroyFence(v->device, t->presented[i], NULL);
         }
+        t->swap_framebuffers[i] = VK_NULL_HANDLE;
+        t->swap_views[i] = VK_NULL_HANDLE;
         t->rendered[i] = VK_NULL_HANDLE;
         t->presented[i] = VK_NULL_HANDLE;
     }
@@ -2432,6 +2746,7 @@ static void release_target(vk *v, target *t) {
     }
     t->swapchain = VK_NULL_HANDLE;
     t->swap_count = 0;
+    t->swap_direct = false;
     bool keepable = t->captured && t->kept.instances != NULL;
     t->captured = keepable;
     t->redraw = keepable;
@@ -2459,16 +2774,36 @@ static bool takes_backdrops(const umber_op *ops, uint32_t count) {
 }
 
 static bool plan_needs_rebuild(const vk *v, const umber_plan *plan) {
-    return plan->replay ? v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)
-                        : v->base.no_lenses != plan->no_lenses;
+    return plan->replay ? (v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
+                              v->base.split_pipelines != plan->split_pipelines
+                        : v->base.no_lenses != plan->no_lenses || v->base.split_pipelines != plan->split_pipelines;
 }
 
 static bool warm_recovered_frame(vk *v, const umber_plan *plan) {
     return plan == NULL || plan_needs_rebuild(v, plan) || frame_pipelines(v, plan);
 }
 
+static bool prepare_device_teardown(vk *v) {
+    if (v->abandoned_device) {
+        v->unrecoverable = true;
+        v->lost = true;
+        return false;
+    }
+    VkResult idle = VK_SUCCESS;
+    if (v->device != VK_NULL_HANDLE && !device_teardown_idle(v, &idle)) {
+        v->abandoned_device = true;
+        v->unrecoverable = true;
+        v->lost = true;
+        return false;
+    }
+    for (target *t = v->targets; t != NULL; t = t->next) {
+        release_target(v, t);
+    }
+    return true;
+}
+
 static bool recover(vk *v, const umber_plan *plan) {
-    if (v->unrecoverable) {
+    if (v->unrecoverable || v->abandoned_device) {
         return false;
     }
     char why[sizeof v->error];
@@ -2480,11 +2815,9 @@ static bool recover(vk *v, const umber_plan *plan) {
         v->lost = true;
         return false;
     }
-    if (v->device != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(v->device);
-    }
-    for (target *t = v->targets; t != NULL; t = t->next) {
-        release_target(v, t);
+    if (!prepare_device_teardown(v)) {
+        snprintf(v->error, sizeof v->error, "%.400s; active GPU work could not be confirmed idle", why);
+        return false;
     }
     bool opened = reopen(v, v->cpu) && warm_recovered_frame(v, plan);
     if (!opened && v->cpu_retry && !v->cpu) {
@@ -2513,17 +2846,32 @@ static bool recover(vk *v, const umber_plan *plan) {
 }
 
 static bool remake_surface(vk *v, target *t) {
-    if (t->make_surface == NULL) {
+    if (t->make_surface == NULL || v->abandoned_device) {
         return false;
     }
-    retire_presentation(v, t, t->swapchain);
-    t->swapchain = VK_NULL_HANDLE;
-    vkDeviceWaitIdle(v->device);
-    for (int s = 0; s < SLOTS; s++) {
-        settle(v, s);
+    VkResult idle = vkDeviceWaitIdle(v->device);
+    if (idle == VK_ERROR_DEVICE_LOST) {
+        mark_device_lost(v);
     }
-    reclaim_presentation(v, true);
-    vkDestroySurfaceKHR(v->instance, t->surface, NULL);
+    bool slots_settled = true;
+    for (int s = 0; s < SLOTS; s++) {
+        slot *r = &v->slots[s];
+        if (!settle_slot(v, s, true) && (r->submitted || r->acquire_pending)) {
+            slots_settled = false;
+        }
+    }
+    if ((idle == VK_SUCCESS || v->device_lost) && slots_settled && !v->abandoned_device) {
+        retire_presentation_surface(v, t, t->swapchain, t->surface, v->present_fences);
+        t->swapchain = VK_NULL_HANDLE;
+        reclaim_presentation(v, true);
+    } else {
+        retire_presentation_surface(v, t, t->swapchain, t->surface, true);
+        t->swapchain = VK_NULL_HANDLE;
+    }
+    if (v->abandoned_device) {
+        t->surface = VK_NULL_HANDLE;
+        return false;
+    }
     t->surface = t->make_surface(t->surface_context, v->instance);
     if (t->surface == VK_NULL_HANDLE) {
         snprintf(v->error, sizeof v->error, "the window's surface was lost, and no new one was made");
@@ -2559,7 +2907,7 @@ static void op_close_target(umber_target *base) {
     target *t = (target *)base;
     vk *v = t->v;
     if (v->device == VK_NULL_HANDLE) {
-        if (t->surface != VK_NULL_HANDLE) {
+        if (t->surface != VK_NULL_HANDLE && !v->abandoned_device) {
             vkDestroySurfaceKHR(v->instance, t->surface, NULL);
         }
         forget_target(v, t);
@@ -2570,18 +2918,35 @@ static void op_close_target(umber_target *base) {
         forget_target(v, t);
         return;
     }
-    retire_presentation(v, t, t->swapchain);
-    t->swapchain = VK_NULL_HANDLE;
-    vkDeviceWaitIdle(v->device);
+    VkResult idle = vkDeviceWaitIdle(v->device);
+    if (idle == VK_ERROR_DEVICE_LOST) {
+        mark_device_lost(v);
+    }
+    bool idled = idle == VK_SUCCESS || v->device_lost;
+    bool slots_settled = true;
     for (int s = 0; s < SLOTS; s++) {
-        settle(v, s);
+        slot *r = &v->slots[s];
+        if (!settle_slot(v, s, true) && (r->submitted || r->acquire_pending)) {
+            slots_settled = false;
+        }
     }
-    reclaim_presentation(v, true);
-    if (t->surface != VK_NULL_HANDLE) {
-        vkDestroySurfaceKHR(v->instance, t->surface, NULL);
+    if (idled && slots_settled && !v->abandoned_device) {
+        retire_presentation_surface(v, t, t->swapchain, t->surface, v->present_fences);
+        t->swapchain = VK_NULL_HANDLE;
+        t->surface = VK_NULL_HANDLE;
+        reclaim_presentation(v, true);
+        if (!v->abandoned_device) {
+            free_buffer(v, &t->readback);
+            free_image(v, &t->image);
+        } else {
+            retire_both(v, &t->image, &t->readback);
+        }
+    } else {
+        retire_presentation_surface(v, t, t->swapchain, t->surface, true);
+        t->swapchain = VK_NULL_HANDLE;
+        t->surface = VK_NULL_HANDLE;
+        retire_both(v, &t->image, &t->readback);
     }
-    free_buffer(v, &t->readback);
-    free_image(v, &t->image);
     forget_target(v, t);
 }
 
@@ -2590,17 +2955,15 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
     vk *v = (vk *)b;
     v->error[0] = '\0';
     bool present = (!broken(v) || recover(v, NULL)) && presentable(v, surface);
-    if (!present && !v->unrecoverable && v->cpu_retry && !v->cpu) {
+    if (!present && !v->unrecoverable && !v->abandoned_device && v->cpu_retry && !v->cpu) {
         char gpu[sizeof v->error];
         snprintf(gpu, sizeof gpu, "%s", v->error);
         pipelines_ready(v);
-        if (v->device != VK_NULL_HANDLE) {
-            vkDeviceWaitIdle(v->device);
+        if (prepare_device_teardown(v)) {
+            present = reopen(v, true);
+        } else {
+            snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
         }
-        for (target *t = v->targets; t != NULL; t = t->next) {
-            release_target(v, t);
-        }
-        present = reopen(v, true);
         for (target *t = v->targets; t != NULL && present; t = t->next) {
             present = make_target_image(v, t, t->w, t->h);
         }
@@ -2630,6 +2993,7 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
         vkDestroySurfaceKHR(v->instance, surface, NULL);
         return NULL;
     }
+    t->base.dynamic_extent = true;
     t->surface = surface;
     t->make_surface = o->make_surface;
     t->surface_context = o->surface_context;
@@ -2689,8 +3053,9 @@ static void stamp(vk *v, slot *r, const char *name, uint32_t element) {
     r->query_count++;
 }
 
-static void begin_colour(vk *v, slot *r, image *im, VkAttachmentLoadOp load, const float *colour) {
-    VkRect2D area = {{0, 0}, {(uint32_t)im->w, (uint32_t)im->h}};
+static void begin_colour(vk *v, slot *r, image *im, VkAttachmentLoadOp load, const float *colour,
+                         const VkRect2D *render_area) {
+    VkRect2D area = render_area != NULL ? *render_area : (VkRect2D){{0, 0}, {(uint32_t)im->w, (uint32_t)im->h}};
     VkRenderingAttachmentInfo attachment = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = im->view,
                                             .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = load,
                                             .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
@@ -2751,7 +3116,7 @@ static bool lens_pass(vk *v, slot *r, VkPipeline p, image *source, image *into, 
     }
     move(v, r->cmd, into, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-    begin_colour(v, r, into, VK_ATTACHMENT_LOAD_OP_DONT_CARE, NULL);
+    begin_colour(v, r, into, VK_ATTACHMENT_LOAD_OP_DONT_CARE, NULL, NULL);
     vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     if (v->push_descriptor) {
         v->push_descriptor(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lens_pipeline_layout, 0, 1, &w);
@@ -2977,6 +3342,10 @@ static VkShaderModule shapes_module(vk *v) {
     return module(v, umber_shapes_spv, sizeof umber_shapes_spv);
 }
 
+static VkPipelineLayout pipe_layout_for(const vk *v, umber_pipeline p) {
+    return !v->bindless && p == UMBER_PIPE_LENS ? v->lens_shape_layout : v->shapes_layout;
+}
+
 static bool make_pipelines(vk *v) {
     VkPipelineCacheCreateInfo ci = {
         VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -2988,11 +3357,29 @@ static bool make_pipelines(vk *v) {
     }
     VkShaderModule shapes = shapes_module(v);
     if (shapes != VK_NULL_HANDLE) {
-        v->shapes =
-            pipeline(v, v->shapes_layout, shapes, "vertex_main", "fragment_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+        if (v->bindless) {
+            v->pipes[UMBER_PIPE_FLAT] =
+                pipeline(v, v->shapes_layout, shapes, "vertex_main", "fragment_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+            v->pipes[UMBER_PIPE_SOLID] = v->pipes[UMBER_PIPE_FLAT];
+            v->pipes[UMBER_PIPE_TEXTURED] = v->pipes[UMBER_PIPE_FLAT];
+            v->pipes[UMBER_PIPE_LENS] = v->pipes[UMBER_PIPE_FLAT];
+        } else {
+            v->pipes[UMBER_PIPE_FLAT] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_FLAT), shapes, "vertex_main",
+                                                 "flat_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+            v->pipes[UMBER_PIPE_LIT_BORDER] = v->pipes[UMBER_PIPE_FLAT];
+            if (v->pipes[UMBER_PIPE_FLAT] != VK_NULL_HANDLE) {
+                v->pipes[UMBER_PIPE_SOLID] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_SOLID), shapes, "vertex_main",
+                                                      "solid_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+            }
+            if (v->pipes[UMBER_PIPE_SOLID] != VK_NULL_HANDLE) {
+                v->pipes[UMBER_PIPE_TEXTURED] =
+                    pipeline(v, pipe_layout_for(v, UMBER_PIPE_TEXTURED), shapes, "vertex_main", "textured_main",
+                             VK_FORMAT_R8G8B8A8_UNORM, OVER);
+            }
+        }
         vkDestroyShaderModule(v->device, shapes, NULL);
     }
-    return v->shapes != VK_NULL_HANDLE;
+    return v->pipes[UMBER_PIPE_TEXTURED] != VK_NULL_HANDLE;
 }
 
 static bool make_punch(vk *v) {
@@ -3000,9 +3387,32 @@ static bool make_punch(vk *v) {
     if (shapes == VK_NULL_HANDLE) {
         return false;
     }
-    v->punch = pipeline(v, v->shapes_layout, shapes, "vertex_main", "fragment_main", VK_FORMAT_R8G8B8A8_UNORM, PUNCH);
+    v->pipes[UMBER_PIPE_PUNCH] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_PUNCH), shapes, "vertex_main", "flat_main",
+                                          VK_FORMAT_R8G8B8A8_UNORM, PUNCH);
     vkDestroyShaderModule(v->device, shapes, NULL);
-    return v->punch != VK_NULL_HANDLE;
+    return v->pipes[UMBER_PIPE_PUNCH] != VK_NULL_HANDLE;
+}
+
+static bool make_lit_border(vk *v) {
+    VkShaderModule shapes = shapes_module(v);
+    if (shapes == VK_NULL_HANDLE) {
+        return false;
+    }
+    v->pipes[UMBER_PIPE_LIT_BORDER] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_LIT_BORDER), shapes, "vertex_main",
+                                               "flat_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+    vkDestroyShaderModule(v->device, shapes, NULL);
+    return v->pipes[UMBER_PIPE_LIT_BORDER] != VK_NULL_HANDLE;
+}
+
+static bool make_lens_shape(vk *v) {
+    VkShaderModule shapes = shapes_module(v);
+    if (shapes == VK_NULL_HANDLE) {
+        return false;
+    }
+    v->pipes[UMBER_PIPE_LENS] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_LENS), shapes, "vertex_main", "lens_main",
+                                         VK_FORMAT_R8G8B8A8_UNORM, OVER);
+    vkDestroyShaderModule(v->device, shapes, NULL);
+    return v->pipes[UMBER_PIPE_LENS] != VK_NULL_HANDLE;
 }
 
 static bool make_lens(vk *v) {
@@ -3043,8 +3453,16 @@ static bool frame_pipelines(vk *v, const umber_plan *plan) {
         if (o->kind == UMBER_OP_TAKE && v->blur == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lens)) {
             return false;
         }
-        if (o->kind == UMBER_OP_DRAW && o->punch && v->punch == VK_NULL_HANDLE &&
+        if (o->kind == UMBER_OP_DRAW && o->pipe == UMBER_PIPE_PUNCH && v->pipes[UMBER_PIPE_PUNCH] == VK_NULL_HANDLE &&
             !make_optional_pipeline(v, make_punch)) {
+            return false;
+        }
+        if (o->kind == UMBER_OP_DRAW && o->pipe == UMBER_PIPE_LENS && v->pipes[UMBER_PIPE_LENS] == VK_NULL_HANDLE &&
+            !make_optional_pipeline(v, make_lens_shape)) {
+            return false;
+        }
+        if (o->kind == UMBER_OP_DRAW && o->pipe == UMBER_PIPE_LIT_BORDER &&
+            v->pipes[UMBER_PIPE_LIT_BORDER] == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lit_border)) {
             return false;
         }
     }
@@ -3066,7 +3484,7 @@ static bool pipelines_ready(vk *v) {
             snprintf(v->error, sizeof v->error, "pipelines: %s", v->maker_error[0] ? v->maker_error : "not made");
         }
         if (v->maker_lost) {
-            v->lost = true;
+            mark_device_lost(v);
         }
     }
     return v->pipelines_made;
@@ -3082,8 +3500,29 @@ static void refresh_slot(vk *v, int s) {
     }
 }
 
-static int acquire(vk *v, target *t, slot *r, uint32_t *swap, bool *skip) {
+static bool lose_capture(vk *v, target *t, const char *why) {
+    snprintf(v->error, sizeof v->error, "the captured frame was lost with its device, and %s", why);
+    t->captured = false;
+    t->redraw = false;
+    return false;
+}
+
+static bool replay_target_matches(const target *t, const umber_plan *plan) {
+    if (t->w != plan->replay_w || t->h != plan->replay_h) {
+        return false;
+    }
+    if (plan->replay_presented && (!t->swap_readable || t->swap_format != (VkFormat)plan->replay_swap_format)) {
+        return false;
+    }
+    return true;
+}
+
+static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint32_t *swap, bool *skip, bool *mismatch) {
     *skip = false;
+    *mismatch = false;
+    if (v->abandoned_device || v->unrecoverable) {
+        return 0;
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
         if (t->stale || t->swapchain == VK_NULL_HANDLE) {
             bool empty = false;
@@ -3096,11 +3535,22 @@ static int acquire(vk *v, target *t, slot *r, uint32_t *swap, bool *skip) {
                 return 1;
             }
         }
-        VkResult a = vkAcquireNextImageKHR(v->device, t->swapchain, UINT64_MAX, r->acquired, VK_NULL_HANDLE, swap);
+        if (plan->replay && !replay_target_matches(t, plan)) {
+            *mismatch = true;
+            return 1;
+        }
+        if (!plan->replay && t->capture_presented &&
+            (!t->swap_readable || t->swap_format != t->capture_presented_format)) {
+            t->capture_presented = false;
+            return lose_capture(v, t, "the swapchain's format or readability changed");
+        }
+        VkResult a = vkAcquireNextImageKHR(v->device, t->swapchain, UINT64_MAX, r->acquired, r->acquire_fence, swap);
         if (a == VK_SUCCESS) {
+            r->acquire_pending = true;
             return 1;
         }
         if (a == VK_SUBOPTIMAL_KHR) {
+            r->acquire_pending = true;
 #ifndef __ANDROID__
             /* platform: Android returns VK_SUBOPTIMAL_KHR on every rotated frame under identity preTransform. */
             t->stale = true;
@@ -3131,6 +3581,86 @@ static unsubmitted before_recording(vk *v, const slot *r) {
     return u;
 }
 
+static void unsubmit_window(vk *v, lane *l, target *t, slot *r, uint32_t swap) {
+    VkSemaphoreSubmitInfo wait = {
+        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = r->acquired,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    VkSemaphoreSubmitInfo signal = {
+        VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = l->timeline,
+        .value = l->submitted + 1,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    VkSubmitInfo2 waited = {
+        VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1,      .pWaitSemaphoreInfos = &wait,
+        .signalSemaphoreInfoCount = 1,   .pSignalSemaphoreInfos = &signal,
+    };
+    if (queue_submit(v, l->queue, &waited, r->fence) == VK_SUCCESS) {
+        r->submitted = true;
+        r->serial = ++l->submitted;
+        r->frame = UINT64_MAX;
+        VkResult idle = vkDeviceWaitIdle(v->device);
+        if (idle == VK_ERROR_DEVICE_LOST) {
+            mark_device_lost(v);
+        }
+        bool idled = idle == VK_SUCCESS;
+        if (idled) {
+            r->submitted = false;
+            r->fence_signaled = true;
+            if (r->serial > l->completed) {
+                l->completed = r->serial;
+            }
+            reset_or_replace_fence(v, &r->fence, &r->fence_signaled);
+        }
+        if (idled && r->acquire_pending) {
+            VkResult acq = check_fence_done(v, r->acquire_fence, true);
+            if (acq == VK_SUCCESS) {
+                r->acquire_pending = false;
+                r->acquire_fence_signaled = true;
+                reset_or_replace_fence(v, &r->acquire_fence, &r->acquire_fence_signaled);
+            } else if (acq == VK_ERROR_DEVICE_LOST) {
+                r->acquire_pending = false;
+            }
+        }
+        VkReleaseSwapchainImagesInfoKHR given = {
+            VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_KHR,
+            .swapchain = t->swapchain,
+            .imageIndexCount = 1,
+            .pImageIndices = &swap,
+        };
+        if (!idled || r->acquire_pending || v->release_images == NULL ||
+            v->release_images(v->device, &given) != VK_SUCCESS) {
+            t->stale = true;
+        }
+        return;
+    }
+    /* No queue waited on r->acquired; establish acquire_fence completion before replacing it. */
+    t->stale = true;
+    r->acquired_unwaited = true;
+    if (r->acquire_pending) {
+        VkResult acq = check_fence_done(v, r->acquire_fence, true);
+        if (acq == VK_SUCCESS) {
+            r->acquire_pending = false;
+            r->acquire_fence_signaled = true;
+            reset_or_replace_fence(v, &r->acquire_fence, &r->acquire_fence_signaled);
+        } else if (acq == VK_ERROR_DEVICE_LOST) {
+            r->acquire_pending = false;
+            return;
+        } else {
+            return;
+        }
+    }
+    VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphore fresh = VK_NULL_HANDLE;
+    if (vkCreateSemaphore(v->device, &sci, NULL, &fresh) == VK_SUCCESS) {
+        vkDestroySemaphore(v->device, r->acquired, NULL);
+        r->acquired = fresh;
+        r->acquired_unwaited = false;
+    }
+}
+
 static int unsubmit(vk *v, lane *l, target *t, slot *r, const unsubmitted *u, bool window, uint32_t swap) {
     char why[sizeof v->error];
     snprintf(why, sizeof why, "%s", v->error);
@@ -3159,40 +3689,9 @@ static int unsubmit(vk *v, lane *l, target *t, slot *r, const unsubmitted *u, bo
         r->done_count = 0;
     }
     t->captured = false;
+    t->base.folded_clear = false;
     if (window) {
-        VkSemaphoreSubmitInfo wait = {
-            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = r->acquired,
-            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        };
-        VkSubmitInfo2 waited = {
-            VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            .waitSemaphoreInfoCount = 1,
-            .pWaitSemaphoreInfos = &wait,
-        };
-        bool settled = queue_submit(v, l->queue, &waited, VK_NULL_HANDLE) == VK_SUCCESS &&
-                       vkDeviceWaitIdle(v->device) == VK_SUCCESS;
-        VkReleaseSwapchainImagesInfoKHR given = {
-            VK_STRUCTURE_TYPE_RELEASE_SWAPCHAIN_IMAGES_INFO_KHR,
-            .swapchain = t->swapchain,
-            .imageIndexCount = 1,
-            .pImageIndices = &swap,
-        };
-        if (!settled || v->release_images == NULL || v->release_images(v->device, &given) != VK_SUCCESS) {
-            t->stale = true;
-        }
-        if (!settled) {
-            vkDeviceWaitIdle(v->device);
-            VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-            VkSemaphore fresh = VK_NULL_HANDLE;
-            if (vkCreateSemaphore(v->device, &sci, NULL, &fresh) == VK_SUCCESS) {
-                vkDestroySemaphore(v->device, r->acquired, NULL);
-                r->acquired = fresh;
-            } else {
-                v->unrecoverable = true;
-                v->lost = true;
-            }
-        }
+        unsubmit_window(v, l, t, r, swap);
     }
     snprintf(v->error, sizeof v->error, "%s", why);
     return 0;
@@ -3306,9 +3805,16 @@ static void keep_frame(target *t, const umber_plan *plan, bool capture_presented
     }
     k->instance_count = plan->instance_count;
     k->op_count = plan->op_count;
+    k->w = t->w;
+    k->h = t->h;
     memcpy(k->clear, plan->clear, sizeof k->clear);
+    memcpy(k->folded_clear, plan->folded_clear, sizeof k->folded_clear);
+    memcpy(k->fold_cover, plan->fold_cover, sizeof k->fold_cover);
     k->frame = plan->frame;
     k->presented = capture_presented;
+    k->swap_format = capture_presented ? t->swap_format : VK_FORMAT_UNDEFINED;
+    k->split_pipelines = plan->split_pipelines;
+    k->fold_first_fill = plan->fold_first_fill;
     k->images_given = t->v->images_given;
     k->draws_glyphs = false;
     for (uint32_t i = 0; i < k->instance_count && !k->draws_glyphs; i++) {
@@ -3371,7 +3877,8 @@ static bool prepare_frame_uploads(vk *v, target *t, slot *r, int s, const umber_
     }
     if ((t->capture || capture_presented) && t->readback.size < (VkDeviceSize)t->w * t->h * 4) {
         retire_both(v, NULL, &t->readback);
-        if (!fit_buffer(v, &t->readback, (VkDeviceSize)t->w * t->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+        if (v->abandoned_device ||
+            !fit_buffer(v, &t->readback, (VkDeviceSize)t->w * t->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
             return false;
         }
     }
@@ -3469,66 +3976,155 @@ typedef struct shape_constants {
 } shape_constants;
 _Static_assert(sizeof(shape_constants) == 80, "shape push constant layout");
 
-static uint32_t texture_page(shape_constants *c, const umber_instance *instances, uint32_t end) {
-    memset(c->pages, 0xff, sizeof c->pages);
-    unsigned used = 0;
-    for (uint32_t i = c->first; i < end; i++) {
+typedef struct draw_state {
+    VkPipeline bound;
+    bool set0_bound;
+    bool page_bound;
+    uint32_t page_used;
+    shape_constants constants;
+} draw_state;
+
+static bool page_covers(const draw_state *st, const umber_instance *instances, uint32_t first, uint32_t end) {
+    if (!st->page_bound) {
+        return false;
+    }
+    for (uint32_t i = first; i < end; i++) {
         const uint32_t *meta = instances[i].meta;
-        if (meta[0] != UMBER_I_IMAGE && meta[0] != UMBER_I_GLYPH && meta[0] != UMBER_I_LENS) {
+        if (meta[0] == UMBER_I_GLYPH) {
+            if (st->page_used == 0 || st->constants.pages[0] != UMBER_ATLAS) {
+                return false;
+            }
             continue;
         }
-        uint32_t texture = meta[1] + (meta[0] == UMBER_I_LENS ? c->lens_base : 0);
+        if (meta[0] != UMBER_I_IMAGE) {
+            continue;
+        }
         uint32_t k = 0;
-        while (k < used && c->pages[k] != texture) {
+        while (k < st->page_used && st->constants.pages[k] != meta[1]) {
             k++;
         }
-        if (k == used) {
-            if (used == TEXTURE_PAGE) {
-                return i;
-            }
-            c->pages[used++] = texture;
+        if (k == st->page_used) {
+            return false;
         }
     }
-    return end;
+    return true;
+}
+
+static bool add_page_slot(shape_constants *c, uint32_t *used, uint32_t texture) {
+    for (uint32_t k = 0; k < *used; k++) {
+        if (c->pages[k] == texture) {
+            return true;
+        }
+    }
+    if (*used == TEXTURE_PAGE) {
+        return false;
+    }
+    c->pages[(*used)++] = texture;
+    return true;
+}
+
+static uint32_t stretch_texture_page(draw_state *st, const umber_plan *plan, const umber_op *o, uint32_t end) {
+    shape_constants *c = &st->constants;
+    memset(c->pages, 0xff, sizeof c->pages);
+    uint32_t used = 0;
+    uint32_t i = c->first;
+    for (; i < end; i++) {
+        const uint32_t *meta = plan->instances[i].meta;
+        if ((meta[0] == UMBER_I_IMAGE || meta[0] == UMBER_I_GLYPH) && !add_page_slot(c, &used, meta[1])) {
+            break;
+        }
+    }
+    bool full = i < end || used == TEXTURE_PAGE;
+    for (const umber_op *p = o + 1; !full && p < plan->ops + plan->op_count && p->kind == UMBER_OP_DRAW; p++) {
+        if (p->pipe == UMBER_PIPE_LENS) {
+            break;
+        }
+        if (p->pipe != UMBER_PIPE_TEXTURED) {
+            continue;
+        }
+        uint32_t pe = p->first + p->count;
+        for (uint32_t j = p->first; j < pe; j++) {
+            const uint32_t *meta = plan->instances[j].meta;
+            if ((meta[0] == UMBER_I_IMAGE || meta[0] == UMBER_I_GLYPH) && !add_page_slot(c, &used, meta[1])) {
+                full = true;
+                break;
+            }
+        }
+    }
+    for (uint32_t k = 1; k < used; k++) {
+        if (c->pages[k] == UMBER_ATLAS) {
+            c->pages[k] = c->pages[0];
+            c->pages[0] = UMBER_ATLAS;
+            break;
+        }
+    }
+    st->page_used = used;
+    return i;
+}
+
+static uint32_t lens_run_end(const umber_instance *instances, uint32_t first, uint32_t end) {
+    uint32_t lens_slot = instances[first].meta[1];
+    uint32_t i = first + 1;
+    while (i < end && instances[i].meta[1] == lens_slot) {
+        i++;
+    }
+    return i;
 }
 
 static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
-    uint32_t pages = 0, lenses = 0;
-    shape_constants constants = {.lens_base = lens_base(s)};
+    uint32_t pages = 0, lens_images = 0, lenses = 0;
+    draw_state st = {.constants = {.lens_base = lens_base(s)}};
     for (uint32_t i = 0; i < plan->op_count; i++) {
         const umber_op *op = &plan->ops[i];
         if (op->kind == UMBER_OP_TAKE) {
             if (!v->push_descriptor) {
                 lenses += 3;
             }
-        } else if (!v->bindless) {
+            st.page_bound = false;
+            st.page_used = 0;
+        } else if (!v->bindless && op->pipe == UMBER_PIPE_TEXTURED) {
             uint32_t end = op->first + op->count;
-            for (constants.first = op->first; constants.first < end; pages++) {
-                constants.first = texture_page(&constants, plan->instances, end);
+            if (!page_covers(&st, plan->instances, op->first, end)) {
+                st.constants.first = op->first;
+                while (st.constants.first < end) {
+                    st.constants.first = stretch_texture_page(&st, plan, op, end);
+                    pages++;
+                    st.page_bound = true;
+                }
+            }
+        } else if (!v->bindless && op->pipe == UMBER_PIPE_LENS) {
+            st.page_bound = false;
+            st.page_used = 0;
+            uint32_t end = op->first + op->count;
+            for (uint32_t at = op->first; at < end; lens_images++) {
+                at = lens_run_end(plan->instances, at, end);
             }
         }
     }
-    if (!pages && !lenses) {
+    if (!pages && !lens_images && !lenses) {
         return true;
     }
-    if (pages <= r->page_capacity && lenses <= r->lens_capacity) {
+    if (pages <= r->page_capacity && lens_images <= r->lens_image_capacity && lenses <= r->lens_capacity) {
         return check(v, vkResetDescriptorPool(v->device, r->draw_pool, 0), "reset frame descriptor pool");
     }
     pages = pages > r->page_capacity ? pages : r->page_capacity;
+    lens_images = lens_images > r->lens_image_capacity ? lens_images : r->lens_image_capacity;
     lenses = lenses > r->lens_capacity ? lenses : r->lens_capacity;
-    if (pages > UINT32_MAX / TEXTURE_PAGE || pages > UINT32_MAX - lenses) {
+    if (pages > UINT32_MAX / TEXTURE_PAGE || pages * TEXTURE_PAGE > UINT32_MAX - lens_images ||
+        pages > UINT32_MAX - lens_images || pages + lens_images > UINT32_MAX - lenses) {
         return fail_error(v, "too many frame descriptors");
     }
     VkDescriptorPoolSize sizes[2];
     uint32_t n = 0;
-    if (pages) {
-        sizes[n++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, pages * TEXTURE_PAGE};
+    if (pages || lens_images) {
+        sizes[n++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, pages * TEXTURE_PAGE + lens_images};
     }
     if (lenses) {
         sizes[n++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, lenses};
     }
-    VkDescriptorPoolCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = pages + lenses,
-                                       .poolSizeCount = n, .pPoolSizes = sizes};
+    VkDescriptorPoolCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = pages + lens_images + lenses, .poolSizeCount = n,
+                                       .pPoolSizes = sizes};
     VkDescriptorPool pool;
     if (!check(v, vkCreateDescriptorPool(v->device, &info, NULL, &pool), "frame descriptor pool")) {
         return false;
@@ -3536,6 +4132,7 @@ static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
     vkDestroyDescriptorPool(v->device, r->draw_pool, NULL);
     r->draw_pool = pool;
     r->page_capacity = pages;
+    r->lens_image_capacity = lens_images;
     r->lens_capacity = lenses;
     return true;
 }
@@ -3567,66 +4164,190 @@ static bool bind_page(vk *v, slot *r, const shape_constants *c) {
     return true;
 }
 
+static bool bind_lens_image(vk *v, slot *r, uint32_t lens_slot) {
+    VkDescriptorSet set = draw_set(v, r, v->lens_image_layout);
+    if (!set) {
+        return false;
+    }
+    const image *im = (lens_slot < UMBER_MAX_LENSES && r->low[lens_slot].view) ? &r->low[lens_slot] : &v->dummy;
+    VkDescriptorImageInfo info = {.imageView = im->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1,
+                                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &info};
+    vkUpdateDescriptorSets(v->device, 1, &write, 0, NULL);
+    vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lens_shape_layout, 1, 1, &set, 0, NULL);
+    return true;
+}
+
+static bool stretch_bounds(const umber_plan *plan, const umber_op *from, int w, int h, VkRect2D *area) {
+    int min_x = w, min_y = h, max_x = 0, max_y = 0;
+    for (const umber_op *p = from; p < plan->ops + plan->op_count && p->kind == UMBER_OP_DRAW; p++) {
+        uint32_t end = p->first + p->count;
+        for (uint32_t i = p->first; i < end; i++) {
+            const float *q = plan->instances[i].quad;
+            if (!isfinite(q[0]) || !isfinite(q[1]) || !isfinite(q[2]) || !isfinite(q[3])) {
+                continue;
+            }
+            int x0 = (int)fmaxf(0.0f, fminf((float)w, floorf(q[0])));
+            int y0 = (int)fmaxf(0.0f, fminf((float)h, floorf(q[1])));
+            int x1 = (int)fmaxf(0.0f, fminf((float)w, ceilf(q[2])));
+            int y1 = (int)fmaxf(0.0f, fminf((float)h, ceilf(q[3])));
+            if (x1 <= x0 || y1 <= y0) {
+                continue;
+            }
+            if (x0 < min_x) {
+                min_x = x0;
+            }
+            if (y0 < min_y) {
+                min_y = y0;
+            }
+            if (x1 > max_x) {
+                max_x = x1;
+            }
+            if (y1 > max_y) {
+                max_y = y1;
+            }
+        }
+    }
+    if (max_x <= min_x || max_y <= min_y) {
+        return false;
+    }
+    min_x &= ~31;
+    min_y &= ~31;
+    max_x = (max_x + 31) & ~31;
+    max_y = (max_y + 31) & ~31;
+    if (max_x > w) {
+        max_x = w;
+    }
+    if (max_y > h) {
+        max_y = h;
+    }
+    *area = (VkRect2D){{min_x, min_y}, {(uint32_t)(max_x - min_x), (uint32_t)(max_y - min_y)}};
+    return true;
+}
+
+static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_op *o, uint32_t first, uint32_t count,
+                           draw_state *st, umber_record *rec) {
+    VkPipeline wanted = v->pipes[o->pipe];
+    VkPipelineLayout layout = pipe_layout_for(v, o->pipe);
+    if (st->bound != wanted) {
+        vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
+        rec->pipeline_binds++;
+        if (!st->set0_bound) {
+            vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &r->set, 0, NULL);
+            rec->descriptor_binds++;
+            st->set0_bound = true;
+        }
+        st->bound = wanted;
+    }
+    st->constants.first = first;
+    uint32_t push_base = (uint32_t)offsetof(shape_constants, pages);
+    if (v->bindless || o->pipe == UMBER_PIPE_FLAT || o->pipe == UMBER_PIPE_SOLID || o->pipe == UMBER_PIPE_PUNCH ||
+        o->pipe == UMBER_PIPE_LIT_BORDER) {
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
+                           &st->constants);
+        vkCmdDraw(r->cmd, 6, count, 0, 0);
+        rec->draws++;
+        return true;
+    }
+    uint32_t end = first + count;
+    if (o->pipe == UMBER_PIPE_LENS) {
+        st->page_bound = false;
+        while (st->constants.first < end) {
+            uint32_t next = lens_run_end(plan->instances, st->constants.first, end);
+            if (!bind_lens_image(v, r, plan->instances[st->constants.first].meta[1])) {
+                return false;
+            }
+            vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
+                               &st->constants);
+            vkCmdDraw(r->cmd, 6, next - st->constants.first, 0, 0);
+            rec->descriptor_binds++;
+            rec->draws++;
+            st->constants.first = next;
+        }
+        return true;
+    }
+    if (page_covers(st, plan->instances, first, end)) {
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
+                           &st->constants);
+        vkCmdDraw(r->cmd, 6, count, 0, 0);
+        rec->draws++;
+        return true;
+    }
+    while (st->constants.first < end) {
+        uint32_t next = stretch_texture_page(st, plan, o, end);
+        if (!bind_page(v, r, &st->constants)) {
+            return false;
+        }
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof st->constants, &st->constants);
+        vkCmdDraw(r->cmd, 6, next - st->constants.first, 0, 0);
+        rec->descriptor_binds++;
+        rec->draws++;
+        st->page_bound = true;
+        st->constants.first = next;
+    }
+    return true;
+}
+
 static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_plan *plan, umber_record *rec,
-                                bool passes) {
-    t->image.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-         VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+                                bool passes, bool direct, uint32_t swap) {
+    image sw_target = {.image = direct ? t->swap_images[swap] : VK_NULL_HANDLE,
+                       .view = direct ? t->swap_views[swap] : VK_NULL_HANDLE,
+                       .framebuffer = direct ? t->swap_framebuffers[swap] : VK_NULL_HANDLE,
+                       .layout = VK_IMAGE_LAYOUT_UNDEFINED,
+                       .w = t->w,
+                       .h = t->h,
+                       .format = t->swap_format};
+    image *dest = direct ? &sw_target : &t->image;
+    if (direct) {
+        move(v, r->cmd, dest, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+             0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+    } else {
+        t->image.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+             VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+    }
     if (passes) {
         stamp(v, r, "main", 0);
     }
-    begin_colour(v, r, &t->image, VK_ATTACHMENT_LOAD_OP_CLEAR, plan->clear);
-    VkPipeline bound = VK_NULL_HANDLE;
-    shape_constants constants;
-    constants.viewport[0] = (float)t->w;
-    constants.viewport[1] = (float)t->h;
-    constants.lens_base = lens_base(s);
+    bool fold = plan->fold_first_fill && plan->op_count > 0 && plan->ops[0].kind == UMBER_OP_DRAW &&
+                plan->ops[0].first == 0 && plan->ops[0].count > 0 && (float)t->w <= plan->fold_cover[0] &&
+                (float)t->h <= plan->fold_cover[1];
+    t->base.folded_clear = fold;
+    begin_colour(v, r, dest, VK_ATTACHMENT_LOAD_OP_CLEAR, fold ? plan->folded_clear : plan->clear, NULL);
+    bool in_pass = true;
+    draw_state st = {.constants = {.viewport = {(float)t->w, (float)t->h}, .lens_base = lens_base(s)}};
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
         if (o->kind == UMBER_OP_DRAW) {
-            VkPipeline wanted = o->punch ? v->punch : v->shapes;
-            if (bound != wanted) {
-                vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
-                rec->pipeline_binds++;
-                if (bound == VK_NULL_HANDLE) {
-                    vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->shapes_layout, 0, 1, &r->set, 0,
-                                            NULL);
-                    rec->descriptor_binds++;
-                }
-                bound = wanted;
+            if (!in_pass) {
+                continue;
             }
-            constants.first = o->first;
-            if (v->bindless) {
-                vkCmdPushConstants(r->cmd, v->shapes_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, offsetof(shape_constants, pages), &constants);
-                vkCmdDraw(r->cmd, 6, o->count, 0, 0);
-                rec->draws++;
-            } else {
-                uint32_t end = o->first + o->count;
-                while (constants.first < end) {
-                    uint32_t next = texture_page(&constants, plan->instances, end);
-                    if (!bind_page(v, r, &constants)) {
-                        end_colour(v, r);
-                        return false;
-                    }
-                    vkCmdPushConstants(r->cmd, v->shapes_layout,
-                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof constants,
-                                       &constants);
-                    vkCmdDraw(r->cmd, 6, next - constants.first, 0, 0);
-                    rec->descriptor_binds++;
-                    rec->draws++;
-                    constants.first = next;
+            uint32_t first = o->first, count = o->count;
+            if (fold && o == plan->ops) {
+                first++;
+                count--;
+                if (count == 0) {
+                    continue;
                 }
+            }
+            if (!record_draw_op(v, r, plan, o, first, count, &st, rec)) {
+                end_colour(v, r);
+                return false;
             }
             continue;
         }
-        end_colour(v, r);
-        rec->pass_breaks++;
-        move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        if (in_pass) {
+            end_colour(v, r);
+            in_pass = false;
+            rec->pass_breaks++;
+            move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
         for (;;) {
             if (!take_backdrop(v, t, r, &o->take, passes)) {
                 return false;
@@ -3640,16 +4361,25 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
             }
             break;
         }
-        move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
-        if (passes) {
-            stamp(v, r, "main", 0);
+        VkRect2D area;
+        if (stretch_bounds(plan, o + 1, t->w, t->h, &area)) {
+            move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+            if (passes) {
+                stamp(v, r, "main", 0);
+            }
+            begin_colour(v, r, &t->image, VK_ATTACHMENT_LOAD_OP_LOAD, NULL, &area);
+            in_pass = true;
+            st.bound = VK_NULL_HANDLE;
+            st.set0_bound = false;
+            st.page_bound = false;
+            st.page_used = 0;
         }
-        begin_colour(v, r, &t->image, VK_ATTACHMENT_LOAD_OP_LOAD, NULL);
-        bound = VK_NULL_HANDLE;
     }
-    end_colour(v, r);
+    if (in_pass) {
+        end_colour(v, r);
+    }
     return true;
 }
 
@@ -3667,19 +4397,31 @@ static void memory_barrier(vk *v, VkCommandBuffer cmd, const VkMemoryBarrier2 *b
 }
 
 static bool record_frame_present_and_capture(vk *v, target *t, slot *r, const umber_plan *plan, bool passes,
-                                             bool window, uint32_t swap, bool capture_presented) {
+                                             bool window, bool direct, uint32_t swap, bool capture_presented,
+                                             bool *captured_out) {
+    *captured_out = false;
+    if (direct) {
+        t->captured = false;
+        image sw = {.image = t->swap_images[swap], .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        move(v, r->cmd, &sw, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+        stamp(v, r, NULL, 0);
+        return check(v, vkEndCommandBuffer(r->cmd), "vkEndCommandBuffer");
+    }
     if (window || t->capture || capture_presented) {
         if (passes) {
             stamp(v, r, window ? "present" : "readback", 0);
         }
+        bool from_sampled = t->image.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+             from_sampled ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+             from_sampled ? 0 : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
              VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     }
     VkDeviceSize read_bytes = (VkDeviceSize)t->w * t->h * 4;
     if ((t->capture || capture_presented) && t->readback.size < read_bytes) {
         retire_both(v, NULL, &t->readback);
-        if (!fit_buffer(v, &t->readback, read_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+        if (v->abandoned_device || !fit_buffer(v, &t->readback, read_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
             return false;
         }
     }
@@ -3721,6 +4463,7 @@ static bool record_frame_present_and_capture(vk *v, target *t, slot *r, const um
         }
     }
     t->captured = t->capture || capture_presented;
+    *captured_out = t->captured;
     if (t->captured) {
         keep_frame(t, plan, capture_presented);
         t->redraw = false;
@@ -3750,7 +4493,7 @@ static bool record_frame_present_and_capture(vk *v, target *t, slot *r, const um
 }
 
 static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_plan *plan, bool back, bool window,
-                         uint32_t swap, bool atlas_whole) {
+                         bool direct, uint32_t swap, bool atlas_whole, bool did_capture) {
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = r->cmd};
     VkSemaphoreSubmitInfo waits[2];
     VkSemaphoreSubmitInfo signals[2];
@@ -3760,7 +4503,7 @@ static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_
         waits[wait_count++] = (VkSemaphoreSubmitInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = r->acquired,
-            .stageMask = VK_PIPELINE_STAGE_2_BLIT_BIT,
+            .stageMask = direct ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT,
         };
     }
     uint64_t after = back ? v->lanes[FRONT].submitted : waits_for_back(v, plan);
@@ -3805,7 +4548,7 @@ static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_
     r->submitted = true;
     r->serial = ++l->submitted;
     r->frame = plan->frame;
-    if (t->captured) {
+    if (did_capture) {
         t->captured_serial = r->serial;
     }
     v->last = s;
@@ -3815,7 +4558,7 @@ static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_
 
 static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
     VkFence fence = v->present_fences ? present_fence(v, t, swap) : VK_NULL_HANDLE;
-    if (v->present_fences && fence == VK_NULL_HANDLE) {
+    if (v->abandoned_device || (v->present_fences && fence == VK_NULL_HANDLE)) {
         abandon_present(v, t, swap);
         return 0;
     }
@@ -3855,12 +4598,27 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
     return 0;
 }
 
+static bool begin_frame_cmd(vk *v, slot *r) {
+    VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    return check(v, vkResetCommandPool(v->device, r->pool, 0), "vkResetCommandPool") &&
+           check(v, vkBeginCommandBuffer(r->cmd, &begin), "vkBeginCommandBuffer");
+}
+
+static uint64_t carried_image_bytes(const vk *v, const pending *carried, uint32_t count) {
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        bytes += (uint64_t)v->textures[carried[i].slot].w * (uint64_t)v->textures[carried[i].slot].h * 4;
+    }
+    return bytes;
+}
+
 static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *rec) {
     lane *l = &v->lanes[t->lane];
     bool back = t->lane == BACKGROUND;
     bool passes = (plan->recording & UMBER_RECORD_PASSES) != 0;
     uint64_t t0 = now_ns();
-    if (v->lost || !pipelines_ready(v)) {
+    if (v->lost || v->abandoned_device || !pipelines_ready(v)) {
         return 0;
     }
     v->plan = plan;
@@ -3873,8 +4631,8 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
         }
         reclaim_presentation(v, false);
     }
-    bool window = t->surface != VK_NULL_HANDLE;
-    bool skip = false;
+    bool window = t->surface != VK_NULL_HANDLE, skip = false;
+    t->base.folded_clear = false;
     int s = take(v, l);
     slot *r = &v->slots[s];
     if (!settle(v, s) || v->lost) {
@@ -3888,29 +4646,24 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
         return 0;
     }
     uint64_t t1 = now_ns();
-    bool capture_presented = t->capture_presented && window;
-    bool atlas_whole = false;
+    bool capture_presented = t->capture_presented && window, atlas_whole = false;
     int32_t d[4] = {0};
-    VkDeviceSize ibytes = 0;
-    VkDeviceSize abytes = 0;
-    if (!prepare_frame_uploads(v, t, r, s, plan, back, capture_presented, &atlas_whole, d, &ibytes, &abytes)) {
-        return 0;
-    }
-    VkCommandBufferBeginInfo begin = {
-        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-    if (!check(v, vkResetCommandPool(v->device, r->pool, 0), "vkResetCommandPool") ||
-        !check(v, vkBeginCommandBuffer(r->cmd, &begin), "vkBeginCommandBuffer")) {
+    VkDeviceSize ibytes = 0, abytes = 0;
+    if (!prepare_frame_uploads(v, t, r, s, plan, back, capture_presented, &atlas_whole, d, &ibytes, &abytes) ||
+        !begin_frame_cmd(v, r)) {
         return 0;
     }
     uint32_t swap = 0;
-    if (window && !acquire(v, t, r, &swap, &skip)) {
+    bool mismatch = false;
+    if (window && !acquire(v, t, r, plan, &swap, &skip, &mismatch)) {
         return 0;
     }
     if (skip) {
         rec->cpu_ns[UMBER_SPAN_PRESENT] = now_ns() - t0;
         return UMBER_FRAME_SKIPPED;
+    }
+    if (mismatch || (plan->replay && !replay_target_matches(t, plan))) {
+        return UMBER_FRAME_REPLAN;
     }
     const unsubmitted undo = before_recording(v, r);
     l->next = (uint32_t)(s - l->first + 1) % (uint32_t)l->count;
@@ -3922,23 +4675,23 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     if (!carry(v, t->lane, plan, &carried, &carried_count)) {
         return unsubmit(v, l, t, r, &undo, window, swap);
     }
-    uint64_t image_bytes = 0;
-    for (uint32_t i = 0; i < carried_count; i++) {
-        const image *im = &v->textures[carried[i].slot];
-        image_bytes += (uint64_t)im->w * (uint64_t)im->h * 4;
-    }
     rec->instance_bytes = ibytes;
     rec->glyph_bytes = abytes;
-    rec->bytes_uploaded = ibytes + abytes + image_bytes;
+    rec->bytes_uploaded = ibytes + abytes + carried_image_bytes(v, carried, carried_count);
     uint64_t t2 = now_ns();
-    record_frame_uploads(v, l, r, back, passes, query_budget(plan, passes, window || t->capture || capture_presented),
-                         carried, carried_count, d, abytes);
-    if (!record_frame_passes(v, t, r, s, plan, rec, passes) ||
-        !record_frame_present_and_capture(v, t, r, plan, passes, window, swap, capture_presented)) {
-        return unsubmit(v, l, t, r, &undo, window, swap);
+    bool direct = window && t->swap_direct && !t->capture && !capture_presented &&
+                  !takes_backdrops(plan->ops, plan->op_count),
+         did_capture = false;
+    record_frame_uploads(v, l, r, back, passes,
+                         query_budget(plan, passes, (!direct && window) || t->capture || capture_presented), carried,
+                         carried_count, d, abytes);
+    if (!record_frame_passes(v, t, r, s, plan, rec, passes, direct, swap) ||
+        !record_frame_present_and_capture(v, t, r, plan, passes, window, direct, swap, capture_presented,
+                                          &did_capture)) {
+        return v->abandoned_device ? 0 : unsubmit(v, l, t, r, &undo, window, swap);
     }
     uint64_t t3 = now_ns();
-    if (!submit_frame(v, l, t, r, s, plan, back, window, swap, atlas_whole)) {
+    if (!submit_frame(v, l, t, r, s, plan, back, window, direct, swap, atlas_whole, did_capture)) {
         return v->lost ? 0 : unsubmit(v, l, t, r, &undo, window, swap);
     }
     uint64_t t4 = now_ns();
@@ -4017,11 +4770,81 @@ static uint32_t replaced_since_kept(const vk *v, const target *t) {
     return 0;
 }
 
-static bool lose_capture(vk *v, target *t, const char *why) {
-    snprintf(v->error, sizeof v->error, "the captured frame was lost with its device, and %s", why);
-    t->captured = false;
-    t->redraw = false;
-    return false;
+static umber_pipeline pipe_for_replay(bool split, const umber_instance *in) {
+    if (!split) {
+        return in->meta[0] == UMBER_I_BORDER && in->p0[3] > 0.0f ? UMBER_PIPE_LIT_BORDER : UMBER_PIPE_FLAT;
+    }
+    switch (in->meta[0]) {
+    case UMBER_I_ARC:
+    case UMBER_I_SHADOW:
+        return UMBER_PIPE_SOLID;
+    case UMBER_I_IMAGE:
+    case UMBER_I_GLYPH:
+        return UMBER_PIPE_TEXTURED;
+    case UMBER_I_LENS:
+        return UMBER_PIPE_LENS;
+    default:
+        return UMBER_PIPE_FLAT;
+    }
+}
+
+static bool rebuild_kept_ops(vk *v, kept_frame *k) {
+    bool split = v->base.split_pipelines;
+    if (k->split_pipelines == split || k->op_count == 0) {
+        k->split_pipelines = split;
+        return true;
+    }
+    uint32_t cap = k->op_count + k->instance_count;
+    umber_op *rebuilt = malloc((size_t)(cap + 1) * sizeof *rebuilt);
+    if (rebuilt == NULL) {
+        return starve(v, "the kept frame's ops");
+    }
+    uint32_t out = 0;
+    bool open = false;
+    umber_op run = {0};
+    for (uint32_t i = 0; i < k->op_count; i++) {
+        const umber_op *o = &k->ops[i];
+        if (o->kind == UMBER_OP_TAKE) {
+            if (open) {
+                rebuilt[out++] = run;
+                open = false;
+            }
+            rebuilt[out++] = *o;
+            continue;
+        }
+        if (o->pipe == UMBER_PIPE_PUNCH) {
+            if (open && run.pipe == UMBER_PIPE_PUNCH && run.first + run.count == o->first) {
+                run.count += o->count;
+            } else {
+                if (open) {
+                    rebuilt[out++] = run;
+                }
+                run = (umber_op){.kind = UMBER_OP_DRAW, .first = o->first, .count = o->count, .pipe = UMBER_PIPE_PUNCH};
+                open = true;
+            }
+            continue;
+        }
+        for (uint32_t j = o->first; j < o->first + o->count; j++) {
+            umber_pipeline p = pipe_for_replay(split, &k->instances[j]);
+            if (open && run.pipe == p && run.first + run.count == j) {
+                run.count++;
+            } else {
+                if (open) {
+                    rebuilt[out++] = run;
+                }
+                run = (umber_op){.kind = UMBER_OP_DRAW, .first = j, .count = 1, .pipe = p};
+                open = true;
+            }
+        }
+    }
+    if (open) {
+        rebuilt[out++] = run;
+    }
+    free(k->ops);
+    k->ops = rebuilt;
+    k->op_count = out;
+    k->split_pipelines = split;
+    return true;
 }
 
 static bool redraw(vk *v, target *t) {
@@ -4034,32 +4857,59 @@ static bool redraw(vk *v, target *t) {
     if (t->kept.draws_glyphs && t->kept.atlas_generation != umber_atlas_generation(&v->base)) {
         return lose_capture(v, t, "its glyph atlas has changed");
     }
+    if (t->surface == VK_NULL_HANDLE && (t->w != t->kept.w || t->h != t->kept.h)) {
+        return lose_capture(v, t, "the target's size changed");
+    }
     umber_record *rec = calloc(1, sizeof *rec);
     if (rec == NULL) {
         return starve(v, "the kept frame's record");
     }
-    umber_plan plan = {
-        .frame = t->kept.frame,
-        .replay = true,
-        .instances = t->kept.instances,
-        .instance_count = t->kept.instance_count,
-        .ops = t->kept.ops,
-        .op_count = t->kept.op_count,
-    };
-    if (t->kept.draws_glyphs) {
-        plan.atlas = umber_atlas_pixels(&v->base, plan.atlas_dirty);
+    int drawn = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!rebuild_kept_ops(v, &t->kept)) {
+            free(rec);
+            return false;
+        }
+        umber_plan plan = {
+            .frame = t->kept.frame,
+            .split_pipelines = t->kept.split_pipelines,
+            .replay = true,
+            .replay_presented = t->kept.presented,
+            .fold_first_fill = t->kept.fold_first_fill,
+            .replay_w = t->kept.w,
+            .replay_h = t->kept.h,
+            .replay_swap_format = (uint32_t)t->kept.swap_format,
+            .instances = t->kept.instances,
+            .instance_count = t->kept.instance_count,
+            .ops = t->kept.ops,
+            .op_count = t->kept.op_count,
+        };
+        if (t->kept.draws_glyphs) {
+            plan.atlas = umber_atlas_pixels(&v->base, plan.atlas_dirty);
+        }
+        memcpy(plan.clear, t->kept.clear, sizeof plan.clear);
+        memcpy(plan.folded_clear, t->kept.folded_clear, sizeof plan.folded_clear);
+        memcpy(plan.fold_cover, t->kept.fold_cover, sizeof plan.fold_cover);
+        bool capture = t->capture;
+        bool capture_presented = t->capture_presented;
+        t->capture = !t->kept.presented;
+        t->capture_presented = t->kept.presented;
+        drawn = op_frame(&v->base, &t->base, &plan, rec);
+        t->capture = capture;
+        t->capture_presented = capture_presented;
+        if (drawn != UMBER_FRAME_REPLAN || v->base.split_pipelines == t->kept.split_pipelines ||
+            (v->base.no_lenses && takes_backdrops(t->kept.ops, t->kept.op_count)) || !replay_target_matches(t, &plan)) {
+            break;
+        }
     }
-    memcpy(plan.clear, t->kept.clear, sizeof plan.clear);
-    bool capture = t->capture;
-    bool capture_presented = t->capture_presented;
-    t->capture = !t->kept.presented;
-    t->capture_presented = t->kept.presented;
-    int drawn = op_frame(&v->base, &t->base, &plan, rec);
-    t->capture = capture;
-    t->capture_presented = capture_presented;
     free(rec);
     if (drawn == UMBER_FRAME_REPLAN) {
-        return lose_capture(v, t, "its lens backdrops are unavailable");
+        const char *reason = (t->w != t->kept.w || t->h != t->kept.h) ? "the target's size changed"
+                             : (t->kept.presented && (!t->swap_readable || t->swap_format != t->kept.swap_format))
+                                 ? "the swapchain's format or readability changed"
+                             : v->base.no_lenses ? "its lens backdrops are unavailable"
+                                                 : "the recovered device requires a new frame plan";
+        return lose_capture(v, t, reason);
     }
     return umber_frame_submitted(drawn);
 }
@@ -4195,7 +5045,9 @@ static int op_read(umber_target *base, uint8_t *rgba, size_t capacity) {
     if (!kept_ready(v, t, true)) {
         return 0;
     }
-    if (!op_captured(base, &w, &h) || (size_t)w * (size_t)h * 4 != bytes) {
+    int rw = 0;
+    int rh = 0;
+    if (!op_captured(base, &rw, &rh) || rw != w || rh != h) {
         snprintf(v->error, sizeof v->error, "the captured frame was lost with its device and could not be drawn again");
         return 0;
     }
@@ -4231,6 +5083,7 @@ int umber_vulkan_capture_presented(umber_target *base) {
         return 0;
     }
     t->capture_presented = true;
+    t->capture_presented_format = t->swap_format;
     return (int)t->swap_format;
 }
 
@@ -4349,7 +5202,7 @@ static int op_image(umber_backend *b, uint32_t slot_number, int w, int h, const 
     retire(v, im);
     v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
     v->taken_back[slot_number] = 0;
-    if (!image_fits(v, w, h)) {
+    if (v->abandoned_device || !image_fits(v, w, h)) {
         forget_kept(v, slot_number);
         return 0;
     }
@@ -4487,11 +5340,112 @@ static const char *op_error(umber_backend *b) {
     return ((vk *)b)->error;
 }
 
+static bool device_teardown_idle(vk *v, VkResult *idle_out) {
+    if (v->abandoned_device) {
+        *idle_out = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return false;
+    }
+    VkResult idle = vkDeviceWaitIdle(v->device);
+    *idle_out = idle;
+    if (idle == VK_ERROR_DEVICE_LOST) {
+        mark_device_lost(v);
+    }
+    bool queue_idle = idle == VK_SUCCESS || v->device_lost;
+    bool all_slots_idle = true;
+    for (int s = 0; s < SLOTS; s++) {
+        slot *r = &v->slots[s];
+        if (r->submitted) {
+            if (queue_idle) {
+                r->submitted = false;
+                if (r->serial > v->lanes[r->lane].completed) {
+                    v->lanes[r->lane].completed = r->serial;
+                }
+            } else {
+                VkResult done = check_fence_done(v, r->fence, true);
+                if (done == VK_SUCCESS || done == VK_ERROR_DEVICE_LOST) {
+                    r->submitted = false;
+                    if (r->serial > v->lanes[r->lane].completed) {
+                        v->lanes[r->lane].completed = r->serial;
+                    }
+                } else {
+                    all_slots_idle = false;
+                }
+            }
+        }
+        if (r->acquire_pending) {
+            if (v->device_lost) {
+                r->acquire_pending = false;
+            } else {
+                VkResult done = check_fence_done(v, r->acquire_fence, true);
+                if (done == VK_SUCCESS || done == VK_ERROR_DEVICE_LOST) {
+                    r->acquire_pending = false;
+                } else {
+                    all_slots_idle = false;
+                }
+            }
+        }
+    }
+    if (v->device_lost) {
+        return true;
+    }
+    if (!all_slots_idle) {
+        return false;
+    }
+    if (!queue_idle && (v->lanes[FRONT].submitted > v->lanes[FRONT].completed ||
+                        v->lanes[BACKGROUND].submitted > v->lanes[BACKGROUND].completed)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < v->presented_count; i++) {
+        presented *g = &v->presented[i];
+        if (g->needs_idle && !queue_idle) {
+            return false;
+        }
+        if (g->fence_count == 0) {
+            continue;
+        }
+        VkResult done = vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, UINT64_MAX);
+        if (done == VK_ERROR_DEVICE_LOST) {
+            mark_device_lost(v);
+            return true;
+        }
+        if (done != VK_SUCCESS) {
+            return false;
+        }
+    }
+    for (target *t = v->targets; t != NULL; t = t->next) {
+        if (t->swapchain != VK_NULL_HANDLE && !v->present_fences && !queue_idle) {
+            return false;
+        }
+        for (uint32_t i = 0; i < t->swap_count; i++) {
+            if (t->presented[i] == VK_NULL_HANDLE) {
+                continue;
+            }
+            VkResult done = check_fence_done(v, t->presented[i], true);
+            if (done == VK_ERROR_DEVICE_LOST) {
+                return true;
+            }
+            if (done != VK_SUCCESS) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static void destroy_device_objects(vk *v) {
     if (v->device == VK_NULL_HANDLE) {
         return;
     }
-    VkResult idle = vkDeviceWaitIdle(v->device);
+    VkResult idle = VK_SUCCESS;
+    if (!device_teardown_idle(v, &idle)) {
+        for (int s = 0; s < SLOTS; s++) {
+            free(v->slots[s].done);
+            v->slots[s].done = NULL;
+            v->slots[s].done_count = 0;
+        }
+        v->abandoned_device = true;
+        return;
+    }
     for (int s = 0; s < SLOTS; s++) {
         slot *r = &v->slots[s];
         free(r->done);
@@ -4507,6 +5461,9 @@ static void destroy_device_objects(vk *v) {
         }
         if (r->fence != VK_NULL_HANDLE) {
             vkDestroyFence(v->device, r->fence, NULL);
+        }
+        if (r->acquire_fence != VK_NULL_HANDLE) {
+            vkDestroyFence(v->device, r->acquire_fence, NULL);
         }
         if (r->acquired != VK_NULL_HANDLE) {
             vkDestroySemaphore(v->device, r->acquired, NULL);
@@ -4535,17 +5492,26 @@ static void destroy_device_objects(vk *v) {
     if (idle == VK_SUCCESS && !v->lost && v->pipelines_made && v->cache_path != NULL) {
         keep_cache(v);
     }
-    vkDestroyPipeline(v->device, v->shapes, NULL);
-    vkDestroyPipeline(v->device, v->punch, NULL);
+    for (int p = 0; p < UMBER_PIPE_COUNT; p++) {
+        bool dup = false;
+        for (int q = 0; q < p; q++) {
+            dup |= v->pipes[q] == v->pipes[p];
+        }
+        if (!dup) {
+            vkDestroyPipeline(v->device, v->pipes[p], NULL);
+        }
+    }
     vkDestroyPipeline(v->device, v->down, NULL);
     vkDestroyPipeline(v->device, v->blur, NULL);
     vkDestroyPipelineCache(v->device, v->cache, NULL);
     vkDestroyPipelineLayout(v->device, v->shapes_layout, NULL);
+    vkDestroyPipelineLayout(v->device, v->lens_shape_layout, NULL);
     vkDestroyPipelineLayout(v->device, v->lens_pipeline_layout, NULL);
     vkDestroyDescriptorPool(v->device, v->pool, NULL);
     vkDestroyDescriptorSetLayout(v->device, v->set_layout, NULL);
     vkDestroyDescriptorSetLayout(v->device, v->lens_layout, NULL);
     vkDestroyDescriptorSetLayout(v->device, v->page_layout, NULL);
+    vkDestroyDescriptorSetLayout(v->device, v->lens_image_layout, NULL);
     vkDestroyRenderPass(v->device, v->clear_pass, NULL);
     vkDestroyRenderPass(v->device, v->load_pass, NULL);
     vkDestroyRenderPass(v->device, v->lens_pass, NULL);
@@ -4584,9 +5550,9 @@ static void reset_device_state(vk *v) {
     v->lens_layout = VK_NULL_HANDLE;
     v->pool = VK_NULL_HANDLE;
     v->shapes_layout = VK_NULL_HANDLE;
+    v->lens_shape_layout = VK_NULL_HANDLE;
     v->lens_pipeline_layout = VK_NULL_HANDLE;
-    v->shapes = VK_NULL_HANDLE;
-    v->punch = VK_NULL_HANDLE;
+    memset(v->pipes, 0, sizeof v->pipes);
     v->down = VK_NULL_HANDLE;
     v->blur = VK_NULL_HANDLE;
     v->cache = VK_NULL_HANDLE;
@@ -4604,15 +5570,18 @@ static void reset_device_state(vk *v) {
     v->release_images = NULL;
     v->clear_pass = v->load_pass = v->lens_pass = VK_NULL_HANDLE;
     v->page_layout = VK_NULL_HANDLE;
+    v->lens_image_layout = VK_NULL_HANDLE;
     v->push_descriptor = NULL;
     v->api = 0;
     v->bindless = false;
+    v->base.split_pipelines = false;
     v->own_queue = false;
     v->presents = false;
     v->present_fences = false;
     v->memory = 0;
     v->last = -1;
     v->lost = false;
+    v->device_lost = false;
     for (uint32_t i = 1; i <= UMBER_IMAGES; i++) {
         v->stale[i] = (uint8_t)((1u << SLOTS) - 1);
         if (v->kept[i].rgba != NULL && !v->evicted[i]) {
@@ -4634,7 +5603,7 @@ static void op_destroy(umber_backend *b) {
     for (uint32_t i = 1; i <= UMBER_IMAGES; i++) {
         free(v->kept[i].rgba);
     }
-    if (v->instance != VK_NULL_HANDLE && vkDestroyInstance != NULL) {
+    if (v->instance != VK_NULL_HANDLE && vkDestroyInstance != NULL && !v->abandoned_device) {
         if (v->messenger != VK_NULL_HANDLE) {
             PFN_vkDestroyDebugUtilsMessengerEXT drop = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
                 v->instance, "vkDestroyDebugUtilsMessengerEXT");

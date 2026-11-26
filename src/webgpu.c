@@ -39,7 +39,7 @@ typedef struct lens_pass {
 typedef struct draw {
     uint32_t first;
     uint32_t count;
-    uint32_t punch;
+    uint32_t pipe;
     uint32_t pages[PAGE];
 } draw;
 
@@ -80,7 +80,7 @@ _Static_assert(sizeof(take) == 20, "take size");
 _Static_assert(sizeof(lens_pass) == 32, "lens_pass size");
 _Static_assert(offsetof(draw, first) == 0, "draw.first");
 _Static_assert(offsetof(draw, count) == 4, "draw.count");
-_Static_assert(offsetof(draw, punch) == 8, "draw.punch");
+_Static_assert(offsetof(draw, pipe) == 8, "draw.pipe");
 _Static_assert(offsetof(draw, pages) == 12, "draw.pages");
 _Static_assert(offsetof(take, lens) == 0, "take.lens");
 _Static_assert(offsetof(take, width) == 4, "take.width");
@@ -173,6 +173,7 @@ umber_backend *umber_webgpu_open(char *why, size_t why_size) {
         return NULL;
     }
     w->base.ops = &OPS;
+    w->base.split_pipelines = true;
     w->base.no_lenses = !wg_lenses(w->declined, sizeof w->declined);
     if (!w->base.no_lenses) {
         w->declined[0] = '\0';
@@ -331,6 +332,10 @@ static uint32_t texture_of(const umber_instance *i) {
     return i->meta[0] == UMBER_I_IMAGE || i->meta[0] == UMBER_I_GLYPH ? i->meta[1] : NO_SLOT;
 }
 
+static bool needs_page(umber_pipeline pipe) {
+    return pipe == UMBER_PIPE_TEXTURED || pipe == UMBER_PIPE_LENS;
+}
+
 static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps, uint32_t *takes) {
     uint32_t n = 0;
     uint32_t s = 0;
@@ -360,9 +365,14 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
             w->steps[s++] = n;
             draw *d = &w->draws[n++];
             d->first = start;
-            d->punch = o->punch;
+            d->pipe = (uint32_t)(o->pipe == UMBER_PIPE_LIT_BORDER ? UMBER_PIPE_FLAT : o->pipe);
             for (int k = 0; k < PAGE; k++) {
                 d->pages[k] = NO_SLOT;
+            }
+            if (!needs_page(o->pipe)) {
+                d->count = end - start;
+                start = end;
+                continue;
             }
             int held = 0;
             uint32_t i = start;
@@ -382,6 +392,13 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
                     break;
                 }
                 d->pages[held++] = slot;
+            }
+            for (int k = 1; o->pipe == UMBER_PIPE_TEXTURED && k < held; k++) {
+                if (d->pages[k] == UMBER_ATLAS) {
+                    d->pages[k] = d->pages[0];
+                    d->pages[0] = UMBER_ATLAS;
+                    break;
+                }
             }
             d->count = i - start;
             start = i;
@@ -450,18 +467,26 @@ static uint32_t count_pass_breaks(const wg *w, uint32_t steps) {
 static uint32_t count_pipeline_binds(const wg *w, uint32_t steps, uint32_t takes) {
     uint32_t binds = TAKE_PASSES * takes;
     bool bound = false;
-    uint32_t last_punch = 0;
+    uint32_t last_pipe = 0;
     for (uint32_t s = 0; s < steps; s++) {
         if (w->steps[s] & TAKE_STEP) {
             bound = false;
             continue;
         }
-        uint32_t punch = w->draws[w->steps[s]].punch;
-        if (!bound || punch != last_punch) {
+        uint32_t pipe = w->draws[w->steps[s]].pipe;
+        if (!bound || pipe != last_pipe) {
             binds++;
         }
         bound = true;
-        last_punch = punch;
+        last_pipe = pipe;
+    }
+    return binds;
+}
+
+static uint32_t count_descriptor_binds(const wg *w, uint32_t count, uint32_t takes) {
+    uint32_t binds = TAKE_PASSES * takes;
+    for (uint32_t k = 0; k < count; k++) {
+        binds += needs_page((umber_pipeline)w->draws[k].pipe) ? 2u : 1u;
     }
     return binds;
 }
@@ -518,7 +543,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     w->image_bytes = 0;
     rec->draws = count + TAKE_PASSES * takes;
     rec->pass_breaks = count_pass_breaks(w, steps);
-    rec->descriptor_binds = 2 * count + TAKE_PASSES * takes;
+    rec->descriptor_binds = count_descriptor_binds(w, count, takes);
     rec->pipeline_binds = count_pipeline_binds(w, steps, takes);
     rec->cpu_ns[UMBER_SPAN_UPLOAD] = (uint64_t)(a.spans_ms[0] * 1e6);
     rec->cpu_ns[UMBER_SPAN_RECORD] = (uint64_t)(a.spans_ms[1] * 1e6);

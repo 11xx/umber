@@ -116,8 +116,10 @@ def check_wayland_overlay(scratch: Path, icd: tuple[Path, str] | None, vk_cflags
         "-Wvla", "-Wno-unused-parameter", "-Werror", *vk_cflags, f"-I{ROOT / 'include'}",
         str(ROOT / "tests/test_vulkan_overlay.c"), str(ROOT / "tests/vk_profile.c"),
     ]
-    fast, sanitized = scratch / "overlay", scratch / "overlay_sanitized"
+    fast, sanitized, oom = scratch / "overlay", scratch / "overlay_sanitized", scratch / "overlay_oom"
     run([*common, "-O2", str(OUT / "libumber.a"), *wayland, *libs, "-o", str(fast)])
+    run([*common, "-O0", "-DUMBER_TEST_WRAP_REALLOC", "-Wl,--wrap=realloc", str(OUT / "libumber.a"), *wayland, *libs,
+         "-o", str(oom)])
     run([*common, "-O0", str(OUT / "sanitized/libumber.a"), *wayland, *san_libs, "-o", str(sanitized)])
 
     cache, runtime, shaders = [scratch / name for name in ("overlay-cache", "wayland-runtime", "mesa-cache")]
@@ -131,6 +133,8 @@ def check_wayland_overlay(scratch: Path, icd: tuple[Path, str] | None, vk_cflags
     vulkan_phase("Wayland overlay cache seed", [str(fast), *args, "seed"], env, 30)
     for i in range(5):
         vulkan_phase(f"Wayland overlay warm-cache sample {i + 1}/5", [str(fast), *args, "latency"], env, 30)
+    vulkan_phase("Wayland overlay realloc-OOM teardown guards", [str(oom), *args, "oom"], env, 60,
+                  capture_validation=True)
     env["ASAN_OPTIONS"] = f"{env.get('ASAN_OPTIONS', '')}:detect_leaks=1"
     vulkan_phase("Wayland overlay sanitized churn and teardown", [str(sanitized), *args, "reopen", driver], env, 180,
                   capture_validation=True)

@@ -511,7 +511,8 @@ static bool read_file_bytes(const char *path, uint8_t **out, size_t *out_size, s
     return true;
 }
 
-static bool validate_frame_clips_and_lenses(const umber_frame *fr, uint32_t idx, char *why, size_t why_size) {
+static bool validate_frame_clips_and_lenses(const umber_frame *fr, uint32_t idx, bool *uses_v2, char *why,
+                                            size_t why_size) {
     if (fr->count > MAX_CMDS_PER_FRAME || fr->clip_count > MAX_CLIPS_PER_FRAME ||
         fr->lens_count > MAX_LENSES_PER_FRAME || (fr->count > 0 && fr->commands == NULL) ||
         (fr->clip_count > 0 && fr->clips == NULL) || (fr->lens_count > 0 && fr->lenses == NULL)) {
@@ -533,20 +534,24 @@ static bool validate_frame_clips_and_lenses(const umber_frame *fr, uint32_t idx,
         bool finite = isfinite(ln->deviation) && isfinite(ln->reach) && isfinite(ln->band) && isfinite(ln->scatter) &&
                       isfinite(ln->vivid) && isfinite(ln->opacity) && isfinite(ln->fold) && isfinite(ln->waist) &&
                       isfinite(ln->span) && isfinite(ln->tint[0]) && isfinite(ln->tint[1]) && isfinite(ln->tint[2]) &&
-                      isfinite(ln->tint[3]);
+                      isfinite(ln->tint[3]) && isfinite(ln->rim_curve);
         if (!finite || ln->deviation < 0.0f || ln->deviation > 1024.0f || fabsf(ln->reach) > 4096.0f ||
             ln->band < 0.0f || ln->band > 4096.0f || ln->scatter < 0.0f || ln->scatter > 4096.0f ||
-            ln->opacity < 0.0f || ln->waist < 0.0f || ln->span < 0.0f || ln->backdrop > fr->count ||
-            ln->fallbacks > fr->count) {
+            ln->opacity < 0.0f || ln->waist < 0.0f || ln->span < 0.0f || ln->rim_curve < 0.0f || ln->rim_curve > 1.0f ||
+            ln->backdrop > fr->count || ln->fallbacks > fr->count) {
             set_why(why, why_size, "frame %u lens %u has invalid parameters", idx, l);
             return false;
+        }
+        if (uses_v2 != NULL && ln->rim_curve != 0.0f) {
+            *uses_v2 = true;
         }
     }
     return true;
 }
 
 static bool validate_one_command(const umber_frame *fr, uint32_t idx, uint32_t k,
-                                 const bool has_image[UMBER_MAX_IMAGES + 1], char *why, size_t why_size) {
+                                 const bool has_image[UMBER_MAX_IMAGES + 1], bool *uses_v2, char *why,
+                                 size_t why_size) {
     const umber_command *cmd = &fr->commands[k];
     if (cmd->kind < UMBER_FILL || cmd->kind > UMBER_TURN || cmd->clip > fr->clip_count) {
         set_why(why, why_size, "frame %u command %u has invalid kind or clip", idx, k);
@@ -586,10 +591,14 @@ static bool validate_one_command(const umber_frame *fr, uint32_t idx, uint32_t k
         set_why(why, why_size, "frame %u command %u turn span exceeds frame", idx, k);
         return false;
     }
+    if (uses_v2 != NULL && cmd->kind == UMBER_BORDER && cmd->p[2] != 0.0f) {
+        *uses_v2 = true;
+    }
     return true;
 }
 
-static bool validate_capture(const umber_capture *cap, bool enforce_file_limit, char *why, size_t why_size) {
+static bool validate_capture(const umber_capture *cap, bool enforce_file_limit, bool *uses_v2_out, char *why,
+                             size_t why_size) {
     if (cap == NULL || cap->width < 1 || cap->height < 1 || cap->width > MAX_SIDE || cap->height > MAX_SIDE ||
         cap->face_count > UMBER_MAX_FACES || cap->image_count > UMBER_MAX_IMAGES || cap->name_count > MAX_NAMES ||
         cap->frame_count < 1 || cap->frame_count > MAX_FRAMES || (cap->face_count > 0 && cap->faces == NULL) ||
@@ -638,14 +647,16 @@ static bool validate_capture(const umber_capture *cap, bool enforce_file_limit, 
         }
         total = sat_add_u64(total, 8u + len);
     }
+    bool uses_v2 = false;
+    uint64_t total_lenses = 0;
     for (uint32_t f = 0; f < cap->frame_count; f++) {
         const umber_frame *fr = &cap->frames[f];
-        if (!validate_frame_clips_and_lenses(fr, f, why, why_size)) {
+        if (!validate_frame_clips_and_lenses(fr, f, &uses_v2, why, why_size)) {
             return false;
         }
         uint64_t pool = 0;
         for (uint32_t k = 0; k < fr->count; k++) {
-            if (!validate_one_command(fr, f, k, has_image, why, why_size)) {
+            if (!validate_one_command(fr, f, k, has_image, &uses_v2, why, why_size)) {
                 return false;
             }
             pool += fr->commands[k].length;
@@ -654,13 +665,20 @@ static bool validate_capture(const umber_capture *cap, bool enforce_file_limit, 
                 return false;
             }
         }
+        total_lenses = sat_add_u64(total_lenses, fr->lens_count);
         uint64_t frame_bytes =
             20u + (uint64_t)fr->clip_count * 16u + (uint64_t)fr->lens_count * 60u + (uint64_t)fr->count * 76u + pool;
         total = sat_add_u64(total, frame_bytes);
     }
+    if (uses_v2) {
+        total = sat_add_u64(total, total_lenses > UINT64_MAX / 4u ? UINT64_MAX : total_lenses * 4u);
+    }
     if (enforce_file_limit && total > MAX_CAPTURE_FILE_BYTES) {
         set_why(why, why_size, "capture size exceeds %u-byte limit", (unsigned)MAX_CAPTURE_FILE_BYTES);
         return false;
+    }
+    if (uses_v2_out != NULL) {
+        *uses_v2_out = uses_v2;
     }
     return true;
 }
@@ -746,13 +764,14 @@ static bool write_images_and_names(byte_buf *b, const umber_capture *cap, char *
     return fail_buf_state(b, "images/names", why, why_size);
 }
 
-static bool write_one_frame(byte_buf *b, const umber_frame *fr, uint32_t idx, char *why, size_t why_size) {
+static bool write_one_frame(byte_buf *b, const umber_frame *fr, uint32_t idx, bool v2, char *why, size_t why_size) {
     uint32_t pool_total = 0;
     for (uint32_t k = 0; k < fr->count; k++) {
         pool_total += fr->commands[k].length;
     }
-    uint64_t frame_bytes =
-        20u + (uint64_t)fr->clip_count * 16u + (uint64_t)fr->lens_count * 60u + (uint64_t)fr->count * 76u + pool_total;
+    uint64_t lens_bytes = v2 ? 64u : 60u;
+    uint64_t frame_bytes = 20u + (uint64_t)fr->clip_count * 16u + (uint64_t)fr->lens_count * lens_bytes +
+                           (uint64_t)fr->count * 76u + pool_total;
     if (frame_bytes > b->limit || !buf_reserve(b, (size_t)frame_bytes)) {
         b->over_limit = b->over_limit || frame_bytes > b->limit;
         return fail_buf_state(b, "frames", why, why_size);
@@ -781,6 +800,9 @@ static bool write_one_frame(byte_buf *b, const umber_frame *fr, uint32_t idx, ch
         }
         buf_u32(b, ln->backdrop);
         buf_u32(b, ln->fallbacks);
+        if (v2) {
+            buf_f32(b, ln->rim_curve);
+        }
     }
     uint32_t offset = 0;
     for (uint32_t k = 0; k < fr->count; k++) {
@@ -815,7 +837,8 @@ static bool write_one_frame(byte_buf *b, const umber_frame *fr, uint32_t idx, ch
 }
 
 int umber_capture_write(const char *path, const umber_capture *cap, char *why, size_t why_size) {
-    if (path == NULL || !validate_capture(cap, true, why, why_size)) {
+    bool v2 = false;
+    if (path == NULL || !validate_capture(cap, true, &v2, why, why_size)) {
         if (path == NULL) {
             set_why(why, why_size, "capture path is required");
         }
@@ -823,7 +846,7 @@ int umber_capture_write(const char *path, const umber_capture *cap, char *why, s
     }
     byte_buf b = {.limit = MAX_CAPTURE_FILE_BYTES};
     buf_bytes(&b, UMBER_CAPTURE_MAGIC, 4);
-    buf_u32(&b, UMBER_CAPTURE_VERSION);
+    buf_u32(&b, v2 ? UMBER_CAPTURE_VERSION_V2 : UMBER_CAPTURE_VERSION);
     buf_u32(&b, 0);
     buf_u32(&b, (uint32_t)cap->width);
     buf_u32(&b, (uint32_t)cap->height);
@@ -836,7 +859,7 @@ int umber_capture_write(const char *path, const umber_capture *cap, char *why, s
     bool ok = fail_buf_state(&b, "header", why, why_size) && write_faces(&b, cap, why, why_size) &&
               write_images_and_names(&b, cap, why, why_size);
     for (uint32_t f = 0; ok && f < cap->frame_count; f++) {
-        ok = write_one_frame(&b, &cap->frames[f], f, why, why_size);
+        ok = write_one_frame(&b, &cap->frames[f], f, v2, why, why_size);
     }
     if (!ok) {
         free(b.data);
@@ -1029,7 +1052,7 @@ static bool read_names_section(byte_cur *c, capture_arena *a, uint32_t count, ch
 }
 
 static bool read_lenses_and_clips(byte_cur *c, capture_arena *a, uint32_t f, uint32_t clip_count, uint32_t lens_count,
-                                  char *why, size_t why_size) {
+                                  bool v2, char *why, size_t why_size) {
     if (clip_count > 0) {
         a->frame_clips[f] = calloc((size_t)clip_count * 4, sizeof(int32_t));
         if (a->frame_clips[f] == NULL) {
@@ -1055,7 +1078,8 @@ static bool read_lenses_and_clips(byte_cur *c, capture_arena *a, uint32_t f, uin
                       cur_f32(c, &ln->scatter) && cur_f32(c, &ln->vivid) && cur_f32(c, &ln->opacity) &&
                       cur_f32(c, &ln->fold) && cur_f32(c, &ln->waist) && cur_f32(c, &ln->span) &&
                       cur_f32(c, &ln->tint[0]) && cur_f32(c, &ln->tint[1]) && cur_f32(c, &ln->tint[2]) &&
-                      cur_f32(c, &ln->tint[3]) && cur_u32(c, &ln->backdrop) && cur_u32(c, &ln->fallbacks);
+                      cur_f32(c, &ln->tint[3]) && cur_u32(c, &ln->backdrop) && cur_u32(c, &ln->fallbacks) &&
+                      (!v2 || cur_f32(c, &ln->rim_curve));
             if (!ok) {
                 set_why(why, why_size, "truncated lens %u in frame %u", l, f);
                 return false;
@@ -1065,7 +1089,7 @@ static bool read_lenses_and_clips(byte_cur *c, capture_arena *a, uint32_t f, uin
     return true;
 }
 
-static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, char *why, size_t why_size) {
+static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, bool v2, char *why, size_t why_size) {
     uint32_t clear = 0, cmd_count = 0, clip_count = 0, lens_count = 0, pool_bytes = 0;
     if (!cur_u32(c, &clear) || !cur_u32(c, &cmd_count) || !cur_u32(c, &clip_count) || !cur_u32(c, &lens_count) ||
         !cur_u32(c, &pool_bytes) || cmd_count > MAX_CMDS_PER_FRAME || clip_count > MAX_CLIPS_PER_FRAME ||
@@ -1073,12 +1097,14 @@ static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, char *why,
         set_why(why, why_size, "corrupt header in frame %u", f);
         return false;
     }
-    uint64_t need = (uint64_t)clip_count * 16u + (uint64_t)lens_count * 60u + (uint64_t)cmd_count * 76u + pool_bytes;
+    uint64_t lens_bytes = v2 ? 64u : 60u;
+    uint64_t need =
+        (uint64_t)clip_count * 16u + (uint64_t)lens_count * lens_bytes + (uint64_t)cmd_count * 76u + pool_bytes;
     if (need > c->len - c->pos) {
         set_why(why, why_size, "truncated payload in frame %u", f);
         return false;
     }
-    if (!read_lenses_and_clips(c, a, f, clip_count, lens_count, why, why_size)) {
+    if (!read_lenses_and_clips(c, a, f, clip_count, lens_count, v2, why, why_size)) {
         return false;
     }
     if (cmd_count > 0) {
@@ -1106,6 +1132,11 @@ static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, char *why,
             free(offsets);
             set_why(why, why_size, "corrupt command %u in frame %u", k, f);
             return false;
+        }
+        if (!v2 && cmd->kind == UMBER_BORDER && isfinite(cmd->p[1]) && isfinite(cmd->p[2]) && isfinite(cmd->p[3])) {
+            cmd->p[1] = 0.0f;
+            cmd->p[2] = 0.0f;
+            cmd->p[3] = 0.0f;
         }
     }
     if (pool_bytes > 0) {
@@ -1140,7 +1171,7 @@ static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, char *why,
     return true;
 }
 
-static bool read_frames_section(byte_cur *c, capture_arena *a, uint32_t count, char *why, size_t why_size) {
+static bool read_frames_section(byte_cur *c, capture_arena *a, uint32_t count, bool v2, char *why, size_t why_size) {
     if ((uint64_t)count * 20u > c->len - c->pos) {
         set_why(why, why_size, "truncated frames section");
         return false;
@@ -1157,7 +1188,7 @@ static bool read_frames_section(byte_cur *c, capture_arena *a, uint32_t count, c
     }
     a->frame_count = count;
     for (uint32_t f = 0; f < count; f++) {
-        if (!read_one_frame(c, a, f, why, why_size)) {
+        if (!read_one_frame(c, a, f, v2, why, why_size)) {
             return false;
         }
     }
@@ -1189,9 +1220,10 @@ int umber_capture_read(const char *path, umber_capture *out, char *why, size_t w
     bool hdr = cur_take(&cur, magic, 4) && cur_u32(&cur, &ver) && cur_u32(&cur, &flags) && cur_u32(&cur, &w) &&
                cur_u32(&cur, &h) && cur_u32(&cur, &fc) && cur_u32(&cur, &ic) && cur_u32(&cur, &nc) &&
                cur_u32(&cur, &frc) && cur_u32(&cur, &res) && cur_u64(&cur, &expected_hash);
-    if (!hdr || memcmp(magic, UMBER_CAPTURE_MAGIC, 4) != 0 || ver != UMBER_CAPTURE_VERSION || flags != 0 || res != 0 ||
-        w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || fc > UMBER_MAX_FACES || ic > UMBER_MAX_IMAGES ||
-        nc > MAX_NAMES || frc < 1 || frc > MAX_FRAMES) {
+    bool ver_ok = ver == UMBER_CAPTURE_VERSION || ver == UMBER_CAPTURE_VERSION_V2;
+    if (!hdr || memcmp(magic, UMBER_CAPTURE_MAGIC, 4) != 0 || !ver_ok || flags != 0 || res != 0 || w < 1 || h < 1 ||
+        w > MAX_SIDE || h > MAX_SIDE || fc > UMBER_MAX_FACES || ic > UMBER_MAX_IMAGES || nc > MAX_NAMES || frc < 1 ||
+        frc > MAX_FRAMES) {
         free(raw);
         set_why(why, why_size, "%s: invalid .umbf header", path);
         return 0;
@@ -1207,8 +1239,9 @@ int umber_capture_read(const char *path, umber_capture *out, char *why, size_t w
         set_why(why, why_size, "out of memory allocating capture arena");
         return 0;
     }
+    bool v2 = ver == UMBER_CAPTURE_VERSION_V2;
     bool ok = read_faces_section(&cur, a, fc, why, why_size) && read_images_section(&cur, a, ic, why, why_size) &&
-              read_names_section(&cur, a, nc, why, why_size) && read_frames_section(&cur, a, frc, why, why_size);
+              read_names_section(&cur, a, nc, why, why_size) && read_frames_section(&cur, a, frc, v2, why, why_size);
     if (ok && cur.pos != cur.len) {
         set_why(why, why_size, "%s: unexpected trailing bytes (%zu left)", path, cur.len - cur.pos);
         ok = false;
@@ -1227,7 +1260,7 @@ int umber_capture_read(const char *path, umber_capture *out, char *why, size_t w
         .frame_count = a->frame_count,
         .owned = a,
     };
-    if (!ok || !validate_capture(&assembled, true, why, why_size)) {
+    if (!ok || !validate_capture(&assembled, true, NULL, why, why_size)) {
         arena_free(a);
         return 0;
     }
@@ -2294,7 +2327,7 @@ int umber_autopsy_run(umber *g, umber_target *target, const umber_capture *cap, 
         set_why(why, why_size, "valid core, target, capture and output are required");
         return 0;
     }
-    if (!validate_capture(cap, false, why, why_size)) {
+    if (!validate_capture(cap, false, NULL, why, why_size)) {
         return 0;
     }
     umber_autopsy_options opts = options != NULL ? *options : (umber_autopsy_options){0};

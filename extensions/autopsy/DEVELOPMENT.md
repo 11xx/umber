@@ -16,7 +16,7 @@ floats are little-endian IEEE 754 `binary32`.
 | Offset | Type | Field | Constraints |
 | --- | --- | --- | --- |
 | 0 | `char[4]` | `magic` | `"UMBF"` |
-| 4 | `uint32_t` | `version` | `1` |
+| 4 | `uint32_t` | `version` | `1` or `2` (`2` when any lens carries a non-zero `rim_curve` or any `UMBER_BORDER` has non-zero `p[2]`) |
 | 8 | `uint32_t` | `flags` | `0` |
 | 12 | `uint32_t` | `width` | `1..65536` target pixel width |
 | 16 | `uint32_t` | `height` | `1..65536` target pixel height |
@@ -45,11 +45,16 @@ Four sections follow the header in order, ending at exact EOF:
    - Frame header: `uint32_t clear`, `uint32_t command_count`, `uint32_t clip_count`,
      `uint32_t lens_count`, `uint32_t text_pool_bytes`.
    - Clips: `clip_count * 4` `int32_t` tuples (`x, y, w, h`).
-   - Lenses: `lens_count` 60-byte records (`deviation`, `reach`, `band`, `scatter`, `vivid`,
-     `opacity`, `fold`, `waist`, `span`, `tint[4]`, `backdrop`, `fallbacks`).
+   - Lenses: `lens_count` records — 60 bytes in v1 (`deviation`, `reach`, `band`, `scatter`,
+     `vivid`, `opacity`, `fold`, `waist`, `span`, `tint[4]`, `backdrop`, `fallbacks`), or 64 bytes
+     in v2 adding `float rim_curve` (`0..1`, defaulting to `0` in v1). `umber_capture_write` emits
+     v2 whenever any lens has `rim_curve != 0` or any `UMBER_BORDER` command has `p[2] != 0`, and
+     v1 otherwise.
    - Commands: `command_count` 76-byte records (`uint16_t kind`, `uint16_t clip`,
      `uint32_t element`, `float x, y, w, h`, `float radii[4]`, `uint32_t colour, colour2`,
-     `float p[4]`, `uint32_t ref`, `uint32_t length`, `uint32_t text_offset`).
+     `float p[4]`, `uint32_t ref`, `uint32_t length`, `uint32_t text_offset`). When reading a v1
+     capture, `UMBER_BORDER` commands clear `p[1..3]` to `0` so legacy captures retain flat-border
+     semantics.
    - Text pool: `text_pool_bytes` UTF-8 bytes. Every command with `length > 0` satisfies
      `text_offset + length <= text_pool_bytes`.
 
