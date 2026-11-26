@@ -2448,13 +2448,22 @@ static void describe(vk *v) {
     if (v->api >= VK_API_VERSION_1_2) {
         vkGetPhysicalDeviceProperties2(v->physical, &props2);
     }
+    char drv[160];
+    if (driver.driverName[0] != '\0' && driver.driverInfo[0] != '\0') {
+        snprintf(drv, sizeof drv, "%.70s %.70s (0x%08x)", driver.driverName, driver.driverInfo, props.driverVersion);
+    } else if (driver.driverName[0] != '\0') {
+        snprintf(drv, sizeof drv, "%.140s (0x%08x)", driver.driverName, props.driverVersion);
+    } else if (driver.driverInfo[0] != '\0') {
+        snprintf(drv, sizeof drv, "%.140s (0x%08x)", driver.driverInfo, props.driverVersion);
+    } else {
+        snprintf(drv, sizeof drv, "0x%08x", props.driverVersion);
+    }
     snprintf(v->described, sizeof v->described,
-             "device=%.200s driver=%.120s %.120s frames_in_flight=%d background=%s present_fences=%s validation=%s "
+             "device=%.160s driver=%s frames_in_flight=%d background=%s present_fences=%s validation=%s "
              "pipeline_cache=%s rendering=%s sync=%s textures=%s lens_descriptors=%s",
-             props.deviceName, driver.driverName, driver.driverInfo, v->frames, v->own_queue ? "own" : "shared",
-             v->present_fences ? "on" : "off", v->validation ? "on" : "off", FOUND[v->cache_found],
-             v->begin_rendering ? "dynamic" : "renderpass", v->submit2 ? "sync2" : "legacy",
-             v->bindless ? "bindless" : "paged", v->push_descriptor ? "push" : "sets");
+             props.deviceName, drv, v->frames, v->own_queue ? "own" : "shared", v->present_fences ? "on" : "off",
+             v->validation ? "on" : "off", FOUND[v->cache_found], v->begin_rendering ? "dynamic" : "renderpass",
+             v->submit2 ? "sync2" : "legacy", v->bindless ? "bindless" : "paged", v->push_descriptor ? "push" : "sets");
 }
 
 static bool device_teardown_idle(vk *v, VkResult *idle_out);

@@ -182,12 +182,13 @@ typedef struct umber_autopsy_report {
     bool elements_truncated; /* true if any frame exceeded UMBER_MAX_ELEMENTS during probe */
     bool has_tagged_elements; /* true if any frame had a command with non-zero element id */
     bool clock_available; /* true when GPU clock frequency was sampled for all full rounds */
+    bool scene_cycles_available; /* true when GPU timestamps and clocks were sampled for all full and floor rounds */
     bool dvfs_drift; /* true when sampled GPU clock drifted > 10% across rounds */
     double gpu_clock_p50_mhz;
     double gpu_clock_min_mhz;
     double gpu_clock_max_mhz;
-    double full_gpu_cycles; /* full.gpu.p50_ns * gpu_clock_p50_mhz / 1000 (hardware cycles) */
-    double scene_gpu_cycles; /* audit.scene_gpu_ns * gpu_clock_p50_mhz / 1000 */
+    double full_gpu_cycles; /* median paired full GPU cycles across rounds */
+    double scene_gpu_cycles; /* median paired (full - floor) GPU cycles across rounds */
     char profile[64];
     char backend[512];
     umber_autopsy_baseline full;
@@ -235,6 +236,9 @@ typedef struct umber_autopsy_diff_report {
     bool candidate_gpu_available; /* true when candidate report has valid GPU timestamps */
     bool gpu_available; /* true when both base and candidate reports have GPU timestamps */
     bool clock_available; /* true when both reports sampled GPU clock frequency */
+    bool base_scene_cycles_available; /* true when base report has paired scene GPU cycles */
+    bool candidate_scene_cycles_available; /* true when candidate report has paired scene GPU cycles */
+    bool scene_cycles_available; /* true when both reports have paired scene GPU cycles */
     bool dvfs_warning; /* true when clock drifted > 8% between reports or inside either run */
     double clock_base_mhz;
     double clock_candidate_mhz;

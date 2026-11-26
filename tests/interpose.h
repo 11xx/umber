@@ -33,6 +33,7 @@ enum test_vk_profile {
     NO_HOST_RESET
 };
 extern enum test_vk_profile test_profile;
+extern uint32_t test_driver_version;
 PFN_vkVoidFunction VKAPI_CALL test_vk_proc(VkInstance instance, const char *name);
 
 #define REAL(name) ((PFN_##name)umber_test_next(#name))

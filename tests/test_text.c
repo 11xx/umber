@@ -1,5 +1,6 @@
 /* Standalone core and text tests (linked against sanitized libumber.a).
  * Usage: test_text REGULAR.ttf BOLD.ttf FALLBACK.ttf */
+#define _POSIX_C_SOURCE 199309L
 #include "backend.h"
 #include "umber.h"
 
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static unsigned fail_hb_check;
 static bool fail_hb_shape;
@@ -729,6 +731,71 @@ static void test_run_cache_fallback_weight(const char *regular, const char *fall
     umber_close(cold);
 }
 
+static void test_clear_fill_culling_linear(void) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber *g = umber_open(&mb.base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+
+    enum { N = 50000 };
+    const uint32_t clear_rgba = 0xff222222u;
+    umber_command *cmds = calloc(N + 1, sizeof *cmds);
+    assert(cmds != NULL);
+    for (uint32_t i = 0; i < N; i++) {
+        cmds[i] = (umber_command){
+            .kind = UMBER_FILL,
+            .x = (float)((i % 60u) * 4u),
+            .y = (float)(((i / 60u) % 60u) * 4u),
+            .w = 4.0f,
+            .h = 4.0f,
+            .colour = clear_rgba,
+        };
+    }
+    umber_frame clear_only = {.commands = cmds, .count = N, .clear = clear_rgba};
+    struct timespec t0, t1;
+    assert(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    assert(umber_draw(g, t, &clear_only, rec) == 1);
+    assert(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    double elapsed_s = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+    assert(rec->instances == 0 && mb.last_instances == 0 && mb.last_ops == 0);
+    assert(elapsed_s < 2.0);
+
+    /* A clear-colour fill overlapping a surviving non-clear draw is preserved; disjoint ones still cull. */
+    cmds[0] = (umber_command){.kind = UMBER_FILL, .x = 10, .y = 10, .w = 20, .h = 20, .colour = 0xff0000ffu};
+    cmds[1] = (umber_command){.kind = UMBER_FILL, .x = 12, .y = 12, .w = 16, .h = 16, .colour = clear_rgba};
+    for (uint32_t i = 2; i < N + 1; i++) {
+        cmds[i] = (umber_command){.kind = UMBER_FILL, .x = 60, .y = 60, .w = 4, .h = 4, .colour = clear_rgba};
+    }
+    umber_frame with_survivor = {.commands = cmds, .count = N + 1, .clear = clear_rgba};
+    assert(umber_draw(g, t, &with_survivor, rec) == 1);
+    assert(rec->instances == 2 && mb.last_instances == 2);
+
+    /* Beyond the exact survivor cap (>256 survivors), overlapping clear fills stay preserved and disjoint ones cull. */
+    enum { MANY_SURV = 300 };
+    for (uint32_t i = 0; i < MANY_SURV; i++) {
+        cmds[i] = (umber_command){
+            .kind = UMBER_FILL,
+            .x = (float)((i % 20u) * 2u),
+            .y = (float)((i / 20u) * 2u),
+            .w = 2.0f,
+            .h = 2.0f,
+            .colour = 0xff0080ffu,
+        };
+    }
+    cmds[MANY_SURV] = (umber_command){.kind = UMBER_FILL, .x = 5, .y = 5, .w = 2, .h = 2, .colour = clear_rgba};
+    cmds[MANY_SURV + 1] = (umber_command){.kind = UMBER_FILL, .x = 200, .y = 200, .w = 8, .h = 8, .colour = clear_rgba};
+    umber_frame many_fr = {.commands = cmds, .count = MANY_SURV + 2, .clear = clear_rgba};
+    assert(umber_draw(g, t, &many_fr, rec) == 1);
+    assert(rec->instances == MANY_SURV + 1 && mb.last_instances == MANY_SURV + 1);
+
+    free(cmds);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -744,6 +811,7 @@ int main(int argc, char **argv) {
     test_sized_lru_and_long_text(argv[1]);
     test_run_keys(argv[1]);
     test_run_cache_fallback_weight(argv[1], argv[3]);
+    test_clear_fill_culling_linear();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_shared_atlas_index(argv[1], emoji);

@@ -64,6 +64,8 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
         exit(1);
     }
     const char *desc = umber_vulkan_describe(b);
+    assert(strstr(desc, "driver= ") == NULL);
+    assert(strstr(desc, "0x") != NULL);
     assert(strstr(desc, cache_dir ? "pipeline_cache=absent" : "pipeline_cache=none"));
     const char *path = "rendering=dynamic sync=sync2 textures=bindless lens_descriptors=push";
     if (test_profile == NOTE_10 || test_profile == NO_HOST_RESET) {
@@ -1478,6 +1480,22 @@ static void test_overdraw_and_shadow_punchout(void) {
     assert(umber_draw(g, t, &clr_over_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
     assert(memcmp(px(buf, W, 20, 20), (uint8_t[]){34, 34, 34, 255}, 4) == 0);
 
+    enum { CLEAR_BURST = 50000 };
+    umber_command *burst = calloc(CLEAR_BURST, sizeof *burst);
+    assert(burst != NULL);
+    for (uint32_t i = 0; i < CLEAR_BURST; i++) {
+        burst[i] = (umber_command){.kind = UMBER_FILL,
+                                   .x = (float)((i % 60u) * 4u),
+                                   .y = (float)(((i / 60u) % 60u) * 4u),
+                                   .w = 4,
+                                   .h = 4,
+                                   .colour = RGBA(34, 34, 34, 255)};
+    }
+    umber_frame burst_fr = {.commands = burst, .count = CLEAR_BURST, .clear = RGBA(34, 34, 34, 255)};
+    assert(umber_draw(g, t, &burst_fr, rec) && umber_finish(g, rec));
+    assert(rec->instances == 0 && rec->draws == 0 && rec->kind_instances[UMBER_STAT_FILL] == 0);
+    free(burst);
+
     uint32_t errors = 0, warnings = 0;
     umber_vulkan_validation(b, &errors, &warnings);
     assert(errors == 0 && warnings == 0);
@@ -1487,6 +1505,285 @@ static void test_overdraw_and_shadow_punchout(void) {
     umber_target_close(t);
     umber_close(g);
     umber_backend_close(b);
+}
+
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xffu);
+}
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)((v >> 16) & 0xffu);
+    p[2] = (uint8_t)((v >> 8) & 0xffu);
+    p[3] = (uint8_t)(v & 0xffu);
+}
+
+static uint32_t sfnt_checksum(const uint8_t *data, size_t len) {
+    uint32_t sum = 0;
+    for (size_t i = 0; i < len; i += 4) {
+        uint32_t w = 0;
+        for (size_t b = 0; b < 4 && i + b < len; b++) {
+            w |= (uint32_t)data[i + b] << (24u - 8u * (uint32_t)b);
+        }
+        sum += w;
+    }
+    return sum;
+}
+
+/* Builds a minimal valid TrueType font whose 'A' glyph has a -2 em left bearing (-2000..-1000 of 1000 upem). */
+static size_t build_neg_bearing_ttf(uint8_t *out, size_t cap) {
+    uint8_t cmap[44] = {0};
+    put_be16(cmap + 0, 0);
+    put_be16(cmap + 2, 1);
+    put_be16(cmap + 4, 3);
+    put_be16(cmap + 6, 1);
+    put_be32(cmap + 8, 12);
+    put_be16(cmap + 12, 4);
+    put_be16(cmap + 14, 32);
+    put_be16(cmap + 16, 0);
+    put_be16(cmap + 18, 4);
+    put_be16(cmap + 20, 4);
+    put_be16(cmap + 22, 1);
+    put_be16(cmap + 24, 0);
+    put_be16(cmap + 26, 0x0041);
+    put_be16(cmap + 28, 0xffff);
+    put_be16(cmap + 30, 0);
+    put_be16(cmap + 32, 0x0041);
+    put_be16(cmap + 34, 0xffff);
+    put_be16(cmap + 36, (uint16_t)(int16_t)(1 - 0x0041));
+    put_be16(cmap + 38, 1);
+    put_be16(cmap + 40, 0);
+    put_be16(cmap + 42, 0);
+
+    uint8_t glyf[34] = {0};
+    put_be16(glyf + 0, 1);
+    put_be16(glyf + 2, (uint16_t)(int16_t)-2000);
+    put_be16(glyf + 4, 0);
+    put_be16(glyf + 6, (uint16_t)(int16_t)-1000);
+    put_be16(glyf + 8, 800);
+    put_be16(glyf + 10, 3);
+    put_be16(glyf + 12, 0);
+    glyf[14] = 1;
+    glyf[15] = 1;
+    glyf[16] = 1;
+    glyf[17] = 1;
+    put_be16(glyf + 18, (uint16_t)(int16_t)-2000);
+    put_be16(glyf + 20, 0);
+    put_be16(glyf + 22, 1000);
+    put_be16(glyf + 24, 0);
+    put_be16(glyf + 26, 0);
+    put_be16(glyf + 28, 800);
+    put_be16(glyf + 30, 0);
+    put_be16(glyf + 32, (uint16_t)(int16_t)-800);
+
+    uint8_t head[54] = {0};
+    put_be16(head + 0, 1);
+    put_be32(head + 4, 0x00010000u);
+    put_be32(head + 12, 0x5f0f3cf5u);
+    put_be16(head + 16, 0x000bu);
+    put_be16(head + 18, 1000);
+    put_be16(head + 36, (uint16_t)(int16_t)-2000);
+    put_be16(head + 38, 0);
+    put_be16(head + 40, 600);
+    put_be16(head + 42, 800);
+    put_be16(head + 46, 8);
+    put_be16(head + 48, 2);
+
+    uint8_t hhea[36] = {0};
+    put_be32(hhea + 0, 0x00010000u);
+    put_be16(hhea + 4, 800);
+    put_be16(hhea + 6, (uint16_t)(int16_t)-200);
+    put_be16(hhea + 10, 600);
+    put_be16(hhea + 12, (uint16_t)(int16_t)-2000);
+    put_be16(hhea + 16, (uint16_t)(int16_t)-1000);
+    put_be16(hhea + 18, 1);
+    put_be16(hhea + 34, 2);
+
+    uint8_t hmtx[8] = {0};
+    put_be16(hmtx + 0, 600);
+    put_be16(hmtx + 2, 0);
+    put_be16(hmtx + 4, 600);
+    put_be16(hmtx + 6, (uint16_t)(int16_t)-2000);
+
+    uint8_t loca[6] = {0};
+    put_be16(loca + 0, 0);
+    put_be16(loca + 2, 0);
+    put_be16(loca + 4, sizeof glyf / 2);
+
+    uint8_t maxp[32] = {0};
+    put_be32(maxp + 0, 0x00010000u);
+    put_be16(maxp + 4, 2);
+    put_be16(maxp + 6, 4);
+    put_be16(maxp + 8, 1);
+
+    uint8_t post[32] = {0};
+    put_be32(post + 0, 0x00030000u);
+
+    const struct {
+        const char *tag;
+        const uint8_t *data;
+        size_t len;
+    } tables[8] = {
+        {"cmap", cmap, sizeof cmap}, {"glyf", glyf, sizeof glyf}, {"head", head, sizeof head},
+        {"hhea", hhea, sizeof hhea}, {"hmtx", hmtx, sizeof hmtx}, {"loca", loca, sizeof loca},
+        {"maxp", maxp, sizeof maxp}, {"post", post, sizeof post},
+    };
+    memset(out, 0, cap);
+    put_be32(out + 0, 0x00010000u);
+    put_be16(out + 4, 8);
+    put_be16(out + 6, 128);
+    put_be16(out + 8, 3);
+    put_be16(out + 10, 0);
+
+    size_t pos = 12 + 8 * 16;
+    size_t head_off = 0;
+    for (size_t i = 0; i < 8; i++) {
+        size_t padded = (tables[i].len + 3u) & ~3u;
+        assert(pos + padded <= cap);
+        uint8_t *dir = out + 12 + i * 16;
+        memcpy(dir, tables[i].tag, 4);
+        put_be32(dir + 4, sfnt_checksum(tables[i].data, tables[i].len));
+        put_be32(dir + 8, (uint32_t)pos);
+        put_be32(dir + 12, (uint32_t)tables[i].len);
+        memcpy(out + pos, tables[i].data, tables[i].len);
+        if (memcmp(tables[i].tag, "head", 4) == 0) {
+            head_off = pos;
+        }
+        pos += padded;
+    }
+    put_be32(out + head_off + 8, UINT32_C(0xb1b0afba) - sfnt_checksum(out, pos));
+    return pos;
+}
+
+static void test_neg_bearing_text_lens_coalescing(const char *font_path) {
+    uint8_t ttf[512];
+    size_t ttf_len = build_neg_bearing_ttf(ttf, sizeof ttf);
+
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_face faces[2] = {
+        {.path = font_path, .family = 0, .weight = 400},
+        {.data = ttf, .size = ttf_len, .family = 1, .weight = 400},
+    };
+    umber *g = umber_open(b, faces, 2, why, sizeof why);
+    const int W = 256, H = 96;
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    size_t bytes = (size_t)W * H * 4;
+    uint8_t *got = calloc(bytes, 1);
+    uint8_t *ref = calloc(bytes, 1);
+    assert(g != NULL && t != NULL && rec != NULL && got != NULL && ref != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+
+    /* Intervening pen-on-edge -2 em glyph at x=200 (20 px) places white ink across x=160..180, overlapping
+     * lens 1 at x=161..171 (region ends at x=177). Backdrop take 1 must NOT coalesce ahead of the text. */
+    umber_lens lenses[2] = {
+        {.deviation = 1.0f, .opacity = 1.0f, .tint = {0, 0, 0, 0}, .backdrop = 1},
+        {.deviation = 1.0f, .opacity = 1.0f, .tint = {0, 0, 0, 0}, .backdrop = 3},
+    };
+    umber_command cmds[4] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = RGBA(10, 20, 30, 255)},
+        {.kind = UMBER_LENS, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+        {.kind = UMBER_TEXT,
+         .x = 200,
+         .y = 20,
+         .w = 40,
+         .h = 24,
+         .colour = RGBA(255, 255, 255, 255),
+         .p = {20.0f, 400.0f, 1.0f},
+         .ref = 1,
+         .length = 1,
+         .text = "A"},
+        {.kind = UMBER_LENS, .x = 161, .y = 24, .w = 10, .h = 10, .ref = 1},
+    };
+    umber_frame fr = {.commands = cmds, .count = 4, .lenses = lenses, .lens_count = 2, .clear = RGBA(10, 20, 30, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, got, bytes));
+    assert(rec->lenses == 2 && rec->pass_breaks == 2 && rec->glyphs_drawn == 1);
+    assert(px(got, W, 166, 29)[0] > 200 && px(got, W, 166, 29)[1] > 200 && px(got, W, 166, 29)[2] > 200);
+
+    /* Compare lens 1 pixels bit-exact against a single-lens frame where no earlier take exists. */
+    umber_lens ref_lens = {.deviation = 1.0f, .opacity = 1.0f, .tint = {0, 0, 0, 0}, .backdrop = 2};
+    umber_command ref_cmds[3] = {cmds[0], cmds[2], cmds[3]};
+    ref_cmds[2].ref = 0;
+    umber_frame ref_fr = {
+        .commands = ref_cmds, .count = 3, .lenses = &ref_lens, .lens_count = 1, .clear = RGBA(10, 20, 30, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &ref_fr, rec) && umber_finish(g, rec) && umber_target_read(t, ref, bytes));
+    for (int y = 24; y < 34; y++) {
+        for (int x = 161; x < 171; x++) {
+            assert(memcmp(px(got, W, x, y), px(ref, W, x, y), 4) == 0);
+        }
+    }
+
+    /* Shifting the -2 em glyph right so its ink (x=190..210) is disjoint from lens 1's region coalesces cleanly. */
+    cmds[2].x = 230.0f;
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 2 && rec->pass_breaks == 1);
+
+    /* Clipping away the overhanging -2 em ink at x=200 also allows coalescing cleanly. */
+    int32_t clip[4] = {185, 0, 60, H};
+    cmds[2].x = 200.0f;
+    cmds[2].clip = 1;
+    fr.clips = clip;
+    fr.clip_count = 1;
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 2 && rec->pass_breaks == 1);
+
+    /* Standard disjoint text to the left of lens 1 still coalesces cleanly. */
+    cmds[2] = (umber_command){.kind = UMBER_TEXT,
+                              .x = 40,
+                              .y = 24,
+                              .w = 40,
+                              .h = 24,
+                              .colour = RGBA(255, 255, 255, 255),
+                              .p = {16.0f, 400.0f, 0.0f},
+                              .ref = 0,
+                              .length = 2,
+                              .text = "Hi"};
+    fr.clips = NULL;
+    fr.clip_count = 0;
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 2 && rec->pass_breaks == 1);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(ref);
+    free(got);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_vk11_describe_driver_version(void) {
+    char why[512] = "";
+    char desc_a[512] = "";
+    char desc_b[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1, .cpu = false, .get_instance_proc_addr = test_vk_proc, .validation = true};
+
+    test_driver_version = 0x01020304u;
+    umber_backend *a = umber_vulkan_open(&opts, why, sizeof why);
+    assert(a != NULL);
+    snprintf(desc_a, sizeof desc_a, "%s", umber_vulkan_describe(a));
+    assert(strstr(desc_a, "driver=0x01020304 ") != NULL);
+    umber_backend_close(a);
+
+    test_driver_version = 0x05060708u;
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    snprintf(desc_b, sizeof desc_b, "%s", umber_vulkan_describe(b));
+    assert(strstr(desc_b, "driver=0x05060708 ") != NULL);
+    assert(strcmp(desc_a, desc_b) != 0);
+    umber_backend_close(b);
+
+    test_driver_version = 0;
 }
 
 int main(int argc, char **argv) {
@@ -1508,12 +1805,14 @@ int main(int argc, char **argv) {
     test_lens_noise_exact_and_bindless_batch();
     test_lens_capacity_and_budget();
     test_overdraw_and_shadow_punchout();
+    test_neg_bearing_text_lens_coalescing(argv[1]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
         puts("test_colour_atlas OK");
     }
     test_profile = NOTE_10;
+    test_vk11_describe_driver_version();
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
     }
@@ -1526,6 +1825,7 @@ int main(int argc, char **argv) {
     test_lens_noise_exact_and_bindless_batch();
     test_lens_capacity_and_budget();
     test_overdraw_and_shadow_punchout();
+    test_neg_bearing_text_lens_coalescing(argv[1]);
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);

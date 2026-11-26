@@ -1616,10 +1616,12 @@ static double median_of(const double *vals, uint32_t n, stats_scratch *sc) {
 
 typedef struct round_sample {
     bool gpu_valid;
+    bool clock_valid;
     bool elements_overflow;
     double gpu_ns;
     double cpu_ns;
     double gpu_clock_mhz;
+    double gpu_cycles;
     double cpu_spans[UMBER_SPANS];
     double pass_gpu_ns[UMBER_AUTOPSY_PASS_COUNT];
 } round_sample;
@@ -1671,16 +1673,39 @@ static double read_clock_file_mhz(const char *path) {
     return parse_clock_mhz_text(buf);
 }
 
-static bool resolve_gpu_clock_path(const char *override_path, char out[256]) {
-    out[0] = '\0';
+static char *dup_string(const char *s) {
+    size_t len = strlen(s);
+    char *copy = malloc(len + 1);
+    if (copy != NULL) {
+        memcpy(copy, s, len + 1);
+    }
+    return copy;
+}
+
+static double sample_or_resolve_gpu_clock(const char *override_path, char **out_path, bool *oom) {
+    if (out_path != NULL) {
+        *out_path = NULL;
+    }
+    if (oom != NULL) {
+        *oom = false;
+    }
     const char *explicit_path =
         (override_path != NULL && override_path[0] != '\0') ? override_path : getenv("UMBER_AUTOPSY_GPU_CLOCK_PATH");
     if (explicit_path != NULL && explicit_path[0] != '\0') {
-        if (read_clock_file_mhz(explicit_path) > 0.0) {
-            snprintf(out, 256, "%s", explicit_path);
-            return true;
+        double mhz = read_clock_file_mhz(explicit_path);
+        if (mhz <= 0.0) {
+            return 0.0;
         }
-        return false;
+        if (out_path != NULL) {
+            *out_path = dup_string(explicit_path);
+            if (*out_path == NULL) {
+                if (oom != NULL) {
+                    *oom = true;
+                }
+                return 0.0;
+            }
+        }
+        return mhz;
     }
     static const char *const CANDIDATES[] = {
         "/sys/kernel/gpu/gpu_clock",
@@ -1692,9 +1717,18 @@ static bool resolve_gpu_clock_path(const char *override_path, char out[256]) {
         "/sys/class/drm/card1/device/pp_dpm_sclk",
     };
     for (size_t i = 0; i < sizeof CANDIDATES / sizeof *CANDIDATES; i++) {
-        if (read_clock_file_mhz(CANDIDATES[i]) > 0.0) {
-            snprintf(out, 256, "%s", CANDIDATES[i]);
-            return true;
+        double mhz = read_clock_file_mhz(CANDIDATES[i]);
+        if (mhz > 0.0) {
+            if (out_path != NULL) {
+                *out_path = dup_string(CANDIDATES[i]);
+                if (*out_path == NULL) {
+                    if (oom != NULL) {
+                        *oom = true;
+                    }
+                    return 0.0;
+                }
+            }
+            return mhz;
         }
     }
 #if defined(__linux__)
@@ -1709,26 +1743,36 @@ static bool resolve_gpu_clock_path(const char *override_path, char out[256]) {
                 strstr(ent->d_name, "kgsl") == NULL && strstr(ent->d_name, "18500000") == NULL) {
                 continue;
             }
-            char path[256];
-            int len = snprintf(path, sizeof path, "/sys/class/devfreq/%s/cur_freq", ent->d_name);
-            if (len > 0 && (size_t)len < sizeof path && read_clock_file_mhz(path) > 0.0) {
-                snprintf(out, 256, "%s", path);
+            size_t need = sizeof("/sys/class/devfreq//cur_freq") + strlen(ent->d_name);
+            char *path = malloc(need);
+            if (path == NULL) {
                 closedir(dir);
-                return true;
+                if (oom != NULL) {
+                    *oom = true;
+                }
+                return 0.0;
             }
+            snprintf(path, need, "/sys/class/devfreq/%s/cur_freq", ent->d_name);
+            double mhz = read_clock_file_mhz(path);
+            if (mhz > 0.0) {
+                closedir(dir);
+                if (out_path != NULL) {
+                    *out_path = path;
+                } else {
+                    free(path);
+                }
+                return mhz;
+            }
+            free(path);
         }
         closedir(dir);
     }
 #endif
-    return false;
+    return 0.0;
 }
 
 double umber_autopsy_sample_gpu_mhz(const char *clock_path) {
-    char resolved[256];
-    if (!resolve_gpu_clock_path(clock_path, resolved)) {
-        return 0.0;
-    }
-    return read_clock_file_mhz(resolved);
+    return sample_or_resolve_gpu_clock(clock_path, NULL, NULL);
 }
 
 static bool seq_has_tagged_elements(const filtered_seq *seq) {
@@ -1752,6 +1796,28 @@ typedef struct seq_counters {
     u128_sum kind_pixels[UMBER_STAT_KINDS];
 } seq_counters;
 
+static void accumulate_seq_counters(seq_counters *counters, const umber_record *rec) {
+    u128_add(&counters->commands, rec->commands);
+    u128_add(&counters->instances, rec->instances);
+    u128_add(&counters->draws, rec->draws);
+    u128_add(&counters->pipeline_binds, rec->pipeline_binds);
+    u128_add(&counters->descriptor_binds, rec->descriptor_binds);
+    u128_add(&counters->pass_breaks, rec->pass_breaks);
+    u128_add(&counters->lenses, rec->lenses);
+    u128_add(&counters->lens_fallbacks, rec->lens_fallbacks);
+    u128_add(&counters->glyphs_drawn, rec->glyphs_drawn);
+    u128_add(&counters->bytes_uploaded, rec->bytes_uploaded);
+    u128_add(&counters->instance_bytes, rec->instance_bytes);
+    u128_add(&counters->glyph_bytes, rec->glyph_bytes);
+    u128_add(&counters->image_bytes, rec->image_bytes);
+    counters->memory_allocated = rec->memory_allocated;
+    for (int k = 0; k < UMBER_STAT_KINDS; k++) {
+        u128_add(&counters->kind_instances[k], rec->kind_instances[k]);
+        u128_add(&counters->kind_pixels[k], rec->kind_pixels[k]);
+        u128_add(&counters->total_pixels, rec->kind_pixels[k]);
+    }
+}
+
 static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq, bool empty_floor, umber_record *rec,
                         const char *clock_path, round_sample *sample, seq_counters *counters, char *why,
                         size_t why_size) {
@@ -1759,15 +1825,19 @@ static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq,
     if (counters != NULL) {
         memset(counters, 0, sizeof *counters);
     }
-    double clk_pre = clock_path != NULL ? read_clock_file_mhz(clock_path) : 0.0;
     bool all_gpu = true;
+    bool all_clk = clock_path != NULL && seq->count > 0;
+    double clk_sum = 0.0;
+    double cycles_sum = 0.0;
     for (uint32_t f = 0; f < seq->count; f++) {
+        double clk_pre = all_clk ? read_clock_file_mhz(clock_path) : 0.0;
         umber_frame empty = {.clear = seq->frames[f].frame.clear};
         const umber_frame *fr = empty_floor ? &empty : &seq->frames[f].frame;
         if (!umber_draw(g, target, fr, rec) || !umber_finish(g, rec)) {
             set_why(why, why_size, "draw/finish frame %u: %s", f, umber_error(g));
             return false;
         }
+        double clk_post = all_clk ? read_clock_file_mhz(clock_path) : 0.0;
         if ((rec->flags & UMBER_RECORD_SKIPPED) != 0 || (!empty_floor && rec->instances > 0 && rec->draws == 0)) {
             set_why(why, why_size, "frame %u draw was skipped by the backend", f);
             return false;
@@ -1775,10 +1845,19 @@ static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq,
         if ((rec->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0) {
             sample->elements_overflow = true;
         }
+        double frame_clk = (clk_pre > 0.0 && clk_post > 0.0) ? 0.5 * (clk_pre + clk_post) : 0.0;
+        if (frame_clk <= 0.0) {
+            all_clk = false;
+        } else {
+            clk_sum += frame_clk;
+        }
         if ((rec->flags & UMBER_RECORD_GPU_TIMED) == 0) {
             all_gpu = false;
         } else {
             sample->gpu_ns += (double)rec->gpu_ns;
+            if (frame_clk > 0.0) {
+                cycles_sum += (double)rec->gpu_ns * (frame_clk / 1000.0);
+            }
             for (uint32_t p = 0; p < rec->pass_count; p++) {
                 umber_autopsy_pass_kind bucket = pass_bucket_of(rec->passes[p].name);
                 sample->pass_gpu_ns[bucket] += (double)rec->passes[p].gpu_ns;
@@ -1791,36 +1870,15 @@ static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq,
             }
         }
         if (counters != NULL) {
-            u128_add(&counters->commands, rec->commands);
-            u128_add(&counters->instances, rec->instances);
-            u128_add(&counters->draws, rec->draws);
-            u128_add(&counters->pipeline_binds, rec->pipeline_binds);
-            u128_add(&counters->descriptor_binds, rec->descriptor_binds);
-            u128_add(&counters->pass_breaks, rec->pass_breaks);
-            u128_add(&counters->lenses, rec->lenses);
-            u128_add(&counters->lens_fallbacks, rec->lens_fallbacks);
-            u128_add(&counters->glyphs_drawn, rec->glyphs_drawn);
-            u128_add(&counters->bytes_uploaded, rec->bytes_uploaded);
-            u128_add(&counters->instance_bytes, rec->instance_bytes);
-            u128_add(&counters->glyph_bytes, rec->glyph_bytes);
-            u128_add(&counters->image_bytes, rec->image_bytes);
-            counters->memory_allocated = rec->memory_allocated;
-            for (int k = 0; k < UMBER_STAT_KINDS; k++) {
-                u128_add(&counters->kind_instances[k], rec->kind_instances[k]);
-                u128_add(&counters->kind_pixels[k], rec->kind_pixels[k]);
-                u128_add(&counters->total_pixels, rec->kind_pixels[k]);
-            }
+            accumulate_seq_counters(counters, rec);
         }
     }
     sample->gpu_valid = all_gpu;
-    double clk_post = clock_path != NULL ? read_clock_file_mhz(clock_path) : 0.0;
-    if (clk_pre > 0.0 && clk_post > 0.0) {
-        sample->gpu_clock_mhz = 0.5 * (clk_pre + clk_post);
-    } else {
-        sample->gpu_clock_mhz = clk_post > 0.0 ? clk_post : clk_pre;
-    }
+    sample->clock_valid = all_clk;
     double denom = (double)seq->count;
+    sample->gpu_clock_mhz = all_clk ? clk_sum / denom : 0.0;
     sample->gpu_ns = all_gpu ? sample->gpu_ns / denom : 0.0;
+    sample->gpu_cycles = (all_gpu && all_clk) ? cycles_sum / denom : 0.0;
     sample->cpu_ns /= denom;
     for (int s = 0; s < UMBER_SPANS; s++) {
         sample->cpu_spans[s] /= denom;
@@ -2284,7 +2342,7 @@ static bool run_one_round(umber *g, umber_target *target, const filtered_seq *fu
         variant *v = &vars[order[step]];
         const filtered_seq *seq = (v->type == VAR_FULL || v->type == VAR_FLOOR) ? full_seq : &v->seq;
         seq_counters *cnt = round_idx == 0 ? &v->counters : NULL;
-        const char *cp = v->type == VAR_FULL ? clock_path : NULL;
+        const char *cp = (v->type == VAR_FULL || v->type == VAR_FLOOR) ? clock_path : NULL;
         if (!measure_seq(g, target, seq, v->type == VAR_FLOOR, rec, cp, &v->samples[round_idx], cnt, why, why_size)) {
             return false;
         }
@@ -2342,6 +2400,62 @@ static void compute_audit(const variant *vars, uint32_t var_count, uint32_t roun
     out->audit.median_rel_iqr_cpu = nc > 0 ? median_of(sc->riqr_c, nc, sc) : 0.0;
     out->audit.noisy = gpu_ok ? (out->full.gpu.p50_ns <= 0.0 || out->audit.median_rel_mad_gpu > 0.15)
                               : (out->full.cpu.p50_ns <= 0.0 || out->audit.median_rel_mad_cpu > 0.15);
+}
+
+static void compute_clock_and_cycles(const variant *vars, uint32_t rounds, bool all_gpu, stats_scratch *sc,
+                                     umber_autopsy_report *out) {
+    if (rounds == 0) {
+        return;
+    }
+    bool all_full_clk = true;
+    bool all_floor_clk = true;
+    for (uint32_t r = 0; r < rounds; r++) {
+        if (!vars[0].samples[r].clock_valid || vars[0].samples[r].gpu_clock_mhz <= 0.0) {
+            all_full_clk = false;
+        } else {
+            sc->buf[r] = vars[0].samples[r].gpu_clock_mhz;
+        }
+        if (!vars[1].samples[r].clock_valid || vars[1].samples[r].gpu_clock_mhz <= 0.0) {
+            all_floor_clk = false;
+        }
+    }
+    if (!all_full_clk) {
+        return;
+    }
+    umber_autopsy_stats cs = compute_stats(sc->buf, rounds, sc);
+    out->clock_available = true;
+    out->gpu_clock_p50_mhz = cs.p50_ns;
+    out->gpu_clock_min_mhz = cs.min_ns;
+    out->gpu_clock_max_mhz = cs.max_ns;
+    double drift_min = cs.min_ns;
+    double drift_max = cs.max_ns;
+    if (all_floor_clk) {
+        for (uint32_t r = 0; r < rounds; r++) {
+            double c = vars[1].samples[r].gpu_clock_mhz;
+            if (c < drift_min) {
+                drift_min = c;
+            }
+            if (c > drift_max) {
+                drift_max = c;
+            }
+        }
+    }
+    out->dvfs_drift = cs.p50_ns > 0.0 && ((drift_max - drift_min) / cs.p50_ns) > 0.10;
+    if (!all_gpu) {
+        return;
+    }
+    for (uint32_t r = 0; r < rounds; r++) {
+        sc->buf[r] = vars[0].samples[r].gpu_cycles;
+    }
+    out->full_gpu_cycles = median_of(sc->buf, rounds, sc);
+    if (!all_floor_clk) {
+        return;
+    }
+    for (uint32_t r = 0; r < rounds; r++) {
+        sc->buf[r] = vars[0].samples[r].gpu_cycles - vars[1].samples[r].gpu_cycles;
+    }
+    out->scene_cycles_available = true;
+    out->scene_gpu_cycles = median_of(sc->buf, rounds, sc);
 }
 
 static bool populate_report(const umber_capture *cap, const variant *vars, uint32_t var_count, uint32_t prim_count,
@@ -2420,26 +2534,7 @@ static bool populate_report(const umber_capture *cap, const variant *vars, uint3
         qsort(out->elements, ei, sizeof *out->elements, all_gpu ? cmp_elem_result_gpu : cmp_elem_result_cpu);
     }
     compute_audit(vars, var_count, out->rounds, &sc, out);
-    bool all_clk = true;
-    for (uint32_t r = 0; r < out->rounds; r++) {
-        if (vars[0].samples[r].gpu_clock_mhz <= 0.0) {
-            all_clk = false;
-            break;
-        }
-        sc.buf[r] = vars[0].samples[r].gpu_clock_mhz;
-    }
-    if (all_clk && out->rounds > 0) {
-        umber_autopsy_stats cs = compute_stats(sc.buf, out->rounds, &sc);
-        out->clock_available = true;
-        out->gpu_clock_p50_mhz = cs.p50_ns;
-        out->gpu_clock_min_mhz = cs.min_ns;
-        out->gpu_clock_max_mhz = cs.max_ns;
-        out->dvfs_drift = cs.p50_ns > 0.0 && ((cs.max_ns - cs.min_ns) / cs.p50_ns) > 0.10;
-        if (all_gpu) {
-            out->full_gpu_cycles = out->full.gpu.p50_ns * (cs.p50_ns / 1000.0);
-            out->scene_gpu_cycles = out->audit.scene_gpu_ns * (cs.p50_ns / 1000.0);
-        }
-    }
+    compute_clock_and_cycles(vars, out->rounds, all_gpu, &sc, out);
     stats_scratch_free(&sc);
     return true;
 }
@@ -2459,7 +2554,7 @@ typedef struct slot_state {
     uint32_t elem_count;
     uint32_t *order;
     uint64_t rng;
-    char clock_path[256];
+    char *clock_path;
     umber_record *rec;
 } slot_state;
 
@@ -2467,6 +2562,7 @@ static void slot_state_free(slot_state *st) {
     variants_free(st->vars, st->var_count);
     free(st->elems);
     free(st->order);
+    free(st->clock_path);
     if (st->core != NULL && st->rec != NULL) {
         umber_forget_record(st->core, st->rec);
     }
@@ -2493,7 +2589,12 @@ static bool slot_prepare(slot_state *st, const umber_autopsy_slot *in, const umb
         st->opts.seed = DEFAULT_SEED;
     }
     st->rng = st->opts.seed;
-    resolve_gpu_clock_path(st->opts.gpu_clock_path, st->clock_path);
+    bool clock_oom = false;
+    sample_or_resolve_gpu_clock(st->opts.gpu_clock_path, &st->clock_path, &clock_oom);
+    if (clock_oom) {
+        set_why(why, why_size, "out of memory storing GPU clock path");
+        return false;
+    }
     if (first_on_core && !setup_capture_on_core(st->core, st->target, cap, st->opts.glass, why, why_size)) {
         return false;
     }
@@ -2580,7 +2681,7 @@ static bool slots_run_phases(slot_state *st, uint32_t count, char *why, size_t w
                 continue;
             }
             umber_glass_mode(s->core, s->opts.glass);
-            const char *cp = s->clock_path[0] != '\0' ? s->clock_path : NULL;
+            const char *cp = (s->clock_path != NULL && s->clock_path[0] != '\0') ? s->clock_path : NULL;
             if (!run_one_round(s->core, s->target, &s->full_seq, s->vars, s->var_count, r, &s->rng, s->rec, cp,
                                s->order, why, why_size)) {
                 free(slot_order);
@@ -2973,9 +3074,11 @@ size_t umber_autopsy_json(const umber_autopsy_report *r, char *out, size_t cap) 
     n = j_printf(out, cap, n, ",\"max_mhz\":");
     n = j_fixed(out, cap, n, r->gpu_clock_max_mhz, 2);
     n = j_printf(out, cap, n, ",\"dvfs_drift\":%s,\"full_gpu_cycles\":", r->dvfs_drift ? "true" : "false");
-    n = j_fixed(out, cap, n, r->full_gpu_cycles, 1);
-    n = j_printf(out, cap, n, ",\"scene_gpu_cycles\":");
-    n = j_fixed(out, cap, n, r->scene_gpu_cycles, 1);
+    n = (r->clock_available && r->gpu_available) ? j_fixed(out, cap, n, r->full_gpu_cycles, 3)
+                                                 : j_printf(out, cap, n, "null");
+    n = j_printf(out, cap, n,
+                 ",\"scene_cycles_available\":%s,\"scene_gpu_cycles\":", r->scene_cycles_available ? "true" : "false");
+    n = r->scene_cycles_available ? j_fixed(out, cap, n, r->scene_gpu_cycles, 3) : j_printf(out, cap, n, "null");
     n = j_printf(out, cap, n, "},\"full\":");
     n = j_baseline(out, cap, n, &r->full, vp_px);
     n = j_printf(out, cap, n, ",\"floor\":");
@@ -4235,7 +4338,29 @@ static bool jp_audit_obj(jp *p, umber_autopsy_audit *a) {
     return true;
 }
 
-static bool jp_clock_obj(jp *p, umber_autopsy_report *out) {
+typedef struct jp_clock_meta {
+    bool seen_scene_avail;
+    bool full_null;
+    bool scene_null;
+} jp_clock_meta;
+
+static bool jp_num_or_null(jp *p, double *out, bool *is_null) {
+    jp_ws(p);
+    if (p->len - p->pos >= 4 && memcmp(p->s + p->pos, "null", 4) == 0) {
+        p->pos += 4;
+        *out = 0.0;
+        if (is_null != NULL) {
+            *is_null = true;
+        }
+        return true;
+    }
+    if (is_null != NULL) {
+        *is_null = false;
+    }
+    return jp_num(p, out);
+}
+
+static bool jp_clock_obj(jp *p, umber_autopsy_report *out, jp_clock_meta *meta) {
     if (!jp_expect(p, '{')) {
         return false;
     }
@@ -4259,9 +4384,12 @@ static bool jp_clock_obj(jp *p, umber_autopsy_report *out) {
             } else if (strcmp(key, "dvfs_drift") == 0) {
                 ok = jp_bool(p, &out->dvfs_drift);
             } else if (strcmp(key, "full_gpu_cycles") == 0) {
-                ok = jp_num(p, &out->full_gpu_cycles);
+                ok = jp_num_or_null(p, &out->full_gpu_cycles, &meta->full_null);
+            } else if (strcmp(key, "scene_cycles_available") == 0) {
+                meta->seen_scene_avail = true;
+                ok = jp_bool(p, &out->scene_cycles_available);
             } else if (strcmp(key, "scene_gpu_cycles") == 0) {
-                ok = jp_num(p, &out->scene_gpu_cycles);
+                ok = jp_num_or_null(p, &out->scene_gpu_cycles, &meta->scene_null);
             } else {
                 ok = jp_skip_val(p, 0);
             }
@@ -4277,7 +4405,8 @@ static bool jp_clock_obj(jp *p, umber_autopsy_report *out) {
     return ok;
 }
 
-static bool jp_report_field(jp *p, const char *key, uint32_t *seen, int *fmt_ver, umber_autopsy_report *out) {
+static bool jp_report_field(jp *p, const char *key, uint32_t *seen, int *fmt_ver, jp_clock_meta *clock_meta,
+                            umber_autopsy_report *out) {
     uint32_t u32 = 0;
     if (strcmp(key, "format") == 0) {
         char fmt[64];
@@ -4364,7 +4493,7 @@ static bool jp_report_field(jp *p, const char *key, uint32_t *seen, int *fmt_ver
         return jp_claim(p, seen, 1u << 18) && jp_bool(p, &out->has_tagged_elements);
     }
     if (strcmp(key, "clock") == 0) {
-        return jp_claim(p, seen, 1u << 19) && jp_clock_obj(p, out);
+        return jp_claim(p, seen, 1u << 19) && jp_clock_obj(p, out, clock_meta);
     }
     return jp_skip_val(p, 0);
 }
@@ -4384,11 +4513,12 @@ int umber_autopsy_parse_json(const char *json, size_t length, umber_autopsy_repo
     }
     uint32_t seen = 0;
     int fmt_ver = 0;
+    jp_clock_meta clock_meta = {0};
     jp_keys ks = {0};
     if (!jp_eat(&p, '}')) {
         do {
             const char *key = jp_next_key(&p, &ks);
-            if (key == NULL || !jp_report_field(&p, key, &seen, &fmt_ver, out)) {
+            if (key == NULL || !jp_report_field(&p, key, &seen, &fmt_ver, &clock_meta, out)) {
                 break;
             }
         } while (jp_eat(&p, ','));
@@ -4407,7 +4537,13 @@ int umber_autopsy_parse_json(const char *json, size_t length, umber_autopsy_repo
     bool has_gpu_meta = fmt_ver == 2 || v2_bits == v2_only;
     bool ok_gpu =
         !has_gpu_meta || (out->gpu_samples <= out->rounds && (!out->gpu_available || out->gpu_samples == out->rounds));
-    if (p.err || !ok_ver || !ok_gpu || p.pos != p.len) {
+    if (!clock_meta.seen_scene_avail) {
+        out->scene_cycles_available = out->clock_available && out->gpu_available && !clock_meta.scene_null;
+    }
+    bool ok_clock =
+        (!out->scene_cycles_available || (out->clock_available && out->gpu_available && !clock_meta.scene_null)) &&
+        (!(out->clock_available && out->gpu_available) || !clock_meta.full_null);
+    if (p.err || !ok_ver || !ok_gpu || !ok_clock || p.pos != p.len) {
         umber_autopsy_free(out);
         set_why(why, why_size, "invalid umber-autopsy JSON at offset %zu", p.pos);
         return 0;
@@ -4566,6 +4702,11 @@ int umber_autopsy_diff(const umber_autopsy_report *base, const umber_autopsy_rep
     out->gpu_available = base->gpu_available && cand->gpu_available;
     out->clock_available = base->clock_available && cand->clock_available && base->gpu_clock_p50_mhz > 0.0 &&
                            cand->gpu_clock_p50_mhz > 0.0;
+    out->base_scene_cycles_available =
+        base->clock_available && base->gpu_available && base->scene_cycles_available && base->gpu_clock_p50_mhz > 0.0;
+    out->candidate_scene_cycles_available =
+        cand->clock_available && cand->gpu_available && cand->scene_cycles_available && cand->gpu_clock_p50_mhz > 0.0;
+    out->scene_cycles_available = out->base_scene_cycles_available && out->candidate_scene_cycles_available;
     if (out->clock_available) {
         out->clock_base_mhz = base->gpu_clock_p50_mhz;
         out->clock_candidate_mhz = cand->gpu_clock_p50_mhz;
@@ -4573,11 +4714,11 @@ int umber_autopsy_diff(const umber_autopsy_report *base, const umber_autopsy_rep
         out->dvfs_warning = fabs(out->clock_drift_pct) > 8.0 || base->dvfs_drift || cand->dvfs_drift;
         out->full_gpu_cycles =
             make_opt_delta(base->full_gpu_cycles, base->gpu_available, cand->full_gpu_cycles, cand->gpu_available);
-        out->scene_gpu_cycles =
-            make_opt_delta(base->scene_gpu_cycles, base->gpu_available, cand->scene_gpu_cycles, cand->gpu_available);
     } else if (base->dvfs_drift || cand->dvfs_drift) {
         out->dvfs_warning = true;
     }
+    out->scene_gpu_cycles = make_opt_delta(base->scene_gpu_cycles, out->base_scene_cycles_available,
+                                           cand->scene_gpu_cycles, out->candidate_scene_cycles_available);
     copy_utf8_trunc(out->base_profile, sizeof out->base_profile, base->profile);
     copy_utf8_trunc(out->candidate_profile, sizeof out->candidate_profile, cand->profile);
     copy_utf8_trunc(out->base_backend, sizeof out->base_backend, base->backend);
@@ -4670,7 +4811,8 @@ size_t umber_autopsy_diff_json(const umber_autopsy_diff_report *d, char *out, si
     n = j_printf(out, cap, n, ",\"dvfs_warning\":%s,\"full_gpu_cycles\":", d->dvfs_warning ? "true" : "false");
     n = j_delta_opt(out, cap, n, &d->full_gpu_cycles, d->clock_available && bg, d->clock_available && cg);
     n = j_printf(out, cap, n, ",\"scene_gpu_cycles\":");
-    n = j_delta_opt(out, cap, n, &d->scene_gpu_cycles, d->clock_available && bg, d->clock_available && cg);
+    n = j_delta_opt(out, cap, n, &d->scene_gpu_cycles, d->base_scene_cycles_available,
+                    d->candidate_scene_cycles_available);
     n = j_printf(out, cap, n, "},\"full_gpu\":");
     n = j_delta_opt(out, cap, n, &d->full_gpu, bg, cg);
     n = j_printf(out, cap, n, ",\"full_cpu\":");

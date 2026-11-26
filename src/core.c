@@ -19,6 +19,7 @@ enum {
     KEPT_RECORDS = 4, /* ring of recent frame records kept for overlays */
     OVER_TEXT_BLOCK = 64 << 10,
     BATCH_NODES = 256,
+    CLEAR_SURV_LIMIT = 256,
 };
 
 typedef enum intake_status {
@@ -1090,111 +1091,6 @@ static bool is_foldable_fill(const umber_command *c, const float clip[4], const 
 
 static intake_status overlay_made(umber *g, const umber_overlay_view *view);
 
-static bool command_overlaps_region(const umber_frame *frame, const planned *lenses, uint32_t k, const turn *turned,
-                                    const float region[4]) {
-    const umber_command *c = &frame->commands[k];
-    if (c->kind == UMBER_TURN) {
-        return false;
-    }
-    if (c->kind == UMBER_LENS) {
-        uint32_t m = 0;
-        while (m < lenses->count && lenses->at[m] != k) {
-            m++;
-        }
-        if (m == lenses->count) {
-            return false;
-        }
-    }
-    if (!isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h)) {
-        return true;
-    }
-    float clip[4];
-    clip_of(frame->clips, frame->clip_count, c->clip, clip);
-    float b[4];
-    if (c->kind == UMBER_TEXT) {
-        float pad = isfinite(c->p[0]) && c->p[0] > 0.0f ? c->p[0] : 64.0f;
-        b[0] = c->x - pad;
-        b[1] = c->y - pad;
-        b[2] = 1e9f;
-        b[3] = c->p[2] != 0.0f ? 1e9f : c->y + c->h + pad;
-    } else {
-        float grow =
-            c->kind == UMBER_SHADOW && isfinite(c->p[0]) && c->p[0] >= 0.5f ? ceilf(c->p[0] * 1.5f) + 1.0f : 1.0f;
-        if (turned != NULL) {
-            turned_bounds(turned, c->x - grow, c->y - grow, c->x + c->w + grow, c->y + c->h + grow, b);
-        } else {
-            b[0] = c->x - grow;
-            b[1] = c->y - grow;
-            b[2] = c->x + c->w + grow;
-            b[3] = c->y + c->h + grow;
-        }
-    }
-    b[0] = fmaxf(b[0], clip[0]);
-    b[1] = fmaxf(b[1], clip[1]);
-    b[2] = fminf(b[2], clip[2]);
-    b[3] = fminf(b[3], clip[3]);
-    return b[2] > b[0] && b[3] > b[1] && b[0] < region[2] && region[0] < b[2] && b[1] < region[3] && region[1] < b[3];
-}
-
-static bool range_overlaps_region(const umber_frame *frame, const planned *lenses, uint32_t from, uint32_t to,
-                                  const float region[4]) {
-    uint32_t skip = 0, unturned = 0;
-    turn turning = {0};
-    for (uint32_t k = 0; k < to; k++) {
-        const umber_command *c = &frame->commands[k];
-        if (k < skip) {
-            continue;
-        }
-        if (c->kind == UMBER_TURN) {
-            turning = turn_of(c, k);
-        }
-        if (c->kind == UMBER_LENS) {
-            const umber_lens *lens = lens_of(frame, c);
-            uint32_t end = k + 1 + (lens != NULL ? lens->fallbacks : 0);
-            if (end > unturned) {
-                unturned = end;
-            }
-            for (uint32_t m = 0; m < lenses->count; m++) {
-                if (lenses->at[m] == k) {
-                    skip = end;
-                    break;
-                }
-            }
-        }
-        if (k < from) {
-            continue;
-        }
-        const turn *turned = k < turning.until && k >= unturned && turns(c) ? &turning : NULL;
-        if (command_overlaps_region(frame, lenses, k, turned, region)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void coalesce_lens_backdrops(const umber_frame *frame, planned *lenses) {
-    if (lenses->count < 2) {
-        return;
-    }
-    for (uint32_t l = 1; l < lenses->count; l++) {
-        const int32_t *tr = lenses->takes[l].region;
-        float region[4] = {(float)tr[0], (float)tr[1], (float)((int64_t)tr[0] + (int64_t)tr[2]),
-                           (float)((int64_t)tr[1] + (int64_t)tr[3])};
-        uint32_t cur = lenses->backdrop[l];
-        uint32_t best = cur;
-        for (uint32_t p = 0; p < l; p++) {
-            uint32_t cand = lenses->backdrop[p];
-            if (cand >= best) {
-                continue;
-            }
-            if (!range_overlaps_region(frame, lenses, cand, cur, region)) {
-                best = cand;
-            }
-        }
-        lenses->backdrop[l] = best;
-    }
-}
-
 static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *r, planned *lenses) {
     uint64_t bytes = 0;
     bool no_lenses = g->backend != NULL && g->backend->no_lenses;
@@ -1230,7 +1126,6 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
         lenses->backdrop[lenses->count] = lens->backdrop;
         lenses->takes[lenses->count++] = t;
     }
-    coalesce_lens_backdrops(frame, lenses);
     r->lenses = lenses->count;
 }
 
@@ -1370,6 +1265,24 @@ static intake_status intake_overlay_commands(umber *g, const umber_frame *frame,
 
 static bool quads_overlap(const float a[4], const float b[4]) {
     return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+}
+
+static bool quad_overlaps_checked(const float q[4], const float region[4]) {
+    if (!isfinite(q[0]) || !isfinite(q[1]) || !isfinite(q[2]) || !isfinite(q[3])) {
+        return true;
+    }
+    return quads_overlap(q, region);
+}
+
+static bool quad_overlaps_i32_region(const float q[4], const int32_t tr[4]) {
+    if (!isfinite(q[0]) || !isfinite(q[1]) || !isfinite(q[2]) || !isfinite(q[3])) {
+        return true;
+    }
+    double rx0 = (double)tr[0];
+    double ry0 = (double)tr[1];
+    double rx1 = (double)((int64_t)tr[0] + (int64_t)tr[2]);
+    double ry1 = (double)((int64_t)tr[1] + (int64_t)tr[3]);
+    return (double)q[0] < rx1 && rx0 < (double)q[2] && (double)q[1] < ry1 && ry0 < (double)q[3];
 }
 
 static bool finite_safe_box(const umber_instance *in) {
@@ -1742,30 +1655,51 @@ static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const c
     }
     float clear_c[4];
     straight(eff_rgba, clear_c);
-    uint32_t prev_start = cf->defer ? 1u : s_begin;
+    uint32_t prev_start = cf->defer && s_begin == 0 ? 1u : s_begin;
+    uint32_t surv[CLEAR_SURV_LIMIT];
+    uint32_t surv_count = 0;
+    float surv_bbox[4] = {0};
+    bool surv_unbounded = false;
     for (uint32_t i = prev_start; i < s_end; i++) {
         const umber_instance *in = &g->instances[i];
-        if (g->inst_kinds[i] == UMBER_STAT_PUNCH || in->meta[0] != UMBER_I_FILL || (in->meta[3] & UMBER_TURNED) != 0 ||
-            !finite_safe_box(in)) {
-            continue;
-        }
-        if (in->c0[0] != clear_c[0] || in->c0[1] != clear_c[1] || in->c0[2] != clear_c[2] || in->c0[3] != clear_c[3]) {
-            continue;
-        }
-        if (cf->defer && (in->quad[0] < 0.0f || in->quad[1] < 0.0f || in->quad[2] > floorf(cf->cover[0]) ||
-                          in->quad[3] > floorf(cf->cover[1]))) {
-            continue;
-        }
-        bool covered_before = false;
-        for (uint32_t j = prev_start; j < i; j++) {
-            if (!g->opt_skip[j] && quads_overlap(g->instances[j].quad, in->quad)) {
-                covered_before = true;
-                break;
+        bool candidate = g->inst_kinds[i] != UMBER_STAT_PUNCH && in->meta[0] == UMBER_I_FILL &&
+                         (in->meta[3] & UMBER_TURNED) == 0 && finite_safe_box(in) && in->c0[0] == clear_c[0] &&
+                         in->c0[1] == clear_c[1] && in->c0[2] == clear_c[2] && in->c0[3] == clear_c[3] &&
+                         (!cf->defer || (in->quad[0] >= 0.0f && in->quad[1] >= 0.0f &&
+                                         in->quad[2] <= floorf(cf->cover[0]) && in->quad[3] <= floorf(cf->cover[1])));
+        if (candidate) {
+            bool covered_before = false;
+            if (surv_count > 0 && (surv_unbounded || quads_overlap(surv_bbox, in->quad))) {
+                if (surv_count > CLEAR_SURV_LIMIT) {
+                    covered_before = true;
+                } else {
+                    for (uint32_t s = 0; s < surv_count; s++) {
+                        if (quad_overlaps_checked(g->instances[surv[s]].quad, in->quad)) {
+                            covered_before = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!covered_before) {
+                g->opt_skip[i] = 1;
+                continue;
             }
         }
-        if (!covered_before) {
-            g->opt_skip[i] = 1;
+        if (!isfinite(in->quad[0]) || !isfinite(in->quad[1]) || !isfinite(in->quad[2]) || !isfinite(in->quad[3])) {
+            surv_unbounded = true;
+        } else if (surv_count == 0) {
+            memcpy(surv_bbox, in->quad, sizeof surv_bbox);
+        } else if (!surv_unbounded) {
+            surv_bbox[0] = fminf(surv_bbox[0], in->quad[0]);
+            surv_bbox[1] = fminf(surv_bbox[1], in->quad[1]);
+            surv_bbox[2] = fmaxf(surv_bbox[2], in->quad[2]);
+            surv_bbox[3] = fmaxf(surv_bbox[3], in->quad[3]);
         }
+        if (surv_count < CLEAR_SURV_LIMIT) {
+            surv[surv_count] = i;
+        }
+        surv_count++;
     }
     return true;
 }
@@ -1987,6 +1921,47 @@ static bool optimize_stretch(umber *g, bool split, const clear_fold *cf, uint32_
     return emit_opt_range_ops(g, out_op_count, split, stretch_start, *out_count);
 }
 
+/* Moves each lens take to the earliest preceding take across disjoint placed instance quads. */
+static void coalesce_lens_takes(umber *g) {
+    uint32_t takes = 0;
+    for (uint32_t i = 0; i < g->op_count; i++) {
+        if (g->ops[i].kind == UMBER_OP_TAKE) {
+            takes++;
+        }
+    }
+    if (takes < 2) {
+        return;
+    }
+    for (uint32_t q = 0; q < g->op_count; q++) {
+        if (g->ops[q].kind != UMBER_OP_TAKE) {
+            continue;
+        }
+        const int32_t *tr = g->ops[q].take.region;
+        uint32_t dest = q;
+        bool blocked = false;
+        for (uint32_t i = q; i > 0 && !blocked; i--) {
+            const umber_op *o = &g->ops[i - 1];
+            if (o->kind == UMBER_OP_TAKE) {
+                if (i == q || g->ops[i].kind != UMBER_OP_TAKE) {
+                    dest = i;
+                }
+                continue;
+            }
+            for (uint32_t idx = o->first; idx < o->first + o->count; idx++) {
+                if (quad_overlaps_i32_region(g->instances[idx].quad, tr)) {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if (dest < q) {
+            umber_op moved = g->ops[q];
+            memmove(&g->ops[dest + 1], &g->ops[dest], (size_t)(q - dest) * sizeof *g->ops);
+            g->ops[dest] = moved;
+        }
+    }
+}
+
 static bool optimize_own_instances(umber *g, bool split, const clear_fold *cf) {
     if (g->instance_count == 0) {
         return true;
@@ -2139,6 +2114,7 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     if (!end_draw_to(g, &first, g->instance_count, pipe)) {
         return starved(g, "passes");
     }
+    coalesce_lens_takes(g);
     if (!optimize_own_instances(g, split, cf)) {
         return starved(g, "instances");
     }

@@ -404,7 +404,11 @@ static void print_report_summary(const umber_autopsy_report *r) {
         printf("  clock  GPU p50=%.1f MHz (min=%.1f  max=%.1f)", r->gpu_clock_p50_mhz, r->gpu_clock_min_mhz,
                r->gpu_clock_max_mhz);
         if (r->gpu_available) {
-            printf("  full=%.1f kcyc  scene=%.1f kcyc", r->full_gpu_cycles / 1000.0, r->scene_gpu_cycles / 1000.0);
+            if (r->scene_cycles_available) {
+                printf("  full=%.1f kcyc  scene=%.1f kcyc", r->full_gpu_cycles / 1000.0, r->scene_gpu_cycles / 1000.0);
+            } else {
+                printf("  full=%.1f kcyc  scene=n/a", r->full_gpu_cycles / 1000.0);
+            }
         }
         printf("%s\n", r->dvfs_drift ? "  [DVFS DRIFT WARNING]" : "");
     }
@@ -566,9 +570,19 @@ static void print_diff_table(const umber_autopsy_diff_report *d) {
     if (d->clock_available) {
         printf("  clock: %.1f -> %.1f MHz (%+.1f%%)%s\n", d->clock_base_mhz, d->clock_candidate_mhz, d->clock_drift_pct,
                d->dvfs_warning ? "  [DVFS WARNING]" : "");
-        if (gpu && d->full_gpu_cycles.has_pct) {
-            printf("  cycles (freq-norm): full=%+.1f%%  scene=%+.1f%%\n", d->full_gpu_cycles.delta_pct,
-                   d->scene_gpu_cycles.has_pct ? d->scene_gpu_cycles.delta_pct : 0.0);
+        if (gpu && (d->full_gpu_cycles.has_pct || (d->scene_cycles_available && d->scene_gpu_cycles.has_pct))) {
+            printf("  cycles (freq-norm): full=");
+            if (d->full_gpu_cycles.has_pct) {
+                printf("%+.1f%%", d->full_gpu_cycles.delta_pct);
+            } else {
+                printf("n/a");
+            }
+            printf("  scene=");
+            if (d->scene_cycles_available && d->scene_gpu_cycles.has_pct) {
+                printf("%+.1f%%\n", d->scene_gpu_cycles.delta_pct);
+            } else {
+                printf("n/a\n");
+            }
         }
     }
     if (bg || cg) {

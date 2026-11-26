@@ -5,6 +5,7 @@
 #include <string.h>
 
 enum test_vk_profile test_profile;
+uint32_t test_driver_version;
 
 static uint32_t profile_api(void) {
     switch (test_profile) {
@@ -113,6 +114,9 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         props->deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         props->limits.maxImageDimension2D = 16384;
         strcpy(props->deviceName, "Mali-G76 test profile");
+        if (test_driver_version != 0) {
+            props->driverVersion = test_driver_version;
+        }
     }
 }
 

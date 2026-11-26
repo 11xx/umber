@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define RGBA(r, g, b, a) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | (uint32_t)(a) << 24)
 
@@ -1125,6 +1126,9 @@ typedef struct mock_backend {
     uint32_t script_full_idx;
     uint32_t script_noshadow_idx;
     uint32_t script_nofill_idx;
+    const char *clock_script_path;
+    const char *clock_script[6];
+    uint32_t clock_step;
     uint64_t override_fill_pixels;
     uint64_t call_idx;
     uint64_t last_gpu_ns;
@@ -1230,6 +1234,26 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
             gpu = 50u;
         }
         cpu = gpu;
+    } else if (m->clock_script_path != NULL && t == m->watch_target) {
+        static const uint64_t FULL_NS[3] = {100u, 200u, 300u};
+        static const uint64_t FLOOR_NS[3] = {40u, 40u, 40u};
+        uint32_t step = m->clock_step++;
+        assert(step < 6u);
+        if (plan->instance_count > 0) {
+            assert((step & 1u) == 0u);
+            gpu = FULL_NS[step / 2u];
+        } else {
+            assert((step & 1u) == 1u);
+            gpu = FLOOR_NS[step / 2u];
+        }
+        cpu = gpu;
+        const char *next_clk = m->clock_script[step];
+        if (next_clk != NULL) {
+            FILE *fp = fopen(m->clock_script_path, "wb");
+            assert(fp != NULL);
+            assert(fwrite(next_clk, 1, strlen(next_clk), fp) == strlen(next_clk));
+            assert(fclose(fp) == 0);
+        }
     } else if (m->frame_cost_by_count && t == m->watch_target) {
         gpu = plan->instance_count == 1 ? 100u : plan->instance_count >= 7 ? 80000u : 50u;
         cpu = gpu;
@@ -2940,6 +2964,7 @@ static void test_interleaved_clock_overdraw_and_untagged(const char *font_path, 
     assert(reps[1].clock_available && fabs(reps[1].gpu_clock_p50_mhz - 250.0) < 0.01);
     assert(reps[0].full.lenses == 1 && reps[1].full.lenses == 0 && reps[1].full.lens_fallbacks == 1);
     assert(reps[0].full_gpu_cycles > 0.0 && reps[1].full_gpu_cycles > 0.0);
+    assert(reps[0].scene_cycles_available && reps[1].scene_cycles_available);
 
     size_t jlen = umber_autopsy_json(&reps[0], NULL, 0);
     char *jbuf = malloc(jlen + 1);
@@ -2976,6 +3001,138 @@ static void test_interleaved_clock_overdraw_and_untagged(const char *font_path, 
     puts("test_interleaved_clock_overdraw_and_untagged OK");
 }
 
+static void test_paired_cycles_and_long_clock_path(const char *dir) {
+    char why[256] = "";
+    char clk_path[512];
+    snprintf(clk_path, sizeof clk_path, "%s/paired_clk.txt", dir);
+
+    mock_backend *m = calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->base.ops = &MOCK_OPS;
+    m->gpu_timed = true;
+    umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&m->base, 256, 256, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    m->watch_target = t;
+
+    umber_command cmd = {
+        .kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 40, .h = 40, .colour = RGBA(200, 80, 40, 255)};
+    umber_frame fr = {.commands = &cmd, .count = 1};
+    umber_capture cap = {.width = 256, .height = 256, .frames = &fr, .frame_count = 1};
+
+    /* 1. Variable-frequency paired observations for both full and floor:
+     * Full:  (100ns, 1000MHz)=100 cyc, (200ns, 900MHz)=180 cyc, (300ns, 100MHz)=30 cyc -> median 100 (not 180).
+     * Floor: (40ns, 600MHz)=24 cyc,    (40ns, 850MHz)=34 cyc,   (40ns, 200MHz)=8 cyc
+     * Scene: [76, 146, 22] -> median 76 (not 160*0.9=144 and not full-clock-only 60). */
+    write_small_text(clk_path, "1000000000\n");
+    m->clock_script_path = clk_path;
+    m->clock_step = 0;
+    const char *full_and_floor_clks[6] = {
+        "1000000000\n", "200000000\n", "1600000000\n", "100000000\n", "100000000\n", "300000000\n",
+    };
+    memcpy(m->clock_script, full_and_floor_clks, sizeof full_and_floor_clks);
+    umber_autopsy_options opts = {
+        .rounds = 3,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .no_elements = true,
+        .seed = 3,
+        .gpu_clock_path = clk_path,
+    };
+    umber_autopsy_report paired = {0};
+    assert(umber_autopsy_run(g, t, &cap, &opts, &paired, why, sizeof why) == 1);
+    assert(m->clock_step == 6);
+    assert(paired.clock_available && paired.scene_cycles_available && paired.dvfs_drift);
+    assert(fabs(paired.full.gpu.p50_ns - 200.0) < 1e-6);
+    assert(fabs(paired.gpu_clock_p50_mhz - 900.0) < 1e-6);
+    assert(fabs(paired.full_gpu_cycles - 100.0) < 1e-6);
+    assert(fabs(paired.scene_gpu_cycles - 76.0) < 1e-6);
+
+    /* 2. Missing floor clock keeps full paired cycles valid and leaves scene cycles unavailable. */
+    write_small_text(clk_path, "1000000000\n");
+    m->clock_step = 0;
+    const char *missing_floor_clks[6] = {
+        "1000000000\n", "200000000\n", "1600000000\n", "100000000\n", "100000000\n", "0\n",
+    };
+    memcpy(m->clock_script, missing_floor_clks, sizeof missing_floor_clks);
+    umber_autopsy_report no_floor = {0};
+    assert(umber_autopsy_run(g, t, &cap, &opts, &no_floor, why, sizeof why) == 1);
+    assert(m->clock_step == 6);
+    assert(no_floor.clock_available && !no_floor.scene_cycles_available);
+    assert(fabs(no_floor.full_gpu_cycles - 100.0) < 1e-6);
+    assert(no_floor.scene_gpu_cycles == 0.0);
+
+    size_t jlen = umber_autopsy_json(&no_floor, NULL, 0);
+    char *jbuf = malloc(jlen + 1);
+    assert(jbuf != NULL && umber_autopsy_json(&no_floor, jbuf, jlen + 1) == jlen);
+    assert(strstr(jbuf, "\"scene_cycles_available\":false,\"scene_gpu_cycles\":null") != NULL);
+    umber_autopsy_report parsed = {0};
+    assert(umber_autopsy_parse_json(jbuf, jlen, &parsed, why, sizeof why) == 1);
+    assert(parsed.clock_available && !parsed.scene_cycles_available);
+    assert(fabs(parsed.full_gpu_cycles - 100.0) < 1e-3 && parsed.scene_gpu_cycles == 0.0);
+    free(jbuf);
+
+    umber_autopsy_diff_report diff = {0};
+    assert(umber_autopsy_diff(&parsed, &paired, &diff, why, sizeof why) == 1);
+    assert(diff.clock_available && diff.full_gpu_cycles.has_pct);
+    assert(!diff.base_scene_cycles_available && diff.candidate_scene_cycles_available && !diff.scene_cycles_available);
+    assert(!diff.scene_gpu_cycles.has_pct);
+    size_t dlen = umber_autopsy_diff_json(&diff, NULL, 0);
+    char *dbuf = malloc(dlen + 1);
+    assert(dbuf != NULL && umber_autopsy_diff_json(&diff, dbuf, dlen + 1) == dlen);
+    assert(strstr(dbuf, "\"scene_gpu_cycles\":{\"comparable\":false,\"base_ns\":null,") != NULL);
+    free(dbuf);
+    umber_autopsy_diff_free(&diff);
+    umber_autopsy_free(&parsed);
+    umber_autopsy_free(&no_floor);
+    umber_autopsy_free(&paired);
+
+    /* 3. Missing full clock leaves both full and scene cycles unavailable. */
+    write_small_text(clk_path, "1000000000\n");
+    m->clock_step = 0;
+    const char *missing_full_clks[6] = {
+        "1000000000\n", "200000000\n", "1600000000\n", "100000000\n", "0\n", "300000000\n",
+    };
+    memcpy(m->clock_script, missing_full_clks, sizeof missing_full_clks);
+    umber_autopsy_report no_full = {0};
+    assert(umber_autopsy_run(g, t, &cap, &opts, &no_full, why, sizeof why) == 1);
+    assert(!no_full.clock_available && !no_full.scene_cycles_available);
+    assert(no_full.full_gpu_cycles == 0.0 && no_full.scene_gpu_cycles == 0.0);
+    umber_autopsy_free(&no_full);
+
+    /* 4. Override GPU clock paths longer than 256 bytes are preserved without truncation. */
+    m->clock_script_path = NULL;
+    char long_dir[600];
+    int n = snprintf(long_dir, sizeof long_dir, "%s", dir);
+    assert(n > 0 && (size_t)n < sizeof long_dir);
+    for (int depth = 0; depth < 7; depth++) {
+        size_t cur = strlen(long_dir);
+        int add = snprintf(long_dir + cur, sizeof long_dir - cur, "/gpu_clock_nested_segment_%02d_padding_extra_chars",
+                           depth);
+        assert(add > 0 && cur + (size_t)add < sizeof long_dir);
+        assert(mkdir(long_dir, 0700) == 0);
+    }
+    char long_path[700];
+    int plen = snprintf(long_path, sizeof long_path, "%s/cur_freq_override.txt", long_dir);
+    assert(plen > 313 && (size_t)plen < sizeof long_path);
+    write_small_text(long_path, "800000000\n");
+    assert(fabs(umber_autopsy_sample_gpu_mhz(long_path) - 800.0) < 0.01);
+
+    opts.gpu_clock_path = long_path;
+    umber_autopsy_report long_rep = {0};
+    assert(umber_autopsy_run(g, t, &cap, &opts, &long_rep, why, sizeof why) == 1);
+    assert(long_rep.clock_available && long_rep.scene_cycles_available);
+    assert(fabs(long_rep.gpu_clock_p50_mhz - 800.0) < 0.01);
+    assert(long_rep.full_gpu_cycles > 0.0 && long_rep.scene_gpu_cycles > 0.0);
+    umber_autopsy_free(&long_rep);
+
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&m->base);
+    puts("test_paired_cycles_and_long_clock_path OK");
+}
+
 int main(int argc, char **argv) {
 #ifdef UMBER_TEST_WRAP_CALLOC
     if (argc == 2 && strcmp(argv[1], "--test-overflow-oom") == 0) {
@@ -2999,6 +3156,7 @@ int main(int argc, char **argv) {
     test_json_codec_and_diff_presence();
     test_autopsy_ablation_json_and_diff(argv[1]);
     test_interleaved_clock_overdraw_and_untagged(argv[1], argv[2]);
+    test_paired_cycles_and_long_clock_path(argv[2]);
     test_overflow_pass_attribution_vulkan();
     puts("test_autopsy OK");
     return 0;
