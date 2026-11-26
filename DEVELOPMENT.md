@@ -644,34 +644,44 @@ shader cache holds llvmpipe's compiled code between processes. A loaded Vulkan p
 cache on llvmpipe can contain only the cache header.
 
 `umber_vulkan_options.pipeline_cache_dir` names the directory the cache is kept in; umber names no
-path of its own and makes no directory. Its file there is
-`umber-pipelines-VENDOR-DEVICE-UUID`, the device's vendor and device ids and its
-`pipelineCacheUUID` in hex, so each device and driver keeps a file of its own, and a driver that
-compiles differently, as an update does, gives a new UUID and so a new file. The file is umber's
-header (a magic line, the vendor and device ids, the driver's version, the cache's UUID, the data's
-size and FNV-1a hash), then the driver's data. `umber_vulkan_describe` says what lay there at open,
-`pipeline_cache=`:
+path of its own and makes no directory. Each `(vendor, device, pipelineCacheUUID)` uses at most two
+files there, so each device and driver keeps its own cache and a driver update with a new UUID uses
+new files:
+
+- Base file: `umber-pipelines-VENDOR-DEVICE-UUID`, published once when absent after pipelines
+  compile and a frame submits (or at graceful teardown if no frame was submitted).
+- Extended file: `umber-pipelines-VENDOR-DEVICE-UUID-full`, published once if additional pipelines
+  not recorded in the base file (such as lens or other optional pipelines) compile after the base
+  file already exists, either later in the same session or in a later session that loaded the base
+  file. If no additional pipelines compile after the base file is written, only the base file exists.
+
+Each file holds umber's header (a magic line, the vendor and device ids, the driver's version, the
+cache's UUID, the compiled pipeline bitmask, the data's size and FNV-1a hash), then the driver's
+data. At open, umber checks the `-full` file first and falls back to the base file only when `-full`
+is absent. `umber_vulkan_describe` reports what lay there at open (`pipeline_cache=`):
 
 | Found | Meaning | Read | Written |
 | --- | --- | --- | --- |
 | `none` | no directory given | no | no |
-| `absent` | nothing there | no | once, into place where still nothing lies there |
-| `loaded` | umber's header, this device and driver, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing | yes | no |
+| `absent` | neither file present | no | base once into place, then `-full` once if later pipelines compile |
+| `loaded` | umber's header, this device and driver, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing | yes | no when loaded from `-full`, or when all used pipelines are covered by base; `-full` once if loaded from base and uncovered pipelines compile |
 | `stale` | umber's header, another driver version of the same UUID | no | no |
 | `corrupt` | umber's header, the file short or long, its hash or its Vulkan header wrong | no | no |
 | `foreign` | a file not umber's, or one that cannot be read | no | no |
 
-Whatever lies there and is not read is left as it is, and umber says once on standard error which
-file it is, for a person to remove. A healthy device saves its cache once pipelines compile and a
-frame submits (including any optional pipelines that frame used), or at teardown if still unsaved.
-The cache is written only where the file was absent: whole and synced into a file with no name in
-the cache's directory
-(`O_TMPFILE`), then given its name with `linkat` (`AT_EMPTY_PATH`, or the descriptor's
-`/proc/self/fd` link where that needs privilege), which fails where anything has come to lie there
-meanwhile; a file left unnamed vanishes as its descriptor closes. umber's cache code holds no call
-that removes, moves or truncates a path, so nothing at the place is ever lost, and the files of
-drivers no longer installed stay for a person to remove. Where the directory's filesystem cannot
-hold a file with no name, umber keeps no cache and says so once on standard error.
+Whatever lies at the inspected path and is not read (whether `-full` or base) is left untouched,
+nothing is written in its place, and umber names that file once on standard error for a person to
+remove. Publication writes the whole file and syncs it into an unnamed file in the cache directory
+(`O_TMPFILE`), then links it into place with `linkat` (`AT_EMPTY_PATH`, or `/proc/self/fd` where
+that needs privilege), which fails where anything has come to lie there meanwhile; an unnamed file
+vanishes as its descriptor closes. umber's cache code holds no call that removes, moves or truncates
+a path, so nothing at the place is ever lost, and the files of drivers no longer installed stay for
+a person to remove. After a publication succeeds, the backend retains the published payload in
+memory so same-device recovery seeds `VkPipelineCache` from it. Permanent directory or filesystem
+inability (such as unsupported `O_TMPFILE`, read-only or missing directory) is reported once on
+standard error and disables further attempts for that device; transient write, sync or resource
+failures skip steady-state per-frame retries while leaving publication armed for teardown or the
+next newly compiled pipeline.
 
 ### Uploaded image memory
 

@@ -179,6 +179,26 @@ enum found { CACHE_NONE, CACHE_ABSENT, CACHE_LOADED, CACHE_STALE, CACHE_CORRUPT,
 static const char *const FOUND[] = {"none", "absent", "loaded", "stale", "corrupt", "foreign"};
 _Static_assert(sizeof FOUND / sizeof *FOUND == CACHE_FOREIGN + 1, "FOUND must cover enum found");
 
+enum {
+    CACHE_TIER_NONE,
+    CACHE_TIER_BASE,
+    CACHE_TIER_FULL,
+};
+
+enum {
+    CACHE_PIPE_BINDLESS = 1u << 0,
+    CACHE_PIPE_FLAT = 1u << 1,
+    CACHE_PIPE_SOLID = 1u << 2,
+    CACHE_PIPE_TEXTURED = 1u << 3,
+    CACHE_PIPE_PUNCH = 1u << 4,
+    CACHE_PIPE_LIT_BORDER = 1u << 5,
+    CACHE_PIPE_LENS_SHAPE = 1u << 6,
+    CACHE_PIPE_LENS_DOWN = 1u << 7,
+    CACHE_PIPE_LENS_BLUR = 1u << 8,
+    CACHE_PIPE_STARTUP = CACHE_PIPE_BINDLESS | CACHE_PIPE_FLAT | CACHE_PIPE_SOLID | CACHE_PIPE_TEXTURED,
+    CACHE_PIPE_ALL = (1u << 9) - 1u,
+};
+
 typedef struct image_block {
     struct image_block *next;
     VkDeviceMemory memory;
@@ -417,9 +437,13 @@ struct vk {
     VkPipeline blur;
     VkPipelineCache cache;
     char *cache_path;
+    char *cache_full_path;
     void *cache_data;
     size_t cache_size;
     int cache_found;
+    int cache_tier;
+    uint32_t cache_stored_pipes;
+    uint32_t cache_made_pipes;
     thrd_t making;
     bool making_started;
     bool making_joined;
@@ -438,8 +462,9 @@ struct vk {
     bool surfaces;
     uint32_t surface_maintenance;
     char *cache_dir;
-    bool cache_kept;
+    bool cache_disabled;
     bool cache_dirty;
+    bool cache_frame_flush;
     bool unrecoverable;
     bool abandoned_device;
     bool unproven;
@@ -1083,7 +1108,7 @@ static VkShaderModule module(vk *v, const uint32_t *code, size_t size) {
 typedef enum blending { REPLACE, OVER, PUNCH } blending;
 
 static VkPipeline pipeline(vk *v, VkPipelineLayout layout, VkShaderModule m, const char *vertex, const char *fragment,
-                           VkFormat format, blending blend) {
+                           VkFormat format, blending blend, uint32_t cache_pipe) {
     VkPipelineShaderStageCreateInfo stages[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = m,
          .pName = vertex},
@@ -1154,7 +1179,12 @@ static VkPipeline pipeline(vk *v, VkPipelineLayout layout, VkShaderModule m, con
     VkPipeline p = VK_NULL_HANDLE;
     if (check(v, vkCreateGraphicsPipelines(v->device, v->cache, 1, &info, NULL, &p), "vkCreateGraphicsPipelines") &&
         p != VK_NULL_HANDLE) {
-        v->cache_dirty = true;
+        v->cache_made_pipes |= cache_pipe;
+        if (v->cache_path != NULL && !v->cache_disabled && v->cache_tier < CACHE_TIER_FULL &&
+            (cache_pipe & ~v->cache_stored_pipes) != 0) {
+            v->cache_dirty = true;
+            v->cache_frame_flush = true;
+        }
     }
     return p;
 }
@@ -1813,7 +1843,7 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
 }
 
 static const umber_backend_ops OPS;
-static char *cache_name(const char *dir, const VkPhysicalDeviceProperties *props);
+static char *cache_name(const char *dir, const VkPhysicalDeviceProperties *props, const char *suffix);
 static void load_cache(vk *v, const VkPhysicalDeviceProperties *props);
 static int make_on_thread(void *data);
 static bool pipelines_ready(vk *v);
@@ -2405,20 +2435,31 @@ static bool create_frame_slots(vk *v) {
 
 static bool start_device_pipelines(vk *v, const VkPhysicalDeviceProperties *props, bool threaded) {
     if (v->cache_dir != NULL) {
-        char *path = cache_name(v->cache_dir, props);
+        char *path = cache_name(v->cache_dir, props, "");
         if (path == NULL) {
             return fail_error(v, "no memory");
         }
         if (v->cache_path != NULL && strcmp(path, v->cache_path) == 0) {
             free(path);
         } else {
+            char *full = cache_name(v->cache_dir, props, "-full");
+            if (full == NULL) {
+                free(path);
+                return fail_error(v, "no memory");
+            }
             free(v->cache_path);
+            free(v->cache_full_path);
             free(v->cache_data);
             v->cache_path = path;
+            v->cache_full_path = full;
             v->cache_data = NULL;
             v->cache_size = 0;
-            v->cache_kept = false;
+            v->cache_tier = CACHE_TIER_NONE;
+            v->cache_stored_pipes = 0;
+            v->cache_made_pipes = 0;
+            v->cache_disabled = false;
             v->cache_dirty = false;
+            v->cache_frame_flush = false;
             load_cache(v, props);
         }
     }
@@ -3218,7 +3259,7 @@ typedef struct cache_header {
     uint32_t device;
     uint32_t driver;
     uint8_t uuid[VK_UUID_SIZE];
-    uint32_t reserved;
+    uint32_t pipelines;
     uint64_t size;
     uint64_t sum;
 } cache_header;
@@ -3231,12 +3272,13 @@ static uint64_t fnv(const uint8_t *p, size_t n) {
     return h;
 }
 
-static char *cache_name(const char *dir, const VkPhysicalDeviceProperties *props) {
-    char name[96];
+static char *cache_name(const char *dir, const VkPhysicalDeviceProperties *props, const char *suffix) {
+    char name[112];
     int at = snprintf(name, sizeof name, "umber-pipelines-%04x-%04x-", props->vendorID, props->deviceID);
     for (unsigned i = 0; i < VK_UUID_SIZE; i++) {
         at += snprintf(name + at, sizeof name - (size_t)at, "%02x", props->pipelineCacheUUID[i]);
     }
+    snprintf(name + at, sizeof name - (size_t)at, "%s", suffix);
     size_t length = strlen(dir) + 1 + strlen(name) + 1;
     char *path = malloc(length);
     if (path != NULL) {
@@ -3245,47 +3287,83 @@ static char *cache_name(const char *dir, const VkPhysicalDeviceProperties *props
     return path;
 }
 
-static void load_cache(vk *v, const VkPhysicalDeviceProperties *props) {
-    FILE *f = fopen(v->cache_path, "rb");
+static int read_cache_file(const char *path, const VkPhysicalDeviceProperties *props, void **data_out, size_t *size_out,
+                           uint32_t *pipes_out) {
+    FILE *f = fopen(path, "rb");
     if (f == NULL) {
-        v->cache_found = errno == ENOENT ? CACHE_ABSENT : CACHE_FOREIGN;
-    } else {
-        cache_header h;
-        uint8_t *data = NULL;
-        size_t got = fread(&h, 1, sizeof h, f);
-        if (got < sizeof h.magic || memcmp(h.magic, CACHE_MAGIC, sizeof h.magic) != 0) {
-            v->cache_found = CACHE_FOREIGN;
-        } else if (got != sizeof h) {
-            v->cache_found = CACHE_CORRUPT;
-        } else if (h.vendor != props->vendorID || h.device != props->deviceID || h.driver != props->driverVersion ||
-                   memcmp(h.uuid, props->pipelineCacheUUID, VK_UUID_SIZE) != 0) {
-            v->cache_found = CACHE_STALE;
-        } else if (h.size < VULKAN_HEADER || h.size > CACHE_MOST || (data = malloc(h.size)) == NULL ||
-                   fread(data, 1, h.size, f) != h.size || fgetc(f) != EOF || fnv(data, h.size) != h.sum) {
-            v->cache_found = CACHE_CORRUPT;
-        } else {
-            uint32_t words[4];
-            memcpy(words, data, sizeof words);
-            bool whole = words[0] == VULKAN_HEADER && words[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
-                         words[2] == props->vendorID && words[3] == props->deviceID &&
-                         memcmp(data + 16, props->pipelineCacheUUID, VK_UUID_SIZE) == 0;
-            v->cache_found = whole ? CACHE_LOADED : CACHE_CORRUPT;
-        }
-        fclose(f);
-        if (v->cache_found == CACHE_LOADED) {
-            v->cache_data = data;
-            v->cache_size = h.size;
-        } else {
-            free(data);
-        }
+        return errno == ENOENT ? CACHE_ABSENT : CACHE_FOREIGN;
     }
-    if (v->cache_found != CACHE_ABSENT && v->cache_found != CACHE_LOADED) {
-        fprintf(stderr,
-                "umber: the pipeline cache %s is %s, so umber neither reads nor replaces it; a person may remove it\n",
-                v->cache_path,
-                v->cache_found == CACHE_STALE     ? "another driver's"
-                : v->cache_found == CACHE_CORRUPT ? "damaged"
-                                                  : "not umber's, or cannot be read");
+    int status = CACHE_FOREIGN;
+    cache_header h;
+    uint8_t *data = NULL;
+    size_t got = fread(&h, 1, sizeof h, f);
+    if (got < sizeof h.magic || memcmp(h.magic, CACHE_MAGIC, sizeof h.magic) != 0) {
+        status = CACHE_FOREIGN;
+    } else if (got != sizeof h) {
+        status = CACHE_CORRUPT;
+    } else if (h.vendor != props->vendorID || h.device != props->deviceID || h.driver != props->driverVersion ||
+               memcmp(h.uuid, props->pipelineCacheUUID, VK_UUID_SIZE) != 0) {
+        status = CACHE_STALE;
+    } else if (h.size < VULKAN_HEADER || h.size > CACHE_MOST || (data = malloc(h.size)) == NULL ||
+               fread(data, 1, h.size, f) != h.size || fgetc(f) != EOF || fnv(data, h.size) != h.sum) {
+        status = CACHE_CORRUPT;
+    } else {
+        uint32_t words[4];
+        memcpy(words, data, sizeof words);
+        bool whole = words[0] == VULKAN_HEADER && words[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                     words[2] == props->vendorID && words[3] == props->deviceID &&
+                     memcmp(data + 16, props->pipelineCacheUUID, VK_UUID_SIZE) == 0;
+        status = whole ? CACHE_LOADED : CACHE_CORRUPT;
+    }
+    fclose(f);
+    if (status == CACHE_LOADED) {
+        *data_out = data;
+        *size_out = h.size;
+        *pipes_out = h.pipelines;
+    } else {
+        free(data);
+    }
+    return status;
+}
+
+static void warn_cache_file(const char *path, int status) {
+    fprintf(stderr,
+            "umber: the pipeline cache %s is %s, so umber neither reads nor replaces it; a person may remove it\n",
+            path,
+            status == CACHE_STALE     ? "another driver's"
+            : status == CACHE_CORRUPT ? "damaged"
+                                      : "not umber's, or cannot be read");
+}
+
+static void load_cache(vk *v, const VkPhysicalDeviceProperties *props) {
+    void *data = NULL;
+    size_t size = 0;
+    uint32_t pipes = 0;
+    int full = read_cache_file(v->cache_full_path, props, &data, &size, &pipes);
+    if (full == CACHE_LOADED) {
+        v->cache_found = CACHE_LOADED;
+        v->cache_data = data;
+        v->cache_size = size;
+        v->cache_tier = CACHE_TIER_FULL;
+        v->cache_stored_pipes = CACHE_PIPE_ALL;
+        return;
+    }
+    if (full != CACHE_ABSENT) {
+        v->cache_found = full;
+        v->cache_disabled = true;
+        warn_cache_file(v->cache_full_path, full);
+        return;
+    }
+    int base = read_cache_file(v->cache_path, props, &data, &size, &pipes);
+    v->cache_found = base;
+    if (base == CACHE_LOADED) {
+        v->cache_data = data;
+        v->cache_size = size;
+        v->cache_tier = CACHE_TIER_BASE;
+        v->cache_stored_pipes = pipes != 0 ? (pipes & CACHE_PIPE_ALL) : CACHE_PIPE_STARTUP;
+    } else if (base != CACHE_ABSENT) {
+        v->cache_disabled = true;
+        warn_cache_file(v->cache_path, base);
     }
 }
 
@@ -3308,14 +3386,107 @@ static bool write_all(int fd, const void *buf, size_t size) {
     return true;
 }
 
+static bool sync_fd(int fd) {
+    while (fsync(fd) != 0) {
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool cache_dir_permanent(int err) {
+    switch (err) {
+    case EOPNOTSUPP:
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    case ENOTSUP:
+#endif
+    case EISDIR:
+    case EROFS:
+    case EACCES:
+    case EPERM:
+    case ENOENT:
+    case ENOTDIR:
+    case ELOOP:
+    case ENAMETOOLONG:
+    case EINVAL:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* platform: writes pipeline cache via Linux O_TMPFILE + linkat so no existing path is ever overwritten. */
-static void keep_cache(vk *v) {
-    if (!v->cache_dirty) {
+static bool publish_cache_file(vk *v, const char *target_path, const cache_header *h, const uint8_t *data,
+                               size_t size) {
+    char *dir = strdup(target_path);
+    char *slash = dir != NULL ? strrchr(dir, '/') : NULL;
+    if (slash == NULL) {
+        free(dir);
+        return false;
+    }
+    *slash = '\0';
+    const char *where = dir[0] != '\0' ? dir : "/";
+    const char *name = slash + 1;
+    bool published = false;
+    int fd = open(where, O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        int err = errno;
+        if (cache_dir_permanent(err)) {
+            v->cache_disabled = true;
+            v->cache_dirty = false;
+            v->cache_frame_flush = false;
+            fprintf(stderr,
+                    "umber: the pipeline cache's directory %s cannot hold an unnamed file (%s), so no cache is kept\n",
+                    where, strerror(err));
+        }
+        free(dir);
+        return false;
+    }
+    int place = open(where, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (place < 0) {
+        int err = errno;
+        if (cache_dir_permanent(err)) {
+            v->cache_disabled = true;
+            v->cache_dirty = false;
+            v->cache_frame_flush = false;
+            fprintf(stderr, "umber: the pipeline cache's directory %s cannot be opened (%s), so no cache is kept\n",
+                    where, strerror(err));
+        }
+    } else if (write_all(fd, h, sizeof *h) && write_all(fd, data, size) && sync_fd(fd)) {
+        int linked = linkat(fd, "", place, name, AT_EMPTY_PATH);
+        if (linked != 0 && errno != EEXIST) {
+            /* platform: AT_EMPTY_PATH requires CAP_DAC_READ_SEARCH on Linux; /proc/self/fd does not */
+            char self[64];
+            snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
+            linked = linkat(AT_FDCWD, self, place, name, AT_SYMLINK_FOLLOW);
+        }
+        if (linked == 0 || errno == EEXIST) {
+            published = true;
+        } else if (cache_dir_permanent(errno)) {
+            v->cache_disabled = true;
+            v->cache_dirty = false;
+            v->cache_frame_flush = false;
+            fprintf(stderr, "umber: the pipeline cache %s cannot be linked (%s), so no cache is kept\n", target_path,
+                    strerror(errno));
+        }
+    }
+    if (place >= 0) {
+        close(place);
+    }
+    close(fd);
+    free(dir);
+    return published;
+}
+
+static void keep_cache(vk *v, bool teardown) {
+    if (!v->cache_dirty || (!teardown && !v->cache_frame_flush)) {
         return;
     }
-    v->cache_dirty = false;
+    v->cache_frame_flush = false;
     if (v->lost || v->abandoned_device || !v->pipelines_made || v->cache == VK_NULL_HANDLE || v->cache_path == NULL ||
-        v->cache_found != CACHE_ABSENT || v->cache_kept) {
+        v->cache_full_path == NULL || v->cache_disabled || v->cache_tier >= CACHE_TIER_FULL ||
+        (v->cache_found != CACHE_ABSENT && v->cache_found != CACHE_LOADED)) {
         return;
     }
     size_t size = 0;
@@ -3324,55 +3495,35 @@ static void keep_cache(vk *v) {
         return;
     }
     uint8_t *data = malloc(size);
-    char *dir = strdup(v->cache_path);
-    char *slash = dir != NULL ? strrchr(dir, '/') : NULL;
-    if (data == NULL || slash == NULL || vkGetPipelineCacheData(v->device, v->cache, &size, data) != VK_SUCCESS ||
+    if (data == NULL || vkGetPipelineCacheData(v->device, v->cache, &size, data) != VK_SUCCESS ||
         size < VULKAN_HEADER || size > CACHE_MOST) {
-        free(dir);
         free(data);
         return;
     }
-    *slash = '\0';
-    const char *name = slash + 1;
-    int fd = open(dir[0] != '\0' ? dir : "/", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
-    int place = fd >= 0 ? open(dir[0] != '\0' ? dir : "/", O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
-    if (fd < 0) {
-        v->cache_kept = true;
-        fprintf(stderr,
-                "umber: the pipeline cache's directory %s cannot hold an unnamed file (%s), so no cache is kept\n",
-                dir[0] != '\0' ? dir : "/", strerror(errno));
-    } else if (place >= 0) {
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(v->physical, &props);
-        cache_header h = {
-            .vendor = props.vendorID,
-            .device = props.deviceID,
-            .driver = props.driverVersion,
-            .size = size,
-            .sum = fnv(data, size),
-        };
-        memcpy(h.magic, CACHE_MAGIC, sizeof h.magic);
-        memcpy(h.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
-        if (write_all(fd, &h, sizeof h) && write_all(fd, data, size) && fsync(fd) == 0) {
-            int linked = linkat(fd, "", place, name, AT_EMPTY_PATH);
-            if (linked != 0 && errno != EEXIST) {
-                /* platform: AT_EMPTY_PATH requires CAP_DAC_READ_SEARCH on Linux; /proc/self/fd does not */
-                char self[64];
-                snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
-                linked = linkat(AT_FDCWD, self, place, name, AT_SYMLINK_FOLLOW);
-            }
-            if (linked == 0 || errno == EEXIST) {
-                v->cache_kept = true;
-            }
-        }
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(v->physical, &props);
+    uint32_t pipes = (v->cache_stored_pipes | v->cache_made_pipes) & CACHE_PIPE_ALL;
+    cache_header h = {
+        .vendor = props.vendorID,
+        .device = props.deviceID,
+        .driver = props.driverVersion,
+        .pipelines = pipes,
+        .size = size,
+        .sum = fnv(data, size),
+    };
+    memcpy(h.magic, CACHE_MAGIC, sizeof h.magic);
+    memcpy(h.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
+    const char *target_path = v->cache_tier == CACHE_TIER_NONE ? v->cache_path : v->cache_full_path;
+    if (publish_cache_file(v, target_path, &h, data, size)) {
+        v->cache_tier = v->cache_tier == CACHE_TIER_NONE ? CACHE_TIER_BASE : CACHE_TIER_FULL;
+        v->cache_stored_pipes = v->cache_tier == CACHE_TIER_FULL ? CACHE_PIPE_ALL : pipes;
+        v->cache_dirty = false;
+        v->cache_found = CACHE_LOADED;
+        free(v->cache_data);
+        v->cache_data = data;
+        v->cache_size = size;
+        data = NULL;
     }
-    if (place >= 0) {
-        close(place);
-    }
-    if (fd >= 0) {
-        close(fd);
-    }
-    free(dir);
     free(data);
 }
 
@@ -3402,23 +3553,23 @@ static bool make_pipelines(vk *v) {
     VkShaderModule shapes = shapes_module(v);
     if (shapes != VK_NULL_HANDLE) {
         if (v->bindless) {
-            v->pipes[UMBER_PIPE_FLAT] =
-                pipeline(v, v->shapes_layout, shapes, "vertex_main", "fragment_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+            v->pipes[UMBER_PIPE_FLAT] = pipeline(v, v->shapes_layout, shapes, "vertex_main", "fragment_main",
+                                                 VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_BINDLESS);
             v->pipes[UMBER_PIPE_SOLID] = v->pipes[UMBER_PIPE_FLAT];
             v->pipes[UMBER_PIPE_TEXTURED] = v->pipes[UMBER_PIPE_FLAT];
             v->pipes[UMBER_PIPE_LENS] = v->pipes[UMBER_PIPE_FLAT];
         } else {
             v->pipes[UMBER_PIPE_FLAT] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_FLAT), shapes, "vertex_main",
-                                                 "flat_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+                                                 "flat_main", VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_FLAT);
             v->pipes[UMBER_PIPE_LIT_BORDER] = v->pipes[UMBER_PIPE_FLAT];
             if (v->pipes[UMBER_PIPE_FLAT] != VK_NULL_HANDLE) {
                 v->pipes[UMBER_PIPE_SOLID] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_SOLID), shapes, "vertex_main",
-                                                      "solid_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+                                                      "solid_main", VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_SOLID);
             }
             if (v->pipes[UMBER_PIPE_SOLID] != VK_NULL_HANDLE) {
                 v->pipes[UMBER_PIPE_TEXTURED] =
                     pipeline(v, pipe_layout_for(v, UMBER_PIPE_TEXTURED), shapes, "vertex_main", "textured_main",
-                             VK_FORMAT_R8G8B8A8_UNORM, OVER);
+                             VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_TEXTURED);
             }
         }
         vkDestroyShaderModule(v->device, shapes, NULL);
@@ -3432,7 +3583,7 @@ static bool make_punch(vk *v) {
         return false;
     }
     v->pipes[UMBER_PIPE_PUNCH] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_PUNCH), shapes, "vertex_main", "flat_main",
-                                          VK_FORMAT_R8G8B8A8_UNORM, PUNCH);
+                                          VK_FORMAT_R8G8B8A8_UNORM, PUNCH, CACHE_PIPE_PUNCH);
     vkDestroyShaderModule(v->device, shapes, NULL);
     return v->pipes[UMBER_PIPE_PUNCH] != VK_NULL_HANDLE;
 }
@@ -3443,7 +3594,7 @@ static bool make_lit_border(vk *v) {
         return false;
     }
     v->pipes[UMBER_PIPE_LIT_BORDER] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_LIT_BORDER), shapes, "vertex_main",
-                                               "flat_main", VK_FORMAT_R8G8B8A8_UNORM, OVER);
+                                               "flat_main", VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_LIT_BORDER);
     vkDestroyShaderModule(v->device, shapes, NULL);
     return v->pipes[UMBER_PIPE_LIT_BORDER] != VK_NULL_HANDLE;
 }
@@ -3454,7 +3605,7 @@ static bool make_lens_shape(vk *v) {
         return false;
     }
     v->pipes[UMBER_PIPE_LENS] = pipeline(v, pipe_layout_for(v, UMBER_PIPE_LENS), shapes, "vertex_main", "lens_main",
-                                         VK_FORMAT_R8G8B8A8_UNORM, OVER);
+                                         VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_LENS_SHAPE);
     vkDestroyShaderModule(v->device, shapes, NULL);
     return v->pipes[UMBER_PIPE_LENS] != VK_NULL_HANDLE;
 }
@@ -3466,11 +3617,11 @@ static bool make_lens(vk *v) {
     }
     if (v->down == VK_NULL_HANDLE) {
         v->down = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "down_main", VK_FORMAT_R16G16B16A16_SFLOAT,
-                           REPLACE);
+                           REPLACE, CACHE_PIPE_LENS_DOWN);
     }
     if (v->down != VK_NULL_HANDLE) {
         v->blur = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "blur_main", VK_FORMAT_R16G16B16A16_SFLOAT,
-                           REPLACE);
+                           REPLACE, CACHE_PIPE_LENS_BLUR);
     }
     vkDestroyShaderModule(v->device, lens, NULL);
     return v->blur != VK_NULL_HANDLE;
@@ -4796,8 +4947,8 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     if (drawn == 0 && broken(v) && v->unproven) {
         recover(v, plan);
     }
-    if (umber_frame_submitted(drawn) && v->cache_dirty) {
-        keep_cache(v);
+    if (umber_frame_submitted(drawn) && v->cache_frame_flush) {
+        keep_cache(v, false);
     }
     rec->recovered_devices = v->recovered[RECOVERED_DEVICES];
     rec->recovered_memory = v->recovered[RECOVERED_MEMORY];
@@ -5537,7 +5688,7 @@ static void destroy_device_objects(vk *v) {
         }
     }
     if (idle == VK_SUCCESS && v->cache_dirty) {
-        keep_cache(v);
+        keep_cache(v, true);
     }
     for (int p = 0; p < UMBER_PIPE_COUNT; p++) {
         bool dup = false;
@@ -5603,7 +5754,9 @@ static void reset_device_state(vk *v) {
     v->down = VK_NULL_HANDLE;
     v->blur = VK_NULL_HANDLE;
     v->cache = VK_NULL_HANDLE;
+    v->cache_made_pipes = 0;
     v->cache_dirty = false;
+    v->cache_frame_flush = false;
     v->making_started = false;
     v->making_joined = false;
     v->pipelines_made = false;
@@ -5663,6 +5816,7 @@ static void op_destroy(umber_backend *b) {
     }
     free(v->cache_dir);
     free(v->cache_path);
+    free(v->cache_full_path);
     free(v->cache_data);
     free(v);
 }
