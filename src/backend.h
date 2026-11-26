@@ -79,6 +79,8 @@ typedef struct umber_plan {
     uint32_t recording;
     bool no_lenses; /* capability used when planning a live frame */
     bool split_pipelines; /* pipeline split mode used when planning a live frame */
+    uint32_t max_render_width; /* render width limit used when planning a live frame */
+    uint32_t max_render_height; /* render height limit used when planning a live frame */
     bool replay; /* uses the kept frame's original ops */
     bool replay_presented; /* replay captures the presented swapchain image */
     bool fold_first_fill; /* instance 0 is an opaque sharp fill covering [0, 0, fold_cover] */
@@ -137,6 +139,8 @@ struct umber_backend {
     uint64_t atlas_generation;
     bool no_lenses; /* skips UMBER_OP_TAKE and draws lens fallbacks */
     bool split_pipelines; /* splits flat/solid/textured/lens into separate draw ops */
+    uint32_t max_render_width; /* 0 if unbounded; caps target and lens texture width */
+    uint32_t max_render_height; /* 0 if unbounded; caps target and lens texture height */
 };
 
 uint64_t umber_atlas_generation(umber_backend *b);

@@ -888,6 +888,8 @@ static int spy_frame(umber_backend *b, umber_target *t, const umber_plan *plan, 
     }
     int res = s->real->ops->frame(s->real, st->real, plan, rec);
     s->base.no_lenses = s->real->no_lenses;
+    s->base.max_render_width = s->real->max_render_width;
+    s->base.max_render_height = s->real->max_render_height;
     return res;
 }
 static int spy_apart(umber_backend *b) {
@@ -957,6 +959,8 @@ static void run_spy_pixel_check(bool cpu_lenses, umber_glass glass, const umber_
     assert(spy != NULL);
     spy->base.ops = &SPY_OPS;
     spy->base.no_lenses = real->no_lenses;
+    spy->base.max_render_width = real->max_render_width;
+    spy->base.max_render_height = real->max_render_height;
     spy->real = real;
     spy->last_rgba = spy_px;
     spy->px_bytes = px_bytes;

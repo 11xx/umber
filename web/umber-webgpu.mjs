@@ -500,7 +500,7 @@ export class UmberWebGPU {
     return {
       open: (why, whySize, described, describedSize) => g.openImport(why, whySize, described, describedSize),
       lenses: (why, whySize) => {
-        if (g.declined === null) return 1;
+        if (g.declined === null) return Math.max(1, Math.min(g.device.limits.maxTextureDimension2D, 0x7fffffff));
         g.write(why, whySize, g.declined);
         return 0;
       },
@@ -813,6 +813,12 @@ export class UmberWebGPU {
     if (f.capture && row * f.height > limits.maxBufferSize) {
       return this.failed(`the captured frame takes ${row * f.height} bytes, past the device's ${limits.maxBufferSize}`);
     }
+    const v = this.view();
+    for (let t = 0; t < f.takeCount; t++) {
+      const at = f.takes + t * LAYOUT.TAKE_BYTES;
+      const too = this.tooLarge(v.getUint32(at + LAYOUT.TAKE_WIDTH, true), v.getUint32(at + LAYOUT.TAKE_HEIGHT, true));
+      if (too !== null) return this.failed(too);
+    }
     const t0 = performance.now();
     const taken = this.uploadFrame(f, instanceBytes, uniformBytes, uniformCount);
     const t1 = performance.now();
@@ -821,7 +827,6 @@ export class UmberWebGPU {
     this.device.queue.submit([commands]);
     const t3 = performance.now();
     this.scheduleReadbacks(f, target, timed, stamps, readback);
-    const v = this.view();
     v.setFloat64(args + LAYOUT.ARGS_SPANS_MS, t1 - t0, true);
     v.setFloat64(args + LAYOUT.ARGS_SPANS_MS + 8, t2 - t1, true);
     v.setFloat64(args + LAYOUT.ARGS_SPANS_MS + 16, t3 - t2, true);

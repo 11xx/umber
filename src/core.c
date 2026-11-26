@@ -670,7 +670,7 @@ static float rim_reads(const umber_lens *lens, float thick) {
 }
 
 static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32_t faults, umber_glass glass,
-                          umber_take *t) {
+                          uint32_t max_w, uint32_t max_h, umber_take *t) {
     double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0 : lens->deviation;
     int f = 1;
     while (f * 2 <= LARGEST_FACTOR && f * 2 <= deviation / 2.5) {
@@ -711,7 +711,7 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32
     t->region[3] = (int32_t)rh;
     uint64_t lw = (uint64_t)(rw / f);
     uint64_t lh = (uint64_t)(rh / f);
-    if (lw > 0 && lh > UINT64_MAX / 16 / lw) {
+    if ((max_w != 0 && lw > max_w) || (max_h != 0 && lh > max_h) || (lw > 0 && lh > UINT64_MAX / 16 / lw)) {
         return UINT64_MAX;
     }
     return lw * lh * 16;
@@ -1094,6 +1094,8 @@ static intake_status overlay_made(umber *g, const umber_overlay_view *view);
 static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *r, planned *lenses) {
     uint64_t bytes = 0;
     bool no_lenses = g->backend != NULL && g->backend->no_lenses;
+    uint32_t max_w = g->backend != NULL ? g->backend->max_render_width : 0;
+    uint32_t max_h = g->backend != NULL ? g->backend->max_render_height : 0;
     for (uint32_t k = 0; k < frame->count; k++) {
         const umber_command *c = &frame->commands[k];
         if (c->kind != UMBER_LENS) {
@@ -1111,7 +1113,7 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             continue;
         }
         umber_take t = {.lens = lenses->count, .element = c->element};
-        uint64_t cost = plan_lens(c, lens, g->faults, g->glass, &t);
+        uint64_t cost = plan_lens(c, lens, g->faults, g->glass, max_w, max_h, &t);
         uint32_t outcome = lenses->count == UMBER_MAX_LENSES                  ? UMBER_LENS_TOO_MANY
                            : cost > LENS_BUDGET || bytes > LENS_BUDGET - cost ? UMBER_LENS_PAST_BUDGET
                            : lens->backdrop > k                               ? UMBER_LENS_BACKDROP_AFTER
@@ -2162,12 +2164,14 @@ static void premul_rgba(uint32_t rgba, float out[4]) {
 }
 
 static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record *r, bool background, bool no_lenses,
-                             bool split) {
+                             bool split, uint32_t max_w, uint32_t max_h) {
     umber_plan plan = {
         .frame = r->frame,
         .recording = r->recorded,
         .no_lenses = no_lenses,
         .split_pipelines = split,
+        .max_render_width = max_w,
+        .max_render_height = max_h,
         .fold_first_fill = cf->defer,
         .fold_cover = {cf->cover[0], cf->cover[1]},
         .instances = g->instances,
@@ -2204,6 +2208,8 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
     for (int attempt = 0; attempt < 2; attempt++) {
         bool no_lenses = g->backend->no_lenses;
         bool split = g->backend->split_pipelines;
+        uint32_t max_w = g->backend->max_render_width;
+        uint32_t max_h = g->backend->max_render_height;
         uint64_t t0 = now_ns();
         overflow_set *ov = preparing ? NULL : &g->overflow_staging;
         clear_fold cf = {0};
@@ -2211,7 +2217,7 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
             return 0;
         }
         uint64_t t1 = now_ns();
-        umber_plan plan = frame_plan(g, &cf, r, target->background != 0, no_lenses, split);
+        umber_plan plan = frame_plan(g, &cf, r, target->background != 0, no_lenses, split, max_w, max_h);
         uint64_t t2 = now_ns();
         uint64_t overlay_ns = over != NULL ? over->intake_ns : 0;
         r->cpu_ns[UMBER_SPAN_INTAKE] += t1 - t0;
@@ -2346,8 +2352,16 @@ int umber_prepare(umber *g, const umber_frame *frame) {
             bottom = c->y + c->h;
         }
     }
-    int w = right < (float)PREPARED_MOST ? (int)ceilf(right) : PREPARED_MOST;
-    int h = bottom < (float)PREPARED_MOST ? (int)ceilf(bottom) : PREPARED_MOST;
+    int most_w = PREPARED_MOST;
+    int most_h = PREPARED_MOST;
+    if (g->backend->max_render_width > 0 && g->backend->max_render_width < (uint32_t)most_w) {
+        most_w = (int)g->backend->max_render_width;
+    }
+    if (g->backend->max_render_height > 0 && g->backend->max_render_height < (uint32_t)most_h) {
+        most_h = (int)g->backend->max_render_height;
+    }
+    int w = right < (float)most_w ? (int)ceilf(right) : most_w;
+    int h = bottom < (float)most_h ? (int)ceilf(bottom) : most_h;
     char why[256] = "";
     umber_target *t = g->backend->ops->offscreen(g->backend, w, h, 0, why, sizeof why);
     if (t == NULL) {

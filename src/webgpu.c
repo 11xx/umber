@@ -174,9 +174,14 @@ umber_backend *umber_webgpu_open(char *why, size_t why_size) {
     }
     w->base.ops = &OPS;
     w->base.split_pipelines = true;
-    w->base.no_lenses = !wg_lenses(w->declined, sizeof w->declined);
+    int lens_side = wg_lenses(w->declined, sizeof w->declined);
+    w->base.no_lenses = lens_side <= 0;
     if (!w->base.no_lenses) {
         w->declined[0] = '\0';
+        if (lens_side > 1) {
+            w->base.max_render_width = (uint32_t)lens_side;
+            w->base.max_render_height = (uint32_t)lens_side;
+        }
     } else if (w->declined[0] == '\0') {
         snprintf(w->declined, sizeof w->declined, "the lens passes were not made");
     }

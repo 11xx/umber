@@ -1722,6 +1722,170 @@ static void test_lens_capacity_and_budget(void) {
     umber_backend_close(b);
 }
 
+static void test_lens_extent_limits(void) {
+    char why[512] = "";
+    const int W = 256, H = 256;
+    size_t bytes = (size_t)W * H * 4;
+    uint8_t *buf = calloc(bytes, 1);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(buf != NULL && rec != NULL);
+
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
+
+    /* 1. Oversized wide lens (17000x350 -> padded 17012x362, ~94 MiB < 128 MiB but > 16384) falls back cleanly. */
+    umber_lens wide_lens = {
+        .deviation = 1.0f, .opacity = 1.0f, .tint = {1, 1, 1, 0.2f}, .backdrop = 1, .fallbacks = 1};
+    umber_command wide_cmds[3] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = RGBA(40, 80, 140, 255)},
+        {.kind = UMBER_LENS, .element = 2, .x = 0, .y = 0, .w = 17000, .h = 350, .ref = 0},
+        {.kind = UMBER_FILL, .element = 2, .x = 0, .y = 0, .w = 17000, .h = 350, .colour = RGBA(20, 220, 60, 255)},
+    };
+    umber_frame wide_fr = {
+        .commands = wide_cmds, .count = 3, .lenses = &wide_lens, .lens_count = 1, .clear = RGBA(10, 10, 10, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &wide_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 0 && rec->lens_fallbacks == 1);
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+    assert(memcmp(px(buf, W, 128, 128), (uint8_t[]){20, 220, 60, 255}, 4) == 0);
+    assert(umber_prepare(g, &wide_fr) == 1);
+
+    /* 2. Oversized tall lens (350x17000 -> height > 16384) falls back cleanly. */
+    umber_command tall_cmds[3] = {
+        wide_cmds[0],
+        {.kind = UMBER_LENS, .element = 3, .x = 0, .y = 0, .w = 350, .h = 17000, .ref = 0},
+        {.kind = UMBER_FILL, .element = 3, .x = 0, .y = 0, .w = 350, .h = 17000, .colour = RGBA(230, 130, 20, 255)},
+    };
+    umber_frame tall_fr = {
+        .commands = tall_cmds, .count = 3, .lenses = &wide_lens, .lens_count = 1, .clear = RGBA(10, 10, 10, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &tall_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 0 && rec->lens_fallbacks == 1);
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+    assert(memcmp(px(buf, W, 128, 128), (uint8_t[]){230, 130, 20, 255}, 4) == 0);
+
+    /* 3. Padding overflow (16380 <= 16384 but padded 16392 > 16384) falls back without affecting a sibling lens. */
+    umber_lens pair_lenses[2] = {wide_lens, wide_lens};
+    umber_command pair_cmds[5] = {
+        wide_cmds[0],
+        {.kind = UMBER_LENS, .element = 4, .x = 0, .y = 0, .w = 16380, .h = 100, .ref = 0},
+        {.kind = UMBER_FILL, .element = 4, .x = 0, .y = 0, .w = 16380, .h = 100, .colour = RGBA(210, 40, 50, 255)},
+        {.kind = UMBER_LENS, .element = 5, .x = 160, .y = 160, .w = 64, .h = 64, .ref = 1},
+        {.kind = UMBER_FILL, .element = 5, .x = 160, .y = 160, .w = 64, .h = 64, .colour = RGBA(255, 0, 255, 255)},
+    };
+    umber_frame pair_fr = {
+        .commands = pair_cmds, .count = 5, .lenses = pair_lenses, .lens_count = 2, .clear = RGBA(10, 10, 10, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &pair_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 1 && rec->lens_fallbacks == 1);
+    assert(rec->lens_row_count == 2 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET &&
+           rec->lens_rows[1].outcome == UMBER_LENS_GLASS);
+    assert(memcmp(px(buf, W, 20, 20), (uint8_t[]){210, 40, 50, 255}, 4) == 0);
+    assert(px(buf, W, 192, 192)[2] > px(buf, W, 192, 192)[0]);
+
+    /* 4. Offscreen target creation and resize reject out-of-range extents cleanly and keep the target usable. */
+    why[0] = '\0';
+    assert(umber_offscreen_target(b, 17000, 64, why, sizeof why) == NULL && why[0] != '\0');
+    why[0] = '\0';
+    assert(umber_offscreen_target(b, 64, 17000, why, sizeof why) == NULL && why[0] != '\0');
+    assert(umber_target_resize(t, 17000, 64) == 0);
+    assert(umber_target_resize(t, 64, 17000) == 0);
+    int tw = 0, th = 0;
+    umber_target_size(t, &tw, &th);
+    assert(tw == W && th == H);
+    assert(umber_draw(g, t, &wide_fr, rec) && umber_finish(g, rec));
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+
+    /* 5. Tighter maxViewportDimensions and maxFramebufferWidth/Height (< maxImageDimension2D) are each enforced. */
+    for (int cfg = 0; cfg < 2; cfg++) {
+        test_max_viewport[0] = cfg == 0 ? 4096u : 16384u;
+        test_max_viewport[1] = cfg == 0 ? 16384u : 4096u;
+        test_max_framebuffer[0] = cfg == 0 ? 16384u : 4096u;
+        test_max_framebuffer[1] = cfg == 0 ? 4096u : 16384u;
+        umber_backend *lb = umber_vulkan_open(&opts, why, sizeof why);
+        test_max_viewport[0] = test_max_viewport[1] = 0;
+        test_max_framebuffer[0] = test_max_framebuffer[1] = 0;
+        assert(lb != NULL && lb->max_render_width == 4096u && lb->max_render_height == 4096u);
+        assert(umber_offscreen_target(lb, 5000, 64, why, sizeof why) == NULL);
+        assert(umber_offscreen_target(lb, 64, 5000, why, sizeof why) == NULL);
+        umber *lg = umber_open(lb, NULL, 0, why, sizeof why);
+        umber_target *lt = umber_offscreen_target(lb, W, H, why, sizeof why);
+        assert(lg != NULL && lt != NULL);
+        umber_recording(lg, UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
+
+        umber_lens lim_lenses[3] = {wide_lens, wide_lens, wide_lens};
+        umber_command lim_cmds[7] = {
+            wide_cmds[0],
+            {.kind = UMBER_LENS, .element = 10, .x = 0, .y = 0, .w = 5000, .h = 64, .ref = 0},
+            {.kind = UMBER_FILL, .element = 10, .x = 0, .y = 0, .w = 5000, .h = 64, .colour = RGBA(10, 200, 200, 255)},
+            {.kind = UMBER_LENS, .element = 11, .x = 0, .y = 80, .w = 64, .h = 5000, .ref = 1},
+            {.kind = UMBER_FILL, .element = 11, .x = 0, .y = 80, .w = 64, .h = 5000, .colour = RGBA(200, 200, 10, 255)},
+            {.kind = UMBER_LENS, .element = 12, .x = 160, .y = 160, .w = 64, .h = 64, .ref = 2},
+            {.kind = UMBER_FILL, .element = 12, .x = 160, .y = 160, .w = 64, .h = 64, .colour = RGBA(255, 0, 255, 255)},
+        };
+        umber_frame lim_fr = {
+            .commands = lim_cmds, .count = 7, .lenses = lim_lenses, .lens_count = 3, .clear = RGBA(10, 10, 10, 255)};
+        assert(umber_draw(lg, lt, &lim_fr, rec) && umber_finish(lg, rec));
+        assert(rec->lenses == 1 && rec->lens_fallbacks == 2 && rec->lens_row_count == 3);
+        assert(rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET &&
+               rec->lens_rows[1].outcome == UMBER_LENS_PAST_BUDGET && rec->lens_rows[2].outcome == UMBER_LENS_GLASS);
+        umber_vulkan_validation(lb, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_target_close(lt);
+        umber_close(lg);
+        umber_backend_close(lb);
+    }
+
+    /* 6. Mid-frame device recovery to smaller render limits replans an admitted lens into a clean fallback. */
+    umber_vulkan_options ropts = {
+        .frames_in_flight = 1, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *rb = umber_vulkan_open(&ropts, why, sizeof why);
+    assert(rb != NULL);
+    umber *rg = umber_open(rb, NULL, 0, why, sizeof why);
+    umber_target *rt = umber_offscreen_target(rb, W, H, why, sizeof why);
+    assert(rg != NULL && rt != NULL);
+    umber_recording(rg, UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
+    umber_command rcmds[3] = {
+        wide_cmds[0],
+        {.kind = UMBER_LENS, .element = 20, .x = 0, .y = 0, .w = 5000, .h = 64, .ref = 0},
+        {.kind = UMBER_FILL, .element = 20, .x = 0, .y = 0, .w = 5000, .h = 64, .colour = RGBA(90, 40, 200, 255)},
+    };
+    umber_frame rfr = {
+        .commands = rcmds, .count = 3, .lenses = &wide_lens, .lens_count = 1, .clear = RGBA(10, 10, 10, 255)};
+    assert(umber_draw(rg, rt, &rfr, rec));
+    assert(rec->lenses == 1 && rec->lens_fallbacks == 0 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+
+    test_max_viewport[0] = 4096u;
+    test_max_viewport[1] = 4096u;
+    lose_capture_device = true;
+    umber_target_capture(rt);
+    assert(umber_draw(rg, rt, &rfr, rec) && umber_finish(rg, rec) && umber_target_read(rt, buf, bytes));
+    test_max_viewport[0] = test_max_viewport[1] = 0;
+    assert(rec->recovered_devices >= 1 && rec->lenses == 0 && rec->lens_fallbacks == 1);
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+    assert(memcmp(px(buf, W, 128, 32), (uint8_t[]){90, 40, 200, 255}, 4) == 0);
+    umber_vulkan_validation(rb, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(rt);
+    umber_close(rg);
+    umber_backend_close(rb);
+
+    free(rec);
+    free(buf);
+}
+
 static void test_overdraw_and_shadow_punchout(void) {
     char why[512] = "";
     umber_vulkan_options opts = {
@@ -2209,6 +2373,7 @@ int main(int argc, char **argv) {
     test_lens_rim_curve_and_tight_load();
     test_lens_noise_exact_and_bindless_batch();
     test_lens_capacity_and_budget();
+    test_lens_extent_limits();
     test_overdraw_and_shadow_punchout();
     test_neg_bearing_text_lens_coalescing(argv[1]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
@@ -2230,6 +2395,7 @@ int main(int argc, char **argv) {
     test_lens_rim_curve_and_tight_load();
     test_lens_noise_exact_and_bindless_batch();
     test_lens_capacity_and_budget();
+    test_lens_extent_limits();
     test_overdraw_and_shadow_punchout();
     test_neg_bearing_text_lens_coalescing(argv[1]);
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "

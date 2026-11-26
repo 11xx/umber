@@ -6,6 +6,8 @@
 
 enum test_vk_profile test_profile;
 uint32_t test_driver_version;
+uint32_t test_max_viewport[2];
+uint32_t test_max_framebuffer[2];
 
 static uint32_t profile_api(void) {
     switch (test_profile) {
@@ -117,6 +119,18 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         if (test_driver_version != 0) {
             props->driverVersion = test_driver_version;
         }
+    }
+    if (test_max_viewport[0] != 0) {
+        props->limits.maxViewportDimensions[0] = test_max_viewport[0];
+    }
+    if (test_max_viewport[1] != 0) {
+        props->limits.maxViewportDimensions[1] = test_max_viewport[1];
+    }
+    if (test_max_framebuffer[0] != 0) {
+        props->limits.maxFramebufferWidth = test_max_framebuffer[0];
+    }
+    if (test_max_framebuffer[1] != 0) {
+        props->limits.maxFramebufferHeight = test_max_framebuffer[1];
     }
 }
 

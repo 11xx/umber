@@ -468,6 +468,8 @@ struct vk {
     bool cpu_lenses;
     uint32_t compat_flags;
     uint32_t max_image_side;
+    uint32_t max_render_w;
+    uint32_t max_render_h;
     bool validation;
     bool surfaces;
     uint32_t surface_maintenance;
@@ -925,10 +927,27 @@ static void release_image_memory(vk *v, const image *im) {
     free(block);
 }
 
+static uint32_t min_u32(uint32_t a, uint32_t b) {
+    return a < b ? a : b;
+}
+
+static bool image_fits(vk *v, int w, int h) {
+    return (w >= 1 && h >= 1 && (uint32_t)w <= v->max_image_side && (uint32_t)h <= v->max_image_side) ||
+           fail_error(v, "%dx%d exceeds maxImageDimension2D (%u)", w, h, v->max_image_side);
+}
+
+static bool render_target_fits(vk *v, int w, int h) {
+    return (w >= 1 && h >= 1 && (uint32_t)w <= v->max_render_w && (uint32_t)h <= v->max_render_h) ||
+           fail_error(v, "%dx%d exceeds render extent limits (%ux%u)", w, h, v->max_render_w, v->max_render_h);
+}
+
 static void free_image(vk *v, image *im);
 
 static bool make_image_with_memory(vk *v, image *im, int w, int h, VkFormat format, VkImageUsageFlags usage,
                                    bool pooled) {
+    if (!((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? render_target_fits(v, w, h) : image_fits(v, w, h))) {
+        return false;
+    }
     VkImageCreateInfo info = {
         VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
@@ -1662,7 +1681,7 @@ static bool present_wait_enqueued(VkResult result) {
 }
 
 static bool make_target_image(vk *v, target *t, int w, int h) {
-    if (v->abandoned_device) {
+    if (v->abandoned_device || !render_target_fits(v, w, h)) {
         return false;
     }
     retire(v, &t->image);
@@ -1827,6 +1846,10 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
     if (extent.width == 0 || extent.height == 0) {
         *empty = true;
         return true;
+    }
+    if (extent.width > v->max_render_w || extent.height > v->max_render_h) {
+        return fail_error(v, "%ux%u exceeds render extent limits (%ux%u)", extent.width, extent.height, v->max_render_w,
+                          v->max_render_h);
     }
     if (((int)extent.width != t->w || (int)extent.height != t->h) &&
         !make_target_image(v, t, (int)extent.width, (int)extent.height)) {
@@ -1997,9 +2020,19 @@ static bool choose_physical_device(vk *v, bool cpu, VkPhysicalDeviceProperties *
     if (v->api < VK_API_VERSION_1_1) {
         return fail_error(v, "%s offers Vulkan below 1.1", props->deviceName);
     }
-    v->base.no_lenses = props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !v->cpu_lenses;
-    v->max_image_side = props->limits.maxImageDimension2D;
-    v->period = props->limits.timestampPeriod;
+    const VkPhysicalDeviceLimits *lim = &props->limits;
+    uint32_t max_w =
+        min_u32(lim->maxImageDimension2D, min_u32(lim->maxViewportDimensions[0], lim->maxFramebufferWidth));
+    uint32_t max_h =
+        min_u32(lim->maxImageDimension2D, min_u32(lim->maxViewportDimensions[1], lim->maxFramebufferHeight));
+    v->max_image_side = lim->maxImageDimension2D;
+    v->max_render_w = min_u32(max_w, 1u << 24);
+    v->max_render_h = min_u32(max_h, 1u << 24);
+    v->base.no_lenses = (props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !v->cpu_lenses) || v->max_render_w == 0 ||
+                        v->max_render_h == 0;
+    v->base.max_render_width = v->max_render_w;
+    v->base.max_render_height = v->max_render_h;
+    v->period = lim->timestampPeriod;
     vkGetPhysicalDeviceMemoryProperties(v->physical, &v->memory_types);
     uint32_t qn = 16;
     VkQueueFamilyProperties families[16];
@@ -2893,10 +2926,33 @@ static bool takes_backdrops(const umber_op *ops, uint32_t count) {
     return false;
 }
 
+static bool takes_fit_lenses(const vk *v, const umber_op *ops, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (ops[i].kind != UMBER_OP_TAKE) {
+            continue;
+        }
+        const umber_take *t = &ops[i].take;
+        if (t->factor <= 0 || t->region[2] < t->factor || t->region[3] < t->factor) {
+            return false;
+        }
+        uint32_t w = (uint32_t)(t->region[2] / t->factor);
+        uint32_t h = (uint32_t)(t->region[3] / t->factor);
+        if (w > v->max_render_w || h > v->max_render_h) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool plan_needs_rebuild(const vk *v, const umber_plan *plan) {
-    return plan->replay ? (v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
-                              v->base.split_pipelines != plan->split_pipelines
-                        : v->base.no_lenses != plan->no_lenses || v->base.split_pipelines != plan->split_pipelines;
+    if (plan->replay) {
+        return (v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
+               !takes_fit_lenses(v, plan->ops, plan->op_count) || v->base.split_pipelines != plan->split_pipelines;
+    }
+    return v->base.no_lenses != plan->no_lenses || v->base.split_pipelines != plan->split_pipelines ||
+           !takes_fit_lenses(v, plan->ops, plan->op_count) ||
+           (plan->max_render_width != 0 && v->base.max_render_width != plan->max_render_width) ||
+           (plan->max_render_height != 0 && v->base.max_render_height != plan->max_render_height);
 }
 
 static bool warm_recovered_frame(vk *v, const umber_plan *plan) {
@@ -3263,6 +3319,9 @@ static bool fit_lens(vk *v, int s, uint32_t l, int w, int h) {
     if (r->low[l].image != VK_NULL_HANDLE && r->other[l].image != VK_NULL_HANDLE && r->low[l].w == w &&
         r->low[l].h == h) {
         return true;
+    }
+    if (!render_target_fits(v, w, h)) {
+        return false;
     }
     free_image(v, &r->low[l]);
     free_image(v, &r->other[l]);
@@ -5415,7 +5474,8 @@ static bool redraw(vk *v, target *t) {
         t->capture = capture;
         t->capture_presented = capture_presented;
         if (drawn != UMBER_FRAME_REPLAN || v->base.split_pipelines == t->kept.split_pipelines ||
-            (v->base.no_lenses && takes_backdrops(t->kept.ops, t->kept.op_count)) || !replay_target_matches(t, &plan)) {
+            (v->base.no_lenses && takes_backdrops(t->kept.ops, t->kept.op_count)) ||
+            !takes_fit_lenses(v, t->kept.ops, t->kept.op_count) || !replay_target_matches(t, &plan)) {
             break;
         }
     }
@@ -5424,8 +5484,9 @@ static bool redraw(vk *v, target *t) {
         const char *reason = (t->w != t->kept.w || t->h != t->kept.h) ? "the target's size changed"
                              : (t->kept.presented && (!t->swap_readable || t->swap_format != t->kept.swap_format))
                                  ? "the swapchain's format or readability changed"
-                             : v->base.no_lenses ? "its lens backdrops are unavailable"
-                                                 : "the recovered device requires a new frame plan";
+                             : v->base.no_lenses || !takes_fit_lenses(v, t->kept.ops, t->kept.op_count)
+                                 ? "its lens backdrops are unavailable"
+                                 : "the recovered device requires a new frame plan";
         return lose_capture(v, t, reason);
     }
     return umber_frame_submitted(drawn);
@@ -5636,11 +5697,6 @@ static void evict(vk *v, uint32_t slot_number) {
     v->taken_back[slot_number] = 0;
 }
 
-static bool image_fits(vk *v, int w, int h) {
-    return ((uint32_t)w <= v->max_image_side && (uint32_t)h <= v->max_image_side) ||
-           fail_error(v, "%dx%d exceeds maxImageDimension2D (%u)", w, h, v->max_image_side);
-}
-
 static bool made_upload(vk *v, uint32_t slot_number);
 
 static bool upload(vk *v, uint32_t slot_number) {
@@ -5829,7 +5885,7 @@ static int op_prepare(umber_backend *b, const umber_plan *plan) {
     if (broken(v) && !recover(v, NULL)) {
         return 0;
     }
-    if (b->no_lenses) {
+    if (b->no_lenses || !takes_fit_lenses(v, plan->ops, plan->op_count)) {
         return 1;
     }
     for (int s = 0; s < v->frames; s++) {
@@ -6096,6 +6152,11 @@ static void reset_device_state(vk *v) {
     v->api = 0;
     v->bindless = false;
     v->base.split_pipelines = false;
+    v->base.max_render_width = 0;
+    v->base.max_render_height = 0;
+    v->max_image_side = 0;
+    v->max_render_w = 0;
+    v->max_render_h = 0;
     v->own_queue = false;
     v->presents = false;
     v->present_fences = false;
