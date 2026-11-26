@@ -439,6 +439,7 @@ struct vk {
     uint32_t surface_maintenance;
     char *cache_dir;
     bool cache_kept;
+    bool cache_dirty;
     bool unrecoverable;
     bool abandoned_device;
     bool unproven;
@@ -1151,7 +1152,10 @@ static VkPipeline pipeline(vk *v, VkPipelineLayout layout, VkShaderModule m, con
         .layout = layout,
     };
     VkPipeline p = VK_NULL_HANDLE;
-    check(v, vkCreateGraphicsPipelines(v->device, v->cache, 1, &info, NULL, &p), "vkCreateGraphicsPipelines");
+    if (check(v, vkCreateGraphicsPipelines(v->device, v->cache, 1, &info, NULL, &p), "vkCreateGraphicsPipelines") &&
+        p != VK_NULL_HANDLE) {
+        v->cache_dirty = true;
+    }
     return p;
 }
 
@@ -2414,6 +2418,7 @@ static bool start_device_pipelines(vk *v, const VkPhysicalDeviceProperties *prop
             v->cache_data = NULL;
             v->cache_size = 0;
             v->cache_kept = false;
+            v->cache_dirty = false;
             load_cache(v, props);
         }
     }
@@ -3284,12 +3289,35 @@ static void load_cache(vk *v, const VkPhysicalDeviceProperties *props) {
     }
 }
 
+static bool write_all(int fd, const void *buf, size_t size) {
+    const uint8_t *p = buf;
+    while (size > 0) {
+        ssize_t n = write(fd, p, size);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        p += (size_t)n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
 /* platform: writes pipeline cache via Linux O_TMPFILE + linkat so no existing path is ever overwritten. */
 static void keep_cache(vk *v) {
-    if (v->cache_found != CACHE_ABSENT || v->cache_kept) {
+    if (!v->cache_dirty) {
         return;
     }
-    v->cache_kept = true;
+    v->cache_dirty = false;
+    if (v->lost || v->abandoned_device || !v->pipelines_made || v->cache == VK_NULL_HANDLE || v->cache_path == NULL ||
+        v->cache_found != CACHE_ABSENT || v->cache_kept) {
+        return;
+    }
     size_t size = 0;
     if (vkGetPipelineCacheData(v->device, v->cache, &size, NULL) != VK_SUCCESS || size < VULKAN_HEADER ||
         size > CACHE_MOST) {
@@ -3298,7 +3326,8 @@ static void keep_cache(vk *v) {
     uint8_t *data = malloc(size);
     char *dir = strdup(v->cache_path);
     char *slash = dir != NULL ? strrchr(dir, '/') : NULL;
-    if (data == NULL || slash == NULL || vkGetPipelineCacheData(v->device, v->cache, &size, data) != VK_SUCCESS) {
+    if (data == NULL || slash == NULL || vkGetPipelineCacheData(v->device, v->cache, &size, data) != VK_SUCCESS ||
+        size < VULKAN_HEADER || size > CACHE_MOST) {
         free(dir);
         free(data);
         return;
@@ -3308,6 +3337,7 @@ static void keep_cache(vk *v) {
     int fd = open(dir[0] != '\0' ? dir : "/", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
     int place = fd >= 0 ? open(dir[0] != '\0' ? dir : "/", O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
     if (fd < 0) {
+        v->cache_kept = true;
         fprintf(stderr,
                 "umber: the pipeline cache's directory %s cannot hold an unnamed file (%s), so no cache is kept\n",
                 dir[0] != '\0' ? dir : "/", strerror(errno));
@@ -3323,12 +3353,17 @@ static void keep_cache(vk *v) {
         };
         memcpy(h.magic, CACHE_MAGIC, sizeof h.magic);
         memcpy(h.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
-        if (write(fd, &h, sizeof h) == (ssize_t)sizeof h && write(fd, data, size) == (ssize_t)size && fsync(fd) == 0 &&
-            linkat(fd, "", place, name, AT_EMPTY_PATH) != 0 && errno != EEXIST) {
-            /* platform: AT_EMPTY_PATH requires CAP_DAC_READ_SEARCH on Linux; /proc/self/fd does not */
-            char self[64];
-            snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
-            linkat(AT_FDCWD, self, place, name, AT_SYMLINK_FOLLOW);
+        if (write_all(fd, &h, sizeof h) && write_all(fd, data, size) && fsync(fd) == 0) {
+            int linked = linkat(fd, "", place, name, AT_EMPTY_PATH);
+            if (linked != 0 && errno != EEXIST) {
+                /* platform: AT_EMPTY_PATH requires CAP_DAC_READ_SEARCH on Linux; /proc/self/fd does not */
+                char self[64];
+                snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
+                linked = linkat(AT_FDCWD, self, place, name, AT_SYMLINK_FOLLOW);
+            }
+            if (linked == 0 || errno == EEXIST) {
+                v->cache_kept = true;
+            }
         }
     }
     if (place >= 0) {
@@ -4761,6 +4796,9 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     if (drawn == 0 && broken(v) && v->unproven) {
         recover(v, plan);
     }
+    if (umber_frame_submitted(drawn) && v->cache_dirty) {
+        keep_cache(v);
+    }
     rec->recovered_devices = v->recovered[RECOVERED_DEVICES];
     rec->recovered_memory = v->recovered[RECOVERED_MEMORY];
     rec->recovered_surfaces = v->recovered[RECOVERED_SURFACES];
@@ -5498,7 +5536,7 @@ static void destroy_device_objects(vk *v) {
             vkDestroySemaphore(v->device, v->lanes[l].timeline, NULL);
         }
     }
-    if (idle == VK_SUCCESS && !v->lost && v->pipelines_made && v->cache_path != NULL) {
+    if (idle == VK_SUCCESS && v->cache_dirty) {
         keep_cache(v);
     }
     for (int p = 0; p < UMBER_PIPE_COUNT; p++) {
@@ -5565,6 +5603,7 @@ static void reset_device_state(vk *v) {
     v->down = VK_NULL_HANDLE;
     v->blur = VK_NULL_HANDLE;
     v->cache = VK_NULL_HANDLE;
+    v->cache_dirty = false;
     v->making_started = false;
     v->making_joined = false;
     v->pipelines_made = false;

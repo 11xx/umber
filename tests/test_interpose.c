@@ -5,10 +5,13 @@
 #include "umber_vulkan.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct listed {
     bool real;
@@ -263,6 +266,16 @@ VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAlloca
 
 static atomic_uint lens_pipelines;
 static atomic_bool fail_blur;
+static atomic_uint pipeline_cache_data_calls;
+static atomic_bool track_pipeline_cache_data;
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t *size,
+                                                      void *data) {
+    if (track_pipeline_cache_data) {
+        pipeline_cache_data_calls++;
+    }
+    return REAL(vkGetPipelineCacheData)(device, cache, size, data);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                                                          const VkGraphicsPipelineCreateInfo *infos,
@@ -1329,6 +1342,158 @@ static void test_capture_pipeline_mode_recovery(bool start_paged) {
     umber_backend_close(b);
 }
 
+static bool find_cache_entry(const char *dir, char *out, size_t out_size) {
+    out[0] = '\0';
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return false;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "umber-pipelines-", 16) == 0) {
+            snprintf(out, out_size, "%s/%s", dir, ent->d_name);
+            break;
+        }
+    }
+    closedir(d);
+    return out[0] != '\0';
+}
+
+static void remove_cache_dir(const char *dir) {
+    char path[512];
+    if (find_cache_entry(dir, path, sizeof path)) {
+        assert(unlink(path) == 0);
+    }
+    assert(rmdir(dir) == 0);
+}
+
+static void test_pipeline_cache_dirty_tracking(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (tmp == NULL || tmp[0] == '\0') {
+        tmp = "/tmp";
+    }
+    char root[384];
+    snprintf(root, sizeof root, "%s/umber-cache-test-XXXXXX", tmp);
+    assert(mkdtemp(root) != NULL);
+    char cold_dir[448], close_dir[448], missing_dir[448], cache_file[512];
+    snprintf(cold_dir, sizeof cold_dir, "%s/cold", root);
+    snprintf(close_dir, sizeof close_dir, "%s/close", root);
+    snprintf(missing_dir, sizeof missing_dir, "%s/missing/child", root);
+    assert(mkdir(cold_dir, 0700) == 0);
+    assert(mkdir(close_dir, 0700) == 0);
+
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1,
+        .cpu = true,
+        .cpu_lenses = true,
+        .validation = true,
+        .pipeline_cache_dir = cold_dir,
+    };
+    umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .w = 32, .h = 32, .colour = UINT32_MAX},
+        {.kind = UMBER_LENS, .element = 2, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+        {.kind = UMBER_PUNCH, .element = 3, .x = 2, .y = 2, .w = 6, .h = 6},
+    };
+    umber_frame fr = {.commands = cmds, .count = 2, .lenses = &lens, .lens_count = 1};
+
+    track_pipeline_cache_data = true;
+    pipeline_cache_data_calls = 0;
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    assert(strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
+    assert(pipeline_cache_data_calls == 0);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    /* First submitted frame flushes the cache once (size + data query) before teardown. */
+    assert(umber_draw(g, t, &fr, NULL));
+    assert(pipeline_cache_data_calls == 2);
+    assert(find_cache_entry(cold_dir, cache_file, sizeof cache_file));
+    struct stat st_first = {0};
+    assert(stat(cache_file, &st_first) == 0 && st_first.st_size > 0);
+
+    /* Clean frames must not query VkPipelineCache or touch the file. */
+    for (int i = 0; i < 4; i++) {
+        assert(umber_draw(g, t, &fr, NULL));
+    }
+    assert(pipeline_cache_data_calls == 2);
+
+    /* Compiling a later lazy pipeline must not query or overwrite the saved cache. */
+    fr.count = 3;
+    assert(umber_draw(g, t, &fr, NULL));
+    assert(umber_finish(g, NULL));
+    assert(pipeline_cache_data_calls == 2);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    assert(pipeline_cache_data_calls == 2);
+    struct stat st_after = {0};
+    assert(stat(cache_file, &st_after) == 0 && st_after.st_ino == st_first.st_ino &&
+           st_after.st_size == st_first.st_size && st_after.st_mtim.tv_sec == st_first.st_mtim.tv_sec &&
+           st_after.st_mtim.tv_nsec == st_first.st_mtim.tv_nsec);
+
+    /* Warm start (pipeline_cache=loaded) must make zero vkGetPipelineCacheData calls. */
+    pipeline_cache_data_calls = 0;
+    umber_backend *b2 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b2 != NULL);
+    assert(strstr(umber_vulkan_describe(b2), "pipeline_cache=loaded") != NULL);
+    umber *g2 = umber_open(b2, NULL, 0, why, sizeof why);
+    umber_target *t2 = umber_offscreen_target(b2, 32, 32, why, sizeof why);
+    assert(g2 != NULL && t2 != NULL);
+    assert(umber_draw(g2, t2, &fr, NULL));
+    assert(umber_draw(g2, t2, &fr, NULL));
+    assert(umber_finish(g2, NULL));
+    umber_vulkan_validation(b2, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t2);
+    umber_close(g2);
+    umber_backend_close(b2);
+    assert(pipeline_cache_data_calls == 0);
+
+    /* Close-only fallback flushes once when no frames were submitted. */
+    opts.pipeline_cache_dir = close_dir;
+    pipeline_cache_data_calls = 0;
+    umber_backend *b3 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b3 != NULL);
+    umber_backend_close(b3);
+    assert(pipeline_cache_data_calls == 2);
+    assert(find_cache_entry(close_dir, cache_file, sizeof cache_file));
+
+    /* Missing/unwritable cache dir attempts once and does not retry on clean/lazy frames or close. */
+    opts.pipeline_cache_dir = missing_dir;
+    pipeline_cache_data_calls = 0;
+    umber_backend *b4 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b4 != NULL);
+    umber *g4 = umber_open(b4, NULL, 0, why, sizeof why);
+    umber_target *t4 = umber_offscreen_target(b4, 32, 32, why, sizeof why);
+    assert(g4 != NULL && t4 != NULL);
+    fr.count = 1;
+    assert(umber_draw(g4, t4, &fr, NULL));
+    assert(pipeline_cache_data_calls == 2);
+    assert(umber_draw(g4, t4, &fr, NULL));
+    fr.count = 3;
+    assert(umber_draw(g4, t4, &fr, NULL));
+    assert(umber_finish(g4, NULL));
+    umber_vulkan_validation(b4, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t4);
+    umber_close(g4);
+    umber_backend_close(b4);
+    assert(pipeline_cache_data_calls == 2);
+
+    track_pipeline_cache_data = false;
+    remove_cache_dir(cold_dir);
+    remove_cache_dir(close_dir);
+    assert(rmdir(root) == 0);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -1368,6 +1533,7 @@ int main(int argc, char **argv) {
     test_paged_descriptor_pool_reuse();
     test_capture_pipeline_mode_recovery(true);
     test_capture_pipeline_mode_recovery(false);
+    test_pipeline_cache_dirty_tracking();
     printf("test_interpose OK\n");
     return 0;
 }

@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define RGBA(r, g, b, a) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | (uint32_t)(a) << 24)
 
@@ -408,6 +410,135 @@ static void test_pipeline_cache_reload_and_preserve(const char *cache_dir) {
         fclose(f);
         assert(got == strlen(foreign) && strcmp(check, foreign) == 0);
     }
+}
+
+static bool find_pipeline_cache_file(const char *dir, char *out, size_t out_size) {
+    out[0] = '\0';
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return false;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "umber-pipelines-", 16) == 0) {
+            snprintf(out, out_size, "%s/%s", dir, ent->d_name);
+            break;
+        }
+    }
+    closedir(d);
+    return out[0] != '\0';
+}
+
+static bool stat_unchanged(const struct stat *a, const struct stat *b) {
+    return a->st_ino == b->st_ino && a->st_size == b->st_size && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
+static void test_pipeline_cache_settle_flush(const char *cache_dir, const char *tag) {
+    char settle_dir[512], close_dir[512], ro_dir[512], missing_dir[512], cache_file[512];
+    snprintf(settle_dir, sizeof settle_dir, "%s/settle-%s", cache_dir, tag);
+    snprintf(close_dir, sizeof close_dir, "%s/close-only-%s", cache_dir, tag);
+    snprintf(ro_dir, sizeof ro_dir, "%s/readonly-%s", cache_dir, tag);
+    snprintf(missing_dir, sizeof missing_dir, "%s/missing-%s/child", cache_dir, tag);
+    assert(mkdir(settle_dir, 0700) == 0);
+    assert(mkdir(close_dir, 0700) == 0);
+    assert(mkdir(ro_dir, 0700) == 0);
+
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .pipeline_cache_dir = settle_dir,
+        .get_instance_proc_addr = test_vk_proc,
+        .validation = true,
+    };
+    umber_backend *b1 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b1 != NULL);
+    assert(strstr(umber_vulkan_describe(b1), "pipeline_cache=absent") != NULL);
+    umber *g1 = umber_open(b1, NULL, 0, why, sizeof why);
+    umber_target *t1 = umber_offscreen_target(b1, 64, 64, why, sizeof why);
+    assert(g1 != NULL && t1 != NULL);
+
+    umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 64, .h = 64, .colour = RGBA(40, 80, 120, 255)},
+        {.kind = UMBER_LENS, .element = 2, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 0},
+        {.kind = UMBER_PUNCH, .element = 3, .x = 44, .y = 44, .w = 12, .h = 12},
+    };
+    umber_frame fr = {.commands = cmds, .count = 2, .lenses = &lens, .lens_count = 1};
+    assert(umber_draw(g1, t1, &fr, NULL));
+
+    /* Cache file must already exist on disk before teardown so abrupt kills keep warm cache. */
+    assert(find_pipeline_cache_file(settle_dir, cache_file, sizeof cache_file));
+    struct stat st_first = {0};
+    assert(stat(cache_file, &st_first) == 0 && st_first.st_size > 0);
+
+    /* A fresh backend opened while b1 is still alive must load the flushed cache. */
+    umber_backend *b2 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b2 != NULL);
+    assert(strstr(umber_vulkan_describe(b2), "pipeline_cache=loaded") != NULL);
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b2, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_backend_close(b2);
+
+    /* Subsequent clean frames and post-save lazy pipelines must not rewrite the cache file. */
+    for (int i = 0; i < 4; i++) {
+        assert(umber_draw(g1, t1, &fr, NULL));
+    }
+    assert(umber_finish(g1, NULL));
+    struct stat st_now = {0};
+    assert(stat(cache_file, &st_now) == 0 && stat_unchanged(&st_first, &st_now));
+
+    fr.count = 3;
+    assert(umber_draw(g1, t1, &fr, NULL));
+    assert(umber_finish(g1, NULL));
+    assert(stat(cache_file, &st_now) == 0 && stat_unchanged(&st_first, &st_now));
+
+    umber_target_close(t1);
+    umber_close(g1);
+    umber_vulkan_validation(b1, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_backend_close(b1);
+    assert(stat(cache_file, &st_now) == 0 && stat_unchanged(&st_first, &st_now));
+
+    /* Graceful teardown still flushes the cache when no frames were drawn. */
+    opts.pipeline_cache_dir = close_dir;
+    umber_backend *b3 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b3 != NULL);
+    assert(strstr(umber_vulkan_describe(b3), "pipeline_cache=absent") != NULL);
+    umber_backend_close(b3);
+    assert(find_pipeline_cache_file(close_dir, cache_file, sizeof cache_file));
+    umber_backend *b4 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b4 != NULL);
+    assert(strstr(umber_vulkan_describe(b4), "pipeline_cache=loaded") != NULL);
+    umber_backend_close(b4);
+
+    /* Unwritable and missing cache directories must neither crash, leak, nor fail drawing. */
+    assert(chmod(ro_dir, 0500) == 0);
+    const char *bad_dirs[2] = {missing_dir, ro_dir};
+    for (int i = 0; i < 2; i++) {
+        opts.pipeline_cache_dir = bad_dirs[i];
+        umber_backend *bb = umber_vulkan_open(&opts, why, sizeof why);
+        assert(bb != NULL);
+        umber *gb = umber_open(bb, NULL, 0, why, sizeof why);
+        umber_target *tb = umber_offscreen_target(bb, 32, 32, why, sizeof why);
+        assert(gb != NULL && tb != NULL);
+        fr.count = 1;
+        assert(umber_draw(gb, tb, &fr, NULL));
+        assert(umber_draw(gb, tb, &fr, NULL));
+        assert(umber_finish(gb, NULL));
+        umber_target_close(tb);
+        umber_close(gb);
+        umber_vulkan_validation(bb, &errs, &warns);
+        assert(errs == 0 && warns == 0);
+        umber_backend_close(bb);
+    }
+    if (geteuid() != 0) {
+        assert(!find_pipeline_cache_file(ro_dir, cache_file, sizeof cache_file));
+    }
+    assert(chmod(ro_dir, 0700) == 0);
 }
 
 static void test_colour_atlas(const char *regular, const char *emoji) {
@@ -1797,6 +1928,7 @@ int main(int argc, char **argv) {
     }
     test_render_and_inspector(argv[1], argv[2]);
     test_pipeline_cache_reload_and_preserve(argv[2]);
+    test_pipeline_cache_settle_flush(argv[2], "vk13");
     test_reused_atlas_padding();
     test_clipped_glyph_parity_and_no_opkill(argv[1]);
     test_coalesced_takes_and_lens_parity();
@@ -1813,6 +1945,7 @@ int main(int argc, char **argv) {
     }
     test_profile = NOTE_10;
     test_vk11_describe_driver_version();
+    test_pipeline_cache_settle_flush(argv[2], "note10");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
     }

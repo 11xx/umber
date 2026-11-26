@@ -662,9 +662,10 @@ size and FNV-1a hash), then the driver's data. `umber_vulkan_describe` says what
 | `foreign` | a file not umber's, or one that cannot be read | no | no |
 
 Whatever lies there and is not read is left as it is, and umber says once on standard error which
-file it is, for a person to remove. A healthy device saves its cache at teardown, including any
-optional pipelines it used. The cache is written only where the file was absent: whole and synced
-into a file with no name in the cache's directory
+file it is, for a person to remove. A healthy device saves its cache once pipelines compile and a
+frame submits (including any optional pipelines that frame used), or at teardown if still unsaved.
+The cache is written only where the file was absent: whole and synced into a file with no name in
+the cache's directory
 (`O_TMPFILE`), then given its name with `linkat` (`AT_EMPTY_PATH`, or the descriptor's
 `/proc/self/fd` link where that needs privilege), which fails where anything has come to lie there
 meanwhile; a file left unnamed vanishes as its descriptor closes. umber's cache code holds no call
