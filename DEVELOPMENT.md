@@ -230,7 +230,7 @@ a fold, as a timeline's range draws in around a stretch it folds away: at the ta
 `fold` each side lies `waist` pixels inside the box, easing back to it over `span` pixels above and
 below. The outline there is the box's signed distance plus `waist (1 - t^2)^2`, `t` the row's
 distance from the fold over the span, divided by its change across a pixel, so its edge keeps the
-coverage of a distance and its rim bends and scatters along the drawn-in edge. Lenses past 64 MiB of blur textures
+coverage of a distance and its rim bends and scatters along the drawn-in edge. Lenses past 128 MiB of blur textures
 in a frame draw their fallbacks. `umber_faults` draws lenses with deliberate faults, so a judge of
 their quality can be shown catching each: the dither left out, averaging down four times too far,
 averaging down by one read a texel without the tent, and the blur left out.

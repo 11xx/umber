@@ -94,9 +94,9 @@ typedef struct umber_face {
 enum {
     UMBER_SPANS = 7,
     UMBER_STAT_KINDS = 9,
-    UMBER_MAX_PASSES = 192,
+    UMBER_MAX_PASSES = 320,
     UMBER_MAX_ELEMENTS = 512,
-    UMBER_MAX_LENS_ROWS = 64,
+    UMBER_MAX_LENS_ROWS = 128,
 };
 
 typedef enum umber_stat_kind {

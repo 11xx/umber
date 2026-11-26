@@ -1108,6 +1108,68 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     umber_backend_close(b);
 }
 
+static void test_lens_capacity_and_budget(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 256, 256, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_recording(g, UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
+
+    /* 64 small lenses all draw as glass (exercising bits 32..63 of taken); a 65th falls back. */
+    umber_lens lenses[65];
+    umber_command cmds[1 + 65 * 2];
+    cmds[0] = (umber_command){.kind = UMBER_FILL, .element = 1, .w = 256, .h = 256, .colour = RGBA(40, 80, 140, 255)};
+    for (uint32_t i = 0; i < 65; i++) {
+        float x = (float)((i % 8) * 30 + 4);
+        float y = (float)((i / 8) * 28 + 4);
+        lenses[i] = (umber_lens){.deviation = 2.0f, .opacity = 1.0f, .tint = {1, 1, 1, 0.2f},
+                                 .backdrop = 1, .fallbacks = 1};
+        cmds[1 + i * 2] = (umber_command){
+            .kind = UMBER_LENS, .element = 10 + i, .x = x, .y = y, .w = 24, .h = 22, .ref = i};
+        cmds[2 + i * 2] = (umber_command){
+            .kind = UMBER_FILL, .element = 10 + i, .x = x, .y = y, .w = 24, .h = 22, .colour = RGBA(255, 0, 255, 255)};
+    }
+    umber_frame fr65 = {.commands = cmds, .count = 1 + 65 * 2, .lenses = lenses, .lens_count = 65,
+                        .clear = RGBA(10, 10, 10, 255)};
+    assert(umber_draw(g, t, &fr65, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 64 && rec->lens_fallbacks == 1);
+    assert(rec->lens_row_count == 65);
+    for (uint32_t i = 0; i < 64; i++) {
+        assert(rec->lens_rows[i].outcome == UMBER_LENS_GLASS);
+    }
+    assert(rec->lens_rows[64].outcome == UMBER_LENS_TOO_MANY);
+
+    /* Past 64 MiB but under 128 MiB: 16 lenses of 600x600 at deviation=1 (~88 MiB total) draw as glass. */
+    umber_lens mid_lenses[16];
+    umber_command mid_cmds[1 + 16 * 2];
+    mid_cmds[0] = cmds[0];
+    for (uint32_t i = 0; i < 16; i++) {
+        mid_lenses[i] = (umber_lens){.deviation = 1.0f, .opacity = 1.0f, .tint = {1, 1, 1, 0.2f},
+                                     .backdrop = 1, .fallbacks = 1};
+        mid_cmds[1 + i * 2] = (umber_command){
+            .kind = UMBER_LENS, .element = 200 + i, .x = 0, .y = 0, .w = 600, .h = 600, .ref = i};
+        mid_cmds[2 + i * 2] = (umber_command){
+            .kind = UMBER_FILL, .element = 200 + i, .x = 0, .y = 0, .w = 600, .h = 600, .colour = RGBA(0, 255, 0, 255)};
+    }
+    umber_frame mid_fr = {.commands = mid_cmds, .count = 1 + 16 * 2, .lenses = mid_lenses, .lens_count = 16,
+                          .clear = RGBA(10, 10, 10, 255)};
+    assert(umber_draw(g, t, &mid_fr, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 16 && rec->lens_fallbacks == 0);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -1125,6 +1187,7 @@ int main(int argc, char **argv) {
     test_clear_folding_and_border_polish();
     test_lens_rim_curve_and_tight_load();
     test_lens_noise_exact_and_bindless_batch();
+    test_lens_capacity_and_budget();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -1141,6 +1204,7 @@ int main(int argc, char **argv) {
     test_clear_folding_and_border_polish();
     test_lens_rim_curve_and_tight_load();
     test_lens_noise_exact_and_bindless_batch();
+    test_lens_capacity_and_budget();
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n", max_channel_delta);
     test_profile = EXTENSIONS_11;

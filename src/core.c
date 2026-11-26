@@ -14,7 +14,7 @@
 
 enum {
     LARGEST_FACTOR = 16,
-    LENS_BUDGET = 64 << 20, /* blur textures a frame's lenses may hold together */
+    LENS_BUDGET = 128 << 20, /* blur textures a frame's lenses may hold together */
     PREPARED_MOST = 4096, /* max side for umber_prepare's offscreen target */
     KEPT_RECORDS = 4, /* ring of recent frame records kept for overlays */
     OVER_TEXT_BLOCK = 64 << 10,
@@ -1070,7 +1070,8 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
 static intake_status intake_frame_commands(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov,
                                            const planned *lenses, bool split, uint32_t *first, umber_pipeline *pipe,
                                            int tw, int th, bool defer_fold, clear_fold *cf) {
-    uint32_t taken = 0, skip = 0, unturned = 0;
+    uint64_t taken = 0;
+    uint32_t skip = 0, unturned = 0;
     turn turning = {0};
     bool folded = false;
     bool timed = (r->recorded & UMBER_RECORD_ELEMENTS) != 0;
@@ -1078,7 +1079,7 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
     uint64_t since = timed ? now_ns() : 0;
     for (uint32_t k = 0; k <= frame->count; k++) {
         for (uint32_t l = 0; l < lenses->count; l++) {
-            if (lenses->backdrop[l] != k || (taken & (1u << l))) {
+            if (lenses->backdrop[l] != k || (taken & (1ull << l))) {
                 continue;
             }
             if (!end_draw_to(g, first, g->instance_count, *pipe)) {
@@ -1089,7 +1090,7 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
                 return starved(g, "passes");
             }
             *o = (umber_op){.kind = UMBER_OP_TAKE, .take = lenses->takes[l]};
-            taken |= 1u << l;
+            taken |= 1ull << l;
         }
         if (k == frame->count) {
             break;

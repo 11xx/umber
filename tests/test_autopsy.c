@@ -1029,13 +1029,13 @@ static void test_turn_lens_fallback_pixel_parity(void) {
     umber_capture cap4 = {.width = 128, .height = 96, .frames = &fr4, .frame_count = 1};
     umber_capture cap5 = {.width = 128, .height = 96, .frames = &fr5, .frame_count = 1};
 
-    /* Budget-fallback fixture: 2100x2100 lens at deviation=1 exceeds 64 MiB LENS_BUDGET -> falls back on glass Vulkan.
+    /* Budget-fallback fixture: 3000x3000 lens at deviation=1 exceeds 128 MiB LENS_BUDGET -> falls back on glass Vulkan.
      */
     umber_lens huge_lens = {
         .deviation = 1.0f, .opacity = 1.0f, .tint = {1.0f, 1.0f, 1.0f, 0.25f}, .backdrop = 1, .fallbacks = 1};
     umber_command bud4[4] = {
         {.kind = UMBER_TURN, .element = 1, .x = 64, .y = 28, .w = 32, .h = 32, .p = {30.0f}, .ref = 3},
-        {.kind = UMBER_LENS, .element = 2, .x = 0, .y = 0, .w = 2100, .h = 2100, .ref = 0},
+        {.kind = UMBER_LENS, .element = 2, .x = 0, .y = 0, .w = 3000, .h = 3000, .ref = 0},
         {.kind = UMBER_TURN, .element = 2, .x = 64, .y = 28, .w = 32, .h = 32, .p = {-35.0f}, .ref = 1},
         {.kind = UMBER_FILL, .element = 3, .x = 64, .y = 28, .w = 32, .h = 32, .colour = RGBA(240, 60, 40, 255)},
     };
@@ -1706,7 +1706,7 @@ static void test_deterministic_mock_backend(void) {
     assert(saw_complete_9000);
     umber_autopsy_free(&rep);
 
-    /* 5h2. Past UMBER_MAX_LENS_ROWS (64 inactive lenses + 1 glass lens), skipped fallback #9000 stays complete. */
+    /* 5h2. Past UMBER_MAX_LENS_ROWS (128 inactive lenses + 1 glass lens), skipped fallback #9000 stays complete. */
     umber_command eight_9000[8];
     for (uint32_t i = 0; i < 8; i++) {
         eight_9000[i] = (umber_command){.kind = UMBER_FILL,
@@ -1721,20 +1721,21 @@ static void test_deterministic_mock_backend(void) {
         {.deviation = 4.0f, .opacity = 0.0f, .backdrop = 1, .fallbacks = 0},
         {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 1, .fallbacks = 1},
     };
-    umber_command over_lens_rows[512 + 1 + 64 + 2];
+    umber_command over_lens_rows[512 + 1 + UMBER_MAX_LENS_ROWS + 2];
     memcpy(over_lens_rows, exact512, sizeof exact512);
     over_lens_rows[512] = (umber_command){
         .kind = UMBER_FILL, .element = 513, .x = 0, .y = 0, .w = 2.0f, .h = 2.0f, .colour = RGBA(9, 9, 9, 255)};
-    for (uint32_t i = 0; i < 64; i++) {
+    for (uint32_t i = 0; i < UMBER_MAX_LENS_ROWS; i++) {
         over_lens_rows[513 + i] =
             (umber_command){.kind = UMBER_LENS, .element = 1, .x = 8, .y = 8, .w = 16, .h = 16, .ref = 0};
     }
-    over_lens_rows[577] = (umber_command){.kind = UMBER_LENS, .element = 1, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 1};
-    over_lens_rows[578] = (umber_command){
+    over_lens_rows[513 + UMBER_MAX_LENS_ROWS] =
+        (umber_command){.kind = UMBER_LENS, .element = 1, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 1};
+    over_lens_rows[514 + UMBER_MAX_LENS_ROWS] = (umber_command){
         .kind = UMBER_FILL, .element = 9000, .x = 8, .y = 8, .w = 32.0f, .h = 32.0f, .colour = RGBA(5, 5, 5, 255)};
     umber_frame lr_fr[2] = {
         {.commands = eight_9000, .count = 8},
-        {.commands = over_lens_rows, .count = 579, .lenses = lenses65, .lens_count = 2},
+        {.commands = over_lens_rows, .count = 515 + UMBER_MAX_LENS_ROWS, .lenses = lenses65, .lens_count = 2},
     };
     umber_capture lr_cap = {.width = 512, .height = 512, .frames = lr_fr, .frame_count = 2};
     assert(umber_autopsy_run(g, t, &lr_cap, &big_opts, &rep, why, sizeof why) == 1);
