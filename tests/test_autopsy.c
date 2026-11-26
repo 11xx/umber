@@ -2862,6 +2862,120 @@ static void test_overflow_oom_rejection(void) {
 }
 #endif
 
+static void write_small_text(const char *path, const char *text) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(text, 1, strlen(text), fp) == strlen(text));
+    assert(fclose(fp) == 0);
+}
+
+static void test_interleaved_clock_overdraw_and_untagged(const char *font_path, const char *dir) {
+    char clk_hz[512], clk_khz[512], clk_dpm[512];
+    snprintf(clk_hz, sizeof clk_hz, "%s/clk_hz.txt", dir);
+    snprintf(clk_khz, sizeof clk_khz, "%s/clk_khz.txt", dir);
+    snprintf(clk_dpm, sizeof clk_dpm, "%s/clk_dpm.txt", dir);
+    write_small_text(clk_hz, "500000000\n");
+    write_small_text(clk_khz, "250000\n");
+    write_small_text(clk_dpm, "0: 300Mhz \n1: 1450Mhz *\n");
+    assert(fabs(umber_autopsy_sample_gpu_mhz(clk_hz) - 500.0) < 0.01);
+    assert(fabs(umber_autopsy_sample_gpu_mhz(clk_khz) - 250.0) < 0.01);
+    assert(fabs(umber_autopsy_sample_gpu_mhz(clk_dpm) - 1450.0) < 0.01);
+
+    char why[512] = "";
+    umber_vulkan_options vopts = {.frames_in_flight = 2, .validation = true, .cpu = true, .cpu_lenses = true};
+    umber_backend *b = umber_vulkan_open(&vopts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 200, 120, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    umber_lens lens = {
+        .deviation = 8.0f,
+        .reach = 6.0f,
+        .band = 10.0f,
+        .scatter = 1.0f,
+        .vivid = 0.1f,
+        .opacity = 1.0f,
+        .tint = {0.9f, 0.95f, 1.0f, 0.2f},
+        .backdrop = 1,
+        .fallbacks = 1,
+    };
+    umber_command tagged_cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .w = 200, .h = 120, .colour = RGBA(30, 40, 60, 255)},
+        {.kind = UMBER_LENS, .element = 2, .x = 20, .y = 20, .w = 160, .h = 80, .radii = {12, 12, 12, 12}, .ref = 0},
+        {.kind = UMBER_FILL,
+         .element = 2,
+         .x = 20,
+         .y = 20,
+         .w = 160,
+         .h = 80,
+         .radii = {12, 12, 12, 12},
+         .colour = RGBA(40, 50, 70, 220)},
+    };
+    umber_frame tagged_fr = {.commands = tagged_cmds, .count = 3, .lenses = &lens, .lens_count = 1};
+    umber_face face = {.path = font_path, .weight = 400};
+    umber_capture cap = {
+        .width = 200, .height = 120, .faces = &face, .face_count = 1, .frames = &tagged_fr, .frame_count = 1};
+
+    umber_autopsy_slot slots[2] = {
+        {.core = g,
+         .target = t,
+         .options = {.rounds = 3,
+                     .warmup = 1,
+                     .glass = UMBER_GLASS_FULL,
+                     .profile_name = "vk13/full",
+                     .gpu_clock_path = clk_hz}},
+        {.core = g,
+         .target = t,
+         .options = {.rounds = 3,
+                     .warmup = 1,
+                     .glass = UMBER_GLASS_FALLBACK,
+                     .profile_name = "vk13/fallback",
+                     .gpu_clock_path = clk_khz}},
+    };
+    umber_autopsy_report reps[2] = {0};
+    assert(umber_autopsy_run_interleaved(slots, 2, &cap, reps, why, sizeof why) == 1);
+    assert(reps[0].has_tagged_elements && reps[1].has_tagged_elements);
+    assert(reps[0].clock_available && fabs(reps[0].gpu_clock_p50_mhz - 500.0) < 0.01);
+    assert(reps[1].clock_available && fabs(reps[1].gpu_clock_p50_mhz - 250.0) < 0.01);
+    assert(reps[0].full.lenses == 1 && reps[1].full.lenses == 0 && reps[1].full.lens_fallbacks == 1);
+    assert(reps[0].full_gpu_cycles > 0.0 && reps[1].full_gpu_cycles > 0.0);
+
+    size_t jlen = umber_autopsy_json(&reps[0], NULL, 0);
+    char *jbuf = malloc(jlen + 1);
+    assert(jbuf != NULL && umber_autopsy_json(&reps[0], jbuf, jlen + 1) == jlen);
+    assert(strstr(jbuf, "\"overdraw_x\":") != NULL && strstr(jbuf, "\"has_tagged_elements\":true") != NULL);
+    umber_autopsy_report parsed = {0};
+    assert(umber_autopsy_parse_json(jbuf, jlen, &parsed, why, sizeof why) == 1);
+    assert(parsed.clock_available && fabs(parsed.gpu_clock_p50_mhz - 500.0) < 0.01 && parsed.has_tagged_elements);
+    free(jbuf);
+
+    umber_autopsy_diff_report diff = {0};
+    assert(umber_autopsy_diff(&parsed, &reps[1], &diff, why, sizeof why) == 1);
+    assert(diff.clock_available && diff.dvfs_warning && fabs(diff.clock_drift_pct - (-50.0)) < 0.01);
+    assert(diff.full_gpu_cycles.has_pct);
+    umber_autopsy_diff_free(&diff);
+    umber_autopsy_free(&parsed);
+    umber_autopsy_free(&reps[0]);
+    umber_autopsy_free(&reps[1]);
+
+    umber_command untagged_cmds[] = {
+        {.kind = UMBER_FILL, .element = 0, .w = 200, .h = 120, .colour = RGBA(30, 40, 60, 255)},
+    };
+    umber_frame untagged_fr = {.commands = untagged_cmds, .count = 1};
+    umber_capture ucap = {.width = 200, .height = 120, .frames = &untagged_fr, .frame_count = 1};
+    umber_autopsy_options uopts = {.rounds = 2, .warmup = 1};
+    umber_autopsy_report urep = {0};
+    assert(umber_autopsy_run(g, t, &ucap, &uopts, &urep, why, sizeof why) == 1);
+    assert(!urep.has_tagged_elements && urep.element_count == 0);
+    umber_autopsy_free(&urep);
+
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("test_interleaved_clock_overdraw_and_untagged OK");
+}
+
 int main(int argc, char **argv) {
 #ifdef UMBER_TEST_WRAP_CALLOC
     if (argc == 2 && strcmp(argv[1], "--test-overflow-oom") == 0) {
@@ -2884,6 +2998,7 @@ int main(int argc, char **argv) {
     test_deterministic_mock_backend();
     test_json_codec_and_diff_presence();
     test_autopsy_ablation_json_and_diff(argv[1]);
+    test_interleaved_clock_overdraw_and_untagged(argv[1], argv[2]);
     test_overflow_pass_attribution_vulkan();
     puts("test_autopsy OK");
     return 0;

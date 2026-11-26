@@ -50,6 +50,8 @@ typedef struct cli_opts {
     uint32_t only_elems[MAX_FILTER_IDS];
     uint32_t only_elem_count;
     const char *json_out;
+    const char *gpu_clock_path;
+    bool sequential;
     profile_spec profiles[MAX_PROFILES];
     uint32_t profile_count;
     umber_glass glasses[MAX_GLASSES];
@@ -79,6 +81,8 @@ static void print_usage(FILE *fp) {
                 "  --validation               enable Khronos validation layer\n"
                 "  --without prim=KIND|element=ID  exclude primitive kind or element (repeatable)\n"
                 "  --only prim=KIND|element=ID     include only primitive kind or element (repeatable)\n"
+                "  --gpu-clock-path PATH      read GPU frequency from PATH instead of sysfs auto-detect\n"
+                "  --sequential               run compare profiles sequentially instead of interleaved\n"
                 "  --json OUT.json            write JSON report ('-' for stdout)\n");
 }
 
@@ -288,6 +292,14 @@ static bool parse_common_opt_item(int argc, char **argv, int *i, cli_opts *o, co
         if (*i + 1 >= argc || !parse_filter_arg(argv[++(*i)], true, o)) {
             return false;
         }
+    } else if (strcmp(a, "--gpu-clock-path") == 0) {
+        if (*i + 1 >= argc) {
+            fprintf(stderr, "error: --gpu-clock-path requires a file path\n");
+            return false;
+        }
+        o->gpu_clock_path = argv[++(*i)];
+    } else if (strcmp(a, "--sequential") == 0) {
+        o->sequential = true;
     } else if (strcmp(a, "--json") == 0) {
         if (*i + 1 >= argc) {
             fprintf(stderr, "error: --json requires an output path\n");
@@ -347,7 +359,28 @@ static double us(double ns) {
     return ns / 1000.0;
 }
 
+static void format_effective_profile(const char *req_name, const char *backend_desc, umber_glass glass, char out[64]) {
+    const char *gname = umber_autopsy_glass_name(glass);
+    if (strcmp(req_name, "vk13") == 0 && backend_desc != NULL) {
+        bool dyn = strstr(backend_desc, "rendering=dynamic") != NULL;
+        bool s2 = strstr(backend_desc, "sync=sync2") != NULL;
+        bool bl = strstr(backend_desc, "textures=bindless") != NULL;
+        bool pd = strstr(backend_desc, "lens_descriptors=push") != NULL;
+        if (!dyn && !s2 && !bl && !pd) {
+            snprintf(out, 64, "vk11(req:vk13)/%s", gname);
+            return;
+        }
+        if (!(dyn && s2 && bl && pd)) {
+            snprintf(out, 64, "vk-compat(req:vk13)/%s", gname);
+            return;
+        }
+    }
+    snprintf(out, 64, "%s/%s", req_name, gname);
+}
+
 static void print_report_summary(const umber_autopsy_report *r) {
+    double vp_px = (double)r->width * (double)r->height;
+    double overdraw = vp_px > 0.0 ? (double)r->full.total_pixels / vp_px : 0.0;
     printf("umber-autopsy  profile=%s  glass=%s  viewport=%dx%d  frames=%u  rounds=%u  warmup=%u\n", r->profile,
            umber_autopsy_glass_name(r->glass), r->width, r->height, r->frame_count, r->rounds, r->warmup);
     if (r->backend[0] != '\0') {
@@ -367,10 +400,18 @@ static void print_report_summary(const umber_autopsy_report *r) {
         printf("  scene  GPU      n/a                                        CPU %7.1f us\n",
                us(r->audit.scene_cpu_ns));
     }
-    printf("  counts cmds=%u inst=%u draws=%u pipe=%u desc=%u breaks=%u lenses=%u fb=%u px=%llu up=%lluB\n",
+    if (r->clock_available) {
+        printf("  clock  GPU p50=%.1f MHz (min=%.1f  max=%.1f)", r->gpu_clock_p50_mhz, r->gpu_clock_min_mhz,
+               r->gpu_clock_max_mhz);
+        if (r->gpu_available) {
+            printf("  full=%.1f kcyc  scene=%.1f kcyc", r->full_gpu_cycles / 1000.0, r->scene_gpu_cycles / 1000.0);
+        }
+        printf("%s\n", r->dvfs_drift ? "  [DVFS DRIFT WARNING]" : "");
+    }
+    printf("  counts cmds=%u inst=%u draws=%u pipe=%u desc=%u breaks=%u lenses=%u fb=%u px=%llu (%.2fx) up=%lluB\n",
            r->full.commands, r->full.instances, r->full.draws, r->full.pipeline_binds, r->full.descriptor_binds,
            r->full.pass_breaks, r->full.lenses, r->full.lens_fallbacks, (unsigned long long)r->full.total_pixels,
-           (unsigned long long)r->full.bytes_uploaded);
+           overdraw, (unsigned long long)r->full.bytes_uploaded);
     if (r->gpu_available) {
         printf("\nGPU Passes (p50 / p95 us):\n");
         for (int p = 0; p < UMBER_AUTOPSY_PASS_COUNT; p++) {
@@ -388,25 +429,57 @@ static void print_report_summary(const umber_autopsy_report *r) {
     printf("\n");
 }
 
-static void print_report_ablations(const umber_autopsy_report *r) {
+static void print_lens_breakdown(const umber_autopsy_report *r) {
+    if (!r->gpu_available) {
+        return;
+    }
+    const umber_autopsy_primitive *lp = NULL;
+    for (uint32_t i = 0; i < r->primitive_count; i++) {
+        if (r->primitives[i].kind == UMBER_LENS) {
+            lp = &r->primitives[i];
+            break;
+        }
+    }
+    if (lp == NULL) {
+        return;
+    }
+    double down = lp->pass_delta_gpu_ns[UMBER_AUTOPSY_PASS_LENS_DOWN];
+    double bx = lp->pass_delta_gpu_ns[UMBER_AUTOPSY_PASS_LENS_BLUR_X];
+    double by = lp->pass_delta_gpu_ns[UMBER_AUTOPSY_PASS_LENS_BLUR_Y];
+    double blur = down + bx + by;
+    double main_d = lp->pass_delta_gpu_ns[UMBER_AUTOPSY_PASS_MAIN];
+    printf("\nLens Breakdown (ablation pass attribution, %u lenses, %+d breaks):\n", r->full.lenses,
+           lp->pass_breaks_delta);
+    printf("  blur passes    %8.1f us  (down=%.1f  blur-x=%.1f  blur-y=%.1f)\n", us(blur), us(down), us(bx), us(by));
+    printf("  break+comp     %8.1f us  (main pass delta: tile store/load + composite)\n", us(main_d));
+    printf("  total lens     %8.1f us\n", us(lp->delta_gpu_ns));
+}
+
+static void print_report_ablations(const umber_autopsy_report *r, bool no_elements) {
     double scene_g = r->audit.scene_gpu_ns;
+    double vp_px = (double)r->width * (double)r->height;
     if (r->primitive_count > 0) {
         printf("\nPrimitive-Kind Leave-One-Out Ablation:\n");
-        printf("  %-10s %6s %10s %10s %7s %7s %10s %6s\n", "kind", "inst", "pixels", "dGPU(us)", "MAD", "%scene",
-               "dCPU(us)", "dDraw");
+        printf("  %-10s %6s %10s %6s %7s %10s %7s %7s %7s %10s %6s\n", "kind", "inst", "pixels", "ovdrw", "kpx/i",
+               "dGPU(us)", "MAD", "%scene", "us/Mpx", "dCPU(us)", "dDraw");
         for (uint32_t i = 0; i < r->primitive_count; i++) {
             const umber_autopsy_primitive *p = &r->primitives[i];
+            double ov = vp_px > 0.0 ? (double)p->pixels / vp_px : 0.0;
+            double kpx = p->instances > 0 ? ((double)p->pixels / 1000.0) / (double)p->instances : 0.0;
             if (r->gpu_available) {
                 double pct = scene_g > 0.0 ? 100.0 * p->delta_gpu_ns / scene_g : 0.0;
-                printf("  %-10s %6u %10llu %10.1f %7.1f %6.1f%% %10.1f %+6d\n", umber_autopsy_kind_name(p->kind),
-                       p->instances, (unsigned long long)p->pixels, us(p->delta_gpu_ns), us(p->delta_gpu_mad_ns), pct,
-                       us(p->delta_cpu_ns), p->draws_delta);
+                double us_mpx = p->pixels > 0 ? us(p->delta_gpu_ns) / ((double)p->pixels / 1e6) : 0.0;
+                printf("  %-10s %6u %10llu %5.2fx %7.1f %10.1f %7.1f %6.1f%% %7.1f %10.1f %+6d\n",
+                       umber_autopsy_kind_name(p->kind), p->instances, (unsigned long long)p->pixels, ov, kpx,
+                       us(p->delta_gpu_ns), us(p->delta_gpu_mad_ns), pct, us_mpx, us(p->delta_cpu_ns), p->draws_delta);
             } else {
-                printf("  %-10s %6u %10llu %10s %7s %7s %10.1f %+6d\n", umber_autopsy_kind_name(p->kind), p->instances,
-                       (unsigned long long)p->pixels, "n/a", "n/a", "n/a", us(p->delta_cpu_ns), p->draws_delta);
+                printf("  %-10s %6u %10llu %5.2fx %7.1f %10s %7s %7s %7s %10.1f %+6d\n",
+                       umber_autopsy_kind_name(p->kind), p->instances, (unsigned long long)p->pixels, ov, kpx, "n/a",
+                       "n/a", "n/a", "n/a", us(p->delta_cpu_ns), p->draws_delta);
             }
         }
     }
+    print_lens_breakdown(r);
     if (r->element_count > 0) {
         printf("\nElement Leave-One-Out Ablation (top %u%s):\n", r->element_count,
                r->elements_truncated ? ", overflow scanned" : "");
@@ -425,12 +498,23 @@ static void print_report_ablations(const umber_autopsy_report *r) {
                        "n/a", us(e->delta_cpu_ns));
             }
         }
+    } else if (!no_elements && !r->has_tagged_elements) {
+        printf("\nElements: none (capture has 0 tagged elements; record with element owner IDs for per-widget "
+               "attribution)\n");
     }
-    printf("\nAudit: prim_gpu=%.1f%% prim_cpu=%.1f%% elem_gpu=%.1f%% elem_cpu=%.1f%% rel_mad=%.1f%% noisy=%s\n",
-           100.0 * r->audit.prim_accounted_gpu, 100.0 * r->audit.prim_accounted_cpu,
-           100.0 * r->audit.elem_accounted_gpu, 100.0 * r->audit.elem_accounted_cpu,
-           100.0 * (r->gpu_available ? r->audit.median_rel_mad_gpu : r->audit.median_rel_mad_cpu),
-           r->audit.noisy ? "yes" : "no");
+    if (!r->has_tagged_elements && r->element_count == 0) {
+        printf("\nAudit: prim_gpu=%.1f%% prim_cpu=%.1f%% elem_gpu=n/a(untagged) elem_cpu=n/a(untagged) rel_mad=%.1f%% "
+               "noisy=%s\n",
+               100.0 * r->audit.prim_accounted_gpu, 100.0 * r->audit.prim_accounted_cpu,
+               100.0 * (r->gpu_available ? r->audit.median_rel_mad_gpu : r->audit.median_rel_mad_cpu),
+               r->audit.noisy ? "yes" : "no");
+    } else {
+        printf("\nAudit: prim_gpu=%.1f%% prim_cpu=%.1f%% elem_gpu=%.1f%% elem_cpu=%.1f%% rel_mad=%.1f%% noisy=%s\n",
+               100.0 * r->audit.prim_accounted_gpu, 100.0 * r->audit.prim_accounted_cpu,
+               100.0 * r->audit.elem_accounted_gpu, 100.0 * r->audit.elem_accounted_cpu,
+               100.0 * (r->gpu_available ? r->audit.median_rel_mad_gpu : r->audit.median_rel_mad_cpu),
+               r->audit.noisy ? "yes" : "no");
+    }
 }
 
 static void print_diff_row(const char *label, const umber_autopsy_delta *d, bool in_base, bool in_cand, bool base_avail,
@@ -479,6 +563,14 @@ static void print_diff_table(const umber_autopsy_diff_report *d) {
     print_diff_row("scene CPU", &d->scene_cpu, true, true, true, true);
     printf("  counts delta: draws=%+lld pipe=%+lld desc=%+lld breaks=%+lld\n", (long long)d->draws_delta,
            (long long)d->pipeline_binds_delta, (long long)d->descriptor_binds_delta, (long long)d->pass_breaks_delta);
+    if (d->clock_available) {
+        printf("  clock: %.1f -> %.1f MHz (%+.1f%%)%s\n", d->clock_base_mhz, d->clock_candidate_mhz, d->clock_drift_pct,
+               d->dvfs_warning ? "  [DVFS WARNING]" : "");
+        if (gpu && d->full_gpu_cycles.has_pct) {
+            printf("  cycles (freq-norm): full=%+.1f%%  scene=%+.1f%%\n", d->full_gpu_cycles.delta_pct,
+                   d->scene_gpu_cycles.has_pct ? d->scene_gpu_cycles.delta_pct : 0.0);
+        }
+    }
     if (bg || cg) {
         printf("\nPasses:\n");
         for (int p = 0; p < UMBER_AUTOPSY_PASS_COUNT; p++) {
@@ -530,8 +622,9 @@ static bool run_single_profile(const umber_capture *cap, const cli_opts *o, cons
         umber_backend_close(b);
         return false;
     }
+    const char *bdesc = umber_vulkan_describe(b);
     char label[64];
-    snprintf(label, sizeof label, "%s/%s", prof->name, umber_autopsy_glass_name(glass));
+    format_effective_profile(prof->name, bdesc, glass, label);
     umber_autopsy_options aopts = {
         .rounds = o->rounds,
         .warmup = o->warmup,
@@ -552,7 +645,8 @@ static bool run_single_profile(const umber_capture *cap, const cli_opts *o, cons
                 .only_element_count = o->only_elem_count,
             },
         .profile_name = label,
-        .backend_desc = umber_vulkan_describe(b),
+        .backend_desc = bdesc,
+        .gpu_clock_path = o->gpu_clock_path,
     };
     bool ok = umber_autopsy_run(g, t, cap, &aopts, out, why, sizeof why) == 1;
     if (!ok) {
@@ -610,7 +704,7 @@ static int cmd_run(int argc, char **argv) {
     }
     if (o.json_out == NULL || strcmp(o.json_out, "-") != 0) {
         print_report_summary(&rep);
-        print_report_ablations(&rep);
+        print_report_ablations(&rep, o.no_elements);
         if (!flush_stdout_ok()) {
             umber_autopsy_free(&rep);
             return 1;
@@ -688,6 +782,103 @@ static bool resolve_compare_matrix(cli_opts *o) {
     return true;
 }
 
+static bool run_compare_interleaved(const umber_capture *cap, const cli_opts *o, umber_autopsy_report *runs,
+                                    uint32_t *done_out) {
+    uint32_t pcnt = o->profile_count;
+    uint32_t total = pcnt * o->glass_count;
+    umber_backend *backends[MAX_PROFILES] = {0};
+    umber *cores[MAX_PROFILES] = {0};
+    umber_target *targets[MAX_PROFILES] = {0};
+    umber_autopsy_slot slots[MAX_PROFILES * MAX_GLASSES];
+    char labels[MAX_PROFILES * MAX_GLASSES][64];
+    char why[512] = "";
+    bool ok = true;
+    for (uint32_t pi = 0; ok && pi < pcnt; pi++) {
+        umber_vulkan_options vopts = {
+            .frames_in_flight = 2,
+            .validation = o->validation,
+            .cpu = o->cpu,
+            .cpu_lenses = o->cpu_lenses,
+            .compat_flags = o->profiles[pi].compat_flags,
+        };
+        backends[pi] = umber_vulkan_open(&vopts, why, sizeof why);
+        if (backends[pi] == NULL) {
+            fprintf(stderr, "error: umber_vulkan_open (%s): %s\n", o->profiles[pi].name, why);
+            ok = false;
+            break;
+        }
+        cores[pi] = umber_open(backends[pi], NULL, 0, why, sizeof why);
+        targets[pi] =
+            cores[pi] != NULL ? umber_offscreen_target(backends[pi], cap->width, cap->height, why, sizeof why) : NULL;
+        if (cores[pi] == NULL || targets[pi] == NULL) {
+            fprintf(stderr, "error: core/target open (%s): %s\n", o->profiles[pi].name, why);
+            ok = false;
+        }
+    }
+    if (ok) {
+        uint32_t idx = 0;
+        for (uint32_t pi = 0; pi < pcnt; pi++) {
+            const char *bdesc = umber_vulkan_describe(backends[pi]);
+            for (uint32_t gi = 0; gi < o->glass_count; gi++) {
+                format_effective_profile(o->profiles[pi].name, bdesc, o->glasses[gi], labels[idx]);
+                slots[idx] = (umber_autopsy_slot){
+                    .core = cores[pi],
+                    .target = targets[pi],
+                    .options =
+                        {
+                            .rounds = o->rounds,
+                            .warmup = o->warmup,
+                            .warmup_disabled = o->warmup_set && o->warmup == 0,
+                            .top_elements = o->top_elements,
+                            .all_elements = o->all_elements,
+                            .no_primitives = o->no_primitives,
+                            .no_elements = o->no_elements,
+                            .seed = o->seed,
+                            .glass = o->glasses[gi],
+                            .filter =
+                                {
+                                    .without_kinds = o->without_kinds,
+                                    .only_kinds = o->only_kinds,
+                                    .without_elements = o->without_elems,
+                                    .without_element_count = o->without_elem_count,
+                                    .only_elements = o->only_elems,
+                                    .only_element_count = o->only_elem_count,
+                                },
+                            .profile_name = labels[idx],
+                            .backend_desc = bdesc,
+                            .gpu_clock_path = o->gpu_clock_path,
+                        },
+                };
+                idx++;
+            }
+        }
+        ok = umber_autopsy_run_interleaved(slots, total, cap, runs, why, sizeof why) == 1;
+        if (!ok) {
+            fprintf(stderr, "error: interleaved autopsy run: %s\n", why);
+        }
+    }
+    for (uint32_t pi = 0; pi < pcnt; pi++) {
+        umber_target_close(targets[pi]);
+        umber_close(cores[pi]);
+        if (backends[pi] != NULL) {
+            uint32_t errs = 0, warns = 0;
+            umber_vulkan_validation(backends[pi], &errs, &warns);
+            umber_backend_close(backends[pi]);
+            if (o->validation && (errs > 0 || warns > 0)) {
+                fprintf(stderr, "error: Vulkan validation reported %u errors, %u warnings\n", errs, warns);
+                ok = false;
+            }
+        }
+    }
+    *done_out = ok ? total : 0;
+    if (!ok) {
+        for (uint32_t i = 0; i < total; i++) {
+            umber_autopsy_free(&runs[i]);
+        }
+    }
+    return ok;
+}
+
 static int cmd_compare(int argc, char **argv) {
     cli_opts o = {0};
     const char *path = NULL;
@@ -712,13 +903,17 @@ static int cmd_compare(int argc, char **argv) {
     }
     uint32_t done = 0;
     bool ok = true;
-    for (uint32_t pi = 0; ok && pi < o.profile_count; pi++) {
-        for (uint32_t gi = 0; ok && gi < o.glass_count; gi++) {
-            ok = run_single_profile(&cap, &o, &o.profiles[pi], o.glasses[gi], &runs[done]);
-            if (ok) {
-                done++;
+    if (o.sequential) {
+        for (uint32_t pi = 0; ok && pi < o.profile_count; pi++) {
+            for (uint32_t gi = 0; ok && gi < o.glass_count; gi++) {
+                ok = run_single_profile(&cap, &o, &o.profiles[pi], o.glasses[gi], &runs[done]);
+                if (ok) {
+                    done++;
+                }
             }
         }
+    } else {
+        ok = run_compare_interleaved(&cap, &o, runs, &done);
     }
     umber_capture_free(&cap);
     for (uint32_t i = 1; ok && i < done; i++) {

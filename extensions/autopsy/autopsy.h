@@ -89,6 +89,7 @@ typedef struct umber_autopsy_options {
     umber_autopsy_filter filter;
     const char *profile_name; /* optional profile label recorded in report */
     const char *backend_desc; /* optional backend description recorded in report */
+    const char *gpu_clock_path; /* optional GPU clock sysfs file override; NULL auto-detects */
 } umber_autopsy_options;
 
 typedef struct umber_autopsy_baseline {
@@ -179,6 +180,14 @@ typedef struct umber_autopsy_report {
     bool gpu_available; /* true when backend provided synchronous GPU timestamps for all samples */
     uint32_t gpu_samples; /* measured full-baseline rounds with valid GPU timestamps */
     bool elements_truncated; /* true if any frame exceeded UMBER_MAX_ELEMENTS during probe */
+    bool has_tagged_elements; /* true if any frame had a command with non-zero element id */
+    bool clock_available; /* true when GPU clock frequency was sampled for all full rounds */
+    bool dvfs_drift; /* true when sampled GPU clock drifted > 10% across rounds */
+    double gpu_clock_p50_mhz;
+    double gpu_clock_min_mhz;
+    double gpu_clock_max_mhz;
+    double full_gpu_cycles; /* full.gpu.p50_ns * gpu_clock_p50_mhz / 1000 (hardware cycles) */
+    double scene_gpu_cycles; /* audit.scene_gpu_ns * gpu_clock_p50_mhz / 1000 */
     char profile[64];
     char backend[512];
     umber_autopsy_baseline full;
@@ -225,6 +234,13 @@ typedef struct umber_autopsy_diff_report {
     bool base_gpu_available; /* true when base report has valid GPU timestamps */
     bool candidate_gpu_available; /* true when candidate report has valid GPU timestamps */
     bool gpu_available; /* true when both base and candidate reports have GPU timestamps */
+    bool clock_available; /* true when both reports sampled GPU clock frequency */
+    bool dvfs_warning; /* true when clock drifted > 8% between reports or inside either run */
+    double clock_base_mhz;
+    double clock_candidate_mhz;
+    double clock_drift_pct;
+    umber_autopsy_delta full_gpu_cycles;
+    umber_autopsy_delta scene_gpu_cycles;
     char base_profile[64];
     char candidate_profile[64];
     char base_backend[512];
@@ -258,10 +274,24 @@ int umber_capture_read(const char *path, umber_capture *out, char *why, size_t w
 /* Frees allocations owned by CAPTURE and zeroes it. Safe on NULL or caller-built captures. */
 void umber_capture_free(umber_capture *capture);
 
+typedef struct umber_autopsy_slot {
+    umber *core;
+    umber_target *target;
+    umber_autopsy_options options;
+} umber_autopsy_slot;
+
+/* Samples current GPU frequency in MHz from CLOCK_PATH (or env/sysfs when NULL); 0.0 if unreadable. */
+double umber_autopsy_sample_gpu_mhz(const char *clock_path);
+
 /* Runs shuffled multi-round baseline, floor and leave-one-out ablation on CAPTURE via G and TARGET.
  * Returns 1 on success (free OUT with umber_autopsy_free), or 0 writing WHY. */
 int umber_autopsy_run(umber *g, umber_target *target, const umber_capture *capture,
                       const umber_autopsy_options *options, umber_autopsy_report *out, char *why, size_t why_size);
+
+/* Runs multiple slots on CAPTURE with rounds interleaved across slots to prevent DVFS skew.
+ * Slots may share one core/target when only glass or filters differ. Returns 1 on success. */
+int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot_count, const umber_capture *capture,
+                                  umber_autopsy_report *out_reports, char *why, size_t why_size);
 
 /* Frees heap arrays inside REPORT and zeroes it. Safe on NULL. */
 void umber_autopsy_free(umber_autopsy_report *report);
