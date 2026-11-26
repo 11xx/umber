@@ -366,13 +366,13 @@ static void test_render_and_inspector(const char *font_path, const char *cache_d
     umber_backend_close(b);
 }
 
-static int find_pipeline_cache_files(const char *dir, char *base_out, size_t base_size, char *full_out,
-                                     size_t full_size) {
+static int find_pipeline_cache_files(const char *dir, char *base_out, size_t base_size, char *glass_out,
+                                     size_t glass_size) {
     if (base_out != NULL && base_size > 0) {
         base_out[0] = '\0';
     }
-    if (full_out != NULL && full_size > 0) {
-        full_out[0] = '\0';
+    if (glass_out != NULL && glass_size > 0) {
+        glass_out[0] = '\0';
     }
     DIR *d = opendir(dir);
     if (d == NULL) {
@@ -386,10 +386,10 @@ static int find_pipeline_cache_files(const char *dir, char *base_out, size_t bas
         }
         count++;
         size_t len = strlen(ent->d_name);
-        bool is_full = len > 5 && strcmp(ent->d_name + len - 5, "-full") == 0;
-        if (is_full && full_out != NULL && full_size > 0) {
-            snprintf(full_out, full_size, "%s/%s", dir, ent->d_name);
-        } else if (!is_full && base_out != NULL && base_size > 0) {
+        bool is_glass = len > 6 && strcmp(ent->d_name + len - 6, "-glass") == 0;
+        if (is_glass && glass_out != NULL && glass_size > 0) {
+            snprintf(glass_out, glass_size, "%s/%s", dir, ent->d_name);
+        } else if (!is_glass && base_out != NULL && base_size > 0) {
             snprintf(base_out, base_size, "%s/%s", dir, ent->d_name);
         }
     }
@@ -400,9 +400,9 @@ static int find_pipeline_cache_files(const char *dir, char *base_out, size_t bas
 static void test_pipeline_cache_reload_and_preserve(const char *cache_dir) {
     /* Second open in the same cache dir must load the written cache (if driver gave >= 32 bytes). */
     char cache_file[512] = "";
-    char full_file[512] = "";
-    int found = find_pipeline_cache_files(cache_dir, cache_file, sizeof cache_file, full_file, sizeof full_file);
-    assert(found <= 1 && full_file[0] == '\0');
+    char glass_file[512] = "";
+    int found = find_pipeline_cache_files(cache_dir, cache_file, sizeof cache_file, glass_file, sizeof glass_file);
+    assert(found <= 1 && glass_file[0] == '\0');
 
     char why[512] = "";
     umber_vulkan_options opts = {
@@ -433,7 +433,8 @@ static void test_pipeline_cache_reload_and_preserve(const char *cache_dir) {
         size_t got = fread(check, 1, sizeof check - 1, f);
         fclose(f);
         assert(got == strlen(foreign) && strcmp(check, foreign) == 0);
-        assert(find_pipeline_cache_files(cache_dir, NULL, 0, full_file, sizeof full_file) == 1 && full_file[0] == '\0');
+        assert(find_pipeline_cache_files(cache_dir, NULL, 0, glass_file, sizeof glass_file) == 1 &&
+               glass_file[0] == '\0');
     }
 }
 
@@ -442,9 +443,10 @@ static bool stat_unchanged(const struct stat *a, const struct stat *b) {
            a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
 }
 
-static void test_pipeline_cache_two_tier(const char *settle_dir, const char *single_dir, const umber_vulkan_options *in) {
+static void test_pipeline_cache_two_tier(const char *settle_dir, const char *single_dir,
+                                         const umber_vulkan_options *in) {
     char why[512] = "";
-    char base_file[512] = "", full_file[512] = "";
+    char base_file[512] = "", glass_file[528] = "";
     umber_vulkan_options opts = *in;
     opts.pipeline_cache_dir = settle_dir;
 
@@ -457,52 +459,62 @@ static void test_pipeline_cache_two_tier(const char *settle_dir, const char *sin
     umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
     umber_command cmds[] = {
         {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 64, .h = 64, .colour = RGBA(40, 80, 120, 255)},
-        {.kind = UMBER_LENS, .element = 2, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 0},
-        {.kind = UMBER_PUNCH, .element = 3, .x = 44, .y = 44, .w = 12, .h = 12},
+        {.kind = UMBER_PUNCH, .element = 2, .x = 44, .y = 44, .w = 12, .h = 12},
+        {.kind = UMBER_BORDER,
+         .element = 3,
+         .x = 2,
+         .y = 2,
+         .w = 20,
+         .h = 20,
+         .colour = RGBA(255, 255, 255, 255),
+         .colour2 = RGBA(80, 120, 200, 255),
+         .p = {2.0f, 45.0f, (float)UMBER_BORDER_GRADIENT, 0.0f}},
+        {.kind = UMBER_LENS, .element = 4, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 0},
     };
     umber_frame shapes_fr = {.commands = cmds, .count = 1};
-    umber_frame glass_fr = {.commands = cmds, .count = 2, .lenses = &lens, .lens_count = 1};
-    umber_frame punch_fr = {.commands = cmds, .count = 3, .lenses = &lens, .lens_count = 1};
+    umber_frame punch_fr = {.commands = cmds, .count = 3};
+    umber_frame glass_fr = {.commands = cmds, .count = 4, .lenses = &lens, .lens_count = 1};
 
     /* Frame 1 shapes-only publishes only the base cache before teardown. */
     assert(umber_draw(g1, t1, &shapes_fr, NULL));
-    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 1);
-    assert(base_file[0] != '\0' && full_file[0] == '\0');
+    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(base_file[0] != '\0' && glass_file[0] == '\0');
     struct stat st_base = {0};
     assert(stat(base_file, &st_base) == 0 && st_base.st_size > 0);
 
-    /* Clean shapes-only frames leave the base cache untouched and create no -full file. */
-    for (int i = 0; i < 4; i++) {
+    /* Clean shapes frames, punch, and lit border without glass never consume -glass. */
+    for (int i = 0; i < 3; i++) {
         assert(umber_draw(g1, t1, &shapes_fr, NULL));
     }
-    assert(umber_finish(g1, NULL));
-    struct stat st_now = {0};
-    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 1);
-    assert(stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
-
-    /* Introducing glass compiles lens pipelines and publishes the -full tier once. */
-    assert(umber_draw(g1, t1, &glass_fr, NULL));
-    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 2);
-    assert(base_file[0] != '\0' && full_file[0] != '\0');
-    struct stat st_full = {0};
-    assert(stat(full_file, &st_full) == 0 && st_full.st_size > 0);
-    assert(stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
-
-    /* Clean glass frames and later punch pipelines stay bounded at two immutable files. */
-    assert(umber_draw(g1, t1, &glass_fr, NULL));
     assert(umber_draw(g1, t1, &punch_fr, NULL));
     assert(umber_finish(g1, NULL));
-    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 2);
+    struct stat st_now = {0};
+    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(base_file[0] != '\0' && glass_file[0] == '\0');
     assert(stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
-    assert(stat(full_file, &st_now) == 0 && stat_unchanged(&st_full, &st_now));
 
-    /* A warm backend opened while b1 is alive loads -full and draws shapes + glass cleanly. */
+    /* Introducing glass compiles lens pipelines and publishes -glass once. */
+    assert(umber_draw(g1, t1, &glass_fr, NULL));
+    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    assert(base_file[0] != '\0' && glass_file[0] != '\0');
+    struct stat st_glass = {0};
+    assert(stat(glass_file, &st_glass) == 0 && st_glass.st_size > 0);
+    assert(stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
+
+    /* Subsequent frames keep both files immutable. */
+    assert(umber_draw(g1, t1, &glass_fr, NULL));
+    assert(umber_finish(g1, NULL));
+    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    assert(stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
+    assert(stat(glass_file, &st_now) == 0 && stat_unchanged(&st_glass, &st_now));
+
+    /* A warm backend opened while b1 is alive loads -glass and draws shapes + punch + glass cleanly. */
     umber_backend *b2 = umber_vulkan_open(&opts, why, sizeof why);
     assert(b2 != NULL && strstr(umber_vulkan_describe(b2), "pipeline_cache=loaded") != NULL);
     umber *g2 = umber_open(b2, NULL, 0, why, sizeof why);
     umber_target *t2 = umber_offscreen_target(b2, 64, 64, why, sizeof why);
     assert(g2 != NULL && t2 != NULL);
-    assert(umber_draw(g2, t2, &punch_fr, NULL) && umber_finish(g2, NULL));
+    assert(umber_draw(g2, t2, &glass_fr, NULL) && umber_finish(g2, NULL));
     uint32_t errs = 0, warns = 0;
     umber_vulkan_validation(b2, &errs, &warns);
     assert(errs == 0 && warns == 0);
@@ -515,9 +527,9 @@ static void test_pipeline_cache_two_tier(const char *settle_dir, const char *sin
     umber_vulkan_validation(b1, &errs, &warns);
     assert(errs == 0 && warns == 0);
     umber_backend_close(b1);
-    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 2);
+    assert(find_pipeline_cache_files(settle_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
     assert(stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
-    assert(stat(full_file, &st_now) == 0 && stat_unchanged(&st_full, &st_now));
+    assert(stat(glass_file, &st_now) == 0 && stat_unchanged(&st_glass, &st_now));
 
     /* When Frame 1 already includes glass, only the single base file is written across cold and warm runs. */
     opts.pipeline_cache_dir = single_dir;
@@ -527,8 +539,8 @@ static void test_pipeline_cache_two_tier(const char *settle_dir, const char *sin
     umber_target *ts = umber_offscreen_target(bs, 64, 64, why, sizeof why);
     assert(gs != NULL && ts != NULL);
     assert(umber_draw(gs, ts, &glass_fr, NULL) && umber_draw(gs, ts, &glass_fr, NULL) && umber_finish(gs, NULL));
-    assert(find_pipeline_cache_files(single_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 1);
-    assert(base_file[0] != '\0' && full_file[0] == '\0');
+    assert(find_pipeline_cache_files(single_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(base_file[0] != '\0' && glass_file[0] == '\0');
     assert(stat(base_file, &st_base) == 0 && st_base.st_size > 0);
     umber_target_close(ts);
     umber_close(gs);
@@ -543,24 +555,114 @@ static void test_pipeline_cache_two_tier(const char *settle_dir, const char *sin
     umber_target_close(ts);
     umber_close(gs);
     umber_backend_close(bs);
-    assert(find_pipeline_cache_files(single_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 1);
+    assert(find_pipeline_cache_files(single_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
     assert(stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
+}
+
+static void test_pipeline_cache_races_and_special(const char *race_a_dir, const char *race_b_dir,
+                                                  const char *special_dir, const umber_vulkan_options *in) {
+    char why[512] = "";
+    char base_file[512] = "", glass_file[528] = "";
+    umber_vulkan_options opts = *in;
+    umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 64, .h = 64, .colour = RGBA(40, 80, 120, 255)},
+        {.kind = UMBER_PUNCH, .element = 2, .x = 44, .y = 44, .w = 12, .h = 12},
+        {.kind = UMBER_LENS, .element = 3, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 0},
+    };
+    umber_frame shapes_fr = {.commands = cmds, .count = 1};
+    umber_frame punch_fr = {.commands = cmds, .count = 2};
+    umber_frame glass_fr = {.commands = cmds, .count = 3, .lenses = &lens, .lens_count = 1};
+
+    /* Race (a): winner writes shapes+glass to base; loser sees base covers glass and never writes -glass. */
+    opts.pipeline_cache_dir = race_a_dir;
+    umber_backend *a = umber_vulkan_open(&opts, why, sizeof why);
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(a != NULL && b != NULL);
+    umber *ga = umber_open(a, NULL, 0, why, sizeof why), *gb = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *ta = umber_offscreen_target(a, 64, 64, why, sizeof why);
+    umber_target *tb = umber_offscreen_target(b, 64, 64, why, sizeof why);
+    assert(ga != NULL && gb != NULL && ta != NULL && tb != NULL);
+    assert(umber_draw(ga, ta, &glass_fr, NULL) && umber_finish(ga, NULL));
+    assert(find_pipeline_cache_files(race_a_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    struct stat st_base = {0}, st_now = {0};
+    assert(stat(base_file, &st_base) == 0);
+    assert(umber_draw(gb, tb, &shapes_fr, NULL) && umber_draw(gb, tb, &punch_fr, NULL) &&
+           umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
+    umber_target_close(tb);
+    umber_close(gb);
+    umber_backend_close(b);
+    umber_target_close(ta);
+    umber_close(ga);
+    umber_backend_close(a);
+    assert(find_pipeline_cache_files(race_a_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(glass_file[0] == '\0' && stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
+
+    /* Race (b): winner writes shapes-only to base; loser with glass sees base lacks glass and publishes -glass. */
+    opts.pipeline_cache_dir = race_b_dir;
+    a = umber_vulkan_open(&opts, why, sizeof why);
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(a != NULL && b != NULL);
+    ga = umber_open(a, NULL, 0, why, sizeof why);
+    gb = umber_open(b, NULL, 0, why, sizeof why);
+    ta = umber_offscreen_target(a, 64, 64, why, sizeof why);
+    tb = umber_offscreen_target(b, 64, 64, why, sizeof why);
+    assert(ga != NULL && gb != NULL && ta != NULL && tb != NULL);
+    assert(umber_draw(ga, ta, &shapes_fr, NULL) && umber_finish(ga, NULL));
+    assert(find_pipeline_cache_files(race_b_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(stat(base_file, &st_base) == 0);
+    assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
+    umber_target_close(tb);
+    umber_close(gb);
+    umber_backend_close(b);
+    umber_target_close(ta);
+    umber_close(ga);
+    umber_backend_close(a);
+    assert(find_pipeline_cache_files(race_b_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    assert(glass_file[0] != '\0' && stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
+
+    /* A dangling symlink or FIFO at -glass must be refused as foreign without blocking or falling back. */
+    opts.pipeline_cache_dir = special_dir;
+    a = umber_vulkan_open(&opts, why, sizeof why);
+    assert(a != NULL);
+    ga = umber_open(a, NULL, 0, why, sizeof why);
+    ta = umber_offscreen_target(a, 64, 64, why, sizeof why);
+    assert(ga != NULL && ta != NULL && umber_draw(ga, ta, &shapes_fr, NULL) && umber_finish(ga, NULL));
+    umber_target_close(ta);
+    umber_close(ga);
+    umber_backend_close(a);
+    assert(find_pipeline_cache_files(special_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    snprintf(glass_file, sizeof glass_file, "%s-glass", base_file);
+    assert(symlink("/nonexistent-umber-cache-target", glass_file) == 0);
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL && strstr(umber_vulkan_describe(b), "pipeline_cache=foreign") != NULL);
+    umber_backend_close(b);
+    struct stat lst = {0};
+    assert(lstat(glass_file, &lst) == 0 && S_ISLNK(lst.st_mode));
+    assert(unlink(glass_file) == 0);
+    assert(mkfifo(glass_file, 0600) == 0);
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL && strstr(umber_vulkan_describe(b), "pipeline_cache=foreign") != NULL);
+    umber_backend_close(b);
+    assert(lstat(glass_file, &lst) == 0 && S_ISFIFO(lst.st_mode));
 }
 
 static void test_pipeline_cache_upgrade_and_recovery(const char *upgrade_dir, const char *recover_dir,
                                                      const umber_vulkan_options *in) {
     char why[512] = "";
-    char base_file[512] = "", full_file[512] = "";
+    char base_file[512] = "", glass_file[528] = "";
     umber_vulkan_options opts = *in;
     umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
     umber_command cmds[] = {
         {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 64, .h = 64, .colour = RGBA(40, 80, 120, 255)},
-        {.kind = UMBER_LENS, .element = 2, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 0},
+        {.kind = UMBER_PUNCH, .element = 2, .x = 44, .y = 44, .w = 12, .h = 12},
+        {.kind = UMBER_LENS, .element = 3, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 0},
     };
     umber_frame shapes_fr = {.commands = cmds, .count = 1};
-    umber_frame glass_fr = {.commands = cmds, .count = 2, .lenses = &lens, .lens_count = 1};
+    umber_frame punch_fr = {.commands = cmds, .count = 2};
+    umber_frame glass_fr = {.commands = cmds, .count = 3, .lenses = &lens, .lens_count = 1};
 
-    /* Warm shapes-only session loads base with zero writes; later glass session upgrades once to -full. */
+    /* Warm shapes-only base ignores punch and upgrades once to -glass when glass compiles. */
     opts.pipeline_cache_dir = upgrade_dir;
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL && strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
@@ -570,7 +672,7 @@ static void test_pipeline_cache_upgrade_and_recovery(const char *upgrade_dir, co
     umber_target_close(t);
     umber_close(g);
     umber_backend_close(b);
-    assert(find_pipeline_cache_files(upgrade_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 1);
+    assert(find_pipeline_cache_files(upgrade_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
     struct stat st_base = {0}, st_now = {0};
     assert(stat(base_file, &st_base) == 0);
 
@@ -578,19 +680,21 @@ static void test_pipeline_cache_upgrade_and_recovery(const char *upgrade_dir, co
     assert(b != NULL && strstr(umber_vulkan_describe(b), "pipeline_cache=loaded") != NULL);
     g = umber_open(b, NULL, 0, why, sizeof why);
     t = umber_offscreen_target(b, 64, 64, why, sizeof why);
-    assert(g != NULL && t != NULL && umber_draw(g, t, &shapes_fr, NULL) && umber_finish(g, NULL));
-    assert(find_pipeline_cache_files(upgrade_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 1);
+    assert(g != NULL && t != NULL && umber_draw(g, t, &shapes_fr, NULL) && umber_draw(g, t, &punch_fr, NULL) &&
+           umber_finish(g, NULL));
+    assert(find_pipeline_cache_files(upgrade_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(glass_file[0] == '\0');
     assert(umber_draw(g, t, &glass_fr, NULL) && umber_finish(g, NULL));
-    assert(find_pipeline_cache_files(upgrade_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 2);
-    assert(base_file[0] != '\0' && full_file[0] != '\0');
+    assert(find_pipeline_cache_files(upgrade_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    assert(base_file[0] != '\0' && glass_file[0] != '\0');
     assert(stat(base_file, &st_now) == 0 && stat_unchanged(&st_base, &st_now));
     umber_target_close(t);
     umber_close(g);
     umber_backend_close(b);
 
-    /* A foreign -full file must be refused without falling back to base or replacing -full. */
-    const char *foreign = "not-an-umber-full-cache";
-    FILE *f = fopen(full_file, "wb");
+    /* A foreign -glass file must be refused without falling back to base or replacing -glass. */
+    const char *foreign = "not-an-umber-glass-cache";
+    FILE *f = fopen(glass_file, "wb");
     assert(f != NULL && fwrite(foreign, 1, strlen(foreign), f) == strlen(foreign));
     fclose(f);
     b = umber_vulkan_open(&opts, why, sizeof why);
@@ -602,7 +706,7 @@ static void test_pipeline_cache_upgrade_and_recovery(const char *upgrade_dir, co
     umber_close(g);
     umber_backend_close(b);
     char check[64] = "";
-    f = fopen(full_file, "rb");
+    f = fopen(glass_file, "rb");
     assert(f != NULL);
     size_t got = fread(check, 1, sizeof check - 1, f);
     fclose(f);
@@ -619,14 +723,14 @@ static void test_pipeline_cache_upgrade_and_recovery(const char *upgrade_dir, co
     uint8_t rgba[64 * 64 * 4];
     umber_target_capture(t);
     assert(umber_draw(g, t, &shapes_fr, NULL) && umber_target_read(t, rgba, sizeof rgba));
-    assert(find_pipeline_cache_files(recover_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 1);
+    assert(find_pipeline_cache_files(recover_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
     umber_target_capture(t);
     assert(umber_draw(g, t, &shapes_fr, NULL));
     lose_capture_device = true;
     assert(umber_target_read(t, rgba, sizeof rgba) && !lose_capture_device);
     assert(strstr(umber_vulkan_describe(b), "pipeline_cache=loaded") != NULL);
     assert(umber_draw(g, t, &glass_fr, NULL) && umber_finish(g, NULL));
-    assert(find_pipeline_cache_files(recover_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 2);
+    assert(find_pipeline_cache_files(recover_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
     uint32_t errs = 0, warns = 0;
     umber_vulkan_validation(b, &errs, &warns);
     assert(errs == 0 && warns == 0);
@@ -637,11 +741,15 @@ static void test_pipeline_cache_upgrade_and_recovery(const char *upgrade_dir, co
 
 static void test_pipeline_cache_settle_flush(const char *cache_dir, const char *tag) {
     char settle_dir[512], single_dir[512], upgrade_dir[512], recover_dir[512];
-    char close_dir[512], ro_dir[512], missing_dir[512], base_file[512], full_file[512];
+    char race_a_dir[512], race_b_dir[512], special_dir[512];
+    char close_dir[512], ro_dir[512], missing_dir[512], base_file[512], glass_file[512];
     snprintf(settle_dir, sizeof settle_dir, "%s/settle-%s", cache_dir, tag);
     snprintf(single_dir, sizeof single_dir, "%s/single-%s", cache_dir, tag);
     snprintf(upgrade_dir, sizeof upgrade_dir, "%s/upgrade-%s", cache_dir, tag);
     snprintf(recover_dir, sizeof recover_dir, "%s/recover-%s", cache_dir, tag);
+    snprintf(race_a_dir, sizeof race_a_dir, "%s/race-a-%s", cache_dir, tag);
+    snprintf(race_b_dir, sizeof race_b_dir, "%s/race-b-%s", cache_dir, tag);
+    snprintf(special_dir, sizeof special_dir, "%s/special-%s", cache_dir, tag);
     snprintf(close_dir, sizeof close_dir, "%s/close-only-%s", cache_dir, tag);
     snprintf(ro_dir, sizeof ro_dir, "%s/readonly-%s", cache_dir, tag);
     snprintf(missing_dir, sizeof missing_dir, "%s/missing-%s/child", cache_dir, tag);
@@ -649,6 +757,9 @@ static void test_pipeline_cache_settle_flush(const char *cache_dir, const char *
     assert(mkdir(single_dir, 0700) == 0);
     assert(mkdir(upgrade_dir, 0700) == 0);
     assert(mkdir(recover_dir, 0700) == 0);
+    assert(mkdir(race_a_dir, 0700) == 0);
+    assert(mkdir(race_b_dir, 0700) == 0);
+    assert(mkdir(special_dir, 0700) == 0);
     assert(mkdir(close_dir, 0700) == 0);
     assert(mkdir(ro_dir, 0700) == 0);
 
@@ -662,14 +773,15 @@ static void test_pipeline_cache_settle_flush(const char *cache_dir, const char *
     };
     test_pipeline_cache_two_tier(settle_dir, single_dir, &opts);
     test_pipeline_cache_upgrade_and_recovery(upgrade_dir, recover_dir, &opts);
+    test_pipeline_cache_races_and_special(race_a_dir, race_b_dir, special_dir, &opts);
 
     /* Graceful teardown still flushes the base cache when no frames were drawn. */
     opts.pipeline_cache_dir = close_dir;
     umber_backend *b3 = umber_vulkan_open(&opts, why, sizeof why);
     assert(b3 != NULL && strstr(umber_vulkan_describe(b3), "pipeline_cache=absent") != NULL);
     umber_backend_close(b3);
-    assert(find_pipeline_cache_files(close_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 1);
-    assert(base_file[0] != '\0' && full_file[0] == '\0');
+    assert(find_pipeline_cache_files(close_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(base_file[0] != '\0' && glass_file[0] == '\0');
     umber_backend *b4 = umber_vulkan_open(&opts, why, sizeof why);
     assert(b4 != NULL && strstr(umber_vulkan_describe(b4), "pipeline_cache=loaded") != NULL);
     umber_backend_close(b4);
@@ -697,7 +809,7 @@ static void test_pipeline_cache_settle_flush(const char *cache_dir, const char *
         umber_backend_close(bb);
     }
     if (geteuid() != 0) {
-        assert(find_pipeline_cache_files(ro_dir, base_file, sizeof base_file, full_file, sizeof full_file) == 0);
+        assert(find_pipeline_cache_files(ro_dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 0);
     }
     assert(chmod(ro_dir, 0700) == 0);
 }

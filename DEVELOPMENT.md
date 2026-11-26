@@ -650,38 +650,54 @@ new files:
 
 - Base file: `umber-pipelines-VENDOR-DEVICE-UUID`, published once when absent after pipelines
   compile and a frame submits (or at graceful teardown if no frame was submitted).
-- Extended file: `umber-pipelines-VENDOR-DEVICE-UUID-full`, published once if additional pipelines
-  not recorded in the base file (such as lens or other optional pipelines) compile after the base
-  file already exists, either later in the same session or in a later session that loaded the base
-  file. If no additional pipelines compile after the base file is written, only the base file exists.
+- Glass file: `umber-pipelines-VENDOR-DEVICE-UUID-glass`, published once only after the backend's
+  glass lens pipelines (`down` and `blur`, plus the paged `lens` shape pipeline on paged paths)
+  have compiled and are not already covered by the base file for the active pipeline configuration
+  (dynamic rendering vs render pass, bindless vs paged textures, bindless Vulkan 1.1 vs 1.2 shader,
+  push vs allocated lens descriptors, and lens availability). Compiling non-glass optional pipelines
+  (such as `punch` or `lit_border`) after the base file exists never consumes `-glass`. If the base
+  file already covers the active configuration's glass pipelines, only the base file is written.
 
 Each file holds umber's header (a magic line, the vendor and device ids, the driver's version, the
-cache's UUID, the compiled pipeline bitmask, the data's size and FNV-1a hash), then the driver's
-data. At open, umber checks the `-full` file first and falls back to the base file only when `-full`
-is absent. `umber_vulkan_describe` reports what lay there at open (`pipeline_cache=`):
+cache's UUID, a 32-bit compiled-pipeline and configuration bitmask, the data's size and FNV-1a
+hash), then the driver's data. Unknown bits in the bitmask, or a nonzero bitmask with no pipeline
+bits set, are rejected as `corrupt`. When the bitmask is nonzero, the FNV-1a hash covers both the
+little-endian 32-bit bitmask and the driver payload; legacy files with a zero bitmask hash the
+driver payload alone and are treated as having unknown glass coverage. At open, umber opens `-glass`
+first and falls back to the base file only when `-glass` is absent, using
+`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifying `S_ISREG` so symlinks (including
+dangling symlinks), FIFOs and directories are refused cleanly as `foreign` without blocking or
+falling back to base. `umber_vulkan_describe` reports what lay there at open (`pipeline_cache=`):
 
 | Found | Meaning | Read | Written |
 | --- | --- | --- | --- |
 | `none` | no directory given | no | no |
-| `absent` | neither file present | no | base once into place, then `-full` once if later pipelines compile |
-| `loaded` | umber's header, this device and driver, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing | yes | no when loaded from `-full`, or when all used pipelines are covered by base; `-full` once if loaded from base and uncovered pipelines compile |
+| `absent` | neither file present | no | base once into place, then `-glass` once if glass pipelines later compile |
+| `loaded` | umber's header, this device and driver, valid bitmask, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing | yes | no when loaded from `-glass`, or when the active configuration's glass pipelines are covered by base; `-glass` once if loaded from base and uncovered glass pipelines compile |
 | `stale` | umber's header, another driver version of the same UUID | no | no |
-| `corrupt` | umber's header, the file short or long, its hash or its Vulkan header wrong | no | no |
-| `foreign` | a file not umber's, or one that cannot be read | no | no |
+| `corrupt` | umber's header, the file short or long, unknown bitmask bits, its hash or its Vulkan header wrong | no | no |
+| `foreign` | a file not umber's, a non-regular entry (symlink, FIFO, directory), or one that cannot be read | no | no |
 
-Whatever lies at the inspected path and is not read (whether `-full` or base) is left untouched,
+Whatever lies at the inspected path and is not read (whether `-glass` or base) is left untouched,
 nothing is written in its place, and umber names that file once on standard error for a person to
 remove. Publication writes the whole file and syncs it into an unnamed file in the cache directory
-(`O_TMPFILE`), then links it into place with `linkat` (`AT_EMPTY_PATH`, or `/proc/self/fd` where
-that needs privilege), which fails where anything has come to lie there meanwhile; an unnamed file
-vanishes as its descriptor closes. umber's cache code holds no call that removes, moves or truncates
-a path, so nothing at the place is ever lost, and the files of drivers no longer installed stay for
-a person to remove. After a publication succeeds, the backend retains the published payload in
-memory so same-device recovery seeds `VkPipelineCache` from it. Permanent directory or filesystem
-inability (such as unsupported `O_TMPFILE`, read-only or missing directory) is reported once on
-standard error and disables further attempts for that device; transient write, sync or resource
-failures skip steady-state per-frame retries while leaving publication armed for teardown or the
-next newly compiled pipeline.
+(`O_TMPFILE`), then links it into place with `linkat` (`AT_EMPTY_PATH`, falling back to
+`/proc/self/fd` only on capability or unsupported-mode errors, never masking transient I/O errors
+and treating `/proc/self/fd` `ENOENT` as transient while the cache directory remains accessible),
+which fails with `EEXIST` where anything has come to lie there meanwhile; an unnamed file vanishes
+as its descriptor closes. On `EEXIST`, the losing backend inspects the existing on-disk entry rather
+than treating its own export as the winner: a valid base file supplies its actual coverage mask and
+payload (skipping `-glass` if the winner already covers glass for the active configuration, or
+publishing `-glass` immediately when the loser has glass and the winner lacks it), a valid `-glass`
+file seals the glass tier and supplies its payload, and any foreign, corrupt or stale entry stops
+caching non-destructively. umber's cache code holds no call that removes, moves or truncates a path,
+so nothing at the place is ever lost, and the files of drivers no longer installed stay for a person
+to remove. After a publication succeeds (or an `EEXIST` loser adopts a valid on-disk file), the
+backend retains that payload in memory so same-device recovery seeds `VkPipelineCache` from it.
+Permanent directory or filesystem inability (such as unsupported `O_TMPFILE`, read-only or missing
+directory) is reported once on standard error and disables further attempts for that device;
+transient write, sync, link or resource failures skip steady-state per-frame retries while leaving
+publication armed for teardown or the next newly compiled pipeline.
 
 ### Uploaded image memory
 
