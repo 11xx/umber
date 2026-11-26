@@ -342,6 +342,10 @@ typedef struct target {
     void *surface_context;
     kept_frame kept;
     bool redraw;
+    VkExtent2D restore_extent;
+    int restore_saved_w;
+    int restore_saved_h;
+    bool restore_surface_lost;
     char described[512];
 } target;
 
@@ -934,6 +938,11 @@ static uint32_t min_u32(uint32_t a, uint32_t b) {
 static bool image_fits(vk *v, int w, int h) {
     return (w >= 1 && h >= 1 && (uint32_t)w <= v->max_image_side && (uint32_t)h <= v->max_image_side) ||
            fail_error(v, "%dx%d exceeds maxImageDimension2D (%u)", w, h, v->max_image_side);
+}
+
+static bool render_extent_fits(vk *v, uint32_t w, uint32_t h) {
+    return (w >= 1 && h >= 1 && w <= v->max_render_w && h <= v->max_render_h) ||
+           fail_error(v, "%ux%u exceeds render extent limits (%ux%u)", w, h, v->max_render_w, v->max_render_h);
 }
 
 static bool render_target_fits(vk *v, int w, int h) {
@@ -1812,21 +1821,22 @@ static bool make_swap_resources(vk *v, target *t, VkFormat format, VkExtent2D ex
 }
 
 static VkExtent2D swapchain_extent(const target *t, const VkSurfaceCapabilitiesKHR *caps) {
-    VkExtent2D extent =
-        caps->currentExtent.width != UINT32_MAX ? caps->currentExtent : (VkExtent2D){(uint32_t)t->w, (uint32_t)t->h};
+    uint32_t fallback_w = t->w > 0 ? (uint32_t)t->w : 1u;
+    uint32_t fallback_h = t->h > 0 ? (uint32_t)t->h : 1u;
+    VkExtent2D extent = caps->currentExtent.width != UINT32_MAX && caps->currentExtent.height != UINT32_MAX
+                            ? caps->currentExtent
+                            : (VkExtent2D){fallback_w, fallback_h};
     if (extent.width < caps->minImageExtent.width) {
         extent.width = caps->minImageExtent.width;
     }
     if (extent.height < caps->minImageExtent.height) {
         extent.height = caps->minImageExtent.height;
     }
-    if (caps->maxImageExtent.width > 0) {
-        if (extent.width > caps->maxImageExtent.width) {
-            extent.width = caps->maxImageExtent.width;
-        }
-        if (extent.height > caps->maxImageExtent.height) {
-            extent.height = caps->maxImageExtent.height;
-        }
+    if (caps->maxImageExtent.width > 0 && extent.width > caps->maxImageExtent.width) {
+        extent.width = caps->maxImageExtent.width;
+    }
+    if (caps->maxImageExtent.height > 0 && extent.height > caps->maxImageExtent.height) {
+        extent.height = caps->maxImageExtent.height;
     }
     return extent;
 }
@@ -1847,11 +1857,10 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
         *empty = true;
         return true;
     }
-    if (extent.width > v->max_render_w || extent.height > v->max_render_h) {
-        return fail_error(v, "%ux%u exceeds render extent limits (%ux%u)", extent.width, extent.height, v->max_render_w,
-                          v->max_render_h);
+    if (!render_extent_fits(v, extent.width, extent.height)) {
+        return false;
     }
-    if (((int)extent.width != t->w || (int)extent.height != t->h) &&
+    if ((t->image.image == VK_NULL_HANDLE || (int)extent.width != t->w || (int)extent.height != t->h) &&
         !make_target_image(v, t, (int)extent.width, (int)extent.height)) {
         return false;
     }
@@ -1966,14 +1975,12 @@ static uint32_t offered(vk *v, VkPhysicalDevice physical, const char *const *nam
     return mask;
 }
 
-static uint32_t preference(VkPhysicalDevice d, bool cpu) {
-    VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(d, &props);
-    if (cpu && props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) {
+static uint32_t preference_props(const VkPhysicalDeviceProperties *props, bool cpu) {
+    if (cpu && props->deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) {
         return 0;
     }
     uint32_t kind;
-    switch (props.deviceType) {
+    switch (props->deviceType) {
     case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
         kind = 5;
         break;
@@ -1990,44 +1997,107 @@ static uint32_t preference(VkPhysicalDevice d, bool cpu) {
         kind = 1;
         break;
     }
-    return props.apiVersion >= VK_API_VERSION_1_3   ? kind + 10
-           : props.apiVersion >= VK_API_VERSION_1_1 ? kind + 5
-                                                    : kind;
+    return props->apiVersion >= VK_API_VERSION_1_3   ? kind + 10
+           : props->apiVersion >= VK_API_VERSION_1_1 ? kind + 5
+                                                     : kind;
 }
 
-static bool choose_physical_device(vk *v, bool cpu, VkPhysicalDeviceProperties *props, uint32_t *queue_count) {
-    v->cpu = cpu;
+static void device_render_limits(const VkPhysicalDeviceLimits *lim, uint32_t *max_w, uint32_t *max_h) {
+    uint32_t w = min_u32(lim->maxImageDimension2D, min_u32(lim->maxViewportDimensions[0], lim->maxFramebufferWidth));
+    uint32_t h = min_u32(lim->maxImageDimension2D, min_u32(lim->maxViewportDimensions[1], lim->maxFramebufferHeight));
+    *max_w = min_u32(w, 1u << 24);
+    *max_h = min_u32(h, 1u << 24);
+}
+
+static void live_offscreen_extents(const vk *v, uint32_t *need_w, uint32_t *need_h) {
+    uint32_t w = 0, h = 0;
+    for (const target *t = v->targets; t != NULL; t = t->next) {
+        if (t->surface != VK_NULL_HANDLE || t->base.dynamic_extent) {
+            continue;
+        }
+        if (t->w > 0 && (uint32_t)t->w > w) {
+            w = (uint32_t)t->w;
+        }
+        if (t->h > 0 && (uint32_t)t->h > h) {
+            h = (uint32_t)t->h;
+        }
+    }
+    *need_w = w;
+    *need_h = h;
+}
+
+static bool pick_physical_device(vk *v, bool cpu, VkPhysicalDeviceProperties *props) {
     uint32_t n = 8;
     VkPhysicalDevice devices[8];
     VkResult listed = vkEnumeratePhysicalDevices(v->instance, &n, devices);
     if (listed != VK_INCOMPLETE && !check(v, listed, "vkEnumeratePhysicalDevices")) {
         return fail_error(v, "devices");
     }
-    v->physical = VK_NULL_HANDLE;
-    uint32_t most = 0;
+    uint32_t need_w = 0, need_h = 0;
+    live_offscreen_extents(v, &need_w, &need_h);
+    VkPhysicalDevice best_any = VK_NULL_HANDLE, best_gpu_fit = VK_NULL_HANDLE, best_fit = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties best_any_props = {0};
+    uint32_t most_any = 0, most_gpu_fit = 0, most_fit = 0;
+    bool best_any_fits = false;
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t wanted = preference(devices[i], cpu);
-        if (wanted > most) {
-            v->physical = devices[i];
-            most = wanted;
+        VkPhysicalDeviceProperties p = {0};
+        vkGetPhysicalDeviceProperties(devices[i], &p);
+        uint32_t wanted = preference_props(&p, cpu);
+        if (wanted == 0) {
+            continue;
+        }
+        uint32_t max_w = 0, max_h = 0;
+        device_render_limits(&p.limits, &max_w, &max_h);
+        bool fits =
+            (need_w == 0 && need_h == 0) || (p.apiVersion >= VK_API_VERSION_1_1 && need_w <= max_w && need_h <= max_h);
+        if (wanted > most_any) {
+            best_any = devices[i];
+            best_any_props = p;
+            most_any = wanted;
+            best_any_fits = fits;
+        }
+        if (fits && wanted > most_fit) {
+            best_fit = devices[i];
+            most_fit = wanted;
+        }
+        if (fits && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && wanted > most_gpu_fit) {
+            best_gpu_fit = devices[i];
+            most_gpu_fit = wanted;
         }
     }
-    if (v->physical == VK_NULL_HANDLE) {
+    if (best_any == VK_NULL_HANDLE) {
         return fail_error(v, "%s", cpu ? "no Vulkan device runs on the CPU" : "no Vulkan device");
     }
+    VkPhysicalDevice chosen = best_any;
+    if (!best_any_fits) {
+        chosen = (!cpu && best_any_props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) ? best_gpu_fit : best_fit;
+    }
+    if (chosen == VK_NULL_HANDLE) {
+        if (best_any_props.apiVersion < VK_API_VERSION_1_1) {
+            return fail_error(v, "%s offers Vulkan below 1.1", best_any_props.deviceName);
+        }
+        uint32_t max_w = 0, max_h = 0;
+        device_render_limits(&best_any_props.limits, &max_w, &max_h);
+        return fail_error(v, "%ux%u exceeds render extent limits (%ux%u)", need_w, need_h, max_w, max_h);
+    }
+    v->physical = chosen;
     vkGetPhysicalDeviceProperties(v->physical, props);
+    return true;
+}
+
+static bool choose_physical_device(vk *v, bool cpu, VkPhysicalDeviceProperties *props, uint32_t *queue_count) {
+    v->cpu = cpu;
+    v->physical = VK_NULL_HANDLE;
+    if (!pick_physical_device(v, cpu, props)) {
+        return false;
+    }
     v->api = props->apiVersion < v->instance_api ? props->apiVersion : v->instance_api;
     if (v->api < VK_API_VERSION_1_1) {
         return fail_error(v, "%s offers Vulkan below 1.1", props->deviceName);
     }
     const VkPhysicalDeviceLimits *lim = &props->limits;
-    uint32_t max_w =
-        min_u32(lim->maxImageDimension2D, min_u32(lim->maxViewportDimensions[0], lim->maxFramebufferWidth));
-    uint32_t max_h =
-        min_u32(lim->maxImageDimension2D, min_u32(lim->maxViewportDimensions[1], lim->maxFramebufferHeight));
     v->max_image_side = lim->maxImageDimension2D;
-    v->max_render_w = min_u32(max_w, 1u << 24);
-    v->max_render_h = min_u32(max_h, 1u << 24);
+    device_render_limits(lim, &v->max_render_w, &v->max_render_h);
     v->base.no_lenses = (props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !v->cpu_lenses) || v->max_render_w == 0 ||
                         v->max_render_h == 0;
     v->base.max_render_width = v->max_render_w;
@@ -2834,23 +2904,6 @@ VkInstance umber_vulkan_instance(umber_backend *b) {
     return ((vk *)b)->instance;
 }
 
-static target *new_target(vk *v, int w, int h) {
-    target *t = calloc(1, sizeof *t);
-    if (t == NULL) {
-        return NULL;
-    }
-    t->base.backend = &v->base;
-    t->v = v;
-    t->last = -1;
-    if (!make_target_image(v, t, w, h)) {
-        free(t);
-        return NULL;
-    }
-    t->next = v->targets;
-    v->targets = t;
-    return t;
-}
-
 static void forget_target(vk *v, target *t) {
     for (target **at = &v->targets; *at != NULL; at = &(*at)->next) {
         if (*at == t) {
@@ -2861,6 +2914,31 @@ static void forget_target(vk *v, target *t) {
     free(t->kept.instances);
     free(t->kept.ops);
     free(t);
+}
+
+static target *alloc_target(vk *v) {
+    target *t = calloc(1, sizeof *t);
+    if (t == NULL) {
+        return NULL;
+    }
+    t->base.backend = &v->base;
+    t->v = v;
+    t->last = -1;
+    t->next = v->targets;
+    v->targets = t;
+    return t;
+}
+
+static target *new_target(vk *v, int w, int h) {
+    target *t = alloc_target(v);
+    if (t == NULL) {
+        return NULL;
+    }
+    if (!make_target_image(v, t, w, h)) {
+        forget_target(v, t);
+        return NULL;
+    }
+    return t;
 }
 
 static bool broken(vk *v) {
@@ -2978,6 +3056,107 @@ static bool prepare_device_teardown(vk *v) {
     return true;
 }
 
+static bool resolve_window_extent(vk *v, target *t, VkExtent2D *extent_out, bool *surface_lost_out) {
+    *extent_out = (VkExtent2D){0, 0};
+    *surface_lost_out = false;
+    if (t->surface == VK_NULL_HANDLE || t->surface_lost) {
+        *surface_lost_out = true;
+        return true;
+    }
+    if (!v->presents) {
+        snprintf(v->error, sizeof v->error,
+                 "the backend was opened without a surface's instance extensions, or its device cannot present");
+        return false;
+    }
+    VkBool32 present = VK_FALSE;
+    VkResult sup = vkGetPhysicalDeviceSurfaceSupportKHR(v->physical, v->family, t->surface, &present);
+    if (sup == VK_ERROR_SURFACE_LOST_KHR) {
+        *surface_lost_out = true;
+        return true;
+    }
+    if (sup != VK_SUCCESS || !present) {
+        snprintf(v->error, sizeof v->error, "the device's drawing queue cannot present to the surface");
+        return false;
+    }
+    VkSurfaceCapabilitiesKHR caps;
+    VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(v->physical, t->surface, &caps);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        *surface_lost_out = true;
+        return true;
+    }
+    if (!check(v, r, "surface capabilities")) {
+        return false;
+    }
+    VkExtent2D extent = swapchain_extent(t, &caps);
+    if (extent.width == 0 || extent.height == 0) {
+        return true;
+    }
+    if (!render_extent_fits(v, extent.width, extent.height)) {
+        return false;
+    }
+    *extent_out = extent;
+    return true;
+}
+
+static bool restore_targets(vk *v) {
+    for (target *t = v->targets; t != NULL; t = t->next) {
+        t->restore_extent = (VkExtent2D){0, 0};
+        t->restore_saved_w = t->w;
+        t->restore_saved_h = t->h;
+        t->restore_surface_lost = false;
+        if (!t->base.dynamic_extent) {
+            if (!render_target_fits(v, t->w, t->h)) {
+                return false;
+            }
+            t->restore_extent = (VkExtent2D){(uint32_t)t->w, (uint32_t)t->h};
+            continue;
+        }
+        if (!resolve_window_extent(v, t, &t->restore_extent, &t->restore_surface_lost)) {
+            return false;
+        }
+    }
+    for (target *t = v->targets; t != NULL; t = t->next) {
+        if (t->restore_extent.width == 0 || t->restore_extent.height == 0) {
+            continue;
+        }
+        if (!make_target_image(v, t, (int)t->restore_extent.width, (int)t->restore_extent.height)) {
+            for (target *u = v->targets; u != NULL; u = u->next) {
+                if (!v->abandoned_device) {
+                    release_target(v, u);
+                }
+                u->w = u->restore_saved_w;
+                u->h = u->restore_saved_h;
+            }
+            return false;
+        }
+    }
+    for (target *t = v->targets; t != NULL; t = t->next) {
+        if (t->base.dynamic_extent) {
+            t->stale = true;
+            if (t->restore_surface_lost) {
+                t->surface_lost = true;
+            }
+        }
+    }
+    return true;
+}
+
+static bool recover_device(vk *v, bool cpu, const umber_plan *plan) {
+    if (!reopen(v, cpu)) {
+        return false;
+    }
+    if (warm_recovered_frame(v, plan) && restore_targets(v)) {
+        return true;
+    }
+    char why[sizeof v->error];
+    snprintf(why, sizeof why, "%s", v->error);
+    if (!v->abandoned_device) {
+        close_device(v);
+    }
+    snprintf(v->error, sizeof v->error, "%s", why);
+    return false;
+}
+
 static bool recover(vk *v, const umber_plan *plan) {
     if (v->unrecoverable || v->abandoned_device) {
         return false;
@@ -2995,16 +3174,12 @@ static bool recover(vk *v, const umber_plan *plan) {
         snprintf(v->error, sizeof v->error, "%.400s; active GPU work could not be confirmed idle", why);
         return false;
     }
-    bool opened = reopen(v, v->cpu) && warm_recovered_frame(v, plan);
-    if (!opened && v->cpu_retry && !v->cpu) {
-        opened = reopen(v, true) && warm_recovered_frame(v, plan);
+    bool opened = recover_device(v, v->cpu, plan);
+    if (!opened && !v->abandoned_device && v->cpu_retry && !v->cpu) {
+        opened = recover_device(v, true, plan);
         if (opened) {
             on_the_cpu(v, why);
         }
-    }
-    for (target *t = v->targets; t != NULL && opened; t = t->next) {
-        opened = make_target_image(v, t, t->w, t->h) && (t->surface == VK_NULL_HANDLE || presentable(v, t->surface));
-        t->stale = t->surface != VK_NULL_HANDLE;
     }
     if (!opened) {
         char again[sizeof v->error];
@@ -3136,12 +3311,9 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
         snprintf(gpu, sizeof gpu, "%s", v->error);
         pipelines_ready(v);
         if (prepare_device_teardown(v)) {
-            present = reopen(v, true);
+            present = recover_device(v, true, NULL);
         } else {
             snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
-        }
-        for (target *t = v->targets; t != NULL && present; t = t->next) {
-            present = make_target_image(v, t, t->w, t->h);
         }
         if (present) {
             describe(v);
@@ -3160,15 +3332,17 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
     }
     if (!present) {
         snprintf(why, why_size, "%s", v->error);
-    }
-    target *t = present ? new_target(v, o->width > 0 ? o->width : 1, o->height > 0 ? o->height : 1) : NULL;
-    if (t == NULL) {
-        if (present) {
-            snprintf(why, why_size, "the target: %s", v->error[0] ? v->error : "no memory");
-        }
         vkDestroySurfaceKHR(v->instance, surface, NULL);
         return NULL;
     }
+    target *t = alloc_target(v);
+    if (t == NULL) {
+        snprintf(why, why_size, "the target: no memory");
+        vkDestroySurfaceKHR(v->instance, surface, NULL);
+        return NULL;
+    }
+    t->w = o->width > 0 ? o->width : 1;
+    t->h = o->height > 0 ? o->height : 1;
     t->base.dynamic_extent = true;
     t->surface = surface;
     t->make_surface = o->make_surface;

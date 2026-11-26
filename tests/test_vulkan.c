@@ -1882,6 +1882,27 @@ static void test_lens_extent_limits(void) {
     umber_close(rg);
     umber_backend_close(rb);
 
+    /* 7. Recovery with a live offscreen target wider than the replacement device limit fails cleanly. */
+    umber_backend *ob = umber_vulkan_open(&ropts, why, sizeof why);
+    assert(ob != NULL);
+    umber *og = umber_open(ob, NULL, 0, why, sizeof why);
+    umber_target *ot = umber_offscreen_target(ob, 5000, 64, why, sizeof why);
+    assert(og != NULL && ot != NULL);
+    umber_command ocmd = {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 5000, .h = 64, .colour = RGBA(40, 120, 200, 255)};
+    umber_frame ofr = {.commands = &ocmd, .count = 1};
+    assert(umber_draw(og, ot, &ofr, rec));
+    test_max_viewport[0] = 4096u;
+    lose_capture_device = true;
+    assert(umber_draw(og, ot, &ofr, rec) == 0);
+    test_max_viewport[0] = 0;
+    assert(!lose_capture_device && umber_backend_lost(ob) == 1);
+    assert(strstr(umber_error(og), "exceeds render extent limits") != NULL);
+    umber_vulkan_validation(ob, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(ot);
+    umber_close(og);
+    umber_backend_close(ob);
+
     free(rec);
     free(buf);
 }

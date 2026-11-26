@@ -20,6 +20,7 @@ typedef struct listed {
     bool real;
     VkPhysicalDeviceType type;
     uint32_t api;
+    uint32_t max_viewport;
 } listed;
 
 typedef struct list {
@@ -29,8 +30,8 @@ typedef struct list {
     listed devices[4];
 } list;
 
-#define REAL_AS(t) {true, VK_PHYSICAL_DEVICE_TYPE_##t, VK_API_VERSION_1_3}
-#define NAMED(t, api) {false, VK_PHYSICAL_DEVICE_TYPE_##t, api}
+#define REAL_AS(t) {true, VK_PHYSICAL_DEVICE_TYPE_##t, VK_API_VERSION_1_3, 0}
+#define NAMED(t, api) {false, VK_PHYSICAL_DEVICE_TYPE_##t, api, 0}
 
 static const list LISTS[] = {
     {"integrated-before-cpu", false, 2, {REAL_AS(INTEGRATED_GPU), NAMED(CPU, VK_API_VERSION_1_3)}},
@@ -53,6 +54,8 @@ static const list *active_list = NULL;
 static VkPhysicalDevice real_device = VK_NULL_HANDLE;
 static char fake_handles[4];
 static VkResult fail_create_image = VK_SUCCESS;
+static uint32_t fail_create_image_width;
+static bool drop_list_on_image_fail;
 static uint32_t image_side_limit;
 static bool fake_timestamp_wrap;
 static uint32_t wrapped_queries_seen;
@@ -133,6 +136,13 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         REAL(vkGetPhysicalDeviceProperties)(d, p);
     } else {
         *p = (VkPhysicalDeviceProperties){.apiVersion = l->api};
+    }
+    if (l != NULL && l->max_viewport != 0) {
+        p->limits.maxImageDimension2D = 16384;
+        p->limits.maxViewportDimensions[0] = l->max_viewport;
+        p->limits.maxViewportDimensions[1] = l->max_viewport;
+        p->limits.maxFramebufferWidth = 16384;
+        p->limits.maxFramebufferHeight = 16384;
     }
     if (image_side_limit != 0) {
         p->limits.maxImageDimension2D = image_side_limit;
@@ -259,6 +269,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
 }
 
 VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAllocationCallbacks *a, VkImage *image) {
+    if (fail_create_image_width != 0 && info->extent.width == fail_create_image_width) {
+        fail_create_image_width = 0;
+        if (drop_list_on_image_fail) {
+            drop_list_on_image_fail = false;
+            active_list = NULL;
+        }
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     if (fail_create_image != VK_SUCCESS) {
         VkResult r = fail_create_image;
         fail_create_image = VK_SUCCESS;
@@ -2698,6 +2716,170 @@ static void test_pipeline_cache_dirty_tracking(void) {
     assert(rmdir(root) == 0);
 }
 
+static void test_recovery_target_extent_cpu_retry(void) {
+    enum { W = 5000, H = 64 };
+    const size_t bytes = (size_t)W * H * 4;
+    uint8_t *rgba = calloc(bytes, 1);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rgba != NULL && rec != NULL);
+
+    static const list OPEN_GPU = {
+        "open-discrete-gpu",
+        false,
+        2,
+        {REAL_AS(DISCRETE_GPU), NAMED(CPU, VK_API_VERSION_1_3)},
+    };
+    static const list SMALL_GPU_BIG_CPU = {
+        "small-gpu-big-cpu",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096}, REAL_AS(CPU)},
+    };
+    static const list SMALL_DISCRETE_BIG_INTEGRATED = {
+        "small-discrete-big-integrated",
+        false,
+        3,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+         REAL_AS(INTEGRATED_GPU),
+         {false, VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384}},
+    };
+
+    umber_command green_cmd = {.kind = UMBER_FILL, .w = W, .h = H, .colour = 0xff20d040u};
+    umber_command blue_cmd = {.kind = UMBER_FILL, .w = W, .h = H, .colour = 0xffe06020u};
+    umber_frame green_fr = {.commands = &green_cmd, .count = 1};
+    umber_frame blue_fr = {.commands = &blue_cmd, .count = 1};
+    const uint32_t compats[2] = {0, UMBER_VULKAN_COMPAT_VK11};
+
+    /* 1. Replacement GPU limit (4096) < live target (5000x64) falls back cleanly to CPU when cpu_retry is on. */
+    for (int c = 0; c < 2; c++) {
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {
+            .frames_in_flight = 1, .cpu_retry = true, .validation = true, .compat_flags = compats[c]};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &green_fr, rec) && umber_finish(g, rec) && umber_target_read(t, rgba, bytes));
+        const uint8_t *p = rgba + ((size_t)32 * W + 4990) * 4;
+        assert(p[0] == 0x40 && p[1] == 0xd0 && p[2] == 0x20 && p[3] == 0xff);
+
+        assert(umber_draw(g, t, &green_fr, rec));
+        active_list = &SMALL_GPU_BIG_CPU;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &blue_fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 1 && umber_vulkan_retried(b) != NULL);
+        assert(umber_target_read(t, rgba, bytes));
+        assert(p[0] == 0x20 && p[1] == 0x60 && p[2] == 0xe0 && p[3] == 0xff);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 2. Target image allocation failure during GPU restore also falls back cleanly to CPU via cpu_retry. */
+    {
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = true, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        assert(umber_draw(g, t, &green_fr, rec));
+
+        fail_create_image_width = W;
+        drop_list_on_image_fail = true;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &blue_fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && fail_create_image_width == 0 && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 1 && umber_vulkan_retried(b) != NULL);
+        assert(umber_target_read(t, rgba, bytes));
+        const uint8_t *p = rgba + ((size_t)32 * W + 4990) * 4;
+        assert(p[0] == 0x20 && p[1] == 0x60 && p[2] == 0xe0 && p[3] == 0xff);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 3. With cpu_retry disabled, an incompatible replacement GPU fails cleanly instead of switching to CPU. */
+    {
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = false, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        assert(umber_draw(g, t, &green_fr, rec));
+
+        active_list = &SMALL_GPU_BIG_CPU;
+        lose_fence = true;
+        assert(umber_draw(g, t, &blue_fr, rec) == 0);
+        assert(!lose_fence && umber_backend_lost(b) == 1);
+        assert(strstr(umber_error(g), "exceeds render extent limits") != NULL);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 4. A second compatible GPU is selected ahead of CPU fallback when the top GPU cannot fit live targets. */
+    {
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = true, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        assert(umber_draw(g, t, &green_fr, rec));
+
+        active_list = &SMALL_DISCRETE_BIG_INTEGRATED;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &blue_fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+        assert(umber_target_read(t, rgba, bytes));
+        const uint8_t *p = rgba + ((size_t)32 * W + 4990) * 4;
+        assert(p[0] == 0x20 && p[1] == 0x60 && p[2] == 0xe0 && p[3] == 0xff);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    active_list = NULL;
+    free(rec);
+    free(rgba);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -2745,6 +2927,7 @@ int main(int argc, char **argv) {
     test_capture_pipeline_mode_recovery(true);
     test_capture_pipeline_mode_recovery(false);
     test_pipeline_cache_dirty_tracking();
+    test_recovery_target_extent_cpu_retry();
     printf("test_interpose OK\n");
     return 0;
 }

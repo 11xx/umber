@@ -1809,6 +1809,158 @@ static void check_direct_capture_bookkeeping(wayland *wl, umber_backend *b, umbe
     puts("Wayland direct-frame capture bookkeeping OK");
 }
 
+static void zero_validation(umber_backend *b) {
+    uint32_t errors, warnings;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+}
+
+static void check_window_extent_limits(wayland *wl, const char *font, const char *cache) {
+    const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+    const umber_face face = {.path = font, .weight = 400};
+    const umber_command red_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(220, 20, 30, 255)};
+    const umber_command green_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(20, 220, 30, 255)};
+    const umber_frame red_fr = {.commands = &red_cmd, .count = 1};
+    const umber_frame green_fr = {.commands = &green_cmd, .count = 1};
+    char why[512] = "";
+    int w = 0, h = 0;
+    uint8_t pixel[4];
+
+    /* 1. Window open resolves surface extent before validating fallback width against device limits. */
+    const umber_vulkan_options lim_opts = {
+        .frames_in_flight = 1,
+        .validation = true,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .instance_extensions = extensions,
+        .instance_extension_count = sizeof extensions / sizeof *extensions,
+        .pipeline_cache_dir = cache,
+        .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+    };
+    test_max_viewport[0] = 4096u;
+    umber_backend *lb = umber_vulkan_open(&lim_opts, why, sizeof why);
+    test_max_viewport[0] = 0;
+    assert(lb != NULL);
+    umber *lg = umber_open(lb, &face, 1, why, sizeof why);
+    assert(lg != NULL);
+
+    window win1 = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_window_options wopts = {
+        .width = 5000,
+        .height = HEIGHT,
+        .transparent = true,
+        .vsync = false,
+        .make_surface = make_surface,
+        .surface_context = &win1,
+    };
+    forced_extent = (VkExtent2D){WIDTH, HEIGHT};
+    umber_target *t = umber_window_target(lb, make_surface(&win1, umber_vulkan_instance(lb)), &wopts, why, sizeof why);
+    assert(t != NULL);
+    umber_target_size(t, &w, &h);
+    assert(w == WIDTH && h == HEIGHT);
+    bool done = false;
+    assert(draw_frame(lg, t, &win1, &red_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    read_shm_pixel(wl, 40, 20, pixel);
+    assert(pixel[0] == 220 && pixel[1] == 20 && pixel[2] == 30 && pixel[3] == 255);
+    umber_target_close(t);
+    wl_surface_destroy(win1.surface);
+
+    /* 2. Zero-extent open with oversized fallback skips cleanly, then allocates once surface has area. */
+    window win2 = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    wopts.surface_context = &win2;
+    forced_extent = (VkExtent2D){0, 0};
+    zero_extent = true;
+    t = umber_window_target(lb, make_surface(&win2, umber_vulkan_instance(lb)), &wopts, why, sizeof why);
+    assert(t != NULL);
+    assert(umber_draw(lg, t, &red_fr, NULL) == 1 && !umber_vulkan_window_presented(t));
+    zero_extent = false;
+    forced_extent = (VkExtent2D){WIDTH, HEIGHT};
+    done = false;
+    assert(draw_frame(lg, t, &win2, &green_fr, NULL, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    umber_target_size(t, &w, &h);
+    assert(w == WIDTH && h == HEIGHT);
+    read_shm_pixel(wl, 40, 20, pixel);
+    assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+    umber_target_close(t);
+    wl_surface_destroy(win2.surface);
+
+    /* 3. Resolved surface extent exceeding device limit is rejected cleanly with no leak. */
+    window win3 = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    wopts.width = WIDTH;
+    wopts.surface_context = &win3;
+    forced_extent = (VkExtent2D){5000, HEIGHT};
+    why[0] = '\0';
+    assert(umber_window_target(lb, make_surface(&win3, umber_vulkan_instance(lb)), &wopts, why, sizeof why) == NULL);
+    assert(strstr(why, "exceeds render extent limits") != NULL);
+    forced_extent = (VkExtent2D){0, 0};
+    wl_surface_destroy(win3.surface);
+    umber_close(lg);
+    zero_validation(lb);
+    umber_backend_close(lb);
+
+    /* 4. Window recovery resolves current surface extent before validating cached oversized width. */
+    umber_backend *rb = umber_vulkan_open(&lim_opts, why, sizeof why);
+    assert(rb != NULL);
+    umber *rg = umber_open(rb, &face, 1, why, sizeof why);
+    assert(rg != NULL);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    window win4 = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    t = open_target(rb, &win4);
+    done = false;
+    assert(draw_frame(rg, t, &win4, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(umber_target_resize(t, 5000, HEIGHT) == 1);
+    umber_target_size(t, &w, &h);
+    assert(w == 5000 && h == HEIGHT);
+    test_max_viewport[0] = 4096u;
+    forced_extent = (VkExtent2D){WIDTH, HEIGHT};
+    lose_device_on_fence_status = true;
+    done = false;
+    assert(draw_frame(rg, t, &win4, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    test_max_viewport[0] = 0;
+    forced_extent = (VkExtent2D){0, 0};
+    assert(!lose_device_on_fence_status && !umber_backend_lost(rb) && rec->recovered_devices >= 1);
+    umber_target_size(t, &w, &h);
+    assert(w == WIDTH && h == HEIGHT);
+    read_shm_pixel(wl, 40, 20, pixel);
+    assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+    umber_forget_record(rg, rec);
+    umber_target_close(t);
+    umber_close(rg);
+    zero_validation(rb);
+    umber_backend_close(rb);
+    wl_surface_destroy(win4.surface);
+
+    /* 5. Window recovery rejects a resolved surface extent that still exceeds replacement limits. */
+    umber_backend *rb2 = umber_vulkan_open(&lim_opts, why, sizeof why);
+    assert(rb2 != NULL);
+    umber *rg2 = umber_open(rb2, &face, 1, why, sizeof why);
+    assert(rg2 != NULL);
+    window win5 = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    t = open_target(rb2, &win5);
+    done = false;
+    assert(draw_frame(rg2, t, &win5, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    test_max_viewport[0] = 4096u;
+    forced_extent = (VkExtent2D){5000, HEIGHT};
+    lose_device_on_fence_status = true;
+    assert(umber_draw(rg2, t, &green_fr, rec) == 0);
+    test_max_viewport[0] = 0;
+    forced_extent = (VkExtent2D){0, 0};
+    assert(!lose_device_on_fence_status && umber_backend_lost(rb2) == 1);
+    assert(strstr(umber_error(rg2), "exceeds render extent limits") != NULL);
+    umber_forget_record(rg2, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(rg2);
+    zero_validation(rb2);
+    umber_backend_close(rb2);
+    wl_surface_destroy(win5.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland window extent limit creation and recovery OK");
+}
+
 static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
     window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
     umber_target *t = open_target(b, &win);
@@ -1919,12 +2071,6 @@ static unsigned fd_count(void) {
     return count;
 }
 
-static void zero_validation(umber_backend *b) {
-    uint32_t errors, warnings;
-    umber_vulkan_validation(b, &errors, &warnings);
-    assert(errors == 0 && warnings == 0);
-}
-
 static void churn(wayland *wl, umber_backend *b, umber *g) {
     unsigned settled_fds = 0;
     for (int i = 0; i < CHURN; i++) {
@@ -2010,6 +2156,7 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
         check_unsubmit_rejected_wait_and_reset_fence(wl, b, g, font, cache);
         check_retired_swapchain_surface_order(wl, b, g);
         check_direct_capture_bookkeeping(wl, b, g);
+        check_window_extent_limits(wl, font, cache);
         check_submitted_capture(wl, b, g);
         puts("Wayland sanitized target churn starting");
         fflush(stdout);
