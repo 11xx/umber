@@ -3450,6 +3450,7 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
     if (rp == NULL || rp->orig == NULL) {
         return true;
     }
+    rp->replan_failed = false;
     const umber_plan *plan = rp->orig;
     /* Once replan has touched core scratch buffers, rp->orig's op/instance pointers are stale. */
     if (!rp->dirty_core && !plan_needs_rebuild(v, plan)) {
@@ -3608,6 +3609,7 @@ static bool recover_candidate(vk *v, const device_candidate *cand, recovery_plan
     }
     if (rp != NULL) {
         rp->rebuilt_valid = false;
+        rp->replan_failed = false;
     }
     char why[sizeof v->error];
     snprintf(why, sizeof why, "%s", v->error);
@@ -3640,7 +3642,7 @@ static bool recover_candidates(vk *v, enum pick_mode mode, recovery_plan *rp) {
             opened = true;
             break;
         }
-        if (v->abandoned_device || (rp != NULL && rp->replan_failed)) {
+        if (v->abandoned_device) {
             break;
         }
     }
@@ -3671,7 +3673,7 @@ static bool recover(vk *v, recovery_plan *rp) {
         rp->cpu_fallback = false;
     }
     bool opened = recover_candidates(v, mode, rp);
-    if (!opened && !v->abandoned_device && (rp == NULL || !rp->replan_failed) && v->cpu_retry && !v->cpu) {
+    if (!opened && !v->abandoned_device && v->cpu_retry && !v->cpu) {
         if (rp != NULL) {
             rp->cpu_fallback = !was_cpu;
         }
@@ -3689,6 +3691,7 @@ static bool recover(vk *v, recovery_plan *rp) {
         return false;
     }
     describe(v);
+    v->error[0] = '\0';
     v->atlas_whole = true;
     v->unproven = true;
     v->recovered[RECOVERED_DEVICES]++;

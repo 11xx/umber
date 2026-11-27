@@ -2254,6 +2254,10 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
 
 static bool replan_live_plan(void *data, umber_plan *out) {
     live_plan_state *st = data;
+    if (st->replan_failed) {
+        st->g->error[0] = '\0';
+        st->replan_failed = false;
+    }
     if (!build_live_plan(st, false, out)) {
         st->replan_failed = true;
         return false;
@@ -2280,6 +2284,10 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
         }
         int drawn = g->backend->ops->frame(g->backend, target, &plan, r);
         if (st.replan_failed) {
+            const char *backend_err = g->backend->ops->error(g->backend);
+            if (drawn == 0 && backend_err != NULL && backend_err[0] != '\0') {
+                snprintf(g->error, sizeof g->error, "%s", backend_err);
+            }
             return 0;
         }
         if (drawn != UMBER_FRAME_REPLAN) {
