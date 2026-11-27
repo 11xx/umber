@@ -671,21 +671,23 @@ falling back to base. When `-glass` is valid (`loaded`) but carries configuratio
 pipeline configuration, umber also inspects the base file and prefers a valid base file whose
 configuration matches the active backend while still keeping the `-glass` tier sealed. Transient
 read resource failures (such as payload allocation failure or `EMFILE`/`ENFILE`/`ENOMEM`/`EIO`) skip
-loading without classifying the file as `corrupt`. `umber_vulkan_describe` reports what lay there at
-open (`pipeline_cache=`):
+loading without classifying the file as `corrupt` or `foreign`. `umber_vulkan_describe` reports what
+lay there at open (`pipeline_cache=`):
 
 | Found | Meaning | Read | Written |
 | --- | --- | --- | --- |
 | `none` | no directory given | no | no |
-| `absent` | neither file present | no | base once into place, then `-glass` once if glass pipelines later compile |
-| `loaded` | umber's header, this device and driver, valid bitmask, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing | yes | no when loaded from `-glass`, or when the active configuration's glass pipelines are covered by base; `-glass` once if loaded from base and uncovered glass pipelines compile |
+| `absent` | neither file present, or an open-time transient read failure (e.g. out-of-memory or transient I/O error) skipped loading when a file may already exist | no | base once into place, then `-glass` once if glass pipelines later compile; after a transient read failure, existing files stay untouched and cache writes remain retryable |
+| `loaded` | umber's header, this device and driver, valid bitmask, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing (including preferring a configuration-matching base cache when a cross-configuration `-glass` file exists) | yes | no when `-glass` already exists (even if a matching base payload was preferred) or when the active configuration's glass pipelines are covered by base; `-glass` once if loaded from base with `-glass` absent and uncovered glass pipelines compile |
 | `stale` | umber's header, another driver version of the same UUID | no | no |
 | `corrupt` | umber's header, the file short or long, unknown bitmask bits, its hash or its Vulkan header wrong | no | no |
-| `foreign` | a file not umber's, a non-regular entry (symlink, FIFO, directory), or one that cannot be read | no | no |
+| `foreign` | a file not umber's, a non-regular entry (symlink, FIFO, directory), or one that cannot be read (outside transient read failures) | no | no |
 
-Whatever lies at the inspected path and is not read (whether `-glass` or base) is left untouched,
-nothing is written in its place, and umber names that file once on standard error for a person to
-remove. Publication writes the whole file and syncs it into an unnamed file in the cache directory
+When an inspected file is refused as `stale`, `corrupt` or `foreign` (whether `-glass` or base), it
+is left untouched, nothing is written in its place, and umber names that file once on standard error
+for a person to remove; an open-time transient read failure likewise leaves any existing file
+untouched without warning or disabling cache publication. Publication writes the whole file and
+syncs it into an unnamed file in the cache directory
 (`O_TMPFILE`), then links it into place with `linkat` (`AT_EMPTY_PATH`, falling back to
 `/proc/self/fd` only on capability or unsupported-mode errors, never masking transient I/O errors
 and treating `/proc/self/fd` `ENOENT` as transient while the cache directory remains accessible),
