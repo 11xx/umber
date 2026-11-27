@@ -599,6 +599,11 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
             err = always_err;
         }
         if (err != 0) {
+            struct stat dst_st;
+            if (fstatat(newdirfd, newpath, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+                errno = EEXIST;
+                return -1;
+            }
             errno = err;
             return -1;
         }
@@ -609,6 +614,11 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
             err = always_err;
         }
         if (err != 0) {
+            struct stat dst_st;
+            if (fstatat(newdirfd, newpath, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+                errno = EEXIST;
+                return -1;
+            }
 #ifdef UMBER_TEST_WRAP_MALLOC
             if (atomic_exchange(&arm_malloc_fail_on_link_fallback, false)) {
                 atomic_store(&fail_malloc_exact_size, atomic_load(&last_cache_data_size) + 64);
@@ -2871,7 +2881,8 @@ static void check_cache_excl_fallback(const char *root) {
     char base_leaf[256];
     snprintf(base_leaf, sizeof base_leaf, "%s", slash);
     opts.pipeline_cache_dir = race_foreign;
-    fail_linkat_always_errno = EACCES;
+    fail_tmpfile_always_errno = EOPNOTSUPP;
+    fail_linkat_always_errno = 0;
     b = umber_vulkan_open(&opts, why, sizeof why);
     g = umber_open(b, NULL, 0, why, sizeof why);
     t = umber_offscreen_target(b, 32, 32, why, sizeof why);
@@ -2932,8 +2943,11 @@ static void check_cache_excl_fallback(const char *root) {
     fclose(ff);
     assert(memcmp(stale_after, stale_bytes, stale_len) == 0);
 
-    /* 3c. Concurrent valid race under linkat EACCES: loser reconciles A's base and publishes -glass with no 2nd linkat. */
+    /* 3c. Concurrent valid race under linkat EACCES: loser gets linkat EEXIST on A's base, reconciles it,
+     *     and publishes -glass via O_CREAT|O_EXCL after linkat hits EACCES on the absent -glass name. */
     opts.pipeline_cache_dir = race_valid;
+    fail_tmpfile_always_errno = 0;
+    fail_linkat_always_errno = EACCES;
     umber_backend *a = umber_vulkan_open(&opts, why, sizeof why);
     b = umber_vulkan_open(&opts, why, sizeof why);
     assert(a != NULL && b != NULL);
@@ -2952,7 +2966,7 @@ static void check_cache_excl_fallback(const char *root) {
     assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
     size_t size_b = copy_last_cache_data(buf_b, sizeof buf_b);
     assert(size_b == size_a && memcmp(buf_a, buf_b, size_a) != 0);
-    assert(open_tmpfile_calls == 1 && linkat_total_calls == 2 && openat_excl_calls == 2 && tracked_unlink_calls == 0);
+    assert(open_tmpfile_calls == 2 && linkat_total_calls == 3 && openat_excl_calls == 1 && tracked_unlink_calls == 0);
     assert(find_cache_entries(race_valid, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
     assert(stat(base_file, &st_now) == 0 && cache_stat_same(&st_base, &st_now));
     umber_target_close(tb);
@@ -3317,13 +3331,15 @@ static void check_cache_excl_concurrent_race(const char *root) {
     got = copy_last_cache_initial(seeded, sizeof seeded);
     assert(pipeline_cache_create_calls == 1 && got == glass_size && memcmp(seeded, buf_b, glass_size) == 0);
 
-    /* 2b. Unlocked partial payload (64 + 8 bytes) under linkat EACCES: B defers with bounded frame retry cap,
-     *     stops per-frame retries past cap, then publishes -glass on teardown once A completes. */
+    /* 2b. Unlocked partial payload (64 + 8 bytes) under linkat EACCES (kernel returns EEXIST before EACCES):
+     *     B defers via linkat EEXIST with bounded frame retry cap, stops per-frame retries past cap,
+     *     then reconciles base and publishes -glass via O_CREAT|O_EXCL on teardown once A completes. */
     opts.pipeline_cache_dir = noflock_part;
     fail_tmpfile_always_errno = 0;
     fail_linkat_always_errno = EACCES;
     fail_flock_always_errno = EOPNOTSUPP;
     openat_excl_calls = 0;
+    linkat_total_calls = 0;
     tracked_unlink_calls = 0;
     a = umber_vulkan_open(&opts, why, sizeof why);
     b = umber_vulkan_open(&opts, why, sizeof why);
@@ -3338,14 +3354,16 @@ static void check_cache_excl_concurrent_race(const char *root) {
     start_paused_excl_draw(&thr, &args, 64 + 8);
     assert(find_cache_entries(noflock_part, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
     assert(stat(base_file, &st_mid) == 0 && st_mid.st_size == 64 + 8);
+    unsigned base_linkats = linkat_total_calls;
 
     for (unsigned f = 0; f < 5; f++) {
         assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
-        assert(openat_excl_calls == 2u + f);
+        assert(linkat_total_calls == base_linkats + 1u + f && openat_excl_calls == 1);
     }
     unsigned capped_exports = pipeline_cache_data_calls;
     assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
-    assert(openat_excl_calls == 6 && pipeline_cache_data_calls == capped_exports);
+    assert(linkat_total_calls == base_linkats + 5 && openat_excl_calls == 1 &&
+           pipeline_cache_data_calls == capped_exports);
     assert(strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
 
     resume_paused_excl_draw(thr);

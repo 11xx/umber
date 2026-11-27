@@ -4448,7 +4448,6 @@ enum cache_publish {
     CACHE_PUBLISH_BUSY,
     CACHE_PUBLISH_CREATED,
     CACHE_PUBLISH_EXISTS,
-    CACHE_PUBLISH_EXCL_EXISTS,
 };
 
 static void disable_cache_dir(vk *v, const char *fmt, const char *path, int err) {
@@ -4547,7 +4546,7 @@ static enum cache_publish publish_cache_excl(vk *v, const char *where, const cha
         int err = errno;
         if (err == EEXIST) {
             v->cache_no_link = true;
-            pub = CACHE_PUBLISH_EXCL_EXISTS;
+            pub = CACHE_PUBLISH_EXISTS;
         } else if (cache_dir_permanent(err)) {
             disable_cache_dir(v, "umber: the pipeline cache %s cannot be created (%s), so no cache is kept\n",
                               target_path, err);
@@ -4663,6 +4662,23 @@ static void cache_defer_excl_retry(vk *v, bool teardown) {
     }
 }
 
+static int read_cache_existing(const vk *v, const char *path, const VkPhysicalDeviceProperties *props, void **data_out,
+                               size_t *size_out, uint32_t *pipes_out, bool *busy_out, bool *retry_out,
+                               bool *incomplete_out) {
+    *busy_out = false;
+    *retry_out = false;
+    *incomplete_out = false;
+    int lock_fd = lock_cache_dir(v->cache_dir, LOCK_SH, busy_out);
+    if (*busy_out) {
+        return CACHE_ABSENT;
+    }
+    int status = read_cache_file(path, props, data_out, size_out, pipes_out, retry_out, incomplete_out);
+    if (lock_fd >= 0) {
+        close(lock_fd);
+    }
+    return status;
+}
+
 static void publish_glass_cache(vk *v, const VkPhysicalDeviceProperties *props, const cache_header *h, uint8_t **data,
                                 size_t size, bool teardown) {
     enum cache_publish pub = publish_cache_file(v, v->cache_glass_path, h, *data, size);
@@ -4679,15 +4695,21 @@ static void publish_glass_cache(vk *v, const VkPhysicalDeviceProperties *props, 
         cache_defer_excl_retry(v, teardown);
         return;
     }
-    if (pub != CACHE_PUBLISH_EXISTS && pub != CACHE_PUBLISH_EXCL_EXISTS) {
+    if (pub != CACHE_PUBLISH_EXISTS) {
         return;
     }
     void *disk_data = NULL;
     size_t disk_size = 0;
     uint32_t disk_pipes = 0;
+    bool busy = false;
     bool retry = false;
     bool incomplete = false;
-    int disk = read_cache_file(v->cache_glass_path, props, &disk_data, &disk_size, &disk_pipes, &retry, &incomplete);
+    int disk = read_cache_existing(v, v->cache_glass_path, props, &disk_data, &disk_size, &disk_pipes, &busy, &retry,
+                                   &incomplete);
+    if (busy) {
+        cache_defer_excl_retry(v, teardown);
+        return;
+    }
     if (retry || disk == CACHE_ABSENT) {
         return;
     }
@@ -4701,7 +4723,7 @@ static void publish_glass_cache(vk *v, const VkPhysicalDeviceProperties *props, 
         } else {
             free(disk_data);
         }
-    } else if (!teardown && pub == CACHE_PUBLISH_EXCL_EXISTS && incomplete) {
+    } else if (!teardown && incomplete) {
         cache_defer_excl_retry(v, false);
     } else {
         cache_refuse_occupied(v, v->cache_glass_path, disk);
@@ -4726,15 +4748,21 @@ static void publish_base_cache(vk *v, const VkPhysicalDeviceProperties *props, c
         cache_defer_excl_retry(v, teardown);
         return;
     }
-    if (pub != CACHE_PUBLISH_EXISTS && pub != CACHE_PUBLISH_EXCL_EXISTS) {
+    if (pub != CACHE_PUBLISH_EXISTS) {
         return;
     }
     void *disk_data = NULL;
     size_t disk_size = 0;
     uint32_t disk_pipes = 0;
+    bool busy = false;
     bool retry = false;
     bool incomplete = false;
-    int disk = read_cache_file(v->cache_path, props, &disk_data, &disk_size, &disk_pipes, &retry, &incomplete);
+    int disk =
+        read_cache_existing(v, v->cache_path, props, &disk_data, &disk_size, &disk_pipes, &busy, &retry, &incomplete);
+    if (busy) {
+        cache_defer_excl_retry(v, teardown);
+        return;
+    }
     if (retry || disk == CACHE_ABSENT) {
         return;
     }
@@ -4749,7 +4777,7 @@ static void publish_base_cache(vk *v, const VkPhysicalDeviceProperties *props, c
         } else {
             v->cache_dirty = false;
         }
-    } else if (!teardown && pub == CACHE_PUBLISH_EXCL_EXISTS && incomplete) {
+    } else if (!teardown && incomplete) {
         cache_defer_excl_retry(v, false);
     } else {
         cache_refuse_occupied(v, v->cache_path, disk);
