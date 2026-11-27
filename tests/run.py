@@ -202,6 +202,7 @@ def main() -> int:
             "-Wl,--wrap=open",
             "-Wl,--wrap=openat",
             "-Wl,--wrap=write",
+            "-Wl,--wrap=flock",
             "-Wl,--wrap=unlink",
             "-Wl,--wrap=unlinkat",
         ]

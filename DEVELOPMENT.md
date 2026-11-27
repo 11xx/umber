@@ -695,8 +695,11 @@ and treating `/proc/self/fd` `ENOENT` as transient while the cache directory rem
 which fails with `EEXIST` where anything has come to lie there meanwhile; an unnamed file vanishes
 as its descriptor closes. When `O_TMPFILE` or `linkat` is denied by filesystem support or security
 policy (such as SELinux denying `link` on Android application data directories, or a filesystem
-lacking `O_TMPFILE`), publication falls back non-destructively to pre-assembling the complete
-header-and-payload image in memory, opening the destination exclusively with
+lacking `O_TMPFILE` or rejecting `linkat` with `EINVAL`), publication falls back non-destructively
+to pre-assembling the complete header-and-payload image in memory, taking a non-blocking advisory
+exclusive `flock` on the cache directory when supported (leaving publication retryable on
+`EWOULDBLOCK` without stalling or deadlocking, while startup reads take a matching non-blocking
+shared `flock`), opening the destination exclusively with
 `openat(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)`, writing and syncing it
 once, and remembering the fallback for subsequent writes to that cache path; allocation failure
 before `openat` leaves no file on disk and stays retryable, while a write or sync failure leaves
@@ -707,8 +710,11 @@ payload (skipping `-glass` if the winner already covers glass for the active con
 publishing `-glass` immediately when the loser has glass and the winner lacks it), a valid `-glass`
 file seals the glass tier and supplies its payload (keeping a retained matching base seed when the
 `-glass` winner belongs to another configuration), transient read resource failures preserve any
-retained seed and leave retry armed without disabling caching, and any foreign, corrupt or stale
-entry stops caching non-destructively. umber's cache code holds no call that removes, moves or truncates a path,
+retained seed and leave retry armed without disabling caching, an empty or partially written umber
+entry seen during non-teardown exclusive fallback stays retryable (for a bounded number of frames
+and again on teardown) so a concurrent writer can finish before reconciliation, and any foreign,
+corrupt or stale entry (including an incomplete file still present at teardown) stops caching
+non-destructively. umber's cache code holds no call that removes, moves or truncates a path,
 so nothing at the place is ever lost, and the files of drivers no longer installed stay for a person
 to remove. After a publication succeeds (or an `EEXIST` loser adopts a valid on-disk file), the
 backend retains that payload in memory so same-device recovery seeds `VkPipelineCache` from it.
