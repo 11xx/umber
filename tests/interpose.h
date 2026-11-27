@@ -44,10 +44,16 @@ typedef struct test_fake_device {
     uint32_t max_viewport;
     bool offers_swapchain;
     bool can_present;
+    bool lacks_transfer_dst;
+    bool backed_by_real;
 } test_fake_device;
 extern const test_fake_device *test_fake_devices;
 extern uint32_t test_fake_device_count;
 extern VkPhysicalDeviceType test_real_device_type;
+extern VkPhysicalDevice test_real_physical_device;
+extern void (*test_on_create_device)(VkPhysicalDevice d);
+extern uint32_t test_extra_graphics_families;
+extern uint32_t test_last_device_queue_family;
 PFN_vkVoidFunction VKAPI_CALL test_vk_proc(VkInstance instance, const char *name);
 
 #define REAL(name) ((PFN_##name)umber_test_next(#name))

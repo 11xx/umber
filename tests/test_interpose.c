@@ -65,6 +65,22 @@ static uint32_t desc_pool_calls;
 static uint32_t last_pool_max_sets;
 static uint32_t last_pool_sampled_images;
 static bool hide_bindless;
+static VkDeviceSize fake_max_buffer_size;
+static VkDeviceSize max_buffer_created;
+static VkDeviceSize fail_buffer_above;
+static uint32_t buffer_create_failures;
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice d, VkPhysicalDeviceProperties2 *out) {
+    REAL(vkGetPhysicalDeviceProperties2)(d, out);
+    if (fake_max_buffer_size == 0) {
+        return;
+    }
+    for (VkBaseOutStructure *p = out->pNext; p != NULL; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES) {
+            ((VkPhysicalDeviceMaintenance4Properties *)p)->maxBufferSize = fake_max_buffer_size;
+        }
+    }
+}
 
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *out) {
     REAL(vkGetPhysicalDeviceFeatures2)(d, out);
@@ -218,6 +234,16 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMem
 
 VkResult vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *info, const VkAllocationCallbacks *allocator,
                         VkBuffer *out) {
+    if (fake_max_buffer_size != 0) {
+        assert(info->size <= fake_max_buffer_size);
+    }
+    if (info->size > max_buffer_created) {
+        max_buffer_created = info->size;
+    }
+    if (fail_buffer_above != 0 && info->size > fail_buffer_above) {
+        buffer_create_failures++;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     if (fake_memory_mode != 0) {
         last_buffer_usage = info->usage;
     }
@@ -2992,6 +3018,170 @@ static void test_buffer_growth_overflow_guard(void) {
     umber_backend_close(b);
 }
 
+static void test_buffer_max_size_limit(void) {
+    static const list VK11_CPU = {
+        "vk11-cpu-maint4",
+        true,
+        1,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_1, 0}},
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        active_list = pass == 1 ? &VK11_CPU : NULL;
+        char why[512] = "";
+        fake_max_buffer_size = 192u << 10;
+        max_buffer_created = 0;
+        fail_buffer_above = 0;
+        buffer_create_failures = 0;
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        /* 256x160x4 = 160 KiB (1.25x of 128 KiB) under 192 KiB (1.5x) limit clamps instead of rounding to 256 KiB. */
+        umber_target *fit = umber_offscreen_target(b, 256, 160, why, sizeof why);
+        /* 256x200x4 = 200 KiB exceeds 192 KiB limit and fails cleanly via starve without calling vkCreateBuffer. */
+        umber_target *over = umber_offscreen_target(b, 256, 200, why, sizeof why);
+        umber_target *exact = umber_offscreen_target(b, 256, 160, why, sizeof why);
+        assert(g != NULL && fit != NULL && over != NULL && exact != NULL);
+
+        umber_command cmd = {.kind = UMBER_FILL, .w = 256, .h = 200, .colour = 0xff3090d0u};
+        umber_frame fr = {.commands = &cmd, .count = 1};
+        uint8_t *rgba = calloc(256u * 160u * 4u, 1);
+        assert(rgba != NULL);
+
+        umber_target_capture(fit);
+        assert(umber_draw(g, fit, &fr, NULL) && umber_finish(g, NULL));
+        assert(max_buffer_created == (192u << 10));
+        assert(umber_target_read(fit, rgba, 256u * 160u * 4u));
+        assert(rgba[0] == 0xd0 && rgba[1] == 0x90 && rgba[2] == 0x30 && rgba[3] == 0xff);
+
+        umber_target_capture(over);
+        assert(umber_draw(g, over, &fr, NULL) == 0);
+        assert(!umber_backend_lost(b));
+        assert(strstr(umber_error(g), "no memory") != NULL);
+
+        /* When grown (192 KiB) fails vkCreateBuffer, fit_buffer falls back to exact size (160 KiB). */
+        fail_buffer_above = 160u << 10;
+        buffer_create_failures = 0;
+        umber_target_capture(exact);
+        assert(umber_draw(g, exact, &fr, NULL) && umber_finish(g, NULL));
+        fail_buffer_above = 0;
+        assert(buffer_create_failures >= 1);
+        memset(rgba, 0, 256u * 160u * 4u);
+        assert(umber_target_read(exact, rgba, 256u * 160u * 4u));
+        assert(rgba[0] == 0xd0 && rgba[1] == 0x90 && rgba[2] == 0x30 && rgba[3] == 0xff);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        free(rgba);
+        umber_target_close(exact);
+        umber_target_close(over);
+        umber_target_close(fit);
+        umber_close(g);
+        umber_backend_close(b);
+        fake_max_buffer_size = 0;
+        max_buffer_created = 0;
+        active_list = NULL;
+    }
+}
+
+static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_command cmd = {.kind = UMBER_FILL, .w = 32, .h = 32, .colour = 0xff20d040u};
+    umber_frame fr = {.commands = &cmd, .count = 1};
+
+    /* 1. Automatic-mode CPU-only recovery hitting a transient failure must NOT invoke on_the_cpu / RECOVERED_CPU. */
+    {
+        active_list = NULL;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = false, .cpu_retry = true, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        assert(umber_draw(g, t, &fr, rec));
+        assert(rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+
+        fail_create_image_width = 32;
+        lose_fence = true;
+        assert(umber_draw(g, t, &fr, rec) == 0);
+        assert(!lose_fence && fail_create_image_width == 0 && umber_backend_lost(b) == 1);
+        assert(rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 2. Automatic-mode CPU-only clean recovery succeeds without incrementing RECOVERED_CPU. */
+    {
+        active_list = NULL;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = false, .cpu_retry = true, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        assert(umber_draw(g, t, &fr, rec));
+
+        lose_fence = true;
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 3. Automatic-mode CPU-to-CPU recovery (even past an incompatible GPU) does NOT increment RECOVERED_CPU. */
+    {
+        static const list SMALL_GPU_AND_CPU = {
+            "small-gpu-and-cpu",
+            false,
+            2,
+            {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096}, REAL_AS(CPU)},
+        };
+        active_list = NULL;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = false, .cpu_retry = true, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 5000, 32, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        assert(umber_draw(g, t, &fr, rec));
+
+        active_list = &SMALL_GPU_AND_CPU;
+        lose_fence = true;
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+        active_list = NULL;
+    }
+
+    free(rec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -3041,6 +3231,8 @@ int main(int argc, char **argv) {
     test_pipeline_cache_dirty_tracking();
     test_recovery_target_extent_cpu_retry();
     test_buffer_growth_overflow_guard();
+    test_buffer_max_size_limit();
+    test_cpu_recovery_no_gpu_fallback_accounting();
     printf("test_interpose OK\n");
     return 0;
 }

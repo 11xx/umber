@@ -11,6 +11,10 @@ uint32_t test_max_framebuffer[2];
 const test_fake_device *test_fake_devices;
 uint32_t test_fake_device_count;
 VkPhysicalDeviceType test_real_device_type;
+VkPhysicalDevice test_real_physical_device;
+void (*test_on_create_device)(VkPhysicalDevice d);
+uint32_t test_extra_graphics_families;
+uint32_t test_last_device_queue_family;
 
 static const test_fake_device *find_fake_device(VkPhysicalDevice d) {
     for (uint32_t i = 0; i < test_fake_device_count; i++) {
@@ -117,6 +121,9 @@ VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice d, const char *la
                                               VkExtensionProperties *out) {
     const test_fake_device *fake = find_fake_device(d);
     if (fake != NULL) {
+        if (fake->backed_by_real) {
+            return enumerate(test_real_physical_device, layer, count, out);
+        }
         uint32_t total = fake->offers_swapchain ? 1u : 0u;
         if (out == NULL) {
             *count = total;
@@ -140,7 +147,7 @@ VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice d, const char *la
 
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDeviceProperties *props) {
     const test_fake_device *fake = find_fake_device(d);
-    if (fake != NULL) {
+    if (fake != NULL && !fake->backed_by_real) {
         memset(props, 0, sizeof *props);
         props->apiVersion = fake->api;
         props->deviceType = fake->type;
@@ -152,7 +159,8 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         strcpy(props->deviceName, "fake-gpu-device");
         return;
     }
-    REAL(vkGetPhysicalDeviceProperties)(d, props);
+    VkPhysicalDevice query = fake != NULL ? test_real_physical_device : d;
+    REAL(vkGetPhysicalDeviceProperties)(query, props);
     if (test_profile != NATIVE) {
         props->apiVersion = test_profile == OLD_DEVICE ? VK_API_VERSION_1_0 : profile_api();
         if (props->apiVersion == VK_API_VERSION_1_1) {
@@ -164,6 +172,18 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         if (test_driver_version != 0) {
             props->driverVersion = test_driver_version;
         }
+    }
+    if (fake != NULL) {
+        props->deviceType = fake->type;
+        if (test_profile == NATIVE && fake->api != 0) {
+            props->apiVersion = fake->api;
+        }
+        if (fake->max_viewport != 0) {
+            props->limits.maxViewportDimensions[0] = fake->max_viewport;
+            props->limits.maxViewportDimensions[1] = fake->max_viewport;
+        }
+        strcpy(props->deviceName, "fake-gpu-device");
+        return;
     }
     if (test_real_device_type != 0) {
         props->deviceType = test_real_device_type;
@@ -182,9 +202,21 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
     }
 }
 
+void vkGetPhysicalDeviceProperties2(VkPhysicalDevice d, VkPhysicalDeviceProperties2 *props) {
+    const test_fake_device *fake = find_fake_device(d);
+    VkPhysicalDevice query = fake != NULL && fake->backed_by_real ? test_real_physical_device : d;
+    REAL(vkGetPhysicalDeviceProperties2)(query, props);
+}
+
+void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMemoryProperties *props) {
+    const test_fake_device *fake = find_fake_device(d);
+    VkPhysicalDevice query = fake != NULL && fake->backed_by_real ? test_real_physical_device : d;
+    REAL(vkGetPhysicalDeviceMemoryProperties)(query, props);
+}
+
 void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *count, VkQueueFamilyProperties *out) {
     const test_fake_device *fake = find_fake_device(d);
-    if (fake != NULL) {
+    if (fake != NULL && !fake->backed_by_real) {
         if (out == NULL) {
             *count = 1;
             return;
@@ -199,16 +231,33 @@ void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *coun
         }
         return;
     }
-    REAL(vkGetPhysicalDeviceQueueFamilyProperties)(d, count, out);
+    VkPhysicalDevice query = fake != NULL ? test_real_physical_device : d;
+    uint32_t cap = out != NULL ? *count : 0;
+    REAL(vkGetPhysicalDeviceQueueFamilyProperties)(query, count, out);
     if (test_profile != NATIVE && out && *count) {
         assert(*count == 1 && out->queueCount == 1 && out->timestampValidBits == 64);
         out->queueCount = 2;
         out->queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
     }
+    if (test_extra_graphics_families > 0) {
+        uint32_t base = *count;
+        uint32_t total = base + test_extra_graphics_families;
+        if (out != NULL) {
+            uint32_t written = total < cap ? total : cap;
+            for (uint32_t i = base; i < written; i++) {
+                out[i] = out[0];
+            }
+            *count = written;
+        } else {
+            *count = total;
+        }
+    }
 }
 
 void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *features) {
-    REAL(vkGetPhysicalDeviceFeatures2)(d, features);
+    const test_fake_device *fake = find_fake_device(d);
+    VkPhysicalDevice query = fake != NULL && fake->backed_by_real ? test_real_physical_device : d;
+    REAL(vkGetPhysicalDeviceFeatures2)(query, features);
     if (test_profile == NATIVE || test_profile == EXTENSIONS_11 || test_profile == NO_PUSH_13) {
         return;
     }
@@ -251,8 +300,25 @@ VkResult vkCreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCa
 
 VkResult vkCreateDevice(VkPhysicalDevice d, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *allocator,
                         VkDevice *device) {
+    const test_fake_device *fake = find_fake_device(d);
+    VkPhysicalDevice real_d = fake != NULL && fake->backed_by_real ? test_real_physical_device : d;
+    if (info->queueCreateInfoCount > 0) {
+        test_last_device_queue_family = info->pQueueCreateInfos[0].queueFamilyIndex;
+    }
+    if (test_on_create_device != NULL) {
+        test_on_create_device(d);
+    }
     if (test_profile == NATIVE) {
-        return REAL(vkCreateDevice)(d, info, allocator, device);
+        if (test_extra_graphics_families == 0) {
+            return REAL(vkCreateDevice)(real_d, info, allocator, device);
+        }
+        VkDeviceCreateInfo adjusted = *info;
+        VkDeviceQueueCreateInfo queue = info->pQueueCreateInfos[0];
+        if (queue.queueFamilyIndex > 0) {
+            queue.queueFamilyIndex = 0;
+        }
+        adjusted.pQueueCreateInfos = &queue;
+        return REAL(vkCreateDevice)(real_d, &adjusted, allocator, device);
     }
     bool timeline = false, reset = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
@@ -286,13 +352,17 @@ VkResult vkCreateDevice(VkPhysicalDevice d, const VkDeviceCreateInfo *info, cons
     VkDeviceCreateInfo adjusted = *info;
     VkDeviceQueueCreateInfo queue = info->pQueueCreateInfos[0];
     assert(info->queueCreateInfoCount == 1 && queue.queueCount == 2);
+    if (test_extra_graphics_families > 0 && queue.queueFamilyIndex > 0) {
+        queue.queueFamilyIndex = 0;
+    }
     queue.queueCount = 1;
     adjusted.pQueueCreateInfos = &queue;
-    return REAL(vkCreateDevice)(d, &adjusted, allocator, device);
+    return REAL(vkCreateDevice)(real_d, &adjusted, allocator, device);
 }
 
 void vkGetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue *queue) {
-    REAL(vkGetDeviceQueue)(device, family, test_profile == NATIVE ? index : 0, queue);
+    uint32_t real_family = test_extra_graphics_families > 0 ? 0 : family;
+    REAL(vkGetDeviceQueue)(device, real_family, test_profile == NATIVE ? index : 0, queue);
 }
 
 static bool missing_command(const char *name) {

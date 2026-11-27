@@ -475,6 +475,7 @@ struct vk {
     uint32_t max_image_side;
     uint32_t max_render_w;
     uint32_t max_render_h;
+    VkDeviceSize max_buffer_size;
     bool validation;
     bool surfaces;
     uint32_t surface_maintenance;
@@ -774,7 +775,16 @@ static bool take_staging(vk *v, pending *p, VkDeviceSize size) {
         memset(&v->pages[v->page_count++], 0, sizeof *grown);
     }
     page *g = &v->pages[free_entry];
-    if (!make_buffer(v, &g->buf, size > PAGE ? size : PAGE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+    VkDeviceSize page_size = size > PAGE ? size : PAGE;
+    if (v->max_buffer_size > 0) {
+        if (size > v->max_buffer_size) {
+            return starve(v, "a staging page");
+        }
+        if (page_size > v->max_buffer_size) {
+            page_size = v->max_buffer_size;
+        }
+    }
+    if (!make_buffer(v, &g->buf, page_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
         return false;
     }
     g->used = size;
@@ -803,19 +813,33 @@ static bool fit_buffer(vk *v, buffer *b, VkDeviceSize size, VkBufferUsageFlags u
     if (b->size >= size) {
         return true;
     }
-    if (size > (VkDeviceSize)(SIZE_MAX / 2)) {
+    VkDeviceSize cap = (VkDeviceSize)(SIZE_MAX / 2);
+    bool has_limit = v->max_buffer_size > 0 && v->max_buffer_size < cap;
+    VkDeviceSize limit = has_limit ? v->max_buffer_size : cap;
+    if (size > limit) {
         return starve(v, "a device buffer");
     }
     VkDeviceSize grown = 1u << 16;
     while (grown < size) {
-        if (grown > (VkDeviceSize)(SIZE_MAX / 2) / 2) {
-            grown = size;
+        if (grown > limit / 2) {
+            grown = has_limit ? limit : size;
             break;
         }
         grown *= 2;
     }
+    if (grown > limit) {
+        grown = limit;
+    }
     free_buffer(v, b);
-    return make_buffer(v, b, grown, usage);
+    if (make_buffer(v, b, grown, usage)) {
+        return true;
+    }
+    if (grown > size && !v->lost && !v->abandoned_device) {
+        v->error[0] = '\0';
+        v->starved = false;
+        return make_buffer(v, b, size, usage);
+    }
+    return false;
 }
 
 static uint64_t cells_mask(uint32_t cells) {
@@ -2020,21 +2044,60 @@ static void device_render_limits(const VkPhysicalDeviceLimits *lim, uint32_t *ma
     *max_h = min_u32(h, 1u << 24);
 }
 
-static uint32_t find_graphics_queue_family(VkPhysicalDevice physical, uint32_t *timestamp_bits_out,
-                                           uint32_t *queue_count_out) {
+typedef struct device_candidate {
+    VkPhysicalDevice physical;
+    uint32_t rank;
+    uint32_t family;
+    uint32_t timestamp_bits;
+    uint32_t queue_count;
+} device_candidate;
+
+static bool family_presents_windows(const vk *v, VkPhysicalDevice dev, uint32_t family) {
+    for (const target *t = v->targets; t != NULL; t = t->next) {
+        if (t->surface == VK_NULL_HANDLE || t->surface_lost) {
+            continue;
+        }
+        VkBool32 present = VK_FALSE;
+        VkResult sup = vkGetPhysicalDeviceSurfaceSupportKHR(dev, family, t->surface, &present);
+        if (sup == VK_ERROR_SURFACE_LOST_KHR) {
+            continue;
+        }
+        if (sup != VK_SUCCESS || !present) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint32_t find_graphics_queue_family(const vk *v, VkPhysicalDevice physical, bool require_present,
+                                           uint32_t *timestamp_bits_out, uint32_t *queue_count_out,
+                                           bool *saw_graphics_out) {
     uint32_t qn = 16;
     VkQueueFamilyProperties families[16];
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &qn, families);
+    bool saw_graphics = false;
     for (uint32_t i = 0; i < qn; i++) {
-        if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && families[i].timestampValidBits > 0) {
-            if (timestamp_bits_out != NULL) {
-                *timestamp_bits_out = families[i].timestampValidBits > 64 ? 64 : families[i].timestampValidBits;
-            }
-            if (queue_count_out != NULL) {
-                *queue_count_out = families[i].queueCount;
-            }
-            return i;
+        if (!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) || families[i].timestampValidBits == 0 ||
+            families[i].queueCount == 0) {
+            continue;
         }
+        saw_graphics = true;
+        if (require_present && !family_presents_windows(v, physical, i)) {
+            continue;
+        }
+        if (timestamp_bits_out != NULL) {
+            *timestamp_bits_out = families[i].timestampValidBits > 64 ? 64 : families[i].timestampValidBits;
+        }
+        if (queue_count_out != NULL) {
+            *queue_count_out = families[i].queueCount;
+        }
+        if (saw_graphics_out != NULL) {
+            *saw_graphics_out = true;
+        }
+        return i;
+    }
+    if (saw_graphics_out != NULL) {
+        *saw_graphics_out = saw_graphics;
     }
     return UINT32_MAX;
 }
@@ -2076,8 +2139,8 @@ static void live_offscreen_extents(const vk *v, uint32_t *need_w, uint32_t *need
     *need_h = h;
 }
 
-static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t max_w, uint32_t max_h, char *why,
-                                   size_t why_size) {
+static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t max_w, uint32_t max_h,
+                                   device_candidate *cand, char *why, size_t why_size) {
     bool any_window = false;
     for (const target *t = v->targets; t != NULL; t = t->next) {
         if (t->surface != VK_NULL_HANDLE && !t->surface_lost) {
@@ -2086,6 +2149,11 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
         }
     }
     if (!any_window) {
+        cand->family = find_graphics_queue_family(v, dev, false, &cand->timestamp_bits, &cand->queue_count, NULL);
+        if (cand->family == UINT32_MAX) {
+            snprintf(why, why_size, "no queue draws and keeps time");
+            return false;
+        }
         return true;
     }
     if (!v->surfaces || !device_offers_swapchain(dev)) {
@@ -2093,23 +2161,17 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
                  "the backend was opened without a surface's instance extensions, or its device cannot present");
         return false;
     }
-    uint32_t family = find_graphics_queue_family(dev, NULL, NULL);
-    if (family == UINT32_MAX) {
-        snprintf(why, why_size, "no queue draws and keeps time");
+    bool saw_graphics = false;
+    cand->family = find_graphics_queue_family(v, dev, true, &cand->timestamp_bits, &cand->queue_count, &saw_graphics);
+    if (cand->family == UINT32_MAX) {
+        snprintf(why, why_size, "%s",
+                 saw_graphics ? "the device's drawing queue cannot present to the surface"
+                              : "no queue draws and keeps time");
         return false;
     }
     for (const target *t = v->targets; t != NULL; t = t->next) {
         if (t->surface == VK_NULL_HANDLE || t->surface_lost) {
             continue;
-        }
-        VkBool32 present = VK_FALSE;
-        VkResult sup = vkGetPhysicalDeviceSurfaceSupportKHR(dev, family, t->surface, &present);
-        if (sup == VK_ERROR_SURFACE_LOST_KHR) {
-            continue;
-        }
-        if (sup != VK_SUCCESS || !present) {
-            snprintf(why, why_size, "the device's drawing queue cannot present to the surface");
-            return false;
         }
         VkSurfaceCapabilitiesKHR caps;
         VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev, t->surface, &caps);
@@ -2118,6 +2180,10 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
         }
         if (r != VK_SUCCESS) {
             snprintf(why, why_size, "surface capabilities: VkResult %d%s", r, result_meaning(r));
+            return false;
+        }
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            snprintf(why, why_size, "the swapchain's images cannot be blitted to");
             return false;
         }
         VkExtent2D extent = swapchain_extent(t, &caps);
@@ -2134,35 +2200,35 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
 }
 
 static bool candidate_fits_targets(const vk *v, VkPhysicalDevice dev, const VkPhysicalDeviceProperties *p,
-                                   uint32_t need_w, uint32_t need_h, char *why, size_t why_size) {
+                                   uint32_t need_w, uint32_t need_h, device_candidate *cand, char *why,
+                                   size_t why_size) {
     if (p->apiVersion < VK_API_VERSION_1_1) {
         snprintf(why, why_size, "%s offers Vulkan below 1.1", p->deviceName);
         return false;
     }
-    if (v->targets == NULL) {
-        return true;
-    }
     uint32_t max_w = 0, max_h = 0;
     device_render_limits(&p->limits, &max_w, &max_h);
-    if ((need_w > 0 || need_h > 0) && (need_w > max_w || need_h > max_h)) {
+    if (v->targets != NULL && (need_w > 0 || need_h > 0) && (need_w > max_w || need_h > max_h)) {
         snprintf(why, why_size, "%ux%u exceeds render extent limits (%ux%u)", need_w, need_h, max_w, max_h);
         return false;
     }
-    return candidate_fits_windows(v, dev, max_w, max_h, why, why_size);
+    return candidate_fits_windows(v, dev, max_w, max_h, cand, why, why_size);
 }
 
-static bool pick_physical_device(vk *v, enum pick_mode mode, VkPhysicalDeviceProperties *props) {
+static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate *out, uint32_t capacity) {
     uint32_t n = 8;
     VkPhysicalDevice devices[8];
     VkResult listed = vkEnumeratePhysicalDevices(v->instance, &n, devices);
     if (listed != VK_INCOMPLETE && !check(v, listed, "vkEnumeratePhysicalDevices")) {
-        return fail_error(v, "devices");
+        fail_error(v, "devices");
+        return 0;
     }
     uint32_t need_w = 0, need_h = 0;
     live_offscreen_extents(v, &need_w, &need_h);
-    VkPhysicalDevice best_any = VK_NULL_HANDLE, best_fit = VK_NULL_HANDLE;
-    uint32_t most_any = 0, most_fit = 0;
+    VkPhysicalDevice best_any = VK_NULL_HANDLE;
+    uint32_t most_any = 0;
     char best_any_why[sizeof v->error] = "";
+    uint32_t count = 0;
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p = {0};
         vkGetPhysicalDeviceProperties(devices[i], &p);
@@ -2171,38 +2237,45 @@ static bool pick_physical_device(vk *v, enum pick_mode mode, VkPhysicalDevicePro
             continue;
         }
         char why[sizeof v->error] = "";
-        bool fits = candidate_fits_targets(v, devices[i], &p, need_w, need_h, why, sizeof why);
+        device_candidate cand = {.physical = devices[i], .rank = wanted, .family = UINT32_MAX};
+        bool fits = candidate_fits_targets(v, devices[i], &p, need_w, need_h, &cand, why, sizeof why);
         if (wanted > most_any) {
             best_any = devices[i];
             most_any = wanted;
             snprintf(best_any_why, sizeof best_any_why, "%s", why);
         }
-        if (fits && wanted > most_fit) {
-            best_fit = devices[i];
-            most_fit = wanted;
+        if (fits && count < capacity) {
+            out[count++] = cand;
         }
     }
     if (best_any == VK_NULL_HANDLE) {
-        return fail_error(v, "%s",
-                          mode == PICK_CPU_ONLY   ? "no Vulkan device runs on the CPU"
-                          : mode == PICK_GPU_ONLY ? "no Vulkan GPU device"
-                                                  : "no Vulkan device");
+        fail_error(v, "%s",
+                   mode == PICK_CPU_ONLY   ? "no Vulkan device runs on the CPU"
+                   : mode == PICK_GPU_ONLY ? "no Vulkan GPU device"
+                                           : "no Vulkan device");
+        return 0;
     }
-    if (best_fit == VK_NULL_HANDLE) {
-        return fail_error(v, "%s", best_any_why[0] != '\0' ? best_any_why : "no compatible Vulkan device");
+    if (count == 0) {
+        fail_error(v, "%s", best_any_why[0] != '\0' ? best_any_why : "no compatible Vulkan device");
+        return 0;
     }
-    v->physical = best_fit;
-    vkGetPhysicalDeviceProperties(v->physical, props);
-    return true;
+    for (uint32_t i = 1; i < count; i++) {
+        device_candidate key = out[i];
+        uint32_t j = i;
+        while (j > 0 && out[j - 1].rank < key.rank) {
+            out[j] = out[j - 1];
+            j--;
+        }
+        out[j] = key;
+    }
+    return count;
 }
 
-static bool choose_physical_device(vk *v, enum pick_mode mode, VkPhysicalDeviceProperties *props,
-                                   uint32_t *queue_count) {
+static bool select_physical_device(vk *v, enum pick_mode mode, const device_candidate *cand,
+                                   VkPhysicalDeviceProperties *props, uint32_t *queue_count) {
     v->cpu = mode == PICK_CPU_ONLY;
-    v->physical = VK_NULL_HANDLE;
-    if (!pick_physical_device(v, mode, props)) {
-        return false;
-    }
+    v->physical = cand->physical;
+    vkGetPhysicalDeviceProperties(v->physical, props);
     v->device_is_cpu = props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     v->api = props->apiVersion < v->instance_api ? props->apiVersion : v->instance_api;
     if (v->api < VK_API_VERSION_1_1) {
@@ -2216,10 +2289,9 @@ static bool choose_physical_device(vk *v, enum pick_mode mode, VkPhysicalDeviceP
     v->base.max_render_height = v->max_render_h;
     v->period = lim->timestampPeriod;
     vkGetPhysicalDeviceMemoryProperties(v->physical, &v->memory_types);
-    v->family = find_graphics_queue_family(v->physical, &v->timestamp_bits, queue_count);
-    if (v->family == UINT32_MAX) {
-        return fail_error(v, "no queue draws and keeps time");
-    }
+    v->family = cand->family;
+    v->timestamp_bits = cand->timestamp_bits;
+    *queue_count = cand->queue_count;
     return true;
 }
 
@@ -2227,6 +2299,7 @@ enum device_extension {
     SWAPCHAIN,
     MAINTENANCE_KHR,
     MAINTENANCE_EXT,
+    MAINTENANCE4,
     PUSH,
     TIMELINE,
     HOST_RESET,
@@ -2242,6 +2315,7 @@ static const char *const extension_names[DEVICE_EXTENSIONS] = {
     [SWAPCHAIN] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
     [MAINTENANCE_KHR] = VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
     [MAINTENANCE_EXT] = VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+    [MAINTENANCE4] = VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
     [PUSH] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
     [TIMELINE] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
     [HOST_RESET] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME,
@@ -2285,11 +2359,22 @@ static bool bindless_limits(vk *v) {
            limits.maxUpdateAfterBindDescriptorsInAllPools >= SLOTS * (count + 1);
 }
 
+static void query_buffer_limit(vk *v, uint32_t mask) {
+    v->max_buffer_size = 0;
+    if (v->api >= VK_API_VERSION_1_3 || (mask & (1u << MAINTENANCE4))) {
+        VkPhysicalDeviceMaintenance4Properties maint4 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+        VkPhysicalDeviceProperties2 props2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &maint4};
+        vkGetPhysicalDeviceProperties2(v->physical, &props2);
+        v->max_buffer_size = maint4.maxBufferSize;
+    }
+}
+
 static bool query_features(vk *v, device_features *f, void **features) {
     uint32_t mask = offered(v, v->physical, extension_names, DEVICE_EXTENSIONS);
     if (v->error[0]) {
         return false;
     }
+    query_buffer_limit(v, mask);
     bool core12 = v->api >= VK_API_VERSION_1_2, core13 = v->api >= VK_API_VERSION_1_3;
     bool dynamic_ext =
         (mask & (1u << DYNAMIC)) && (core12 || ((mask & (1u << RENDERPASS2)) && (mask & (1u << DEPTH_RESOLVE))));
@@ -2748,12 +2833,20 @@ static bool start_device_pipelines(vk *v, const VkPhysicalDeviceProperties *prop
     return true;
 }
 
-static bool open_device(vk *v, enum pick_mode mode, bool threaded) {
+static bool open_candidate(vk *v, enum pick_mode mode, const device_candidate *cand, bool threaded) {
     VkPhysicalDeviceProperties props = {0};
     uint32_t queue_count = 0;
-    return choose_physical_device(v, mode, &props, &queue_count) && create_logical_device(v, queue_count) &&
+    return select_physical_device(v, mode, cand, &props, &queue_count) && create_logical_device(v, queue_count) &&
            create_render_passes(v) && create_device_layouts(v) && start_device_pipelines(v, &props, threaded) &&
            create_frame_slots(v);
+}
+
+static bool open_device(vk *v, enum pick_mode mode, bool threaded) {
+    device_candidate cands[8];
+    if (collect_candidates(v, mode, cands, 8) == 0) {
+        return false;
+    }
+    return open_candidate(v, mode, &cands[0], threaded);
 }
 
 static void describe(vk *v) {
@@ -3190,6 +3283,10 @@ static bool resolve_window_extent(vk *v, target *t, VkExtent2D *extent_out, bool
     if (!check(v, r, "surface capabilities")) {
         return false;
     }
+    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        snprintf(v->error, sizeof v->error, "the swapchain's images cannot be blitted to");
+        return false;
+    }
     VkExtent2D extent = swapchain_extent(t, &caps);
     if (extent.width == 0 || extent.height == 0) {
         return true;
@@ -3244,11 +3341,8 @@ static bool restore_targets(vk *v) {
     return true;
 }
 
-static bool recover_device(vk *v, enum pick_mode mode, const umber_plan *plan) {
-    if (!reopen(v, mode)) {
-        return false;
-    }
-    if (warm_recovered_frame(v, plan) && restore_targets(v)) {
+static bool recover_candidate(vk *v, enum pick_mode mode, const device_candidate *cand, const umber_plan *plan) {
+    if (open_candidate(v, mode, cand, false) && warm_recovered_frame(v, plan) && restore_targets(v)) {
         return true;
     }
     char why[sizeof v->error];
@@ -3257,6 +3351,33 @@ static bool recover_device(vk *v, enum pick_mode mode, const umber_plan *plan) {
         close_device(v);
     }
     snprintf(v->error, sizeof v->error, "%s", why);
+    return false;
+}
+
+static bool recover_candidates(vk *v, enum pick_mode mode, const umber_plan *plan) {
+    if (v->abandoned_device) {
+        v->unrecoverable = true;
+        v->lost = true;
+        return false;
+    }
+    close_device(v);
+    if (v->abandoned_device) {
+        v->unrecoverable = true;
+        v->lost = true;
+        return false;
+    }
+    v->error[0] = '\0';
+    device_candidate cands[8];
+    uint32_t count = collect_candidates(v, mode, cands, 8);
+    for (uint32_t i = 0; i < count; i++) {
+        v->error[0] = '\0';
+        if (recover_candidate(v, mode, &cands[i], plan)) {
+            return true;
+        }
+        if (v->abandoned_device) {
+            return false;
+        }
+    }
     return false;
 }
 
@@ -3279,9 +3400,9 @@ static bool recover(vk *v, const umber_plan *plan) {
     }
     bool was_cpu = v->device_is_cpu;
     enum pick_mode mode = v->cpu ? PICK_CPU_ONLY : (was_cpu ? PICK_ANY : PICK_GPU_ONLY);
-    bool opened = recover_device(v, mode, plan);
-    if (!opened && !v->abandoned_device && v->cpu_retry && !v->cpu) {
-        opened = recover_device(v, PICK_CPU_ONLY, plan);
+    bool opened = recover_candidates(v, mode, plan);
+    if (!opened && !v->abandoned_device && !was_cpu && v->cpu_retry && !v->cpu) {
+        opened = recover_candidates(v, PICK_CPU_ONLY, plan);
         if (opened) {
             on_the_cpu(v, why);
         }
@@ -3416,7 +3537,7 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
         snprintf(gpu, sizeof gpu, "%s", v->error);
         pipelines_ready(v);
         if (prepare_device_teardown(v)) {
-            present = recover_device(v, PICK_CPU_ONLY, NULL);
+            present = recover_candidates(v, PICK_CPU_ONLY, NULL);
         } else {
             snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
         }
@@ -6443,6 +6564,7 @@ static void reset_device_state(vk *v) {
     v->max_image_side = 0;
     v->max_render_w = 0;
     v->max_render_h = 0;
+    v->max_buffer_size = 0;
     v->own_queue = false;
     v->presents = false;
     v->present_fences = false;
