@@ -1607,13 +1607,14 @@ static void check_cold_two_tier_lifecycle(const char *dir, uint32_t compat_flags
     last_cache_initial_size = 999;
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL && strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
-    assert(pipeline_cache_data_calls == 0 && last_cache_initial_size == 0 && !last_cache_had_initial_data);
+    assert(pipeline_cache_data_calls == 0);
     umber *g = umber_open(b, NULL, 0, why, sizeof why);
     umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
     assert(g != NULL && t != NULL);
 
     /* Frame 1: shapes-only publishes base cache (2 queries) and no -glass file. */
     assert(umber_draw(g, t, &shapes_fr, NULL));
+    assert(last_cache_initial_size == 0 && !last_cache_had_initial_data);
     assert(pipeline_cache_data_calls == 2);
     assert(find_cache_entries(dir, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
     assert(base_file[0] != '\0' && glass_file[0] == '\0');
@@ -1648,11 +1649,11 @@ static void check_cold_two_tier_lifecycle(const char *dir, uint32_t compat_flags
     unsigned before_warm = pipeline_cache_data_calls;
     umber_backend *b2 = umber_vulkan_open(&opts, why, sizeof why);
     assert(b2 != NULL && strstr(umber_vulkan_describe(b2), "pipeline_cache=loaded") != NULL);
-    assert(last_cache_initial_size >= 32 && last_cache_had_initial_data);
     umber *g2 = umber_open(b2, NULL, 0, why, sizeof why);
     umber_target *t2 = umber_offscreen_target(b2, 32, 32, why, sizeof why);
     assert(g2 != NULL && t2 != NULL);
     assert(umber_draw(g2, t2, &glass_fr, NULL) && umber_finish(g2, NULL));
+    assert(last_cache_initial_size >= 32 && last_cache_had_initial_data);
     uint32_t errors = 0, warnings = 0;
     umber_vulkan_validation(b2, &errors, &warnings);
     assert(errors == 0 && warnings == 0);
@@ -1821,12 +1822,13 @@ static void check_cache_upgrade_transient_and_recovery(const char *root) {
     last_cache_initial_size = 999;
     stamp_pipeline_cache_payload = 1;
     b = umber_vulkan_open(&opts, why, sizeof why);
-    assert(b != NULL && pipeline_cache_create_calls == 1 && last_cache_initial_size == 0);
+    assert(b != NULL);
     g = umber_open(b, NULL, 0, why, sizeof why);
     t = umber_offscreen_target(b, 32, 32, why, sizeof why);
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && t != NULL && rec != NULL);
     assert(umber_draw(g, t, &shapes_fr, rec));
+    assert(pipeline_cache_create_calls == 1 && last_cache_initial_size == 0);
     uint8_t base_payload[65536], glass_payload[65536], seeded_payload[65536];
     size_t base_bytes = copy_last_cache_data(base_payload, sizeof base_payload);
     assert(pipeline_cache_data_calls == 2 && base_bytes >= 40 && base_bytes <= sizeof base_payload);
@@ -1968,9 +1970,9 @@ static void check_cache_races_config_and_hardening(const char *root) {
     pipeline_cache_data_calls = 0;
     umber_backend *c = umber_vulkan_open(&opts, why, sizeof why);
     assert(c != NULL && strstr(umber_vulkan_describe(c), "pipeline_cache=loaded") != NULL);
+    umber_backend_close(c);
     got_seed = copy_last_cache_initial(seeded, sizeof seeded);
     assert(got_seed == size_b && memcmp(seeded, buf_b, size_b) == 0);
-    umber_backend_close(c);
     assert(pipeline_cache_data_calls == 0);
     stamp_pipeline_cache_payload = 0;
 
@@ -2095,8 +2097,8 @@ static void check_cache_races_config_and_hardening(const char *root) {
     last_cache_initial_size = 999;
     b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL && strstr(umber_vulkan_describe(b), "pipeline_cache=foreign") != NULL);
-    assert(last_cache_initial_size == 0);
     umber_backend_close(b);
+    assert(last_cache_initial_size == 0);
 
     /* Header pipeline bitmask integrity: flipped bit or unknown bit -> corrupt; legacy 0 -> loaded + upgrades. */
     opts.pipeline_cache_dir = integrity;
