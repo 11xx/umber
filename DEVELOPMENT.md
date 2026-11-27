@@ -664,10 +664,15 @@ hash), then the driver's data. Unknown bits in the bitmask, or a nonzero bitmask
 bits set, are rejected as `corrupt`. When the bitmask is nonzero, the FNV-1a hash covers both the
 little-endian 32-bit bitmask and the driver payload; legacy files with a zero bitmask hash the
 driver payload alone and are treated as having unknown glass coverage. At open, umber opens `-glass`
-first and falls back to the base file only when `-glass` is absent, using
+first and falls back to the base file when `-glass` is absent, using
 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifying `S_ISREG` so symlinks (including
 dangling symlinks), FIFOs and directories are refused cleanly as `foreign` without blocking or
-falling back to base. `umber_vulkan_describe` reports what lay there at open (`pipeline_cache=`):
+falling back to base. When `-glass` is valid (`loaded`) but carries configuration bits from another
+pipeline configuration, umber also inspects the base file and prefers a valid base file whose
+configuration matches the active backend while still keeping the `-glass` tier sealed. Transient
+read resource failures (such as payload allocation failure or `EMFILE`/`ENFILE`/`ENOMEM`/`EIO`) skip
+loading without classifying the file as `corrupt`. `umber_vulkan_describe` reports what lay there at
+open (`pipeline_cache=`):
 
 | Found | Meaning | Read | Written |
 | --- | --- | --- | --- |
@@ -689,8 +694,10 @@ as its descriptor closes. On `EEXIST`, the losing backend inspects the existing 
 than treating its own export as the winner: a valid base file supplies its actual coverage mask and
 payload (skipping `-glass` if the winner already covers glass for the active configuration, or
 publishing `-glass` immediately when the loser has glass and the winner lacks it), a valid `-glass`
-file seals the glass tier and supplies its payload, and any foreign, corrupt or stale entry stops
-caching non-destructively. umber's cache code holds no call that removes, moves or truncates a path,
+file seals the glass tier and supplies its payload (keeping a retained matching base seed when the
+`-glass` winner belongs to another configuration), transient read resource failures preserve any
+retained seed and leave retry armed without disabling caching, and any foreign, corrupt or stale
+entry stops caching non-destructively. umber's cache code holds no call that removes, moves or truncates a path,
 so nothing at the place is ever lost, and the files of drivers no longer installed stay for a person
 to remove. After a publication succeeds (or an `EEXIST` loser adopts a valid on-disk file), the
 backend retains that payload in memory so same-device recovery seeds `VkPipelineCache` from it.

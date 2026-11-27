@@ -286,6 +286,24 @@ static pthread_mutex_t cache_capture_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t last_cache_data_bytes[65536];
 static uint8_t last_cache_initial_bytes[65536];
 
+#ifdef UMBER_TEST_WRAP_MALLOC
+static atomic_size_t fail_malloc_exact_size;
+static atomic_bool arm_malloc_fail_on_eexist;
+static atomic_size_t fail_malloc_eexist_size;
+static atomic_uint malloc_oom_hits;
+
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size);
+void *__wrap_malloc(size_t size) {
+    size_t want = atomic_load(&fail_malloc_exact_size);
+    if (want != 0 && size == want && atomic_compare_exchange_strong(&fail_malloc_exact_size, &want, 0)) {
+        malloc_oom_hits++;
+        return NULL;
+    }
+    return __real_malloc(size);
+}
+#endif
+
 int fsync(int fd) {
     int err = atomic_exchange(&fail_fsync_errno, 0);
     if (err != 0) {
@@ -313,7 +331,14 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     }
     int (*real_linkat)(int, const char *, int, const char *, int) =
         (int (*)(int, const char *, int, const char *, int))umber_test_next("linkat");
-    return real_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
+    int res = real_linkat(olddirfd, oldpath, newdirfd, newpath, flags);
+#ifdef UMBER_TEST_WRAP_MALLOC
+    if (res < 0 && errno == EEXIST && atomic_exchange(&arm_malloc_fail_on_eexist, false)) {
+        atomic_store(&fail_malloc_exact_size, atomic_load(&fail_malloc_eexist_size));
+        errno = EEXIST;
+    }
+#endif
+    return res;
 }
 
 static size_t copy_last_cache_data(uint8_t *out, size_t cap) {
@@ -2151,6 +2176,406 @@ static void check_cache_races_config_and_hardening(const char *root) {
     remove_cache_dir(integrity);
 }
 
+static void check_cache_cross_config_race(const char *root) {
+    char race_rp[448], race_sets[448], glass_eexist[448];
+    char base_file[512], glass_file[528], why[512] = "";
+    snprintf(race_rp, sizeof race_rp, "%s/cfg-race-rp", root);
+    snprintf(race_sets, sizeof race_sets, "%s/cfg-race-sets", root);
+    snprintf(glass_eexist, sizeof glass_eexist, "%s/cfg-glass-eexist", root);
+    assert(mkdir(race_rp, 0700) == 0 && mkdir(race_sets, 0700) == 0 && mkdir(glass_eexist, 0700) == 0);
+
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .w = 32, .h = 32, .colour = UINT32_MAX},
+        {.kind = UMBER_LENS, .element = 2, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+    };
+    umber_frame shapes_fr = {.commands = cmds, .count = 1};
+    umber_frame glass_fr = {.commands = cmds, .count = 2, .lenses = &lens, .lens_count = 1};
+    uint8_t buf_a[65536], buf_b[65536], seeded[65536];
+
+    /* Independent-open cross-config race: A (dynamic/push) publishes glass base, B (alt mode) loses base and
+     * publishes -glass; reopening both modes must seed each from its own matching file with exact bytes. */
+    const uint32_t alt_modes[2] = {UMBER_VULKAN_COMPAT_RENDERPASS, UMBER_VULKAN_COMPAT_LENS_SETS};
+    const char *dirs[2] = {race_rp, race_sets};
+    stamp_pipeline_cache_payload = 40;
+    for (int i = 0; i < 2; i++) {
+        opts.pipeline_cache_dir = dirs[i];
+        opts.compat_flags = 0;
+        umber_backend *a = umber_vulkan_open(&opts, why, sizeof why);
+        opts.compat_flags = alt_modes[i];
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(a != NULL && b != NULL);
+        assert(strstr(umber_vulkan_describe(a), "pipeline_cache=absent") != NULL);
+        assert(strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
+        umber *ga = umber_open(a, NULL, 0, why, sizeof why);
+        umber *gb = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *ta = umber_offscreen_target(a, 32, 32, why, sizeof why);
+        umber_target *tb = umber_offscreen_target(b, 32, 32, why, sizeof why);
+        assert(ga != NULL && gb != NULL && ta != NULL && tb != NULL);
+
+        assert(umber_draw(ga, ta, &glass_fr, NULL) && umber_finish(ga, NULL));
+        size_t size_a = copy_last_cache_data(buf_a, sizeof buf_a);
+        assert(size_a >= 40 && find_cache_entries(dirs[i], base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+        assert(base_file[0] != '\0' && glass_file[0] == '\0');
+
+        assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
+        size_t size_b = copy_last_cache_data(buf_b, sizeof buf_b);
+        assert(size_b >= 40 && (size_a != size_b || memcmp(buf_a, buf_b, size_a) != 0));
+        assert(find_cache_entries(dirs[i], base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+
+        umber_target_close(tb);
+        umber_close(gb);
+        umber_backend_close(b);
+        umber_target_close(ta);
+        umber_close(ga);
+        umber_backend_close(a);
+
+        /* Reopen dynamic/push backend: prefers matching base over non-matching -glass, zero exports. */
+        pipeline_cache_data_calls = 0;
+        opts.compat_flags = 0;
+        umber_backend *c = umber_vulkan_open(&opts, why, sizeof why);
+        assert(c != NULL && strstr(umber_vulkan_describe(c), "pipeline_cache=loaded") != NULL);
+        umber *gc = umber_open(c, NULL, 0, why, sizeof why);
+        umber_target *tc = umber_offscreen_target(c, 32, 32, why, sizeof why);
+        assert(gc != NULL && tc != NULL && umber_draw(gc, tc, &glass_fr, NULL) && umber_finish(gc, NULL));
+        size_t got = copy_last_cache_initial(seeded, sizeof seeded);
+        assert(got == size_a && memcmp(seeded, buf_a, size_a) == 0);
+        assert(size_a != size_b || memcmp(seeded, buf_b, size_a) != 0);
+        umber_target_close(tc);
+        umber_close(gc);
+        umber_backend_close(c);
+        assert(pipeline_cache_data_calls == 0);
+
+        /* Reopen alt-mode backend: prefers matching -glass, zero exports. */
+        pipeline_cache_data_calls = 0;
+        opts.compat_flags = alt_modes[i];
+        umber_backend *d = umber_vulkan_open(&opts, why, sizeof why);
+        assert(d != NULL && strstr(umber_vulkan_describe(d), "pipeline_cache=loaded") != NULL);
+        umber *gd = umber_open(d, NULL, 0, why, sizeof why);
+        umber_target *td = umber_offscreen_target(d, 32, 32, why, sizeof why);
+        assert(gd != NULL && td != NULL && umber_draw(gd, td, &glass_fr, NULL) && umber_finish(gd, NULL));
+        got = copy_last_cache_initial(seeded, sizeof seeded);
+        assert(got == size_b && memcmp(seeded, buf_b, size_b) == 0);
+        assert(size_a != size_b || memcmp(seeded, buf_a, size_b) != 0);
+        umber_target_close(td);
+        umber_close(gd);
+        umber_backend_close(d);
+        assert(pipeline_cache_data_calls == 0);
+
+        /* Reopen a third config matching neither file: falls back to -glass, zero exports. */
+        pipeline_cache_data_calls = 0;
+        opts.compat_flags = UMBER_VULKAN_COMPAT_VK11;
+        umber_backend *e = umber_vulkan_open(&opts, why, sizeof why);
+        assert(e != NULL && strstr(umber_vulkan_describe(e), "pipeline_cache=loaded") != NULL);
+        umber *ge = umber_open(e, NULL, 0, why, sizeof why);
+        umber_target *te = umber_offscreen_target(e, 32, 32, why, sizeof why);
+        assert(ge != NULL && te != NULL && umber_draw(ge, te, &glass_fr, NULL) && umber_finish(ge, NULL));
+        got = copy_last_cache_initial(seeded, sizeof seeded);
+        assert(got == size_b && memcmp(seeded, buf_b, size_b) == 0);
+        umber_target_close(te);
+        umber_close(ge);
+        umber_backend_close(e);
+        assert(pipeline_cache_data_calls == 0);
+    }
+
+    /* When a backend retaining its matching base loses -glass EEXIST to another config, keep the matching base seed. */
+    opts.pipeline_cache_dir = glass_eexist;
+    opts.compat_flags = 0;
+    umber_backend *a = umber_vulkan_open(&opts, why, sizeof why);
+    umber *ga = umber_open(a, NULL, 0, why, sizeof why);
+    umber_target *ta = umber_offscreen_target(a, 32, 32, why, sizeof why);
+    assert(a != NULL && ga != NULL && ta != NULL && umber_draw(ga, ta, &shapes_fr, NULL) && umber_finish(ga, NULL));
+    size_t size_a = copy_last_cache_data(buf_a, sizeof buf_a);
+    assert(size_a >= 40);
+
+    opts.compat_flags = UMBER_VULKAN_COMPAT_RENDERPASS;
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    umber *gb = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *tb = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(b != NULL && gb != NULL && tb != NULL && umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
+    size_t size_b = copy_last_cache_data(buf_b, sizeof buf_b);
+    assert(size_b >= 40 && (size_a != size_b || memcmp(buf_a, buf_b, size_a) != 0));
+    umber_target_close(tb);
+    umber_close(gb);
+    umber_backend_close(b);
+
+    pipeline_cache_data_calls = 0;
+    assert(umber_draw(ga, ta, &glass_fr, NULL));
+    assert(pipeline_cache_data_calls == 2);
+    lose_fence = true;
+    (void)umber_target_ready(ta);
+    assert(!lose_fence && umber_draw(ga, ta, &shapes_fr, NULL) && umber_finish(ga, NULL));
+    size_t got = copy_last_cache_initial(seeded, sizeof seeded);
+    assert(got == size_a && memcmp(seeded, buf_a, size_a) == 0);
+    umber_target_close(ta);
+    umber_close(ga);
+    umber_backend_close(a);
+    assert(pipeline_cache_data_calls == 2);
+    stamp_pipeline_cache_payload = 0;
+
+    remove_cache_dir(race_rp);
+    remove_cache_dir(race_sets);
+    remove_cache_dir(glass_eexist);
+}
+
+#ifdef UMBER_TEST_WRAP_MALLOC
+static size_t write_padded_cache_copy(const char *src, const char *dst, size_t pad_bytes) {
+    uint8_t raw[65536];
+    FILE *rf = fopen(src, "rb");
+    assert(rf != NULL);
+    size_t raw_len = fread(raw, 1, sizeof raw - pad_bytes, rf);
+    fclose(rf);
+    assert(raw_len >= 64 + 32 && raw_len + pad_bytes <= sizeof raw);
+    memset(raw + raw_len, 0, pad_bytes);
+    uint32_t pipes = 0;
+    memcpy(&pipes, raw + 44, sizeof pipes);
+    uint64_t new_payload_size = (uint64_t)(raw_len - 64 + pad_bytes);
+    uint64_t new_sum = test_cache_fnv(pipes, raw + 64, (size_t)new_payload_size);
+    memcpy(raw + 48, &new_payload_size, sizeof new_payload_size);
+    memcpy(raw + 56, &new_sum, sizeof new_sum);
+    FILE *wf = fopen(dst, "wb");
+    assert(wf != NULL && fwrite(raw, 1, raw_len + pad_bytes, wf) == raw_len + pad_bytes);
+    fclose(wf);
+    return (size_t)new_payload_size;
+}
+
+static umber_backend *open_capturing_stderr(const umber_vulkan_options *opts, char *why, size_t why_size,
+                                            const char *err_file, char *err_buf, size_t err_cap) {
+    int tmpfd = open(err_file, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    assert(tmpfd >= 0);
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    assert(saved >= 0 && dup2(tmpfd, STDERR_FILENO) >= 0);
+    umber_backend *b = umber_vulkan_open(opts, why, why_size);
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    assert(lseek(tmpfd, 0, SEEK_SET) == 0);
+    ssize_t n = read(tmpfd, err_buf, err_cap - 1);
+    assert(n >= 0);
+    err_buf[n] = '\0';
+    close(tmpfd);
+    assert(unlink(err_file) == 0);
+    return b;
+}
+
+static void test_pipeline_cache_oom(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (tmp == NULL || tmp[0] == '\0') {
+        tmp = "/tmp";
+    }
+    char root[384], base_oom[448], glass_oom[448], load_base[448], load_glass[448], load_peek[448], err_file[448];
+    char base_file[512], glass_file[528], dst_file[528], why[512] = "", stderr_buf[4096];
+    snprintf(root, sizeof root, "%s/umber-cache-oom-XXXXXX", tmp);
+    assert(mkdtemp(root) != NULL);
+    snprintf(base_oom, sizeof base_oom, "%s/base-oom", root);
+    snprintf(glass_oom, sizeof glass_oom, "%s/glass-oom", root);
+    snprintf(load_base, sizeof load_base, "%s/load-base", root);
+    snprintf(load_glass, sizeof load_glass, "%s/load-glass", root);
+    snprintf(load_peek, sizeof load_peek, "%s/load-peek", root);
+    snprintf(err_file, sizeof err_file, "%s/stderr.log", root);
+    assert(mkdir(base_oom, 0700) == 0 && mkdir(glass_oom, 0700) == 0);
+    assert(mkdir(load_base, 0700) == 0 && mkdir(load_glass, 0700) == 0 && mkdir(load_peek, 0700) == 0);
+
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .w = 32, .h = 32, .colour = UINT32_MAX},
+        {.kind = UMBER_LENS, .element = 2, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+    };
+    umber_frame shapes_fr = {.commands = cmds, .count = 1};
+    umber_frame glass_fr = {.commands = cmds, .count = 2, .lenses = &lens, .lens_count = 1};
+    uint8_t buf_a[65536], buf_b[65536], buf_c[65536], seeded[65536];
+
+    track_pipeline_cache_data = true;
+    track_pipeline_cache_create = true;
+    stamp_pipeline_cache_payload = 70;
+
+    /* 1. OOM reading EEXIST base winner: does not mark corrupt or disable; retries on teardown and writes -glass. */
+    opts.pipeline_cache_dir = base_oom;
+    pipeline_cache_data_calls = 0;
+    umber_backend *a = umber_vulkan_open(&opts, why, sizeof why);
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(a != NULL && b != NULL);
+    umber *ga = umber_open(a, NULL, 0, why, sizeof why), *gb = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *ta = umber_offscreen_target(a, 32, 32, why, sizeof why);
+    umber_target *tb = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(ga != NULL && gb != NULL && ta != NULL && tb != NULL);
+    assert(umber_draw(ga, ta, &shapes_fr, NULL) && umber_finish(ga, NULL));
+    size_t size_a = copy_last_cache_data(buf_a, sizeof buf_a);
+    assert(size_a >= 40 && find_cache_entries(base_oom, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+
+    fail_malloc_eexist_size = size_a;
+    arm_malloc_fail_on_eexist = true;
+    malloc_oom_hits = 0;
+    assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
+    assert(malloc_oom_hits == 1 && !arm_malloc_fail_on_eexist);
+    assert(strstr(umber_vulkan_describe(b), "pipeline_cache=corrupt") == NULL);
+    assert(find_cache_entries(base_oom, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    unsigned after_oom = pipeline_cache_data_calls;
+    assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
+    assert(pipeline_cache_data_calls == after_oom);
+
+    umber_target_close(tb);
+    umber_close(gb);
+    umber_backend_close(b);
+    size_t size_b = copy_last_cache_data(buf_b, sizeof buf_b);
+    assert(pipeline_cache_data_calls == after_oom + 2);
+    assert(find_cache_entries(base_oom, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    umber_target_close(ta);
+    umber_close(ga);
+    umber_backend_close(a);
+
+    umber_backend *check_b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(check_b != NULL && strstr(umber_vulkan_describe(check_b), "pipeline_cache=loaded") != NULL);
+    umber *gcb = umber_open(check_b, NULL, 0, why, sizeof why);
+    umber_target *tcb = umber_offscreen_target(check_b, 32, 32, why, sizeof why);
+    assert(gcb != NULL && tcb != NULL && umber_draw(gcb, tcb, &glass_fr, NULL) && umber_finish(gcb, NULL));
+    size_t got = copy_last_cache_initial(seeded, sizeof seeded);
+    assert(got == size_b && memcmp(seeded, buf_b, size_b) == 0);
+    umber_target_close(tcb);
+    umber_close(gcb);
+    umber_backend_close(check_b);
+
+    /* 2. OOM reading EEXIST -glass winner: preserves retained base seed on recovery and keeps teardown retry armed. */
+    opts.pipeline_cache_dir = glass_oom;
+    a = umber_vulkan_open(&opts, why, sizeof why);
+    ga = umber_open(a, NULL, 0, why, sizeof why);
+    ta = umber_offscreen_target(a, 32, 32, why, sizeof why);
+    assert(a != NULL && ga != NULL && ta != NULL && umber_draw(ga, ta, &shapes_fr, NULL) && umber_finish(ga, NULL));
+    size_a = copy_last_cache_data(buf_a, sizeof buf_a);
+    umber_target_close(ta);
+    umber_close(ga);
+    umber_backend_close(a);
+
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    umber_backend *b2 = umber_vulkan_open(&opts, why, sizeof why);
+    umber_backend *c = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL && b2 != NULL && c != NULL);
+    gb = umber_open(b, NULL, 0, why, sizeof why);
+    umber *gb2 = umber_open(b2, NULL, 0, why, sizeof why);
+    umber *gc = umber_open(c, NULL, 0, why, sizeof why);
+    tb = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    umber_target *tb2 = umber_offscreen_target(b2, 32, 32, why, sizeof why);
+    umber_target *tc = umber_offscreen_target(c, 32, 32, why, sizeof why);
+    assert(gb != NULL && gb2 != NULL && gc != NULL && tb != NULL && tb2 != NULL && tc != NULL);
+    assert(umber_draw(gc, tc, &glass_fr, NULL) && umber_finish(gc, NULL));
+    size_t size_c = copy_last_cache_data(buf_c, sizeof buf_c);
+    assert(size_c >= 40 && (size_c != size_a || memcmp(buf_c, buf_a, size_a) != 0));
+    umber_target_close(tc);
+    umber_close(gc);
+    umber_backend_close(c);
+
+    fail_malloc_eexist_size = size_c;
+    arm_malloc_fail_on_eexist = true;
+    malloc_oom_hits = 0;
+    assert(umber_draw(gb, tb, &glass_fr, NULL));
+    assert(malloc_oom_hits == 1 && !arm_malloc_fail_on_eexist);
+    assert(strstr(umber_vulkan_describe(b), "pipeline_cache=loaded") != NULL);
+    lose_fence = true;
+    (void)umber_target_ready(tb);
+    assert(!lose_fence && umber_draw(gb, tb, &shapes_fr, NULL) && umber_finish(gb, NULL));
+    got = copy_last_cache_initial(seeded, sizeof seeded);
+    assert(got == size_a && memcmp(seeded, buf_a, size_a) == 0);
+    umber_target_close(tb);
+    umber_close(gb);
+    umber_backend_close(b);
+
+    pipeline_cache_data_calls = 0;
+    fail_malloc_eexist_size = size_c;
+    arm_malloc_fail_on_eexist = true;
+    malloc_oom_hits = 0;
+    assert(umber_draw(gb2, tb2, &glass_fr, NULL) && umber_finish(gb2, NULL));
+    assert(malloc_oom_hits == 1 && !arm_malloc_fail_on_eexist && pipeline_cache_data_calls == 2);
+    assert(umber_draw(gb2, tb2, &glass_fr, NULL) && umber_finish(gb2, NULL));
+    assert(pipeline_cache_data_calls == 2);
+    umber_target_close(tb2);
+    umber_close(gb2);
+    umber_backend_close(b2);
+    assert(pipeline_cache_data_calls == 4);
+
+    /* 3. OOM in load_cache on base, -glass, and base-peek never claims corrupt or prints "damaged". */
+    assert(find_cache_entries(glass_oom, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    const char *base_leaf = strrchr(base_file, '/');
+    const char *glass_leaf = strrchr(glass_file, '/');
+    assert(base_leaf != NULL && glass_leaf != NULL);
+
+    snprintf(dst_file, sizeof dst_file, "%s%s", load_base, base_leaf);
+    size_t pad_base = write_padded_cache_copy(base_file, dst_file, 4099);
+    opts.pipeline_cache_dir = load_base;
+    opts.compat_flags = 0;
+    fail_malloc_exact_size = pad_base;
+    malloc_oom_hits = 0;
+    b = open_capturing_stderr(&opts, why, sizeof why, err_file, stderr_buf, sizeof stderr_buf);
+    assert(b != NULL && malloc_oom_hits == 1);
+    assert(strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
+    assert(strstr(stderr_buf, "damaged") == NULL);
+    umber_backend_close(b);
+
+    snprintf(dst_file, sizeof dst_file, "%s%s", load_glass, glass_leaf);
+    size_t pad_glass = write_padded_cache_copy(glass_file, dst_file, 4111);
+    opts.pipeline_cache_dir = load_glass;
+    fail_malloc_exact_size = pad_glass;
+    malloc_oom_hits = 0;
+    b = open_capturing_stderr(&opts, why, sizeof why, err_file, stderr_buf, sizeof stderr_buf);
+    assert(b != NULL && malloc_oom_hits == 1);
+    assert(strstr(umber_vulkan_describe(b), "pipeline_cache=absent") != NULL);
+    assert(strstr(stderr_buf, "damaged") == NULL);
+    umber_backend_close(b);
+
+    /* Base-peek OOM when -glass belongs to another config keeps the valid -glass payload with no warning. */
+    opts.pipeline_cache_dir = load_peek;
+    opts.compat_flags = 0;
+    a = umber_vulkan_open(&opts, why, sizeof why);
+    opts.compat_flags = UMBER_VULKAN_COMPAT_RENDERPASS;
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(a != NULL && b != NULL);
+    ga = umber_open(a, NULL, 0, why, sizeof why);
+    gb = umber_open(b, NULL, 0, why, sizeof why);
+    ta = umber_offscreen_target(a, 32, 32, why, sizeof why);
+    tb = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(ga != NULL && gb != NULL && ta != NULL && tb != NULL);
+    assert(umber_draw(ga, ta, &glass_fr, NULL) && umber_finish(ga, NULL));
+    assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
+    size_b = copy_last_cache_data(buf_b, sizeof buf_b);
+    umber_target_close(tb);
+    umber_close(gb);
+    umber_backend_close(b);
+    umber_target_close(ta);
+    umber_close(ga);
+    umber_backend_close(a);
+    assert(find_cache_entries(load_peek, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    size_t pad_peek = write_padded_cache_copy(base_file, base_file, 4127);
+
+    opts.compat_flags = 0;
+    fail_malloc_exact_size = pad_peek;
+    malloc_oom_hits = 0;
+    c = open_capturing_stderr(&opts, why, sizeof why, err_file, stderr_buf, sizeof stderr_buf);
+    assert(c != NULL && malloc_oom_hits == 1);
+    assert(strstr(umber_vulkan_describe(c), "pipeline_cache=loaded") != NULL);
+    assert(strstr(stderr_buf, "damaged") == NULL);
+    gc = umber_open(c, NULL, 0, why, sizeof why);
+    tc = umber_offscreen_target(c, 32, 32, why, sizeof why);
+    assert(gc != NULL && tc != NULL && umber_draw(gc, tc, &glass_fr, NULL) && umber_finish(gc, NULL));
+    got = copy_last_cache_initial(seeded, sizeof seeded);
+    assert(got == size_b && memcmp(seeded, buf_b, size_b) == 0);
+    umber_target_close(tc);
+    umber_close(gc);
+    umber_backend_close(c);
+
+    stamp_pipeline_cache_payload = 0;
+    track_pipeline_cache_create = false;
+    track_pipeline_cache_data = false;
+    remove_cache_dir(base_oom);
+    remove_cache_dir(glass_oom);
+    remove_cache_dir(load_base);
+    remove_cache_dir(load_glass);
+    remove_cache_dir(load_peek);
+    assert(rmdir(root) == 0);
+}
+#endif
+
 static void test_pipeline_cache_dirty_tracking(void) {
     const char *tmp = getenv("TMPDIR");
     if (tmp == NULL || tmp[0] == '\0') {
@@ -2176,6 +2601,7 @@ static void test_pipeline_cache_dirty_tracking(void) {
     check_cold_two_tier_lifecycle(cold_vk11, UMBER_VULKAN_COMPAT_VK11);
     check_cache_upgrade_transient_and_recovery(root);
     check_cache_races_config_and_hardening(root);
+    check_cache_cross_config_race(root);
 
     umber_vulkan_options opts = {
         .frames_in_flight = 1,
@@ -2255,6 +2681,13 @@ int main(int argc, char **argv) {
         test_validation_registration();
         return 0;
     }
+#ifdef UMBER_TEST_WRAP_MALLOC
+    if (strcmp(argv[1], "--cache-oom") == 0) {
+        test_pipeline_cache_oom();
+        printf("test_interpose cache OOM OK\n");
+        return 0;
+    }
+#endif
     test_device_ranking();
     test_cpu_glass(false, false);
     test_cpu_glass(true, false);

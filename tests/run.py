@@ -210,6 +210,19 @@ def main() -> int:
         run([str(interpose_bin), str(REGULAR), driver], env=vk_env)
         run([str(interpose_bin), "--validation-registration", driver], env=vk_env)
 
+        interpose_oom_bin = scratch / "test_interpose_oom"
+        run([
+            CC, "-std=c11", "-O0", "-g", "-rdynamic", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+            "-DUMBER_TEST_WRAP_MALLOC", "-Wl,--wrap=malloc",
+            *vk_cflags,
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'tests'}",
+            str(ROOT / "tests/test_interpose.c"),
+            str(OUT / "libumber.a"),
+            *libs,
+            "-o", str(interpose_oom_bin),
+        ])
+        run([str(interpose_oom_bin), "--cache-oom", driver], env=vk_env)
+
         example_bin = scratch / "offscreen_ppm"
         ppm_out = scratch / "example.ppm"
         run([
