@@ -213,7 +213,7 @@ def main() -> int:
         interpose_oom_bin = scratch / "test_interpose_oom"
         run([
             CC, "-std=c11", "-O0", "-g", "-rdynamic", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
-            "-DUMBER_TEST_WRAP_MALLOC", "-Wl,--wrap=malloc",
+            "-DUMBER_TEST_WRAP_MALLOC", "-Wl,--wrap=malloc", "-Wl,--wrap=calloc",
             *vk_cflags,
             f"-I{ROOT / 'include'}", f"-I{ROOT / 'tests'}",
             str(ROOT / "tests/test_interpose.c"),

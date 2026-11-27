@@ -2054,6 +2054,7 @@ static void load_cache(vk *v, const VkPhysicalDeviceProperties *props);
 static int make_on_thread(void *data);
 static bool pipelines_ready(vk *v);
 static bool frame_pipelines(vk *v, const umber_plan *plan);
+static bool surviving_pipelines(vk *v, const umber_plan *plan);
 
 static uint32_t offered(vk *v, VkPhysicalDevice physical, const char *const *names, uint32_t count) {
     uint32_t n = 0;
@@ -2131,7 +2132,7 @@ typedef struct device_candidate {
     uint32_t queue_count;
 } device_candidate;
 
-static bool family_presents_windows(const vk *v, VkPhysicalDevice dev, uint32_t family) {
+static bool family_presents_windows(const vk *v, VkPhysicalDevice dev, uint32_t family, bool *oom_out) {
     for (const target *t = v->targets; t != NULL; t = t->next) {
         if (t->surface == VK_NULL_HANDLE || t->surface_lost) {
             continue;
@@ -2140,6 +2141,12 @@ static bool family_presents_windows(const vk *v, VkPhysicalDevice dev, uint32_t 
         VkResult sup = vkGetPhysicalDeviceSurfaceSupportKHR(dev, family, t->surface, &present);
         if (sup == VK_ERROR_SURFACE_LOST_KHR) {
             continue;
+        }
+        if (out_of_memory(sup)) {
+            if (oom_out != NULL) {
+                *oom_out = true;
+            }
+            return false;
         }
         if (sup != VK_SUCCESS || !present) {
             return false;
@@ -2150,9 +2157,12 @@ static bool family_presents_windows(const vk *v, VkPhysicalDevice dev, uint32_t 
 
 static uint32_t find_graphics_queue_family(const vk *v, VkPhysicalDevice physical, bool require_present,
                                            uint32_t *timestamp_bits_out, uint32_t *queue_count_out,
-                                           bool *saw_graphics_out) {
+                                           bool *saw_graphics_out, bool *oom_out) {
     if (saw_graphics_out != NULL) {
         *saw_graphics_out = false;
+    }
+    if (oom_out != NULL) {
+        *oom_out = false;
     }
     uint32_t qn = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &qn, NULL);
@@ -2161,10 +2171,14 @@ static uint32_t find_graphics_queue_family(const vk *v, VkPhysicalDevice physica
     }
     VkQueueFamilyProperties *families = calloc(qn, sizeof *families);
     if (families == NULL) {
+        if (oom_out != NULL) {
+            *oom_out = true;
+        }
         return UINT32_MAX;
     }
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &qn, families);
     bool saw_graphics = false;
+    bool saw_oom = false;
     uint32_t found = UINT32_MAX;
     for (uint32_t i = 0; i < qn; i++) {
         if (!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) || families[i].timestampValidBits == 0 ||
@@ -2172,7 +2186,7 @@ static uint32_t find_graphics_queue_family(const vk *v, VkPhysicalDevice physica
             continue;
         }
         saw_graphics = true;
-        if (require_present && !family_presents_windows(v, physical, i)) {
+        if (require_present && !family_presents_windows(v, physical, i, &saw_oom)) {
             continue;
         }
         if (timestamp_bits_out != NULL) {
@@ -2188,24 +2202,41 @@ static uint32_t find_graphics_queue_family(const vk *v, VkPhysicalDevice physica
     if (saw_graphics_out != NULL) {
         *saw_graphics_out = saw_graphics;
     }
+    if (oom_out != NULL && found == UINT32_MAX) {
+        *oom_out = saw_oom;
+    }
     return found;
 }
 
-static bool device_offers_swapchain(VkPhysicalDevice physical) {
+static bool device_offers_swapchain(VkPhysicalDevice physical, bool *oom_out, char *why, size_t why_size) {
+    *oom_out = false;
     uint32_t n = 0;
-    if (vkEnumerateDeviceExtensionProperties(physical, NULL, &n, NULL) != VK_SUCCESS || n == 0) {
+    VkResult r = vkEnumerateDeviceExtensionProperties(physical, NULL, &n, NULL);
+    if (r != VK_SUCCESS) {
+        if (out_of_memory(r)) {
+            *oom_out = true;
+            snprintf(why, why_size, "the device's extensions: VkResult %d%s", r, result_meaning(r));
+        }
+        return false;
+    }
+    if (n == 0) {
         return false;
     }
     VkExtensionProperties *all = calloc(n, sizeof *all);
     if (all == NULL) {
+        *oom_out = true;
+        snprintf(why, why_size, "the device's extensions: no memory");
         return false;
     }
-    VkResult r = vkEnumerateDeviceExtensionProperties(physical, NULL, &n, all);
+    r = vkEnumerateDeviceExtensionProperties(physical, NULL, &n, all);
     bool found = false;
     if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
         for (uint32_t i = 0; i < n && !found; i++) {
             found = strcmp(all[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
         }
+    } else if (out_of_memory(r)) {
+        *oom_out = true;
+        snprintf(why, why_size, "the device's extensions: VkResult %d%s", r, result_meaning(r));
     }
     free(all);
     return found;
@@ -2229,7 +2260,8 @@ static void live_offscreen_extents(const vk *v, uint32_t *need_w, uint32_t *need
 }
 
 static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t max_w, uint32_t max_h,
-                                   device_candidate *cand, char *why, size_t why_size) {
+                                   device_candidate *cand, bool *oom_out, char *why, size_t why_size) {
+    *oom_out = false;
     bool any_window = false;
     for (const target *t = v->targets; t != NULL; t = t->next) {
         if (t->surface != VK_NULL_HANDLE && !t->surface_lost) {
@@ -2238,24 +2270,34 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
         }
     }
     if (!any_window) {
-        cand->family = find_graphics_queue_family(v, dev, false, &cand->timestamp_bits, &cand->queue_count, NULL);
+        cand->family =
+            find_graphics_queue_family(v, dev, false, &cand->timestamp_bits, &cand->queue_count, NULL, oom_out);
         if (cand->family == UINT32_MAX) {
-            snprintf(why, why_size, "no queue draws and keeps time");
+            snprintf(why, why_size, "%s", *oom_out ? "queue families: no memory" : "no queue draws and keeps time");
             return false;
         }
         return true;
     }
-    if (!v->surfaces || !device_offers_swapchain(dev)) {
+    if (!v->surfaces) {
         snprintf(why, why_size,
                  "the backend was opened without a surface's instance extensions, or its device cannot present");
         return false;
     }
+    if (!device_offers_swapchain(dev, oom_out, why, why_size)) {
+        if (!*oom_out) {
+            snprintf(why, why_size,
+                     "the backend was opened without a surface's instance extensions, or its device cannot present");
+        }
+        return false;
+    }
     bool saw_graphics = false;
-    cand->family = find_graphics_queue_family(v, dev, true, &cand->timestamp_bits, &cand->queue_count, &saw_graphics);
+    cand->family =
+        find_graphics_queue_family(v, dev, true, &cand->timestamp_bits, &cand->queue_count, &saw_graphics, oom_out);
     if (cand->family == UINT32_MAX) {
         snprintf(why, why_size, "%s",
-                 saw_graphics ? "the device's drawing queue cannot present to the surface"
-                              : "no queue draws and keeps time");
+                 *oom_out       ? "queue families: no memory"
+                 : saw_graphics ? "the device's drawing queue cannot present to the surface"
+                                : "no queue draws and keeps time");
         return false;
     }
     for (const target *t = v->targets; t != NULL; t = t->next) {
@@ -2268,6 +2310,7 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
             continue;
         }
         if (r != VK_SUCCESS) {
+            *oom_out = out_of_memory(r);
             snprintf(why, why_size, "surface capabilities: VkResult %d%s", r, result_meaning(r));
             return false;
         }
@@ -2286,6 +2329,7 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
                 why[0] = '\0';
                 continue;
             }
+            *oom_out = out_of_memory(fmt_r);
             return false;
         }
     }
@@ -2293,8 +2337,9 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
 }
 
 static bool candidate_fits_targets(const vk *v, VkPhysicalDevice dev, const VkPhysicalDeviceProperties *p,
-                                   uint32_t need_w, uint32_t need_h, device_candidate *cand, char *why,
+                                   uint32_t need_w, uint32_t need_h, device_candidate *cand, bool *oom_out, char *why,
                                    size_t why_size) {
+    *oom_out = false;
     if (p->apiVersion < VK_API_VERSION_1_1) {
         snprintf(why, why_size, "%s offers Vulkan below 1.1", p->deviceName);
         return false;
@@ -2305,7 +2350,7 @@ static bool candidate_fits_targets(const vk *v, VkPhysicalDevice dev, const VkPh
         snprintf(why, why_size, "%ux%u exceeds render extent limits (%ux%u)", need_w, need_h, max_w, max_h);
         return false;
     }
-    return candidate_fits_windows(v, dev, max_w, max_h, cand, why, why_size);
+    return candidate_fits_windows(v, dev, max_w, max_h, cand, oom_out, why, why_size);
 }
 
 static bool enumerate_physical_devices(vk *v, VkPhysicalDevice **out, uint32_t *count_out) {
@@ -2354,6 +2399,7 @@ static bool enumerate_physical_devices(vk *v, VkPhysicalDevice **out, uint32_t *
 
 static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate **out) {
     *out = NULL;
+    v->starved = false;
     VkPhysicalDevice *devices = NULL;
     uint32_t n = 0;
     if (!enumerate_physical_devices(v, &devices, &n)) {
@@ -2370,6 +2416,8 @@ static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate 
     VkPhysicalDevice best_any = VK_NULL_HANDLE;
     uint32_t most_any = 0;
     char best_any_why[sizeof v->error] = "";
+    uint32_t most_oom = 0;
+    char oom_why[sizeof v->error] = "";
     uint32_t count = 0;
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p = {0};
@@ -2379,12 +2427,17 @@ static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate 
             continue;
         }
         char why[sizeof v->error] = "";
+        bool oom = false;
         device_candidate cand = {.physical = devices[i], .rank = wanted, .family = UINT32_MAX};
-        bool fits = candidate_fits_targets(v, devices[i], &p, need_w, need_h, &cand, why, sizeof why);
+        bool fits = candidate_fits_targets(v, devices[i], &p, need_w, need_h, &cand, &oom, why, sizeof why);
         if (wanted > most_any) {
             best_any = devices[i];
             most_any = wanted;
             snprintf(best_any_why, sizeof best_any_why, "%s", why);
+        }
+        if (oom && wanted > most_oom) {
+            most_oom = wanted;
+            snprintf(oom_why, sizeof oom_why, "%s", why);
         }
         if (fits) {
             cands[count++] = cand;
@@ -2401,7 +2454,12 @@ static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate 
     }
     if (count == 0) {
         free(cands);
-        fail_error(v, "%s", best_any_why[0] != '\0' ? best_any_why : "no compatible Vulkan device");
+        if (most_oom > 0) {
+            v->starved = true;
+            fail_error(v, "%s", oom_why[0] != '\0' ? oom_why : "no memory");
+        } else {
+            fail_error(v, "%s", best_any_why[0] != '\0' ? best_any_why : "no compatible Vulkan device");
+        }
         return 0;
     }
     for (uint32_t i = 1; i < count; i++) {
@@ -2417,9 +2475,8 @@ static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate 
     return count;
 }
 
-static bool select_physical_device(vk *v, enum pick_mode mode, const device_candidate *cand,
-                                   VkPhysicalDeviceProperties *props, uint32_t *queue_count) {
-    v->cpu = mode == PICK_CPU_ONLY;
+static bool select_physical_device(vk *v, const device_candidate *cand, VkPhysicalDeviceProperties *props,
+                                   uint32_t *queue_count) {
     v->physical = cand->physical;
     vkGetPhysicalDeviceProperties(v->physical, props);
     v->device_is_cpu = props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
@@ -2979,10 +3036,10 @@ static bool start_device_pipelines(vk *v, const VkPhysicalDeviceProperties *prop
     return true;
 }
 
-static bool open_candidate(vk *v, enum pick_mode mode, const device_candidate *cand, bool threaded) {
+static bool open_candidate(vk *v, const device_candidate *cand, bool threaded) {
     VkPhysicalDeviceProperties props = {0};
     uint32_t queue_count = 0;
-    return select_physical_device(v, mode, cand, &props, &queue_count) && create_logical_device(v, queue_count) &&
+    return select_physical_device(v, cand, &props, &queue_count) && create_logical_device(v, queue_count) &&
            create_render_passes(v) && create_device_layouts(v) && start_device_pipelines(v, &props, threaded) &&
            create_frame_slots(v);
 }
@@ -2992,7 +3049,7 @@ static bool open_device(vk *v, enum pick_mode mode, bool threaded) {
     if (collect_candidates(v, mode, &cands) == 0) {
         return false;
     }
-    bool opened = open_candidate(v, mode, &cands[0], threaded);
+    bool opened = open_candidate(v, &cands[0], threaded);
     free(cands);
     return opened;
 }
@@ -3050,6 +3107,7 @@ static bool reopen(vk *v, enum pick_mode mode) {
 }
 
 static void on_the_cpu(vk *v, const char *why) {
+    v->cpu = true;
     snprintf(v->retried, sizeof v->retried, "%s", why);
     v->recovered[RECOVERED_CPU]++;
     VkPhysicalDeviceProperties props;
@@ -3222,6 +3280,7 @@ umber_backend *umber_vulkan_open(const umber_vulkan_options *o, char *why, size_
     v->last = -1;
     v->drawing = -1;
     v->fitting = -1;
+    v->cpu = o->cpu;
     v->cpu_retry = o->cpu_retry;
     v->cpu_lenses = o->cpu_lenses;
     v->compat_flags = o->compat_flags & UMBER_VULKAN_COMPAT_VK11;
@@ -3348,18 +3407,18 @@ static bool takes_backdrops(const umber_op *ops, uint32_t count) {
     return false;
 }
 
+static bool take_fits_lens(const vk *v, const umber_take *t) {
+    if (t->factor <= 0 || t->region[2] < t->factor || t->region[3] < t->factor) {
+        return false;
+    }
+    uint32_t w = (uint32_t)(t->region[2] / t->factor);
+    uint32_t h = (uint32_t)(t->region[3] / t->factor);
+    return w <= v->max_render_w && h <= v->max_render_h;
+}
+
 static bool takes_fit_lenses(const vk *v, const umber_op *ops, uint32_t count) {
     for (uint32_t i = 0; i < count; i++) {
-        if (ops[i].kind != UMBER_OP_TAKE) {
-            continue;
-        }
-        const umber_take *t = &ops[i].take;
-        if (t->factor <= 0 || t->region[2] < t->factor || t->region[3] < t->factor) {
-            return false;
-        }
-        uint32_t w = (uint32_t)(t->region[2] / t->factor);
-        uint32_t h = (uint32_t)(t->region[3] / t->factor);
-        if (w > v->max_render_w || h > v->max_render_h) {
+        if (ops[i].kind == UMBER_OP_TAKE && !take_fits_lens(v, &ops[i].take)) {
             return false;
         }
     }
@@ -3378,7 +3437,10 @@ static bool plan_needs_rebuild(const vk *v, const umber_plan *plan) {
 }
 
 static bool warm_recovered_frame(vk *v, const umber_plan *plan) {
-    return plan == NULL || plan_needs_rebuild(v, plan) || frame_pipelines(v, plan);
+    if (plan == NULL) {
+        return true;
+    }
+    return plan_needs_rebuild(v, plan) ? surviving_pipelines(v, plan) : frame_pipelines(v, plan);
 }
 
 static bool prepare_device_teardown(vk *v) {
@@ -3498,8 +3560,8 @@ static bool restore_targets(vk *v) {
     return true;
 }
 
-static bool recover_candidate(vk *v, enum pick_mode mode, const device_candidate *cand, const umber_plan *plan) {
-    if (open_candidate(v, mode, cand, false) && warm_recovered_frame(v, plan) && restore_targets(v)) {
+static bool recover_candidate(vk *v, const device_candidate *cand, const umber_plan *plan) {
+    if (open_candidate(v, cand, false) && warm_recovered_frame(v, plan) && restore_targets(v)) {
         return true;
     }
     char why[sizeof v->error];
@@ -3529,7 +3591,7 @@ static bool recover_candidates(vk *v, enum pick_mode mode, const umber_plan *pla
     bool opened = false;
     for (uint32_t i = 0; i < count; i++) {
         v->error[0] = '\0';
-        if (recover_candidate(v, mode, &cands[i], plan)) {
+        if (recover_candidate(v, &cands[i], plan)) {
             opened = true;
             break;
         }
@@ -4598,6 +4660,77 @@ static bool frame_pipelines(vk *v, const umber_plan *plan) {
             v->pipes[UMBER_PIPE_LIT_BORDER] == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lit_border)) {
             return false;
         }
+    }
+    return true;
+}
+
+static bool plan_has_lit_border_instance(const umber_plan *plan) {
+    for (uint32_t i = 0; i < plan->instance_count; i++) {
+        const umber_instance *in = &plan->instances[i];
+        if (in->meta[0] == UMBER_I_BORDER && in->p0[3] > 0.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool plan_has_surviving_lens_instance(const umber_plan *plan, uint64_t fit_lenses) {
+    for (uint32_t i = 0; i < plan->instance_count; i++) {
+        const umber_instance *in = &plan->instances[i];
+        if (in->meta[0] == UMBER_I_LENS && in->meta[1] < UMBER_MAX_LENSES &&
+            (fit_lenses & (UINT64_C(1) << in->meta[1])) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool surviving_pipelines(vk *v, const umber_plan *plan) {
+    if (plan->replay && ((v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
+                         !takes_fit_lenses(v, plan->ops, plan->op_count))) {
+        return true;
+    }
+    bool need_lens = false;
+    bool need_punch = false;
+    bool need_lit_border = false;
+    bool has_lens_op = false;
+    uint64_t fit_lenses = 0;
+    for (uint32_t i = 0; i < plan->op_count; i++) {
+        const umber_op *o = &plan->ops[i];
+        if (o->kind == UMBER_OP_TAKE) {
+            if (!v->base.no_lenses && take_fits_lens(v, &o->take)) {
+                need_lens = true;
+                if (o->take.lens < UMBER_MAX_LENSES) {
+                    fit_lenses |= UINT64_C(1) << o->take.lens;
+                }
+            }
+        } else if (o->pipe == UMBER_PIPE_PUNCH) {
+            need_punch = true;
+        } else if (o->pipe == UMBER_PIPE_LIT_BORDER) {
+            need_lit_border = true;
+        } else if (o->pipe == UMBER_PIPE_LENS) {
+            has_lens_op = true;
+        }
+    }
+    if (!need_lit_border && v->pipes[UMBER_PIPE_LIT_BORDER] == VK_NULL_HANDLE && plan->split_pipelines) {
+        need_lit_border = plan_has_lit_border_instance(plan);
+    }
+    bool need_lens_shape = false;
+    if (need_lens && v->pipes[UMBER_PIPE_LENS] == VK_NULL_HANDLE) {
+        need_lens_shape = plan->instance_count == 0 ? has_lens_op : plan_has_surviving_lens_instance(plan, fit_lenses);
+    }
+    if (need_lens && v->blur == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lens)) {
+        return false;
+    }
+    if (need_punch && v->pipes[UMBER_PIPE_PUNCH] == VK_NULL_HANDLE && !make_optional_pipeline(v, make_punch)) {
+        return false;
+    }
+    if (need_lens_shape && v->pipes[UMBER_PIPE_LENS] == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lens_shape)) {
+        return false;
+    }
+    if (need_lit_border && v->pipes[UMBER_PIPE_LIT_BORDER] == VK_NULL_HANDLE &&
+        !make_optional_pipeline(v, make_lit_border)) {
+        return false;
     }
     return true;
 }

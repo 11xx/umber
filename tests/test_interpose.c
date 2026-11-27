@@ -22,6 +22,8 @@ typedef struct listed {
     VkPhysicalDeviceType type;
     uint32_t api;
     uint32_t max_viewport;
+    bool backed_by_real;
+    const char *name;
 } listed;
 
 typedef struct list {
@@ -31,8 +33,8 @@ typedef struct list {
     listed devices[12];
 } list;
 
-#define REAL_AS(t) {true, VK_PHYSICAL_DEVICE_TYPE_##t, VK_API_VERSION_1_3, 0}
-#define NAMED(t, api) {false, VK_PHYSICAL_DEVICE_TYPE_##t, api, 0}
+#define REAL_AS(t) {.real = true, .type = VK_PHYSICAL_DEVICE_TYPE_##t, .api = VK_API_VERSION_1_3}
+#define NAMED(t, v) {.type = VK_PHYSICAL_DEVICE_TYPE_##t, .api = (v)}
 
 static const list LISTS[] = {
     {"integrated-before-cpu", false, 2, {REAL_AS(INTEGRATED_GPU), NAMED(CPU, VK_API_VERSION_1_3)}},
@@ -70,9 +72,49 @@ static VkDeviceSize fake_max_buffer_size;
 static VkDeviceSize max_buffer_created;
 static VkDeviceSize fail_buffer_above;
 static uint32_t buffer_create_failures;
+static VkPhysicalDevice fail_pipe_physical;
+static VkDevice fail_pipe_device;
+static const char *fail_pipe_entry;
+static int fail_pipe_blend; /* 0: any, 1: OVER, 2: PUNCH */
+static atomic_uint fail_pipe_hits;
+
+#ifdef UMBER_TEST_WRAP_MALLOC
+static atomic_size_t fail_calloc_elem_size;
+static atomic_uint fail_calloc_count;
+static atomic_uint arm_queue_family_calloc_fail;
+static atomic_uint calloc_oom_hits;
+#endif
+
+static const listed *lookup_device(VkPhysicalDevice d);
+
+static VkPhysicalDevice real_backing(VkPhysicalDevice d) {
+    const listed *l = lookup_device(d);
+    return l != NULL && l->backed_by_real ? real_device : d;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysicalDevice d, const char *layer,
+                                                                    uint32_t *count, VkExtensionProperties *out) {
+    return REAL(vkEnumerateDeviceExtensionProperties)(real_backing(d), layer, count, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice d, const VkDeviceCreateInfo *info,
+                                              const VkAllocationCallbacks *allocator, VkDevice *out) {
+    VkResult r = REAL(vkCreateDevice)(real_backing(d), info, allocator, out);
+    if (r == VK_SUCCESS && fail_pipe_physical != VK_NULL_HANDLE && d == fail_pipe_physical) {
+        fail_pipe_device = *out;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator) {
+    if (device != VK_NULL_HANDLE && device == fail_pipe_device) {
+        fail_pipe_device = VK_NULL_HANDLE;
+    }
+    REAL(vkDestroyDevice)(device, allocator);
+}
 
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice d, VkPhysicalDeviceProperties2 *out) {
-    REAL(vkGetPhysicalDeviceProperties2)(d, out);
+    REAL(vkGetPhysicalDeviceProperties2)(real_backing(d), out);
     if (fake_max_buffer_size == 0) {
         return;
     }
@@ -84,7 +126,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice d, Vk
 }
 
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *out) {
-    REAL(vkGetPhysicalDeviceFeatures2)(d, out);
+    REAL(vkGetPhysicalDeviceFeatures2)(real_backing(d), out);
     if (!hide_bindless) {
         return;
     }
@@ -159,8 +201,8 @@ VkResult vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *count, VkPhys
 
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDeviceProperties *p) {
     const listed *l = lookup_device(d);
-    if (l == NULL || l->real) {
-        REAL(vkGetPhysicalDeviceProperties)(d, p);
+    if (l == NULL || l->real || l->backed_by_real) {
+        REAL(vkGetPhysicalDeviceProperties)(l != NULL && l->backed_by_real ? real_device : d, p);
         if (l != NULL && l->api != 0 && l->api < VK_API_VERSION_1_3 && l->api < p->apiVersion) {
             p->apiVersion = l->api;
         }
@@ -184,7 +226,8 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         return;
     }
     p->deviceType = l->type;
-    snprintf(p->deviceName, sizeof p->deviceName, "%s", l->real ? "ranked-real-device" : "ranked-fake-device");
+    snprintf(p->deviceName, sizeof p->deviceName, "%s",
+             l->name != NULL ? l->name : (l->real ? "ranked-real-device" : "ranked-fake-device"));
 }
 
 static int fake_memory_mode; /* 0: off, 1: rebar last (idx 3), 2: rebar first (idx 1) */
@@ -235,8 +278,8 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMem
         return;
     }
     const listed *l = lookup_device(d);
-    if (l == NULL || l->real) {
-        REAL(vkGetPhysicalDeviceMemoryProperties)(d, m);
+    if (l == NULL || l->real || l->backed_by_real) {
+        REAL(vkGetPhysicalDeviceMemoryProperties)(real_backing(d), m);
     } else {
         *m = (VkPhysicalDeviceMemoryProperties){0};
     }
@@ -277,8 +320,8 @@ void vkGetImageMemoryRequirements2(VkDevice device, const VkImageMemoryRequireme
 
 void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *count, VkQueueFamilyProperties *out) {
     const listed *l = lookup_device(d);
-    if (l == NULL || l->real) {
-        REAL(vkGetPhysicalDeviceQueueFamilyProperties)(d, count, out);
+    if (l == NULL || l->real || l->backed_by_real) {
+        REAL(vkGetPhysicalDeviceQueueFamilyProperties)(real_backing(d), count, out);
         if (fake_timestamp_wrap && out != NULL) {
             for (uint32_t i = 0; i < *count; i++) {
                 if (out[i].timestampValidBits > 0) {
@@ -286,6 +329,17 @@ void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *coun
                 }
             }
         }
+#ifdef UMBER_TEST_WRAP_MALLOC
+        if (out == NULL) {
+            uint32_t armed = atomic_load(&arm_queue_family_calloc_fail);
+            while (armed > 0 && !atomic_compare_exchange_weak(&arm_queue_family_calloc_fail, &armed, armed - 1)) {
+            }
+            if (armed > 0) {
+                atomic_store(&fail_calloc_elem_size, sizeof(VkQueueFamilyProperties));
+                atomic_store(&fail_calloc_count, 1);
+            }
+        }
+#endif
     } else {
         *count = 0;
     }
@@ -359,6 +413,22 @@ void *__wrap_malloc(size_t size) {
         return NULL;
     }
     return __real_malloc(size);
+}
+
+void *__real_calloc(size_t nmemb, size_t size);
+void *__wrap_calloc(size_t nmemb, size_t size);
+void *__wrap_calloc(size_t nmemb, size_t size) {
+    size_t want = atomic_load(&fail_calloc_elem_size);
+    if (want != 0 && size == want) {
+        uint32_t left = atomic_load(&fail_calloc_count);
+        while (left > 0 && !atomic_compare_exchange_weak(&fail_calloc_count, &left, left - 1)) {
+        }
+        if (left > 0) {
+            calloc_oom_hits++;
+            return NULL;
+        }
+    }
+    return __real_calloc(nmemb, size);
 }
 #endif
 
@@ -510,6 +580,21 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
     for (uint32_t i = 0; i < count; i++) {
         for (uint32_t j = 0; j < infos[i].stageCount; j++) {
             const char *entry = infos[i].pStages[j].pName;
+            if (fail_pipe_device != VK_NULL_HANDLE && device == fail_pipe_device && fail_pipe_entry != NULL &&
+                strcmp(entry, fail_pipe_entry) == 0) {
+                bool blend_ok = fail_pipe_blend == 0;
+                if (!blend_ok && infos[i].pColorBlendState != NULL && infos[i].pColorBlendState->attachmentCount > 0) {
+                    const VkPipelineColorBlendAttachmentState *att = &infos[i].pColorBlendState->pAttachments[0];
+                    blend_ok = fail_pipe_blend == 1
+                                   ? (att->blendEnable == VK_TRUE && att->srcColorBlendFactor == VK_BLEND_FACTOR_ONE)
+                                   : (att->blendEnable == VK_TRUE && att->srcColorBlendFactor == VK_BLEND_FACTOR_ZERO);
+                }
+                if (blend_ok) {
+                    fail_pipe_hits++;
+                    out[i] = VK_NULL_HANDLE;
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
             if (strcmp(entry, "down_main") == 0 || strcmp(entry, "blur_main") == 0) {
                 lens_pipelines++;
                 if (strcmp(entry, "blur_main") == 0 && atomic_exchange(&fail_blur, false)) {
@@ -2663,6 +2748,50 @@ static void test_pipeline_cache_oom(void) {
     remove_cache_dir(load_peek);
     assert(rmdir(root) == 0);
 }
+
+static void test_queue_family_calloc_oom(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_retry = false, .validation = true};
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    /* One-shot calloc failure for VkQueueFamilyProperties engages open_initial_device's bounded memory retry. */
+    calloc_oom_hits = 0;
+    fail_calloc_elem_size = 0;
+    fail_calloc_count = 0;
+    arm_queue_family_calloc_fail = 1;
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL && calloc_oom_hits == 1 && arm_queue_family_calloc_fail == 0);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 16, 16, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_command cmd = {.kind = UMBER_FILL, .w = 16, .h = 16, .colour = 0xff20d040u};
+    umber_frame fr = {.commands = &cmd, .count = 1};
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+    assert(rec->recovered_memory == 1 && rec->recovered_devices == 0 && rec->recovered_cpu == 0);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+
+    /* Persistent calloc failure reports OOM cleanly rather than missing graphics queue support. */
+    why[0] = '\0';
+    calloc_oom_hits = 0;
+    fail_calloc_elem_size = 0;
+    fail_calloc_count = 0;
+    arm_queue_family_calloc_fail = 2;
+    assert(umber_vulkan_open(&opts, why, sizeof why) == NULL);
+    assert(calloc_oom_hits == 2 && arm_queue_family_calloc_fail == 0);
+    assert(strstr(why, "no memory") != NULL);
+    assert(strstr(why, "no queue draws") == NULL);
+
+    fail_calloc_elem_size = 0;
+    fail_calloc_count = 0;
+    free(rec);
+}
 #endif
 
 static void test_pipeline_cache_dirty_tracking(void) {
@@ -2773,15 +2902,15 @@ static void test_recovery_target_extent_cpu_retry(void) {
         "small-gpu-big-cpu",
         false,
         2,
-        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096}, REAL_AS(CPU)},
+        {{.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096}, REAL_AS(CPU)},
     };
     static const list SMALL_DISCRETE_BIG_INTEGRATED = {
         "small-discrete-big-integrated",
         false,
         3,
-        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+        {{.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
          REAL_AS(INTEGRATED_GPU),
-         {false, VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384}},
+         {.type = VK_PHYSICAL_DEVICE_TYPE_CPU, .api = VK_API_VERSION_1_3, .max_viewport = 16384}},
     };
 
     umber_command green_cmd = {.kind = UMBER_FILL, .w = W, .h = H, .colour = 0xff20d040u};
@@ -2921,8 +3050,8 @@ static void test_recovery_target_extent_cpu_retry(void) {
             "vk11-gpu-and-vk13-cpu",
             false,
             2,
-            {{false, VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384},
-             {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_1, 8192}},
+            {{.type = VK_PHYSICAL_DEVICE_TYPE_CPU, .api = VK_API_VERSION_1_3, .max_viewport = 16384},
+             {.real = true, .type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, .api = VK_API_VERSION_1_1, .max_viewport = 8192}},
         };
         active_list = &OPEN_GPU;
         char why[512] = "";
@@ -3033,7 +3162,7 @@ static void test_buffer_max_size_limit(void) {
         "vk11-cpu-maint4",
         true,
         1,
-        {{true, VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_1, 0}},
+        {{.real = true, .type = VK_PHYSICAL_DEVICE_TYPE_CPU, .api = VK_API_VERSION_1_1}},
     };
     for (int pass = 0; pass < 2; pass++) {
         active_list = pass == 1 ? &VK11_CPU : NULL;
@@ -3101,7 +3230,7 @@ static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
     umber_command cmd = {.kind = UMBER_FILL, .w = 32, .h = 32, .colour = 0xff20d040u};
     umber_frame fr = {.commands = &cmd, .count = 1};
 
-    /* 1. Automatic-mode CPU-only recovery hitting a one-shot target failure recovers cleanly without GPU fallback. */
+    /* 1. Automatic-mode CPU-only recovery preserves automatic policy across repeated retries and GPU return. */
     {
         active_list = NULL;
         char why[512] = "";
@@ -3114,6 +3243,7 @@ static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
         assert(umber_draw(g, t, &fr, rec));
         assert(rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
 
+        /* First independent loss with a one-shot target allocation failure recovers on CPU without latching v->cpu. */
         fail_create_image_width = 32;
         lose_fence = true;
         umber_target_capture(t);
@@ -3123,6 +3253,35 @@ static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
         uint8_t rgba[32 * 32 * 4] = {0};
         assert(umber_target_read(t, rgba, sizeof rgba) == 1);
         assert(rgba[0] == 0x40 && rgba[1] == 0xd0 && rgba[2] == 0x20 && rgba[3] == 0xff);
+
+        /* Second independent loss with another one-shot target failure still takes the bounded CPU retry. */
+        assert(umber_draw(g, t, &fr, rec));
+        fail_create_image_width = 32;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && fail_create_image_width == 0 && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 2 && rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+        memset(rgba, 0, sizeof rgba);
+        assert(umber_target_read(t, rgba, sizeof rgba) == 1);
+        assert(rgba[0] == 0x40 && rgba[1] == 0xd0 && rgba[2] == 0x20 && rgba[3] == 0xff);
+
+        /* Third independent loss when a fitting GPU becomes available promotes back to the GPU. */
+        assert(umber_draw(g, t, &fr, rec));
+        active_list = &LISTS[0];
+        lose_fence = true;
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 3 && rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+        assert(strstr(umber_vulkan_describe(b), "device=ranked-real-device ") != NULL);
+
+        /* Fourth independent loss from GPU to CPU-only performs and records a real GPU-to-CPU fallback. */
+        assert(umber_draw(g, t, &fr, rec));
+        active_list = NULL;
+        lose_fence = true;
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 4 && rec->recovered_cpu == 1 && umber_vulkan_retried(b) != NULL);
 
         uint32_t errors = 0, warnings = 0;
         umber_vulkan_validation(b, &errors, &warnings);
@@ -3165,7 +3324,7 @@ static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
             "small-gpu-and-cpu",
             false,
             2,
-            {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096}, REAL_AS(CPU)},
+            {{.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096}, REAL_AS(CPU)},
         };
         active_list = NULL;
         char why[512] = "";
@@ -3202,14 +3361,14 @@ static void test_dynamic_device_enumeration(void) {
         false,
         9,
         {
-            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
-            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
-            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
-            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
-            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
-            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
-            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
-            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            {.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
+            {.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
+            {.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
+            {.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
+            {.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
+            {.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
+            {.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
+            {.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
             REAL_AS(INTEGRATED_GPU),
         },
     };
@@ -3245,6 +3404,151 @@ static void test_dynamic_device_enumeration(void) {
     active_list = NULL;
 }
 
+static void test_recovery_extent_replan_pipelines(void) {
+    static const list OPEN_GPU = {
+        "open-gpu-16k",
+        false,
+        2,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, false, "initial-gpu"},
+         NAMED(CPU, VK_API_VERSION_1_3)},
+    };
+    static const list TWO_GPUS_4K_AND_8K = {
+        "two-gpus-4k-and-8k",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "failing-gpu-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 8192, false, "fallback-gpu-b"}},
+    };
+    static const list TWO_GPUS_4K_AND_16K = {
+        "two-gpus-4k-and-16k",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "failing-gpu-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 16384, false, "fallback-gpu-b"}},
+    };
+
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    /* 1. Bindless lit-border and punch survive extent-only replan; failing them on GPU A falls through to GPU B. */
+    for (int mode = 0; mode < 2; mode++) {
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = false, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 64, 32, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_command lit_cmd = {.kind = UMBER_BORDER,
+                                 .x = 0,
+                                 .y = 0,
+                                 .w = 32,
+                                 .h = 16,
+                                 .colour = 0xff0000ffu,
+                                 .colour2 = 0xff000000u,
+                                 .p = {3.0f, 0.0f, (float)UMBER_BORDER_GRADIENT, 0.0f}};
+        umber_command punch_cmds[2] = {
+            {.kind = UMBER_FILL, .w = 64, .h = 32, .colour = 0xff4080c0u},
+            {.kind = UMBER_PUNCH, .x = 8, .y = 8, .w = 16, .h = 16},
+        };
+        umber_frame fr = mode == 0 ? (umber_frame){.commands = &lit_cmd, .count = 1, .clear = 0xff201810u}
+                                   : (umber_frame){.commands = punch_cmds, .count = 2, .clear = 0xff201810u};
+        uint8_t expected[64 * 32 * 4] = {0}, recovered[64 * 32 * 4] = {0};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(umber_target_read(t, expected, sizeof expected));
+        assert(umber_draw(g, t, &fr, rec));
+
+        active_list = &TWO_GPUS_4K_AND_8K;
+        fail_pipe_physical = (VkPhysicalDevice)&fake_handles[0];
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = "flat_main";
+        fail_pipe_blend = mode == 0 ? 1 : 2;
+        fail_pipe_hits = 0;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(fail_pipe_hits >= 1 && rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        assert(strstr(umber_vulkan_describe(b), "device=fallback-gpu-b ") != NULL);
+        assert(umber_target_read(t, recovered, sizeof recovered));
+        assert(memcmp(recovered, expected, sizeof expected) == 0);
+
+        fail_pipe_physical = VK_NULL_HANDLE;
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = NULL;
+        fail_pipe_blend = 0;
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 2. Surviving smaller lens alongside an oversized lens validates make_lens (bindless) and make_lens_shape (paged). */
+    const uint32_t compats[2] = {0, UMBER_VULKAN_COMPAT_VK11};
+    const char *fail_entries[2] = {"blur_main", "lens_main"};
+    for (int mode = 0; mode < 2; mode++) {
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {
+            .frames_in_flight = 1, .cpu_retry = false, .validation = true, .compat_flags = compats[mode]};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_recording(g, UMBER_RECORD_LENSES);
+        umber_lens lenses[2] = {
+            {.opacity = 1.0f, .deviation = 2.0f, .backdrop = 1, .fallbacks = 1},
+            {.opacity = 1.0f, .deviation = 2.0f, .backdrop = 1, .fallbacks = 1},
+        };
+        umber_command cmds[] = {
+            {.kind = UMBER_FILL, .w = 64, .h = 64, .colour = 0xff3060a0u},
+            {.kind = UMBER_LENS, .x = 0, .y = 0, .w = 4500, .h = 32, .ref = 0},
+            {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 64, .h = 32, .colour = 0xff102030u},
+            {.kind = UMBER_LENS, .x = 4, .y = 36, .w = 24, .h = 24, .ref = 1},
+            {.kind = UMBER_FILL, .x = 4, .y = 36, .w = 24, .h = 24, .colour = 0xff302010u},
+        };
+        umber_frame fr = {
+            .commands = cmds, .count = (uint32_t)(sizeof cmds / sizeof *cmds), .lenses = lenses, .lens_count = 2};
+        assert(umber_draw(g, t, &fr, rec));
+        assert(rec->lens_row_count == 2 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS &&
+               rec->lens_rows[1].outcome == UMBER_LENS_GLASS);
+
+        active_list = &TWO_GPUS_4K_AND_16K;
+        fail_pipe_physical = (VkPhysicalDevice)&fake_handles[0];
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = fail_entries[mode];
+        fail_pipe_blend = 0;
+        fail_pipe_hits = 0;
+        lose_fence = true;
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(fail_pipe_hits >= 1 && rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        assert(strstr(umber_vulkan_describe(b), "device=fallback-gpu-b ") != NULL);
+        assert(rec->lens_row_count == 2 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS &&
+               rec->lens_rows[1].outcome == UMBER_LENS_GLASS);
+
+        fail_pipe_physical = VK_NULL_HANDLE;
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = NULL;
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    active_list = NULL;
+    free(rec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -3262,6 +3566,7 @@ int main(int argc, char **argv) {
 #ifdef UMBER_TEST_WRAP_MALLOC
     if (strcmp(argv[1], "--cache-oom") == 0) {
         test_pipeline_cache_oom();
+        test_queue_family_calloc_oom();
         printf("test_interpose cache OOM OK\n");
         return 0;
     }
@@ -3297,6 +3602,7 @@ int main(int argc, char **argv) {
     test_buffer_max_size_limit();
     test_cpu_recovery_no_gpu_fallback_accounting();
     test_dynamic_device_enumeration();
+    test_recovery_extent_replan_pipelines();
     printf("test_interpose OK\n");
     return 0;
 }
