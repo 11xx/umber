@@ -84,9 +84,11 @@ typedef struct umber_plan {
     bool replay; /* uses the kept frame's original ops */
     bool replay_presented; /* replay captures the presented swapchain image */
     bool fold_first_fill; /* instance 0 is an opaque sharp fill covering [0, 0, fold_cover] */
+    bool has_overlay; /* live draw included overlay commands */
     int replay_w; /* exact target width required for replay */
     int replay_h; /* exact target height required for replay */
     uint32_t replay_swap_format; /* exact swapchain VkFormat required for presented replay */
+    const umber_frame *source; /* live source frame borrowed during op_frame, or NULL */
     const umber_instance *instances;
     uint32_t instance_count;
     const umber_op *ops;
@@ -143,8 +145,14 @@ struct umber_backend {
     uint32_t max_render_height; /* 0 if unbounded; caps target and lens texture height */
 };
 
+typedef struct umber_replan {
+    umber_plan plan;
+    umber_op ops[UMBER_MAX_LENSES + UMBER_PIPE_COUNT];
+} umber_replan;
+
 uint64_t umber_atlas_generation(umber_backend *b);
 const uint8_t *umber_atlas_pixels(umber_backend *b, int32_t dirty[4]);
+bool umber_replan_for_backend(umber_backend *b, const umber_frame *src, bool include_overlay, umber_replan *out);
 
 struct umber_target {
     umber_backend *backend;

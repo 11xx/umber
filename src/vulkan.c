@@ -3440,7 +3440,15 @@ static bool warm_recovered_frame(vk *v, const umber_plan *plan) {
     if (plan == NULL) {
         return true;
     }
-    return plan_needs_rebuild(v, plan) ? surviving_pipelines(v, plan) : frame_pipelines(v, plan);
+    if (!plan_needs_rebuild(v, plan)) {
+        return frame_pipelines(v, plan);
+    }
+    if (!plan->replay && plan->source != NULL && v->base.core != NULL) {
+        umber_replan rebuilt;
+        return umber_replan_for_backend(&v->base, plan->source, plan->has_overlay, &rebuilt) &&
+               frame_pipelines(v, &rebuilt.plan);
+    }
+    return surviving_pipelines(v, plan);
 }
 
 static bool prepare_device_teardown(vk *v) {

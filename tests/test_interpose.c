@@ -3545,6 +3545,144 @@ static void test_recovery_extent_replan_pipelines(void) {
         umber_backend_close(b);
     }
 
+    static const list OPEN_GPU_4K = {
+        "open-gpu-4k",
+        false,
+        2,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, false, "initial-gpu-4k"},
+         NAMED(CPU, VK_API_VERSION_1_3)},
+    };
+    static const list TWO_GPUS_4K_AND_4K = {
+        "two-gpus-4k-and-4k",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "failing-gpu-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 4096, false, "fallback-gpu-b"}},
+    };
+    static const list TWO_GPUS_8K_AND_16K = {
+        "two-gpus-8k-and-16k",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 8192, true, "failing-gpu-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 16384, false, "fallback-gpu-b"}},
+    };
+
+    /* 3. Lower limit downgrades a 4500-px lens into punch or lit-border fallback; GPU A failure skips to GPU B. */
+    const list *const downgrade_lists[3] = {&TWO_GPUS_4K_AND_16K, &TWO_GPUS_4K_AND_4K, &TWO_GPUS_4K_AND_16K};
+    const int downgrade_blends[3] = {2, 2, 1};
+    const uint32_t downgrade_outcomes[3] = {UMBER_LENS_GLASS, UMBER_LENS_PAST_BUDGET, UMBER_LENS_GLASS};
+    for (int mode = 0; mode < 3; mode++) {
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = false, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_recording(g, UMBER_RECORD_LENSES);
+        umber_lens lens = {.opacity = 1.0f, .deviation = 2.0f, .backdrop = 1, .fallbacks = 1};
+        umber_command fallback = mode < 2 ? (umber_command){.kind = UMBER_PUNCH, .x = 8, .y = 8, .w = 16, .h = 16}
+                                          : (umber_command){.kind = UMBER_BORDER,
+                                                            .x = 8,
+                                                            .y = 8,
+                                                            .w = 32,
+                                                            .h = 16,
+                                                            .colour = 0xff0000ffu,
+                                                            .colour2 = 0xff000000u,
+                                                            .p = {3.0f, 0.0f, (float)UMBER_BORDER_GRADIENT, 0.0f}};
+        umber_command cmds[] = {
+            {.kind = UMBER_FILL, .w = 64, .h = 64, .colour = 0xff3060a0u},
+            {.kind = UMBER_LENS, .x = 0, .y = 0, .w = 4500, .h = 32, .ref = 0},
+            fallback,
+        };
+        umber_frame fr = {
+            .commands = cmds, .count = (uint32_t)(sizeof cmds / sizeof *cmds), .lenses = &lens, .lens_count = 1};
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+        assert(umber_draw(g, t, &fr, rec));
+
+        active_list = downgrade_lists[mode];
+        fail_pipe_physical = (VkPhysicalDevice)&fake_handles[0];
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = "flat_main";
+        fail_pipe_blend = downgrade_blends[mode];
+        fail_pipe_hits = 0;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(fail_pipe_hits >= 1 && rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        assert(strstr(umber_vulkan_describe(b), "device=fallback-gpu-b ") != NULL);
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == downgrade_outcomes[mode]);
+        uint8_t rgba[64 * 64 * 4] = {0};
+        assert(umber_target_read(t, rgba, sizeof rgba));
+        if (mode == 1) {
+            assert(rgba[(16 * 64 + 16) * 4 + 3] == 0u);
+        }
+
+        fail_pipe_physical = VK_NULL_HANDLE;
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = NULL;
+        fail_pipe_blend = 0;
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 4. Higher limit admits a previously omitted 4500-px lens; blur_main / lens_main failure on GPU A skips to GPU B. */
+    for (int mode = 0; mode < 2; mode++) {
+        active_list = &OPEN_GPU_4K;
+        char why[512] = "";
+        umber_vulkan_options opts = {
+            .frames_in_flight = 1, .cpu_retry = false, .validation = true, .compat_flags = compats[mode]};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_recording(g, UMBER_RECORD_LENSES);
+        umber_lens lens = {.opacity = 1.0f, .deviation = 2.0f, .backdrop = 1, .fallbacks = 1};
+        umber_command cmds[] = {
+            {.kind = UMBER_FILL, .w = 64, .h = 64, .colour = 0xff3060a0u},
+            {.kind = UMBER_LENS, .x = 0, .y = 0, .w = 4500, .h = 32, .ref = 0},
+            {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 64, .h = 32, .colour = 0xff102030u},
+        };
+        umber_frame fr = {
+            .commands = cmds, .count = (uint32_t)(sizeof cmds / sizeof *cmds), .lenses = &lens, .lens_count = 1};
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+        assert(umber_draw(g, t, &fr, rec));
+
+        active_list = &TWO_GPUS_8K_AND_16K;
+        fail_pipe_physical = (VkPhysicalDevice)&fake_handles[0];
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = fail_entries[mode];
+        fail_pipe_blend = 0;
+        fail_pipe_hits = 0;
+        lose_fence = true;
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(fail_pipe_hits >= 1 && rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        assert(strstr(umber_vulkan_describe(b), "device=fallback-gpu-b ") != NULL);
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+
+        fail_pipe_physical = VK_NULL_HANDLE;
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = NULL;
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
     active_list = NULL;
     free(rec);
 }

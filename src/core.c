@@ -734,7 +734,8 @@ typedef struct planned {
 } planned;
 
 static void lens_row(umber_record *r, uint32_t k, const umber_command *c, uint32_t outcome, const umber_take *t) {
-    if (!(r->recorded & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_LENSES)) || r->lens_row_count == UMBER_MAX_LENS_ROWS) {
+    if (r == NULL || !(r->recorded & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_LENSES)) ||
+        r->lens_row_count == UMBER_MAX_LENS_ROWS) {
         return;
     }
     umber_lens_row *row = &r->lens_rows[r->lens_row_count++];
@@ -966,20 +967,8 @@ static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const u
     }
 }
 
-static intake_status take_in(umber *g, uint32_t k, const umber_command *c, const float clip[4], umber_record *r,
-                             const umber_frame *frame, const planned *lenses, uint32_t *skip, bool own,
-                             const turn *turned) {
-    if (c->kind == UMBER_TURN) {
-        return INTAKE_DONE;
-    }
-    if (c->kind == UMBER_TEXT) {
-        return take_in_text(g, c, clip, r, own);
-    }
-    umber_instance *i = instance(g);
-    if (i == NULL) {
-        return starved(g, "instances");
-    }
-    g->inst_kinds[g->instance_count - 1] = (uint8_t)stat_kind_of(c->kind);
+static bool build_shape_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
+                                 const umber_frame *frame, const planned *lenses, uint32_t *skip, const turn *turned) {
     memcpy(i->clip, clip, 4 * sizeof *clip);
     i->box[0] = c->x;
     i->box[1] = c->y;
@@ -1007,7 +996,24 @@ static intake_status take_in(umber *g, uint32_t k, const umber_command *c, const
         i->p2[3] = turned->cy;
         i->meta[3] |= UMBER_TURNED;
     }
-    if (!keep || !place(i, x0 - grow, y0 - grow, x1 + grow, y1 + grow)) {
+    return keep && place(i, x0 - grow, y0 - grow, x1 + grow, y1 + grow);
+}
+
+static intake_status take_in(umber *g, uint32_t k, const umber_command *c, const float clip[4], umber_record *r,
+                             const umber_frame *frame, const planned *lenses, uint32_t *skip, bool own,
+                             const turn *turned) {
+    if (c->kind == UMBER_TURN) {
+        return INTAKE_DONE;
+    }
+    if (c->kind == UMBER_TEXT) {
+        return take_in_text(g, c, clip, r, own);
+    }
+    umber_instance *i = instance(g);
+    if (i == NULL) {
+        return starved(g, "instances");
+    }
+    g->inst_kinds[g->instance_count - 1] = (uint8_t)stat_kind_of(c->kind);
+    if (!build_shape_instance(g, i, k, c, clip, frame, lenses, skip, turned)) {
         g->instance_count--;
         return INTAKE_DONE;
     }
@@ -1109,7 +1115,9 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
         if (g->glass == UMBER_GLASS_FALLBACK || no_lenses) {
             uint32_t outcome = g->glass == UMBER_GLASS_FALLBACK ? UMBER_LENS_DISABLED : UMBER_LENS_NO_BACKDROPS;
             lens_row(r, k, c, outcome, NULL);
-            r->lens_fallbacks++;
+            if (r != NULL) {
+                r->lens_fallbacks++;
+            }
             continue;
         }
         umber_take t = {.lens = lenses->count, .element = c->element};
@@ -1120,7 +1128,9 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
                                                                               : UMBER_LENS_GLASS;
         lens_row(r, k, c, outcome, &t);
         if (outcome != UMBER_LENS_GLASS) {
-            r->lens_fallbacks++;
+            if (r != NULL) {
+                r->lens_fallbacks++;
+            }
             continue;
         }
         bytes += cost;
@@ -1128,7 +1138,106 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
         lenses->backdrop[lenses->count] = lens->backdrop;
         lenses->takes[lenses->count++] = t;
     }
-    r->lenses = lenses->count;
+    if (r != NULL) {
+        r->lenses = lenses->count;
+    }
+}
+
+static void push_replan_pipe(umber_replan *out, bool seen[UMBER_PIPE_COUNT], umber_pipeline pipe) {
+    if (!seen[pipe]) {
+        seen[pipe] = true;
+        out->ops[out->plan.op_count++] = (umber_op){.kind = UMBER_OP_DRAW, .pipe = pipe};
+    }
+}
+
+static void replan_overlay_ops(umber *g, const umber_frame *src, bool split, umber_replan *out,
+                               bool seen[UMBER_PIPE_COUNT]) {
+    const overlay *o = &g->over;
+    uint32_t skip = 0;
+    turn turning = {0};
+    for (uint32_t k = 0; k < o->count; k++) {
+        const umber_command *c = &o->commands[k];
+        if (c->kind == UMBER_TURN) {
+            turning = turn_of(c, k);
+            continue;
+        }
+        if (c->kind == UMBER_LENS || c->kind == UMBER_PUNCH || c->kind == UMBER_TEXT) {
+            continue;
+        }
+        float clip[4];
+        clip_of(o->clips, o->clip_count, c->clip, clip);
+        const turn *turned = k < turning.until && turns(c) ? &turning : NULL;
+        umber_instance inst = {0};
+        if (build_shape_instance(g, &inst, k, c, clip, src, NULL, &skip, turned)) {
+            push_replan_pipe(out, seen, pipe_of_stat(split, (uint8_t)stat_kind_of(c->kind), &inst));
+        }
+    }
+}
+
+/* Rebuilds the frame's lens takes and distinct draw pipelines for B without mutating core state. */
+bool umber_replan_for_backend(umber_backend *b, const umber_frame *src, bool include_overlay, umber_replan *out) {
+    if (b == NULL || b->core == NULL || b->core->backend != b || src == NULL || out == NULL) {
+        return false;
+    }
+    umber *g = b->core;
+    bool split = b->split_pipelines;
+    memset(out, 0, sizeof *out);
+    out->plan = (umber_plan){
+        .no_lenses = b->no_lenses,
+        .split_pipelines = split,
+        .max_render_width = b->max_render_width,
+        .max_render_height = b->max_render_height,
+        .has_overlay = include_overlay,
+        .source = src,
+        .ops = out->ops,
+    };
+    planned lenses = {0};
+    plan_frame_lenses(g, src, NULL, &lenses);
+    bool seen[UMBER_PIPE_COUNT] = {false};
+    uint64_t taken = 0;
+    uint32_t skip = 0, unturned = 0;
+    turn turning = {0};
+    for (uint32_t k = 0; k <= src->count; k++) {
+        for (uint32_t l = 0; l < lenses.count; l++) {
+            if (lenses.backdrop[l] != k || (taken & (1ull << l))) {
+                continue;
+            }
+            out->ops[out->plan.op_count++] = (umber_op){.kind = UMBER_OP_TAKE, .take = lenses.takes[l]};
+            taken |= 1ull << l;
+        }
+        if (k == src->count) {
+            break;
+        }
+        const umber_command *c = &src->commands[k];
+        if (k < skip) {
+            continue;
+        }
+        if (c->kind == UMBER_TURN) {
+            turning = turn_of(c, k);
+            continue;
+        }
+        if (c->kind == UMBER_LENS) {
+            const umber_lens *lens = lens_of(src, c);
+            uint32_t end = k + 1 + (lens != NULL ? lens->fallbacks : 0);
+            if (end > unturned) {
+                unturned = end;
+            }
+        }
+        if (c->kind == UMBER_TEXT) {
+            continue;
+        }
+        float clip[4];
+        clip_of(src->clips, src->clip_count, c->clip, clip);
+        const turn *turned = k < turning.until && k >= unturned && turns(c) ? &turning : NULL;
+        umber_instance inst = {0};
+        if (build_shape_instance(g, &inst, k, c, clip, src, &lenses, &skip, turned)) {
+            push_replan_pipe(out, seen, pipe_of_stat(split, (uint8_t)stat_kind_of(c->kind), &inst));
+        }
+    }
+    if (include_overlay) {
+        replan_overlay_ops(g, src, split, out, seen);
+    }
+    return true;
 }
 
 static intake_status intake_frame_commands(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov,
@@ -2163,8 +2272,9 @@ static void premul_rgba(uint32_t rgba, float out[4]) {
     out[3] = c[3];
 }
 
-static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record *r, bool background, bool no_lenses,
-                             bool split, uint32_t max_w, uint32_t max_h) {
+static umber_plan frame_plan(umber *g, const umber_frame *frame, const clear_fold *cf, const umber_record *r,
+                             bool background, bool has_overlay, bool no_lenses, bool split, uint32_t max_w,
+                             uint32_t max_h) {
     umber_plan plan = {
         .frame = r->frame,
         .recording = r->recorded,
@@ -2173,7 +2283,9 @@ static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record 
         .max_render_width = max_w,
         .max_render_height = max_h,
         .fold_first_fill = cf->defer,
+        .has_overlay = has_overlay,
         .fold_cover = {cf->cover[0], cf->cover[1]},
+        .source = frame,
         .instances = g->instances,
         .instance_count = g->instance_count,
         .ops = g->ops,
@@ -2217,7 +2329,8 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
             return 0;
         }
         uint64_t t1 = now_ns();
-        umber_plan plan = frame_plan(g, &cf, r, target->background != 0, no_lenses, split, max_w, max_h);
+        umber_plan plan =
+            frame_plan(g, frame, &cf, r, target->background != 0, over != NULL, no_lenses, split, max_w, max_h);
         uint64_t t2 = now_ns();
         uint64_t overlay_ns = over != NULL ? over->intake_ns : 0;
         r->cpu_ns[UMBER_SPAN_INTAKE] += t1 - t0;
