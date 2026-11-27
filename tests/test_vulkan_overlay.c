@@ -31,10 +31,14 @@ static bool fail_surface_caps;
 static VkPhysicalDevice overlay_real_device;
 static char overlay_fake_handles[4];
 static VkSurfaceKHR reject_family0_surface;
+static uint32_t reject_families_below;
 static uint32_t last_cmd_pool_queue_family;
 static VkPhysicalDevice grow_on_open_device;
 static VkExtent2D grow_to_extent;
 static unsigned grow_device_opens;
+static VkPhysicalDevice strip_blit_on_open_device;
+static unsigned blit_strip_device_opens;
+static VkSurfaceKHR zero_no_transfer_dst_surface;
 static bool strip_transfer_src;
 static bool force_bgra_only;
 static VkExtent2D forced_extent;
@@ -192,6 +196,10 @@ static void on_overlay_create_device(VkPhysicalDevice d) {
         grow_device_opens++;
         forced_extent = grow_to_extent;
     }
+    if (strip_blit_on_open_device != VK_NULL_HANDLE && d == strip_blit_on_open_device) {
+        blit_strip_device_opens++;
+        test_strip_blit_dst_device = d;
+    }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *info,
@@ -231,7 +239,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDevices(VkInstance instance, u
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice device, uint32_t family,
                                                                     VkSurfaceKHR surface, VkBool32 *supported) {
-    if (reject_family0_surface != VK_NULL_HANDLE && surface == reject_family0_surface && family == 0) {
+    if (reject_family0_surface != VK_NULL_HANDLE && surface == reject_family0_surface &&
+        family < reject_families_below) {
         *supported = VK_FALSE;
         return VK_SUCCESS;
     }
@@ -257,7 +266,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysi
     const test_fake_device *fake = overlay_fake_device(device);
     VkPhysicalDevice query = fake != NULL ? overlay_real_device : device;
     VkResult result = REAL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(query, surface, caps);
-    if (result == VK_SUCCESS && zero_extent) {
+    if (result == VK_SUCCESS && zero_no_transfer_dst_surface != VK_NULL_HANDLE &&
+        surface == zero_no_transfer_dst_surface) {
+        caps->currentExtent = (VkExtent2D){0, 0};
+        caps->minImageExtent = (VkExtent2D){0, 0};
+        caps->supportedUsageFlags &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    } else if (result == VK_SUCCESS && zero_extent) {
         caps->currentExtent = (VkExtent2D){0, 0};
         caps->minImageExtent = (VkExtent2D){0, 0};
     } else if (result == VK_SUCCESS && zero_max_extent) {
@@ -280,11 +294,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysi
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice device, VkSurfaceKHR surface,
                                                                     uint32_t *count, VkSurfaceFormatKHR *formats) {
+    const test_fake_device *fake = overlay_fake_device(device);
+    VkPhysicalDevice query = fake != NULL ? overlay_real_device : device;
     if (!force_bgra_only) {
-        return REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(device, surface, count, formats);
+        return REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(query, surface, count, formats);
     }
     uint32_t n = 0;
-    VkResult r = REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(device, surface, &n, NULL);
+    VkResult r = REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(query, surface, &n, NULL);
     if (r != VK_SUCCESS) {
         return r;
     }
@@ -292,7 +308,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDe
     if (n > 32) {
         n = 32;
     }
-    r = REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(device, surface, &n, all);
+    r = REAL(vkGetPhysicalDeviceSurfaceFormatsKHR)(query, surface, &n, all);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
         return r;
     }
@@ -2110,9 +2126,9 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
 
         static const test_fake_device SMALL_GPU_AND_CPU[2] = {
             {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
-             4096u, true, true, false, false},
+             4096u, true, true, false, false, false},
             {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384u, true,
-             true, false, false},
+             true, false, false, false},
         };
         test_fake_devices = SMALL_GPU_AND_CPU;
         test_fake_device_count = 2;
@@ -2140,9 +2156,9 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
         /* Also skip GPU A when it cannot present to the live window's surface. */
         static const test_fake_device NOPRESENT_GPU_AND_CPU[2] = {
             {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
-             16384u, true, false, false, false},
+             16384u, true, false, false, false, false},
             {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384u, true,
-             true, false, false},
+             true, false, false, false},
         };
         test_fake_devices = NOPRESENT_GPU_AND_CPU;
         forced_extent = (VkExtent2D){WIDTH, HEIGHT};
@@ -2157,9 +2173,9 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
         /* Also skip GPU A when its surface lacks VK_IMAGE_USAGE_TRANSFER_DST_BIT. */
         static const test_fake_device NO_TRANSFER_DST_GPU_AND_CPU[2] = {
             {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
-             16384u, true, true, true, false},
+             16384u, true, true, true, false, false},
             {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384u, true,
-             true, false, false},
+             true, false, false, false},
         };
         test_fake_devices = NO_TRANSFER_DST_GPU_AND_CPU;
         lose_device_on_fence_status = true;
@@ -2168,12 +2184,52 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
         assert(!lose_device_on_fence_status && !umber_backend_lost(mb));
         assert(rec->recovered_devices == 3 && rec->recovered_cpu == 0 && umber_vulkan_retried(mb) == NULL);
 
+        /* Also skip GPU A when its surface advertises TRANSFER_DST but its selected format lacks BLIT_DST. */
+        static const test_fake_device NO_BLIT_DST_GPU_AND_CPU[2] = {
+            {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
+             16384u, true, true, false, true, false},
+            {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384u, true,
+             true, false, false, false},
+        };
+        test_fake_devices = NO_BLIT_DST_GPU_AND_CPU;
+        lose_device_on_fence_status = true;
+        done = false;
+        assert(draw_frame(mg, t, &win6, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(!lose_device_on_fence_status && !umber_backend_lost(mb));
+        assert(rec->recovered_devices == 4 && rec->recovered_cpu == 0 && umber_vulkan_retried(mb) == NULL);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+
+        /* If GPU A loses BLIT_DST after candidate filtering before restore_targets, recovery falls through to GPU B. */
+        static const test_fake_device MID_BLIT_GPU_AND_CPU[2] = {
+            {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
+             16384u, true, true, false, false, true},
+            {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384u, true,
+             true, false, false, false},
+        };
+        test_fake_devices = MID_BLIT_GPU_AND_CPU;
+        strip_blit_on_open_device = MID_BLIT_GPU_AND_CPU[0].handle;
+        blit_strip_device_opens = 0;
+        test_strip_blit_dst_device = VK_NULL_HANDLE;
+        test_on_create_device = on_overlay_create_device;
+        lose_device_on_fence_status = true;
+        done = false;
+        assert(draw_frame(mg, t, &win6, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        test_on_create_device = NULL;
+        strip_blit_on_open_device = VK_NULL_HANDLE;
+        test_strip_blit_dst_device = VK_NULL_HANDLE;
+        assert(blit_strip_device_opens == 1);
+        assert(!lose_device_on_fence_status && !umber_backend_lost(mb));
+        assert(rec->recovered_devices == 5 && rec->recovered_cpu == 0 && umber_vulkan_retried(mb) == NULL);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 220 && pixel[1] == 20 && pixel[2] == 30 && pixel[3] == 255);
+
         /* If GPU A passes selection (4000 <= 4096) then window grows to 5000 before restore_targets, try GPU B. */
         static const test_fake_device GROWING_GPU_AND_CPU[2] = {
             {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
-             4096u, true, true, false, true},
+             4096u, true, true, false, false, true},
             {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384u, true,
-             true, false, false},
+             true, false, false, false},
         };
         test_fake_devices = GROWING_GPU_AND_CPU;
         forced_extent = (VkExtent2D){4000, HEIGHT};
@@ -2188,7 +2244,7 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
         grow_on_open_device = VK_NULL_HANDLE;
         assert(grow_device_opens == 1);
         assert(!lose_device_on_fence_status && !umber_backend_lost(mb));
-        assert(rec->recovered_devices == 4 && rec->recovered_cpu == 0 && umber_vulkan_retried(mb) == NULL);
+        assert(rec->recovered_devices == 6 && rec->recovered_cpu == 0 && umber_vulkan_retried(mb) == NULL);
         umber_target_size(t, &w, &h);
         assert(w == 5000 && h == HEIGHT);
         read_shm_pixel(wl, 4990, 20, pixel);
@@ -2282,6 +2338,7 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
 
         test_extra_graphics_families = 1;
         reject_family0_surface = surf_b;
+        reject_families_below = 1;
         test_last_device_queue_family = UINT32_MAX;
         last_cmd_pool_queue_family = UINT32_MAX;
         lose_device_on_fence_status = true;
@@ -2297,7 +2354,22 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
         read_shm_pixel(wl, 40, 20, pixel);
         assert(pixel[0] == 220 && pixel[1] == 20 && pixel[2] == 30 && pixel[3] == 255);
 
+        /* Also pick graphics family 16 (beyond 16-entry stacks) when families 0..15 cannot present to window 2. */
+        test_extra_graphics_families = 16;
+        reject_families_below = 16;
+        test_last_device_queue_family = UINT32_MAX;
+        last_cmd_pool_queue_family = UINT32_MAX;
+        lose_device_on_fence_status = true;
+        done = false;
+        assert(draw_frame(qg, ta, &win_a, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(!lose_device_on_fence_status && !umber_backend_lost(qb));
+        assert(test_last_device_queue_family == 16 && last_cmd_pool_queue_family == 16);
+        assert(rec->recovered_devices == 2 && rec->recovered_cpu == 0 && umber_vulkan_retried(qb) == NULL);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+
         reject_family0_surface = VK_NULL_HANDLE;
+        reject_families_below = 0;
         test_extra_graphics_families = 0;
         test_real_device_type = 0;
         umber_forget_record(qg, rec);
@@ -2308,6 +2380,60 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
         umber_backend_close(qb);
         wl_surface_destroy(win_b.surface);
         wl_surface_destroy(win_a.surface);
+    }
+
+    /* 9. A zero-area window whose caps omit TRANSFER_DST must not block recovery of another live target. */
+    {
+        umber_backend *zb = umber_vulkan_open(&lim_opts, why, sizeof why);
+        assert(zb != NULL);
+        umber *zg = umber_open(zb, &face, 1, why, sizeof why);
+        assert(zg != NULL);
+        window win_live = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        window win_zero = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        umber_window_options zwo = {
+            .width = WIDTH,
+            .height = HEIGHT,
+            .transparent = true,
+            .vsync = false,
+            .make_surface = make_surface,
+            .surface_context = &win_live,
+        };
+        umber_target *t_live =
+            umber_window_target(zb, make_surface(&win_live, umber_vulkan_instance(zb)), &zwo, why, sizeof why);
+        zwo.surface_context = &win_zero;
+        VkSurfaceKHR surf_zero = make_surface(&win_zero, umber_vulkan_instance(zb));
+        umber_target *t_zero = umber_window_target(zb, surf_zero, &zwo, why, sizeof why);
+        assert(t_live != NULL && t_zero != NULL);
+        done = false;
+        assert(draw_frame(zg, t_live, &win_live, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 &&
+               done);
+
+        zero_no_transfer_dst_surface = surf_zero;
+        lose_device_on_fence_status = true;
+        done = false;
+        assert(draw_frame(zg, t_live, &win_live, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 &&
+               done);
+        assert(!lose_device_on_fence_status && !umber_backend_lost(zb));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+        assert(umber_draw(zg, t_zero, &red_fr, rec) == 1 && !umber_vulkan_window_presented(t_zero));
+
+        zero_no_transfer_dst_surface = VK_NULL_HANDLE;
+        done = false;
+        assert(draw_frame(zg, t_zero, &win_zero, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 &&
+               done);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 220 && pixel[1] == 20 && pixel[2] == 30 && pixel[3] == 255);
+
+        umber_forget_record(zg, rec);
+        umber_target_close(t_zero);
+        umber_target_close(t_live);
+        umber_close(zg);
+        zero_validation(zb);
+        umber_backend_close(zb);
+        wl_surface_destroy(win_zero.surface);
+        wl_surface_destroy(win_live.surface);
     }
 
     free(rec);

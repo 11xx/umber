@@ -28,7 +28,7 @@ typedef struct list {
     const char *name;
     bool cpu;
     int count;
-    listed devices[4];
+    listed devices[12];
 } list;
 
 #define REAL_AS(t) {true, VK_PHYSICAL_DEVICE_TYPE_##t, VK_API_VERSION_1_3, 0}
@@ -53,7 +53,8 @@ static const list LISTS[] = {
 
 static const list *active_list = NULL;
 static VkPhysicalDevice real_device = VK_NULL_HANDLE;
-static char fake_handles[4];
+static char fake_handles[12];
+static bool incomplete_devices_once;
 static VkResult fail_create_image = VK_SUCCESS;
 static uint32_t fail_create_image_width;
 static bool drop_list_on_image_fail;
@@ -136,8 +137,17 @@ VkResult vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *count, VkPhys
         return r;
     }
     if (out == NULL) {
-        *count = (uint32_t)active_list->count;
+        *count = incomplete_devices_once && active_list->count > 8 ? 8u : (uint32_t)active_list->count;
         return VK_SUCCESS;
+    }
+    if (incomplete_devices_once && active_list->count > 8) {
+        incomplete_devices_once = false;
+        uint32_t n = *count < 8u ? *count : 8u;
+        for (uint32_t i = 0; i < n; i++) {
+            out[i] = active_list->devices[i].real ? real_device : (VkPhysicalDevice)&fake_handles[i];
+        }
+        *count = n;
+        return VK_INCOMPLETE;
     }
     uint32_t n = *count < (uint32_t)active_list->count ? *count : (uint32_t)active_list->count;
     for (uint32_t i = 0; i < n; i++) {
@@ -3091,7 +3101,7 @@ static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
     umber_command cmd = {.kind = UMBER_FILL, .w = 32, .h = 32, .colour = 0xff20d040u};
     umber_frame fr = {.commands = &cmd, .count = 1};
 
-    /* 1. Automatic-mode CPU-only recovery hitting a transient failure must NOT invoke on_the_cpu / RECOVERED_CPU. */
+    /* 1. Automatic-mode CPU-only recovery hitting a one-shot target failure recovers cleanly without GPU fallback. */
     {
         active_list = NULL;
         char why[512] = "";
@@ -3106,9 +3116,13 @@ static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
 
         fail_create_image_width = 32;
         lose_fence = true;
-        assert(umber_draw(g, t, &fr, rec) == 0);
-        assert(!lose_fence && fail_create_image_width == 0 && umber_backend_lost(b) == 1);
-        assert(rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && fail_create_image_width == 0 && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+        uint8_t rgba[32 * 32 * 4] = {0};
+        assert(umber_target_read(t, rgba, sizeof rgba) == 1);
+        assert(rgba[0] == 0x40 && rgba[1] == 0xd0 && rgba[2] == 0x20 && rgba[3] == 0xff);
 
         uint32_t errors = 0, warnings = 0;
         umber_vulkan_validation(b, &errors, &warnings);
@@ -3182,6 +3196,55 @@ static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
     free(rec);
 }
 
+static void test_dynamic_device_enumeration(void) {
+    static const list NINE_DEVICES = {
+        "nine-devices-with-incomplete",
+        false,
+        9,
+        {
+            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            {false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096},
+            REAL_AS(INTEGRATED_GPU),
+        },
+    };
+    active_list = &NINE_DEVICES;
+    incomplete_devices_once = true;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = false, .cpu_retry = false, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL && !incomplete_devices_once);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 5000, 32, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_command cmd = {.kind = UMBER_FILL, .w = 5000, .h = 32, .colour = 0xff20d040u};
+    umber_frame fr = {.commands = &cmd, .count = 1};
+    assert(umber_draw(g, t, &fr, rec));
+
+    incomplete_devices_once = true;
+    lose_fence = true;
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+    assert(!incomplete_devices_once && !lose_fence && !umber_backend_lost(b));
+    assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    active_list = NULL;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -3233,6 +3296,7 @@ int main(int argc, char **argv) {
     test_buffer_growth_overflow_guard();
     test_buffer_max_size_limit();
     test_cpu_recovery_no_gpu_fallback_accounting();
+    test_dynamic_device_enumeration();
     printf("test_interpose OK\n");
     return 0;
 }

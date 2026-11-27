@@ -1739,44 +1739,123 @@ static bool make_target_image(vk *v, target *t, int w, int h) {
     return true;
 }
 
-static bool choose_surface_format(vk *v, target *t, const VkSurfaceCapabilitiesKHR *caps, VkSurfaceFormatKHR *chosen,
-                                  bool *direct_out, char *offered, size_t offered_size) {
-    uint32_t n = 64;
-    VkSurfaceFormatKHR formats[64];
-    VkResult listed = vkGetPhysicalDeviceSurfaceFormatsKHR(v->physical, t->surface, &n, formats);
-    if (listed != VK_INCOMPLETE && !surface_check(v, t, listed, "vkGetPhysicalDeviceSurfaceFormatsKHR")) {
+static bool enumerate_surface_formats(VkPhysicalDevice physical, VkSurfaceKHR surface, VkSurfaceFormatKHR **out,
+                                      uint32_t *count_out, VkResult *query_result_out, char *why, size_t why_size) {
+    *out = NULL;
+    *count_out = 0;
+    *query_result_out = VK_SUCCESS;
+    VkSurfaceFormatKHR *formats = NULL;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint32_t n = 0;
+        VkResult listed = vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &n, NULL);
+        if (listed != VK_SUCCESS) {
+            free(formats);
+            *query_result_out = listed;
+            snprintf(why, why_size, "vkGetPhysicalDeviceSurfaceFormatsKHR: VkResult %d%s", listed,
+                     result_meaning(listed));
+            return false;
+        }
+        if (n == 0) {
+            free(formats);
+            snprintf(why, why_size, "the surface offers no format");
+            return false;
+        }
+        free(formats);
+        formats = calloc(n, sizeof *formats);
+        if (formats == NULL) {
+            *query_result_out = VK_ERROR_OUT_OF_HOST_MEMORY;
+            snprintf(why, why_size, "surface formats: no memory");
+            return false;
+        }
+        uint32_t got = n;
+        listed = vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &got, formats);
+        if (listed == VK_INCOMPLETE) {
+            if (attempt == 7 && got > 0) {
+                *out = formats;
+                *count_out = got;
+                return true;
+            }
+            continue;
+        }
+        if (listed != VK_SUCCESS) {
+            free(formats);
+            *query_result_out = listed;
+            snprintf(why, why_size, "vkGetPhysicalDeviceSurfaceFormatsKHR: VkResult %d%s", listed,
+                     result_meaning(listed));
+            return false;
+        }
+        if (got == 0) {
+            free(formats);
+            snprintf(why, why_size, "the surface offers no format");
+            return false;
+        }
+        *out = formats;
+        *count_out = got;
+        return true;
+    }
+    free(formats);
+    snprintf(why, why_size, "the surface offers no format");
+    return false;
+}
+
+static bool pick_surface_format(VkPhysicalDevice physical, const target *t, const VkSurfaceCapabilitiesKHR *caps,
+                                VkSurfaceFormatKHR *chosen_out, bool *direct_out, char *offered, size_t offered_size,
+                                VkResult *query_result_out, char *why, size_t why_size) {
+    VkSurfaceFormatKHR *formats = NULL;
+    uint32_t n = 0;
+    if (!enumerate_surface_formats(physical, t->surface, &formats, &n, query_result_out, why, why_size)) {
         return false;
     }
-    if (n == 0) {
-        snprintf(v->error, sizeof v->error, "the surface offers no format");
-        return false;
-    }
-    *chosen = formats[0];
+    VkSurfaceFormatKHR chosen = formats[0];
     const VkFormat wanted[3] = {t->wanted_format, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM};
     for (int w = 2; w >= (t->wanted_format != VK_FORMAT_UNDEFINED ? 0 : 1); w--) {
         for (uint32_t i = 0; i < n; i++) {
             if (formats[i].format == wanted[w] && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-                *chosen = formats[i];
+                chosen = formats[i];
             }
         }
     }
     VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(v->physical, chosen->format, &fp);
+    vkGetPhysicalDeviceFormatProperties(physical, chosen.format, &fp);
     if (!(caps->supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
         !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
-        snprintf(v->error, sizeof v->error, "the swapchain's images (format %d) cannot be blitted to", chosen->format);
+        free(formats);
+        snprintf(why, why_size, "the swapchain's images (format %d) cannot be blitted to", chosen.format);
         return false;
     }
-    *direct_out = chosen->format == VK_FORMAT_R8G8B8A8_UNORM &&
-                  (caps->supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
-                  (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0 &&
-                  (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
-    offered[0] = '\0';
-    for (uint32_t i = 0; i < n; i++) {
-        size_t used = strlen(offered);
-        snprintf(offered + used, offered_size - used, "%s%d", i ? "," : "", formats[i].format);
+    if (chosen_out != NULL) {
+        *chosen_out = chosen;
     }
+    if (direct_out != NULL) {
+        *direct_out = chosen.format == VK_FORMAT_R8G8B8A8_UNORM &&
+                      (caps->supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+                      (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0 &&
+                      (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+    }
+    if (offered != NULL && offered_size > 0) {
+        offered[0] = '\0';
+        for (uint32_t i = 0; i < n; i++) {
+            size_t used = strlen(offered);
+            snprintf(offered + used, offered_size - used, "%s%d", i ? "," : "", formats[i].format);
+        }
+    }
+    free(formats);
     return true;
+}
+
+static bool choose_surface_format(vk *v, target *t, const VkSurfaceCapabilitiesKHR *caps, VkSurfaceFormatKHR *chosen,
+                                  bool *direct_out, char *offered, size_t offered_size) {
+    VkResult query_result = VK_SUCCESS;
+    char why[sizeof v->error] = "";
+    if (pick_surface_format(v->physical, t, caps, chosen, direct_out, offered, offered_size, &query_result, why,
+                            sizeof why)) {
+        return true;
+    }
+    if (query_result != VK_SUCCESS) {
+        return surface_check(v, t, query_result, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    }
+    snprintf(v->error, sizeof v->error, "%s", why);
+    return false;
 }
 
 static bool choose_present_mode(vk *v, target *t, VkPresentModeKHR *mode) {
@@ -2072,10 +2151,21 @@ static bool family_presents_windows(const vk *v, VkPhysicalDevice dev, uint32_t 
 static uint32_t find_graphics_queue_family(const vk *v, VkPhysicalDevice physical, bool require_present,
                                            uint32_t *timestamp_bits_out, uint32_t *queue_count_out,
                                            bool *saw_graphics_out) {
-    uint32_t qn = 16;
-    VkQueueFamilyProperties families[16];
+    if (saw_graphics_out != NULL) {
+        *saw_graphics_out = false;
+    }
+    uint32_t qn = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &qn, NULL);
+    if (qn == 0) {
+        return UINT32_MAX;
+    }
+    VkQueueFamilyProperties *families = calloc(qn, sizeof *families);
+    if (families == NULL) {
+        return UINT32_MAX;
+    }
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &qn, families);
     bool saw_graphics = false;
+    uint32_t found = UINT32_MAX;
     for (uint32_t i = 0; i < qn; i++) {
         if (!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) || families[i].timestampValidBits == 0 ||
             families[i].queueCount == 0) {
@@ -2091,15 +2181,14 @@ static uint32_t find_graphics_queue_family(const vk *v, VkPhysicalDevice physica
         if (queue_count_out != NULL) {
             *queue_count_out = families[i].queueCount;
         }
-        if (saw_graphics_out != NULL) {
-            *saw_graphics_out = true;
-        }
-        return i;
+        found = i;
+        break;
     }
+    free(families);
     if (saw_graphics_out != NULL) {
         *saw_graphics_out = saw_graphics;
     }
-    return UINT32_MAX;
+    return found;
 }
 
 static bool device_offers_swapchain(VkPhysicalDevice physical) {
@@ -2182,10 +2271,6 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
             snprintf(why, why_size, "surface capabilities: VkResult %d%s", r, result_meaning(r));
             return false;
         }
-        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-            snprintf(why, why_size, "the swapchain's images cannot be blitted to");
-            return false;
-        }
         VkExtent2D extent = swapchain_extent(t, &caps);
         if (extent.width == 0 || extent.height == 0) {
             continue;
@@ -2193,6 +2278,14 @@ static bool candidate_fits_windows(const vk *v, VkPhysicalDevice dev, uint32_t m
         if (extent.width > max_w || extent.height > max_h) {
             snprintf(why, why_size, "%ux%u exceeds render extent limits (%ux%u)", extent.width, extent.height, max_w,
                      max_h);
+            return false;
+        }
+        VkResult fmt_r = VK_SUCCESS;
+        if (!pick_surface_format(dev, t, &caps, NULL, NULL, NULL, 0, &fmt_r, why, why_size)) {
+            if (fmt_r == VK_ERROR_SURFACE_LOST_KHR) {
+                why[0] = '\0';
+                continue;
+            }
             return false;
         }
     }
@@ -2215,12 +2308,61 @@ static bool candidate_fits_targets(const vk *v, VkPhysicalDevice dev, const VkPh
     return candidate_fits_windows(v, dev, max_w, max_h, cand, why, why_size);
 }
 
-static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate *out, uint32_t capacity) {
-    uint32_t n = 8;
-    VkPhysicalDevice devices[8];
-    VkResult listed = vkEnumeratePhysicalDevices(v->instance, &n, devices);
-    if (listed != VK_INCOMPLETE && !check(v, listed, "vkEnumeratePhysicalDevices")) {
-        fail_error(v, "devices");
+static bool enumerate_physical_devices(vk *v, VkPhysicalDevice **out, uint32_t *count_out) {
+    *out = NULL;
+    *count_out = 0;
+    VkPhysicalDevice *devices = NULL;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint32_t count = 0;
+        VkResult listed = vkEnumeratePhysicalDevices(v->instance, &count, NULL);
+        if (!check(v, listed, "vkEnumeratePhysicalDevices")) {
+            free(devices);
+            fail_error(v, "devices");
+            return false;
+        }
+        if (count == 0) {
+            free(devices);
+            return true;
+        }
+        free(devices);
+        devices = calloc(count, sizeof *devices);
+        if (devices == NULL) {
+            return starve(v, "physical devices");
+        }
+        uint32_t got = count;
+        listed = vkEnumeratePhysicalDevices(v->instance, &got, devices);
+        if (listed == VK_INCOMPLETE) {
+            if (attempt == 7 && got > 0) {
+                *out = devices;
+                *count_out = got;
+                return true;
+            }
+            continue;
+        }
+        if (!check(v, listed, "vkEnumeratePhysicalDevices")) {
+            free(devices);
+            fail_error(v, "devices");
+            return false;
+        }
+        *out = devices;
+        *count_out = got;
+        return true;
+    }
+    free(devices);
+    return fail_error(v, "devices");
+}
+
+static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate **out) {
+    *out = NULL;
+    VkPhysicalDevice *devices = NULL;
+    uint32_t n = 0;
+    if (!enumerate_physical_devices(v, &devices, &n)) {
+        return 0;
+    }
+    device_candidate *cands = n > 0 ? calloc(n, sizeof *cands) : NULL;
+    if (n > 0 && cands == NULL) {
+        free(devices);
+        starve(v, "device candidates");
         return 0;
     }
     uint32_t need_w = 0, need_h = 0;
@@ -2244,11 +2386,13 @@ static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate 
             most_any = wanted;
             snprintf(best_any_why, sizeof best_any_why, "%s", why);
         }
-        if (fits && count < capacity) {
-            out[count++] = cand;
+        if (fits) {
+            cands[count++] = cand;
         }
     }
+    free(devices);
     if (best_any == VK_NULL_HANDLE) {
+        free(cands);
         fail_error(v, "%s",
                    mode == PICK_CPU_ONLY   ? "no Vulkan device runs on the CPU"
                    : mode == PICK_GPU_ONLY ? "no Vulkan GPU device"
@@ -2256,18 +2400,20 @@ static uint32_t collect_candidates(vk *v, enum pick_mode mode, device_candidate 
         return 0;
     }
     if (count == 0) {
+        free(cands);
         fail_error(v, "%s", best_any_why[0] != '\0' ? best_any_why : "no compatible Vulkan device");
         return 0;
     }
     for (uint32_t i = 1; i < count; i++) {
-        device_candidate key = out[i];
+        device_candidate key = cands[i];
         uint32_t j = i;
-        while (j > 0 && out[j - 1].rank < key.rank) {
-            out[j] = out[j - 1];
+        while (j > 0 && cands[j - 1].rank < key.rank) {
+            cands[j] = cands[j - 1];
             j--;
         }
-        out[j] = key;
+        cands[j] = key;
     }
+    *out = cands;
     return count;
 }
 
@@ -2842,11 +2988,13 @@ static bool open_candidate(vk *v, enum pick_mode mode, const device_candidate *c
 }
 
 static bool open_device(vk *v, enum pick_mode mode, bool threaded) {
-    device_candidate cands[8];
-    if (collect_candidates(v, mode, cands, 8) == 0) {
+    device_candidate *cands = NULL;
+    if (collect_candidates(v, mode, &cands) == 0) {
         return false;
     }
-    return open_candidate(v, mode, &cands[0], threaded);
+    bool opened = open_candidate(v, mode, &cands[0], threaded);
+    free(cands);
+    return opened;
 }
 
 static void describe(vk *v) {
@@ -3283,15 +3431,24 @@ static bool resolve_window_extent(vk *v, target *t, VkExtent2D *extent_out, bool
     if (!check(v, r, "surface capabilities")) {
         return false;
     }
-    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        snprintf(v->error, sizeof v->error, "the swapchain's images cannot be blitted to");
-        return false;
-    }
     VkExtent2D extent = swapchain_extent(t, &caps);
     if (extent.width == 0 || extent.height == 0) {
         return true;
     }
     if (!render_extent_fits(v, extent.width, extent.height)) {
+        return false;
+    }
+    VkResult fmt_r = VK_SUCCESS;
+    char why[sizeof v->error] = "";
+    if (!pick_surface_format(v->physical, t, &caps, NULL, NULL, NULL, 0, &fmt_r, why, sizeof why)) {
+        if (fmt_r == VK_ERROR_SURFACE_LOST_KHR) {
+            *surface_lost_out = true;
+            return true;
+        }
+        if (fmt_r != VK_SUCCESS) {
+            return check(v, fmt_r, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        }
+        snprintf(v->error, sizeof v->error, "%s", why);
         return false;
     }
     *extent_out = extent;
@@ -3367,18 +3524,21 @@ static bool recover_candidates(vk *v, enum pick_mode mode, const umber_plan *pla
         return false;
     }
     v->error[0] = '\0';
-    device_candidate cands[8];
-    uint32_t count = collect_candidates(v, mode, cands, 8);
+    device_candidate *cands = NULL;
+    uint32_t count = collect_candidates(v, mode, &cands);
+    bool opened = false;
     for (uint32_t i = 0; i < count; i++) {
         v->error[0] = '\0';
         if (recover_candidate(v, mode, &cands[i], plan)) {
-            return true;
+            opened = true;
+            break;
         }
         if (v->abandoned_device) {
-            return false;
+            break;
         }
     }
-    return false;
+    free(cands);
+    return opened;
 }
 
 static bool recover(vk *v, const umber_plan *plan) {
@@ -3401,9 +3561,9 @@ static bool recover(vk *v, const umber_plan *plan) {
     bool was_cpu = v->device_is_cpu;
     enum pick_mode mode = v->cpu ? PICK_CPU_ONLY : (was_cpu ? PICK_ANY : PICK_GPU_ONLY);
     bool opened = recover_candidates(v, mode, plan);
-    if (!opened && !v->abandoned_device && !was_cpu && v->cpu_retry && !v->cpu) {
+    if (!opened && !v->abandoned_device && v->cpu_retry && !v->cpu) {
         opened = recover_candidates(v, PICK_CPU_ONLY, plan);
-        if (opened) {
+        if (opened && !was_cpu) {
             on_the_cpu(v, why);
         }
     }

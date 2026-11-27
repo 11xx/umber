@@ -12,6 +12,7 @@ const test_fake_device *test_fake_devices;
 uint32_t test_fake_device_count;
 VkPhysicalDeviceType test_real_device_type;
 VkPhysicalDevice test_real_physical_device;
+VkPhysicalDevice test_strip_blit_dst_device;
 void (*test_on_create_device)(VkPhysicalDevice d);
 uint32_t test_extra_graphics_families;
 uint32_t test_last_device_queue_family;
@@ -212,6 +213,16 @@ void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice d, VkPhysicalDeviceMem
     const test_fake_device *fake = find_fake_device(d);
     VkPhysicalDevice query = fake != NULL && fake->backed_by_real ? test_real_physical_device : d;
     REAL(vkGetPhysicalDeviceMemoryProperties)(query, props);
+}
+
+void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice d, VkFormat format, VkFormatProperties *props) {
+    const test_fake_device *fake = find_fake_device(d);
+    VkPhysicalDevice query = fake != NULL ? test_real_physical_device : d;
+    REAL(vkGetPhysicalDeviceFormatProperties)(query, format, props);
+    if ((fake != NULL && fake->lacks_blit_dst) ||
+        (test_strip_blit_dst_device != VK_NULL_HANDLE && d == test_strip_blit_dst_device)) {
+        props->optimalTilingFeatures &= ~(VkFormatFeatureFlags)VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    }
 }
 
 void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *count, VkQueueFamilyProperties *out) {
