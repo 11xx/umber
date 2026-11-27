@@ -2218,7 +2218,6 @@ typedef struct live_plan_state {
     int tw;
     int th;
     clear_fold cf;
-    uint64_t overlay_ns;
     bool replan_failed;
 } live_plan_state;
 
@@ -2242,13 +2241,14 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
     out->replan = replan_live_plan;
     out->replan_data = st;
     uint64_t t2 = now_ns();
-    st->overlay_ns = st->over != NULL ? st->over->intake_ns : 0;
-    st->r->cpu_ns[UMBER_SPAN_INTAKE] += t1 - t0;
+    uint64_t intake_ns = t1 - t0;
+    uint64_t overlay_ns = st->over != NULL ? st->over->intake_ns : 0;
+    st->r->cpu_ns[UMBER_SPAN_INTAKE] += intake_ns > overlay_ns ? intake_ns - overlay_ns : 0;
     st->r->cpu_ns[UMBER_SPAN_BATCH] += t2 - t1;
     if (st->over != NULL && first_attempt) {
         st->over->waited_ns = overlay_before_frame(g, st->target, &st->over->polled_ns);
     }
-    st->r->overlay_ns = st->over != NULL ? st->overlay_ns + st->over->polled_ns : 0;
+    st->r->overlay_ns = st->over != NULL ? overlay_ns + st->over->polled_ns : 0;
     return true;
 }
 
@@ -2286,7 +2286,6 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
             if (st.cf.defer && umber_frame_submitted(drawn) && target->folded_clear) {
                 omit_folded_fill(r, &st.cf);
             }
-            r->cpu_ns[UMBER_SPAN_INTAKE] -= st.overlay_ns;
             if (!target->background) {
                 umber_text_take(g->text, r);
                 if (!preparing) {

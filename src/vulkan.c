@@ -3451,7 +3451,8 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
         return true;
     }
     const umber_plan *plan = rp->orig;
-    if (!plan_needs_rebuild(v, plan) && !rp->dirty_core) {
+    /* Once replan has touched core scratch buffers, rp->orig's op/instance pointers are stale. */
+    if (!rp->dirty_core && !plan_needs_rebuild(v, plan)) {
         rp->rebuilt_valid = false;
         return frame_pipelines(v, plan);
     }
