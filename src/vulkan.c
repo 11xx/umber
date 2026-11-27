@@ -3436,17 +3436,43 @@ static bool plan_needs_rebuild(const vk *v, const umber_plan *plan) {
            (plan->max_render_height != 0 && v->base.max_render_height != plan->max_render_height);
 }
 
-static bool warm_recovered_frame(vk *v, const umber_plan *plan) {
-    if (plan == NULL) {
+typedef struct recovery_plan {
+    const umber_plan *orig;
+    umber_record *rec;
+    umber_plan rebuilt;
+    bool rebuilt_valid;
+    bool dirty_core;
+    bool replan_failed;
+    bool cpu_fallback;
+} recovery_plan;
+
+static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
+    if (rp == NULL || rp->orig == NULL) {
         return true;
     }
-    if (!plan_needs_rebuild(v, plan)) {
+    const umber_plan *plan = rp->orig;
+    if (!plan_needs_rebuild(v, plan) && !rp->dirty_core) {
+        rp->rebuilt_valid = false;
         return frame_pipelines(v, plan);
     }
-    if (!plan->replay && plan->source != NULL && v->base.core != NULL) {
-        umber_replan rebuilt;
-        return umber_replan_for_backend(&v->base, plan->source, plan->has_overlay, &rebuilt) &&
-               frame_pipelines(v, &rebuilt.plan);
+    if (!plan->replay && plan->replan != NULL) {
+        rp->dirty_core = true;
+        rp->rebuilt_valid = false;
+        if (rp->rec != NULL) {
+            rp->rec->recovered_devices = v->recovered[RECOVERED_DEVICES] + 1;
+            rp->rec->recovered_memory = v->recovered[RECOVERED_MEMORY];
+            rp->rec->recovered_surfaces = v->recovered[RECOVERED_SURFACES];
+            rp->rec->recovered_cpu = v->recovered[RECOVERED_CPU] + (rp->cpu_fallback ? 1u : 0u);
+        }
+        if (!plan->replan(plan->replan_data, &rp->rebuilt)) {
+            rp->replan_failed = true;
+            return false;
+        }
+        if (!frame_pipelines(v, &rp->rebuilt)) {
+            return false;
+        }
+        rp->rebuilt_valid = true;
+        return true;
     }
     return surviving_pipelines(v, plan);
 }
@@ -3525,7 +3551,7 @@ static bool resolve_window_extent(vk *v, target *t, VkExtent2D *extent_out, bool
     return true;
 }
 
-static bool restore_targets(vk *v) {
+static bool check_targets_fit(vk *v) {
     for (target *t = v->targets; t != NULL; t = t->next) {
         t->restore_extent = (VkExtent2D){0, 0};
         t->restore_saved_w = t->w;
@@ -3542,6 +3568,10 @@ static bool restore_targets(vk *v) {
             return false;
         }
     }
+    return true;
+}
+
+static bool allocate_targets(vk *v) {
     for (target *t = v->targets; t != NULL; t = t->next) {
         if (t->restore_extent.width == 0 || t->restore_extent.height == 0) {
             continue;
@@ -3568,9 +3598,15 @@ static bool restore_targets(vk *v) {
     return true;
 }
 
-static bool recover_candidate(vk *v, const device_candidate *cand, const umber_plan *plan) {
-    if (open_candidate(v, cand, false) && warm_recovered_frame(v, plan) && restore_targets(v)) {
-        return true;
+static bool recover_candidate(vk *v, const device_candidate *cand, recovery_plan *rp) {
+    if (open_candidate(v, cand, false) && check_targets_fit(v)) {
+        bool warmed = warm_recovered_frame(v, rp);
+        if ((warmed || (rp != NULL && rp->replan_failed)) && allocate_targets(v)) {
+            return true;
+        }
+    }
+    if (rp != NULL) {
+        rp->rebuilt_valid = false;
     }
     char why[sizeof v->error];
     snprintf(why, sizeof why, "%s", v->error);
@@ -3581,7 +3617,7 @@ static bool recover_candidate(vk *v, const device_candidate *cand, const umber_p
     return false;
 }
 
-static bool recover_candidates(vk *v, enum pick_mode mode, const umber_plan *plan) {
+static bool recover_candidates(vk *v, enum pick_mode mode, recovery_plan *rp) {
     if (v->abandoned_device) {
         v->unrecoverable = true;
         v->lost = true;
@@ -3599,11 +3635,11 @@ static bool recover_candidates(vk *v, enum pick_mode mode, const umber_plan *pla
     bool opened = false;
     for (uint32_t i = 0; i < count; i++) {
         v->error[0] = '\0';
-        if (recover_candidate(v, &cands[i], plan)) {
+        if (recover_candidate(v, &cands[i], rp)) {
             opened = true;
             break;
         }
-        if (v->abandoned_device) {
+        if (v->abandoned_device || (rp != NULL && rp->replan_failed)) {
             break;
         }
     }
@@ -3611,7 +3647,7 @@ static bool recover_candidates(vk *v, enum pick_mode mode, const umber_plan *pla
     return opened;
 }
 
-static bool recover(vk *v, const umber_plan *plan) {
+static bool recover(vk *v, recovery_plan *rp) {
     if (v->unrecoverable || v->abandoned_device) {
         return false;
     }
@@ -3630,9 +3666,15 @@ static bool recover(vk *v, const umber_plan *plan) {
     }
     bool was_cpu = v->device_is_cpu;
     enum pick_mode mode = v->cpu ? PICK_CPU_ONLY : (was_cpu ? PICK_ANY : PICK_GPU_ONLY);
-    bool opened = recover_candidates(v, mode, plan);
-    if (!opened && !v->abandoned_device && v->cpu_retry && !v->cpu) {
-        opened = recover_candidates(v, PICK_CPU_ONLY, plan);
+    if (rp != NULL) {
+        rp->cpu_fallback = false;
+    }
+    bool opened = recover_candidates(v, mode, rp);
+    if (!opened && !v->abandoned_device && (rp == NULL || !rp->replan_failed) && v->cpu_retry && !v->cpu) {
+        if (rp != NULL) {
+            rp->cpu_fallback = !was_cpu;
+        }
+        opened = recover_candidates(v, PICK_CPU_ONLY, rp);
         if (opened && !was_cpu) {
             on_the_cpu(v, why);
         }
@@ -5992,6 +6034,8 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     entered(v);
     unsigned char before[offsetof(umber_record, passes)];
     memcpy(before, rec, sizeof before);
+    const umber_plan *active_plan = plan;
+    recovery_plan rp = {.orig = plan, .rec = rec};
     bool capture = t->capture;
     bool capture_presented = t->capture_presented;
     int drawn = 0;
@@ -6001,8 +6045,14 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         }
         t->capture = capture;
         t->capture_presented = capture_presented;
-        if (broken(v) && !recover(v, plan)) {
-            break;
+        if (broken(v)) {
+            if (!recover(v, &rp) || rp.replan_failed) {
+                break;
+            }
+            if (rp.rebuilt_valid) {
+                active_plan = &rp.rebuilt;
+                memcpy(before, rec, sizeof before);
+            }
         }
         if (t->surface_lost && t->make_surface == NULL) {
             if (v->error[0] == '\0') {
@@ -6017,12 +6067,12 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
             snprintf(v->error, sizeof v->error, "the window's surface was lost, and no new one draws: %.400s", why);
             break;
         }
-        if (plan_needs_rebuild(v, plan)) {
+        if (plan_needs_rebuild(v, active_plan)) {
             drawn = UMBER_FRAME_REPLAN;
             break;
         }
         v->error[0] = '\0';
-        drawn = frame_once(v, t, plan, rec);
+        drawn = frame_once(v, t, active_plan, rec);
         v->drawing = -1;
         v->plan = NULL;
         if (drawn == 0 && !broken(v) && !t->surface_lost) {
@@ -6030,7 +6080,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         }
     }
     if (drawn == 0 && broken(v) && v->unproven) {
-        recover(v, plan);
+        recover(v, NULL);
     }
     if (umber_frame_submitted(drawn) && v->cache_frame_flush) {
         keep_cache(v, false);

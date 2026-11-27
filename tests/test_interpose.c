@@ -3687,6 +3687,202 @@ static void test_recovery_extent_replan_pipelines(void) {
     free(rec);
 }
 
+typedef struct replan_overlay_probe {
+    uint32_t calls;
+    uint64_t frame;
+    bool emit_lit_border;
+    bool saw_recovered_on_replan;
+} replan_overlay_probe;
+
+static void replan_dynamic_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    replan_overlay_probe *probe = data;
+    if (probe->calls++ == 0) {
+        probe->frame = view->record->frame;
+    } else if (view->record->recovered_devices == 1 && view->record->recovered_cpu == 0) {
+        probe->saw_recovered_on_replan = true;
+    }
+    assert(view->record->frame == probe->frame);
+    assert(view->record->lens_row_count == 1);
+    if (view->record->lens_rows[0].outcome != UMBER_LENS_PAST_BUDGET || view->record->lens_fallbacks == 0) {
+        return;
+    }
+    if (probe->emit_lit_border) {
+        umber_command *border = umber_overlay_command(sink);
+        assert(border != NULL);
+        *border = (umber_command){
+            .kind = UMBER_BORDER,
+            .x = 0,
+            .y = 0,
+            .w = 32,
+            .h = 16,
+            .colour = 0xff0000ffu,
+            .colour2 = 0xff00ff00u,
+            .p = {4.0f, 0.0f, (float)UMBER_BORDER_GRADIENT, 0.0f},
+        };
+        return;
+    }
+    umber_command *fill = umber_overlay_command(sink);
+    umber_command *punch = umber_overlay_command(sink);
+    assert(fill != NULL && punch != NULL);
+    *fill = (umber_command){.kind = UMBER_FILL, .x = 0, .y = 0, .w = 8, .h = 8, .colour = 0xff00ff00u};
+    *punch = (umber_command){.kind = UMBER_PUNCH, .x = 8, .y = 8, .w = 16, .h = 16};
+}
+
+static void test_recovery_overlay_replan_pipelines(void) {
+    static const list OPEN_GPU_16K = {
+        "open-gpu-16k-overlay",
+        false,
+        2,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, false, "initial-gpu"},
+         NAMED(CPU, VK_API_VERSION_1_3)},
+    };
+    static const list TWO_GPUS_4K_AND_16K = {
+        "two-gpus-4k-and-16k-overlay",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "failing-gpu-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 16384, false, "fallback-gpu-b"}},
+    };
+    static const list TWO_GPUS_4K_AND_4K = {
+        "two-gpus-4k-and-4k-overlay",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "failing-gpu-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 4096, false, "fallback-gpu-b"}},
+    };
+
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    umber_lens lens = {.opacity = 1.0f, .deviation = 2.0f, .backdrop = 1, .fallbacks = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .w = 64, .h = 64, .colour = 0xff3060a0u},
+        {.kind = UMBER_LENS, .x = 0, .y = 0, .w = 4500, .h = 32, .ref = 0},
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 64, .h = 32, .colour = 0xff102030u},
+    };
+    umber_frame fr = {
+        .commands = cmds, .count = (uint32_t)(sizeof cmds / sizeof *cmds), .lenses = &lens, .lens_count = 1};
+
+    /* 1. Rebuilt overlay emitting a lit border only on UMBER_LENS_PAST_BUDGET validates GPU A before committing. */
+    const list *const recovery_lists[2] = {&TWO_GPUS_4K_AND_16K, &TWO_GPUS_4K_AND_4K};
+    const uint32_t want_outcomes[2] = {UMBER_LENS_GLASS, UMBER_LENS_PAST_BUDGET};
+    for (int mode = 0; mode < 2; mode++) {
+        active_list = &OPEN_GPU_16K;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = false, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_recording(g, UMBER_RECORD_LENSES);
+
+        uint8_t glass_pixels[64 * 64 * 4] = {0}, recovered[64 * 64 * 4] = {0};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+        assert(umber_target_read(t, glass_pixels, sizeof glass_pixels));
+        assert(umber_draw(g, t, &fr, rec));
+        uint64_t expected_frame = rec->frame + 1;
+
+        replan_overlay_probe probe = {.emit_lit_border = true};
+        assert(umber_overlay(g, replan_dynamic_overlay, &probe));
+        active_list = recovery_lists[mode];
+        fail_pipe_physical = (VkPhysicalDevice)&fake_handles[0];
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = "flat_main";
+        fail_pipe_blend = 1;
+        fail_pipe_hits = 0;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(fail_pipe_hits >= 1 && rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        assert(strstr(umber_vulkan_describe(b), "device=fallback-gpu-b ") != NULL);
+        assert(rec->frame == expected_frame && probe.frame == expected_frame && probe.calls == 3);
+        assert(probe.saw_recovered_on_replan);
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == want_outcomes[mode]);
+        assert(rec->overlay_commands == (uint32_t)(mode == 1 ? 1 : 0));
+        assert(rec->overlay_instances == (uint32_t)(mode == 1 ? 1 : 0));
+        assert(umber_target_read(t, recovered, sizeof recovered));
+        if (mode == 0) {
+            assert(memcmp(recovered, glass_pixels, sizeof glass_pixels) == 0);
+        } else {
+            const uint8_t *left = recovered + (8 * 64 + 1) * 4;
+            const uint8_t *right = recovered + (8 * 64 + 30) * 4;
+            assert(left[0] > 200 && left[1] < 40 && left[3] == 255);
+            assert(right[1] > 200 && right[0] < 40 && right[3] == 255);
+        }
+
+        fail_pipe_physical = VK_NULL_HANDLE;
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = NULL;
+        fail_pipe_blend = 0;
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 2. Rebuilt overlay emitting only flat fill and ignored punch never falsely rejects GPU A on optional pipe failure. */
+    for (int blend = 1; blend <= 2; blend++) {
+        active_list = &OPEN_GPU_16K;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = false, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_recording(g, UMBER_RECORD_LENSES);
+
+        assert(umber_draw(g, t, &fr, rec));
+        uint64_t expected_frame = rec->frame + 1;
+
+        replan_overlay_probe probe = {.emit_lit_border = false};
+        assert(umber_overlay(g, replan_dynamic_overlay, &probe));
+        active_list = &TWO_GPUS_4K_AND_16K;
+        fail_pipe_physical = (VkPhysicalDevice)&fake_handles[0];
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = "flat_main";
+        fail_pipe_blend = blend;
+        fail_pipe_hits = 0;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(fail_pipe_hits == 0 && rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        assert(strstr(umber_vulkan_describe(b), "device=failing-gpu-a ") != NULL);
+        assert(rec->frame == expected_frame && probe.frame == expected_frame && probe.calls == 2);
+        assert(probe.saw_recovered_on_replan);
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+        assert(rec->overlay_commands == 2 && rec->overlay_instances == 1);
+        uint8_t rgba[64 * 64 * 4] = {0};
+        assert(umber_target_read(t, rgba, sizeof rgba));
+        const uint8_t *fill_px = rgba + (2 * 64 + 2) * 4;
+        const uint8_t *punch_px = rgba + (16 * 64 + 16) * 4;
+        assert(fill_px[0] == 0 && fill_px[1] == 255 && fill_px[2] == 0 && fill_px[3] == 255);
+        assert(punch_px[3] == 255);
+
+        fail_pipe_physical = VK_NULL_HANDLE;
+        fail_pipe_device = VK_NULL_HANDLE;
+        fail_pipe_entry = NULL;
+        fail_pipe_blend = 0;
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    active_list = NULL;
+    free(rec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -3741,6 +3937,7 @@ int main(int argc, char **argv) {
     test_cpu_recovery_no_gpu_fallback_accounting();
     test_dynamic_device_enumeration();
     test_recovery_extent_replan_pipelines();
+    test_recovery_overlay_replan_pipelines();
     printf("test_interpose OK\n");
     return 0;
 }
