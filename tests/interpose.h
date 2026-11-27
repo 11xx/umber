@@ -8,6 +8,7 @@
 #endif
 
 #include <dlfcn.h>
+#include <stdbool.h>
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +37,17 @@ extern enum test_vk_profile test_profile;
 extern uint32_t test_driver_version;
 extern uint32_t test_max_viewport[2];
 extern uint32_t test_max_framebuffer[2];
+typedef struct test_fake_device {
+    VkPhysicalDevice handle;
+    VkPhysicalDeviceType type;
+    uint32_t api;
+    uint32_t max_viewport;
+    bool offers_swapchain;
+    bool can_present;
+} test_fake_device;
+extern const test_fake_device *test_fake_devices;
+extern uint32_t test_fake_device_count;
+extern VkPhysicalDeviceType test_real_device_type;
 PFN_vkVoidFunction VKAPI_CALL test_vk_proc(VkInstance instance, const char *name);
 
 #define REAL(name) ((PFN_##name)umber_test_next(#name))

@@ -1,6 +1,7 @@
 /* Interposed Vulkan tests (linked with -rdynamic).
  * Usage: test_interpose FONT.ttf [LAVAPIPE_LIBRARY] */
 #include "interpose.h"
+#include "../src/backend.h"
 #include "umber.h"
 #include "umber_vulkan.h"
 
@@ -134,6 +135,9 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
     const listed *l = lookup_device(d);
     if (l == NULL || l->real) {
         REAL(vkGetPhysicalDeviceProperties)(d, p);
+        if (l != NULL && l->api != 0 && l->api < VK_API_VERSION_1_3 && l->api < p->apiVersion) {
+            p->apiVersion = l->api;
+        }
     } else {
         *p = (VkPhysicalDeviceProperties){.apiVersion = l->api};
     }
@@ -798,7 +802,7 @@ void vkUpdateDescriptorSets(VkDevice device, uint32_t count, const VkWriteDescri
 static void test_prepare_after_loss(void) {
     active_list = &LISTS[0];
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 1, .validation = true};
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = true, .validation = true};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber *g = umber_open(b, NULL, 0, why, sizeof why);
@@ -856,7 +860,7 @@ static void record_overlay(void *data, const umber_overlay_view *view, umber_ove
 static void test_live_replan(const char *font_path, bool from_cpu) {
     active_list = from_cpu ? NULL : &LISTS[0];
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 1};
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = !from_cpu};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber_face face = {.path = font_path, .weight = 400};
@@ -1001,7 +1005,7 @@ static void test_pending_capture_after_loss(void) {
 static void test_cpu_glass(bool opt_in, bool lose_gpu) {
     active_list = lose_gpu ? &LISTS[0] : NULL;
     char why[512] = "";
-    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_lenses = opt_in};
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = lose_gpu, .cpu_lenses = opt_in};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber *g = umber_open(b, NULL, 0, why, sizeof why);
@@ -2875,9 +2879,117 @@ static void test_recovery_target_extent_cpu_retry(void) {
         umber_backend_close(b);
     }
 
+    /* 5. With cpu_retry disabled, GPU recovery picks a compatible Vulkan 1.1 GPU ahead of a Vulkan 1.3 CPU. */
+    {
+        static const list VK11_GPU_AND_VK13_CPU = {
+            "vk11-gpu-and-vk13-cpu",
+            false,
+            2,
+            {{false, VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384},
+             {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_1, 8192}},
+        };
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = false, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        assert(umber_draw(g, t, &green_fr, rec));
+
+        active_list = &VK11_GPU_AND_VK13_CPU;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &blue_fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0 && umber_vulkan_retried(b) == NULL);
+        assert(strstr(umber_vulkan_describe(b), "device=ranked-real-device ") != NULL);
+        assert(umber_target_read(t, rgba, bytes));
+        const uint8_t *p = rgba + ((size_t)32 * W + 4990) * 4;
+        assert(p[0] == 0x20 && p[1] == 0x60 && p[2] == 0xe0 && p[3] == 0xff);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 6. With cpu_retry disabled, GPU loss with only a CPU device remaining fails instead of switching to CPU. */
+    {
+        active_list = &OPEN_GPU;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = false, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        assert(umber_draw(g, t, &green_fr, rec));
+
+        active_list = NULL;
+        lose_fence = true;
+        assert(umber_draw(g, t, &blue_fr, rec) == 0);
+        assert(!lose_fence && umber_backend_lost(b) == 1);
+        assert(strstr(umber_error(g), "no Vulkan GPU device") != NULL);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
     active_list = NULL;
     free(rec);
     free(rgba);
+}
+
+static void test_buffer_growth_overflow_guard(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 16, 16, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+
+    /* Direct oversized buffer growth requests (> SIZE_MAX / 2) must fail cleanly instead of wrapping to 0. */
+    const int32_t bad_widths[2] = {-1, INT32_MIN};
+    for (int i = 0; i < 2; i++) {
+        umber_plan plan = {
+            .frame = (uint64_t)(i + 1),
+            .no_lenses = b->no_lenses,
+            .split_pipelines = b->split_pipelines,
+            .atlas_dirty = {0, 0, bad_widths[i], 1},
+        };
+        assert(b->ops->frame(b, t, &plan, rec) == 0);
+        assert(!umber_backend_lost(b));
+        assert(strstr(b->ops->error(b), "no memory") != NULL);
+    }
+
+    umber_command cmd = {.kind = UMBER_FILL, .w = 16, .h = 16, .colour = 0xff3090d0u};
+    umber_frame fr = {.commands = &cmd, .count = 1};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+    uint8_t rgba[16 * 16 * 4];
+    assert(umber_target_read(t, rgba, sizeof rgba));
+    assert(rgba[0] == 0xd0 && rgba[1] == 0x90 && rgba[2] == 0x30 && rgba[3] == 0xff);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
 }
 
 int main(int argc, char **argv) {
@@ -2928,6 +3040,7 @@ int main(int argc, char **argv) {
     test_capture_pipeline_mode_recovery(false);
     test_pipeline_cache_dirty_tracking();
     test_recovery_target_extent_cpu_retry();
+    test_buffer_growth_overflow_guard();
     printf("test_interpose OK\n");
     return 0;
 }

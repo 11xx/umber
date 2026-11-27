@@ -8,6 +8,18 @@ enum test_vk_profile test_profile;
 uint32_t test_driver_version;
 uint32_t test_max_viewport[2];
 uint32_t test_max_framebuffer[2];
+const test_fake_device *test_fake_devices;
+uint32_t test_fake_device_count;
+VkPhysicalDeviceType test_real_device_type;
+
+static const test_fake_device *find_fake_device(VkPhysicalDevice d) {
+    for (uint32_t i = 0; i < test_fake_device_count; i++) {
+        if (test_fake_devices[i].handle == d) {
+            return &test_fake_devices[i];
+        }
+    }
+    return NULL;
+}
 
 static uint32_t profile_api(void) {
     switch (test_profile) {
@@ -103,10 +115,43 @@ VkResult vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *cou
 
 VkResult vkEnumerateDeviceExtensionProperties(VkPhysicalDevice d, const char *layer, uint32_t *count,
                                               VkExtensionProperties *out) {
+    const test_fake_device *fake = find_fake_device(d);
+    if (fake != NULL) {
+        uint32_t total = fake->offers_swapchain ? 1u : 0u;
+        if (out == NULL) {
+            *count = total;
+            return VK_SUCCESS;
+        }
+        if (total == 0) {
+            *count = 0;
+            return VK_SUCCESS;
+        }
+        if (*count == 0) {
+            return VK_INCOMPLETE;
+        }
+        memset(&out[0], 0, sizeof out[0]);
+        strcpy(out[0].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        out[0].specVersion = 1;
+        *count = 1;
+        return VK_SUCCESS;
+    }
     return enumerate(d, layer, count, out);
 }
 
 void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDeviceProperties *props) {
+    const test_fake_device *fake = find_fake_device(d);
+    if (fake != NULL) {
+        memset(props, 0, sizeof *props);
+        props->apiVersion = fake->api;
+        props->deviceType = fake->type;
+        props->limits.maxImageDimension2D = 16384;
+        props->limits.maxViewportDimensions[0] = fake->max_viewport;
+        props->limits.maxViewportDimensions[1] = fake->max_viewport;
+        props->limits.maxFramebufferWidth = 16384;
+        props->limits.maxFramebufferHeight = 16384;
+        strcpy(props->deviceName, "fake-gpu-device");
+        return;
+    }
     REAL(vkGetPhysicalDeviceProperties)(d, props);
     if (test_profile != NATIVE) {
         props->apiVersion = test_profile == OLD_DEVICE ? VK_API_VERSION_1_0 : profile_api();
@@ -119,6 +164,9 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         if (test_driver_version != 0) {
             props->driverVersion = test_driver_version;
         }
+    }
+    if (test_real_device_type != 0) {
+        props->deviceType = test_real_device_type;
     }
     if (test_max_viewport[0] != 0) {
         props->limits.maxViewportDimensions[0] = test_max_viewport[0];
@@ -135,6 +183,22 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
 }
 
 void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *count, VkQueueFamilyProperties *out) {
+    const test_fake_device *fake = find_fake_device(d);
+    if (fake != NULL) {
+        if (out == NULL) {
+            *count = 1;
+            return;
+        }
+        if (*count > 0) {
+            out[0] = (VkQueueFamilyProperties){
+                .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT,
+                .queueCount = 1,
+                .timestampValidBits = 64,
+            };
+            *count = 1;
+        }
+        return;
+    }
     REAL(vkGetPhysicalDeviceQueueFamilyProperties)(d, count, out);
     if (test_profile != NATIVE && out && *count) {
         assert(*count == 1 && out->queueCount == 1 && out->timestampValidBits == 64);
