@@ -693,7 +693,15 @@ syncs it into an unnamed file in the cache directory
 `/proc/self/fd` only on capability or unsupported-mode errors, never masking transient I/O errors
 and treating `/proc/self/fd` `ENOENT` as transient while the cache directory remains accessible),
 which fails with `EEXIST` where anything has come to lie there meanwhile; an unnamed file vanishes
-as its descriptor closes. On `EEXIST`, the losing backend inspects the existing on-disk entry rather
+as its descriptor closes. When `O_TMPFILE` or `linkat` is denied by filesystem support or security
+policy (such as SELinux denying `link` on Android application data directories, or a filesystem
+lacking `O_TMPFILE`), publication falls back non-destructively to pre-assembling the complete
+header-and-payload image in memory, opening the destination exclusively with
+`openat(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)`, writing and syncing it
+once, and remembering the fallback for subsequent writes to that cache path; allocation failure
+before `openat` leaves no file on disk and stays retryable, while a write or sync failure leaves
+any partial file untouched without unlinking so checksum verification rejects it. On `EEXIST` (from
+either `linkat` or `openat`), the losing backend inspects the existing on-disk entry rather
 than treating its own export as the winner: a valid base file supplies its actual coverage mask and
 payload (skipping `-glass` if the winner already covers glass for the active configuration, or
 publishing `-glass` immediately when the loser has glass and the winner lacks it), a valid `-glass`
@@ -704,7 +712,7 @@ entry stops caching non-destructively. umber's cache code holds no call that rem
 so nothing at the place is ever lost, and the files of drivers no longer installed stay for a person
 to remove. After a publication succeeds (or an `EEXIST` loser adopts a valid on-disk file), the
 backend retains that payload in memory so same-device recovery seeds `VkPipelineCache` from it.
-Permanent directory or filesystem inability (such as unsupported `O_TMPFILE`, read-only or missing
+Permanent directory inability (such as a read-only or missing
 directory) is reported once on standard error and disables further attempts for that device;
 transient write, sync, link or resource failures skip steady-state per-frame retries while leaving
 publication armed for teardown or the next newly compiled pipeline.

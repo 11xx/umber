@@ -481,6 +481,7 @@ struct vk {
     uint32_t surface_maintenance;
     char *cache_dir;
     bool cache_disabled;
+    bool cache_no_link;
     bool cache_dirty;
     bool cache_frame_flush;
     bool unrecoverable;
@@ -3016,6 +3017,7 @@ static bool start_device_pipelines(vk *v, const VkPhysicalDeviceProperties *prop
             v->cache_seeded_pipes = 0;
             v->cache_made_pipes = 0;
             v->cache_disabled = false;
+            v->cache_no_link = false;
             v->cache_dirty = false;
             v->cache_frame_flush = false;
             load_cache(v, props);
@@ -4344,6 +4346,39 @@ static bool cache_link_needs_procfs(int err) {
     }
 }
 
+static bool cache_tmpfile_fallback(int err) {
+    switch (err) {
+    case EOPNOTSUPP:
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    case ENOTSUP:
+#endif
+    case ENOSYS:
+    case EISDIR:
+    case EINVAL:
+    case EACCES:
+    case EPERM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool cache_link_fallback(int err) {
+    switch (err) {
+    case EACCES:
+    case EPERM:
+    case EOPNOTSUPP:
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    case ENOTSUP:
+#endif
+    case ENOSYS:
+    case EXDEV:
+        return true;
+    default:
+        return false;
+    }
+}
+
 enum cache_publish {
     CACHE_PUBLISH_FAILED,
     CACHE_PUBLISH_CREATED,
@@ -4393,7 +4428,69 @@ static enum cache_publish link_cache_fd(int fd, int place, const char *where, co
     return CACHE_PUBLISH_FAILED;
 }
 
-/* platform: writes pipeline cache via Linux O_TMPFILE + linkat so no existing path is ever overwritten. */
+/* platform: non-destructive fallback when O_TMPFILE or linkat is denied (e.g. Android SELinux). */
+static enum cache_publish publish_cache_excl(vk *v, const char *where, const char *name, const char *target_path,
+                                             int place, const cache_header *h, const uint8_t *data, size_t size) {
+    bool own_place = place < 0;
+    if (own_place) {
+        do {
+            place = open(where, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        } while (place < 0 && errno == EINTR);
+        if (place < 0) {
+            int err = errno;
+            if (cache_dir_permanent(err)) {
+                disable_cache_dir(
+                    v, "umber: the pipeline cache's directory %s cannot be opened (%s), so no cache is kept\n", where,
+                    err);
+            }
+            return CACHE_PUBLISH_FAILED;
+        }
+    }
+    if (size > SIZE_MAX - sizeof *h) {
+        if (own_place) {
+            close(place);
+        }
+        return CACHE_PUBLISH_FAILED;
+    }
+    size_t total = sizeof *h + size;
+    uint8_t *buf = malloc(total);
+    if (buf == NULL) {
+        if (own_place) {
+            close(place);
+        }
+        return CACHE_PUBLISH_FAILED;
+    }
+    memcpy(buf, h, sizeof *h);
+    memcpy(buf + sizeof *h, data, size);
+    int out;
+    do {
+        out = openat(place, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    } while (out < 0 && errno == EINTR);
+    enum cache_publish pub = CACHE_PUBLISH_FAILED;
+    if (out < 0) {
+        int err = errno;
+        if (err == EEXIST) {
+            v->cache_no_link = true;
+            pub = CACHE_PUBLISH_EXISTS;
+        } else if (cache_dir_permanent(err)) {
+            disable_cache_dir(v, "umber: the pipeline cache %s cannot be created (%s), so no cache is kept\n",
+                              target_path, err);
+        }
+    } else {
+        v->cache_no_link = true;
+        if (write_all(out, buf, total) && sync_fd(out)) {
+            pub = CACHE_PUBLISH_CREATED;
+        }
+        close(out);
+    }
+    free(buf);
+    if (own_place) {
+        close(place);
+    }
+    return pub;
+}
+
+/* platform: writes pipeline cache via O_TMPFILE + linkat, falling back to O_CREAT|O_EXCL when denied. */
 static enum cache_publish publish_cache_file(vk *v, const char *target_path, const cache_header *h, const uint8_t *data,
                                              size_t size) {
     char *dir = strdup(target_path);
@@ -4405,38 +4502,61 @@ static enum cache_publish publish_cache_file(vk *v, const char *target_path, con
     *slash = '\0';
     const char *where = dir[0] != '\0' ? dir : "/";
     const char *name = slash + 1;
+    if (v->cache_no_link) {
+        enum cache_publish pub = publish_cache_excl(v, where, name, target_path, -1, h, data, size);
+        free(dir);
+        return pub;
+    }
     enum cache_publish pub = CACHE_PUBLISH_FAILED;
-    int fd = open(where, O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+    int fd;
+    do {
+        fd = open(where, O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         int err = errno;
-        if (cache_dir_permanent(err)) {
+        if (cache_tmpfile_fallback(err)) {
+            pub = publish_cache_excl(v, where, name, target_path, -1, h, data, size);
+        } else if (cache_dir_permanent(err)) {
             disable_cache_dir(
                 v, "umber: the pipeline cache's directory %s cannot hold an unnamed file (%s), so no cache is kept\n",
                 where, err);
         }
         free(dir);
-        return CACHE_PUBLISH_FAILED;
+        return pub;
     }
-    int place = open(where, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int place;
+    do {
+        place = open(where, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    } while (place < 0 && errno == EINTR);
     if (place < 0) {
         int err = errno;
         if (cache_dir_permanent(err)) {
             disable_cache_dir(
                 v, "umber: the pipeline cache's directory %s cannot be opened (%s), so no cache is kept\n", where, err);
         }
-    } else if (write_all(fd, h, sizeof *h) && write_all(fd, data, size) && sync_fd(fd)) {
+        close(fd);
+        free(dir);
+        return CACHE_PUBLISH_FAILED;
+    }
+    bool fallback = false;
+    if (write_all(fd, h, sizeof *h) && write_all(fd, data, size) && sync_fd(fd)) {
         int link_err = 0;
         bool permanent = false;
         pub = link_cache_fd(fd, place, where, name, &link_err, &permanent);
-        if (pub == CACHE_PUBLISH_FAILED && permanent) {
-            disable_cache_dir(v, "umber: the pipeline cache %s cannot be linked (%s), so no cache is kept\n",
-                              target_path, link_err);
+        if (pub == CACHE_PUBLISH_FAILED) {
+            if (cache_link_fallback(link_err)) {
+                fallback = true;
+            } else if (permanent) {
+                disable_cache_dir(v, "umber: the pipeline cache %s cannot be linked (%s), so no cache is kept\n",
+                                  target_path, link_err);
+            }
         }
     }
-    if (place >= 0) {
-        close(place);
-    }
     close(fd);
+    if (fallback) {
+        pub = publish_cache_excl(v, where, name, target_path, place, h, data, size);
+    }
+    close(place);
     free(dir);
     return pub;
 }

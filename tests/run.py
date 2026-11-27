@@ -197,9 +197,19 @@ def main() -> int:
                      vk_env, 180, capture_validation=True)
         check_wayland_overlay(scratch, icd, vk_cflags, libs, san_libs)
 
+        fs_wraps = [
+            "-DUMBER_TEST_WRAP_FS",
+            "-Wl,--wrap=open",
+            "-Wl,--wrap=openat",
+            "-Wl,--wrap=write",
+            "-Wl,--wrap=unlink",
+            "-Wl,--wrap=unlinkat",
+        ]
+
         interpose_bin = scratch / "test_interpose"
         run([
             CC, "-std=c11", "-O0", "-g", "-rdynamic", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+            *fs_wraps,
             *vk_cflags,
             f"-I{ROOT / 'include'}", f"-I{ROOT / 'tests'}",
             str(ROOT / "tests/test_interpose.c"),
@@ -214,6 +224,7 @@ def main() -> int:
         run([
             CC, "-std=c11", "-O0", "-g", "-rdynamic", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
             "-DUMBER_TEST_WRAP_MALLOC", "-Wl,--wrap=malloc", "-Wl,--wrap=calloc",
+            *fs_wraps,
             *vk_cflags,
             f"-I{ROOT / 'include'}", f"-I{ROOT / 'tests'}",
             str(ROOT / "tests/test_interpose.c"),
