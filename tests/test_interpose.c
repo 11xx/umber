@@ -393,6 +393,12 @@ static atomic_size_t last_cache_initial_size;
 static atomic_bool last_cache_had_initial_data;
 static atomic_int fail_fsync_errno;
 static atomic_int fail_excl_fsync_errno;
+static atomic_bool track_fsync_inode;
+static atomic_bool tracked_fsync_auto_excl;
+static atomic_ullong tracked_fsync_dev;
+static atomic_ullong tracked_fsync_ino;
+static atomic_uint tracked_fsync_successes;
+static atomic_uint tracked_fsync_failures;
 static atomic_int fail_linkat_empty_errno;
 static atomic_int fail_linkat_proc_errno;
 static atomic_int fail_linkat_always_errno;
@@ -573,21 +579,47 @@ int __wrap_unlinkat(int dirfd, const char *path, int flags) {
 #endif
 
 int fsync(int fd) {
+    struct stat fsync_st;
+    bool have_st = atomic_load(&track_fsync_inode) && fd >= 0 && fstat(fd, &fsync_st) == 0;
+    if (have_st && fd == atomic_load(&tracked_excl_fd) && atomic_exchange(&tracked_fsync_auto_excl, false)) {
+        atomic_store(&tracked_fsync_dev, (unsigned long long)fsync_st.st_dev);
+        atomic_store(&tracked_fsync_ino, (unsigned long long)fsync_st.st_ino);
+    }
+    int rc = 0;
+    int err = 0;
+    bool injected = false;
     if (fd >= 0 && fd == atomic_load(&tracked_excl_fd)) {
         int excl_err = atomic_exchange(&fail_excl_fsync_errno, 0);
         if (excl_err != 0) {
             atomic_store(&tracked_excl_fd, -1);
-            errno = excl_err;
-            return -1;
+            rc = -1;
+            err = excl_err;
+            injected = true;
         }
     }
-    int err = atomic_exchange(&fail_fsync_errno, 0);
-    if (err != 0) {
-        errno = err;
-        return -1;
+    if (!injected) {
+        int fs_err = atomic_exchange(&fail_fsync_errno, 0);
+        if (fs_err != 0) {
+            rc = -1;
+            err = fs_err;
+            injected = true;
+        }
     }
-    int (*real_fsync)(int) = (int (*)(int))umber_test_next("fsync");
-    return real_fsync(fd);
+    if (!injected) {
+        int (*real_fsync)(int) = (int (*)(int))umber_test_next("fsync");
+        rc = real_fsync(fd);
+        err = errno;
+    }
+    if (have_st && (unsigned long long)fsync_st.st_dev == atomic_load(&tracked_fsync_dev) &&
+        (unsigned long long)fsync_st.st_ino == atomic_load(&tracked_fsync_ino)) {
+        if (rc == 0) {
+            tracked_fsync_successes++;
+        } else {
+            tracked_fsync_failures++;
+        }
+    }
+    errno = err;
+    return rc;
 }
 
 int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
@@ -3484,6 +3516,527 @@ static void check_cache_excl_concurrent_race(const char *root) {
     remove_cache_dir(perm_zero_noflock);
 }
 
+typedef struct cache_repair_snap {
+    struct stat st;
+    uint8_t bytes[65536];
+} cache_repair_snap;
+
+static void cache_repair_read_snap(const char *path, cache_repair_snap *out) {
+    memset(out, 0, sizeof *out);
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL && fstat(fileno(f), &out->st) == 0 && S_ISREG(out->st.st_mode));
+    assert(out->st.st_size >= 0 && (size_t)out->st.st_size <= sizeof out->bytes);
+    if (out->st.st_size > 0) {
+        assert(fread(out->bytes, 1, (size_t)out->st.st_size, f) == (size_t)out->st.st_size && !ferror(f));
+    }
+    assert(fclose(f) == 0);
+}
+
+static void cache_repair_assert_same(const char *path, const cache_repair_snap *saved) {
+    cache_repair_snap now;
+    cache_repair_read_snap(path, &now);
+    assert(cache_stat_same(&now.st, &saved->st) && now.st.st_dev == saved->st.st_dev);
+    assert(now.st.st_size == saved->st.st_size &&
+           (now.st.st_size == 0 || memcmp(now.bytes, saved->bytes, (size_t)now.st.st_size) == 0));
+}
+
+static void cache_repair_assert_seed(const cache_repair_snap *winner) {
+    uint8_t seeded[65536];
+    size_t got = copy_last_cache_initial(seeded, sizeof seeded);
+    assert(pipeline_cache_create_calls == 1 && winner->st.st_size >= 64 + 32);
+    size_t want = (size_t)winner->st.st_size - 64;
+    assert(last_cache_had_initial_data && got == want && memcmp(seeded, winner->bytes + 64, want) == 0);
+}
+
+static void cache_repair_recover_device(umber *g, umber_target *t, const umber_frame *fr) {
+    reset_last_cache_initial();
+    lose_fence = true;
+    (void)umber_target_ready(t);
+    assert(!lose_fence);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL && umber_draw(g, t, fr, rec) && umber_finish(g, NULL));
+    assert(rec->recovered_devices == 1 && pipeline_cache_create_calls == 1);
+    umber_forget_record(g, rec);
+    free(rec);
+}
+
+typedef struct cache_repair_stderr {
+    int saved_fd;
+    int tmp_fd;
+    char path[512];
+} cache_repair_stderr;
+
+static void cache_repair_stderr_begin(cache_repair_stderr *cap, const char *root, const char *tag) {
+    snprintf(cap->path, sizeof cap->path, "%s/%s.stderr", root, tag);
+    cap->tmp_fd = open(cap->path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    assert(cap->tmp_fd >= 0);
+    fflush(stderr);
+    cap->saved_fd = dup(STDERR_FILENO);
+    assert(cap->saved_fd >= 0 && dup2(cap->tmp_fd, STDERR_FILENO) >= 0);
+}
+
+static void cache_repair_stderr_end(cache_repair_stderr *cap, char *buf, size_t cap_size) {
+    fflush(stderr);
+    assert(dup2(cap->saved_fd, STDERR_FILENO) >= 0);
+    close(cap->saved_fd);
+    assert(lseek(cap->tmp_fd, 0, SEEK_SET) == 0);
+    ssize_t n = read(cap->tmp_fd, buf, cap_size - 1);
+    assert(n >= 0);
+    buf[n] = '\0';
+    close(cap->tmp_fd);
+    unsigned saved_unlinks = tracked_unlink_calls;
+    assert(unlink(cap->path) == 0);
+    tracked_unlink_calls = saved_unlinks;
+}
+
+static void check_cache_repair_glass_survival(const char *root) {
+    char d_partial[448], d_corrupt[448], d_ok[448], d_empty[448];
+    char base_file[512], glass_file[528], aside[600], why[512] = "";
+    snprintf(d_partial, sizeof d_partial, "%s/rep-glass-partial", root);
+    snprintf(d_corrupt, sizeof d_corrupt, "%s/rep-glass-corrupt", root);
+    snprintf(d_ok, sizeof d_ok, "%s/rep-glass-ok", root);
+    snprintf(d_empty, sizeof d_empty, "%s/rep-glass-empty", root);
+    assert(mkdir(d_partial, 0700) == 0 && mkdir(d_corrupt, 0700) == 0);
+    assert(mkdir(d_ok, 0700) == 0 && mkdir(d_empty, 0700) == 0);
+
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .w = 32, .h = 32, .colour = UINT32_MAX},
+        {.kind = UMBER_LENS, .element = 2, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+    };
+    umber_frame shapes_fr = {.commands = cmds, .count = 1};
+    umber_frame glass_fr = {.commands = cmds, .count = 2, .lenses = &lens, .lens_count = 1};
+    cache_repair_snap base_snap, glass_snap;
+
+    fail_tmpfile_always_errno = EOPNOTSUPP;
+    fail_flock_always_errno = 0;
+
+    /* 1a. Recognizable interrupted 72-byte -glass at startup refuses -glass while seeding from exact valid base. */
+    opts.pipeline_cache_dir = d_partial;
+    tracked_unlink_calls = 0;
+    umber_backend *w = umber_vulkan_open(&opts, why, sizeof why);
+    umber *gw = umber_open(w, NULL, 0, why, sizeof why);
+    umber_target *tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+    assert(w != NULL && gw != NULL && tw != NULL && umber_draw(gw, tw, &shapes_fr, NULL));
+    assert(find_cache_entries(d_partial, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    cache_repair_read_snap(base_file, &base_snap);
+    fail_excl_write_after = 72;
+    fail_excl_write_errno = ENOSPC;
+    fail_excl_write_armed = true;
+    assert(umber_draw(gw, tw, &glass_fr, NULL) && umber_finish(gw, NULL));
+    assert(!fail_excl_write_armed);
+    assert(find_cache_entries(d_partial, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    cache_repair_read_snap(glass_file, &glass_snap);
+    assert(glass_snap.st.st_size == 72);
+    umber_target_close(tw);
+    umber_close(gw);
+    umber_backend_close(w);
+    cache_repair_assert_same(base_file, &base_snap);
+    cache_repair_assert_same(glass_file, &glass_snap);
+
+    reset_last_cache_initial();
+    openat_excl_calls = 0;
+    umber_backend *r = umber_vulkan_open(&opts, why, sizeof why);
+    assert(r != NULL && strstr(umber_vulkan_describe(r), "pipeline_cache=corrupt") != NULL);
+    umber *gr = umber_open(r, NULL, 0, why, sizeof why);
+    umber_target *tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+    assert(gr != NULL && tr != NULL && umber_draw(gr, tr, &glass_fr, NULL) && umber_finish(gr, NULL));
+    cache_repair_assert_seed(&base_snap);
+    assert(openat_excl_calls == 0);
+    umber_target_close(tr);
+    umber_close(gr);
+    umber_backend_close(r);
+    assert(openat_excl_calls == 0 && tracked_unlink_calls == 0);
+    cache_repair_assert_same(base_file, &base_snap);
+    cache_repair_assert_same(glass_file, &glass_snap);
+
+    /* 1b. Frame-time refusal of checksum-invalid complete -glass retains exact base seed across same-device recovery. */
+    opts.pipeline_cache_dir = d_corrupt;
+    tracked_unlink_calls = 0;
+    w = umber_vulkan_open(&opts, why, sizeof why);
+    gw = umber_open(w, NULL, 0, why, sizeof why);
+    tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+    assert(w != NULL && gw != NULL && tw != NULL && umber_draw(gw, tw, &shapes_fr, NULL));
+    assert(find_cache_entries(d_corrupt, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    cache_repair_read_snap(base_file, &base_snap);
+    assert(umber_draw(gw, tw, &glass_fr, NULL) && umber_finish(gw, NULL));
+    assert(find_cache_entries(d_corrupt, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    cache_repair_read_snap(glass_file, &glass_snap);
+    umber_target_close(tw);
+    umber_close(gw);
+    umber_backend_close(w);
+
+    snprintf(aside, sizeof aside, "%s/fixture", d_corrupt);
+    assert(rename(glass_file, aside) == 0);
+    reset_last_cache_initial();
+    r = umber_vulkan_open(&opts, why, sizeof why);
+    gr = umber_open(r, NULL, 0, why, sizeof why);
+    tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+    assert(r != NULL && gr != NULL && tr != NULL && umber_draw(gr, tr, &shapes_fr, NULL));
+    cache_repair_assert_seed(&base_snap);
+    FILE *cf = fopen(aside, "r+b");
+    assert(cf != NULL && fseek(cf, -1, SEEK_END) == 0);
+    assert(fputc(glass_snap.bytes[glass_snap.st.st_size - 1] ^ 1, cf) != EOF && fclose(cf) == 0);
+    assert(rename(aside, glass_file) == 0);
+    cache_repair_read_snap(glass_file, &glass_snap);
+    openat_excl_calls = 0;
+    cache_repair_stderr cap;
+    char err_buf[4096];
+    cache_repair_stderr_begin(&cap, root, "glass-corrupt");
+    assert(umber_draw(gr, tr, &glass_fr, NULL));
+    cache_repair_stderr_end(&cap, err_buf, sizeof err_buf);
+    assert(openat_excl_calls == 1 && strstr(err_buf, "is damaged") != NULL);
+    cache_repair_recover_device(gr, tr, &shapes_fr);
+    assert(strstr(umber_vulkan_describe(r), "pipeline_cache=corrupt") != NULL);
+    cache_repair_assert_seed(&base_snap);
+    umber_target_close(tr);
+    umber_close(gr);
+    umber_backend_close(r);
+    assert(openat_excl_calls == 1 && tracked_unlink_calls == 0);
+    cache_repair_assert_same(base_file, &base_snap);
+    cache_repair_assert_same(glass_file, &glass_snap);
+
+    /* 1c. Negative controls: valid complete -glass still wins; empty 0-byte -glass under held lock refuses without base. */
+    opts.pipeline_cache_dir = d_ok;
+    tracked_unlink_calls = 0;
+    w = umber_vulkan_open(&opts, why, sizeof why);
+    gw = umber_open(w, NULL, 0, why, sizeof why);
+    tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+    assert(w != NULL && gw != NULL && tw != NULL && umber_draw(gw, tw, &shapes_fr, NULL) &&
+           umber_draw(gw, tw, &glass_fr, NULL) && umber_finish(gw, NULL));
+    assert(find_cache_entries(d_ok, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+    cache_repair_read_snap(base_file, &base_snap);
+    cache_repair_read_snap(glass_file, &glass_snap);
+    umber_target_close(tw);
+    umber_close(gw);
+    umber_backend_close(w);
+    reset_last_cache_initial();
+    r = umber_vulkan_open(&opts, why, sizeof why);
+    gr = umber_open(r, NULL, 0, why, sizeof why);
+    tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+    assert(r != NULL && gr != NULL && tr != NULL && umber_draw(gr, tr, &shapes_fr, NULL) && umber_finish(gr, NULL));
+    cache_repair_assert_seed(&glass_snap);
+    umber_target_close(tr);
+    umber_close(gr);
+    umber_backend_close(r);
+    assert(tracked_unlink_calls == 0);
+    cache_repair_assert_same(base_file, &base_snap);
+    cache_repair_assert_same(glass_file, &glass_snap);
+
+    opts.pipeline_cache_dir = d_empty;
+    tracked_unlink_calls = 0;
+    w = umber_vulkan_open(&opts, why, sizeof why);
+    gw = umber_open(w, NULL, 0, why, sizeof why);
+    tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+    assert(w != NULL && gw != NULL && tw != NULL && umber_draw(gw, tw, &shapes_fr, NULL) && umber_finish(gw, NULL));
+    assert(find_cache_entries(d_empty, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    cache_repair_read_snap(base_file, &base_snap);
+    umber_target_close(tw);
+    umber_close(gw);
+    umber_backend_close(w);
+    snprintf(glass_file, sizeof glass_file, "%s-glass", base_file);
+    FILE *ef = fopen(glass_file, "wb");
+    assert(ef != NULL && fclose(ef) == 0);
+    cache_repair_read_snap(glass_file, &glass_snap);
+    assert(glass_snap.st.st_size == 0);
+    reset_last_cache_initial();
+    r = umber_vulkan_open(&opts, why, sizeof why);
+    assert(r != NULL && strstr(umber_vulkan_describe(r), "pipeline_cache=foreign") != NULL);
+    gr = umber_open(r, NULL, 0, why, sizeof why);
+    tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+    assert(gr != NULL && tr != NULL && umber_draw(gr, tr, &shapes_fr, NULL) && umber_finish(gr, NULL));
+    assert(pipeline_cache_create_calls == 1 && !last_cache_had_initial_data && last_cache_initial_size == 0);
+    umber_target_close(tr);
+    umber_close(gr);
+    umber_backend_close(r);
+    assert(tracked_unlink_calls == 0);
+    cache_repair_assert_same(base_file, &base_snap);
+    cache_repair_assert_same(glass_file, &glass_snap);
+
+    fail_tmpfile_always_errno = 0;
+    remove_cache_dir(d_partial);
+    remove_cache_dir(d_corrupt);
+    remove_cache_dir(d_ok);
+    remove_cache_dir(d_empty);
+}
+
+static void check_cache_repair_unlocked_and_sync(const char *root) {
+    char d_overlap[4][448], d_enolck[448], d_persist[448], d_sync[448], d_sync2[448], d_unowned[448];
+    char base_file[512], glass_file[528], why[512] = "", err_buf[4096];
+    const char *overlap_names[4] = {"rep-base-zero", "rep-base-short", "rep-glass-zero", "rep-glass-short"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(d_overlap[i], sizeof d_overlap[i], "%s/%s", root, overlap_names[i]);
+        assert(mkdir(d_overlap[i], 0700) == 0);
+    }
+    snprintf(d_enolck, sizeof d_enolck, "%s/rep-enolck", root);
+    snprintf(d_persist, sizeof d_persist, "%s/rep-persist", root);
+    snprintf(d_sync, sizeof d_sync, "%s/rep-sync-eio", root);
+    snprintf(d_sync2, sizeof d_sync2, "%s/rep-sync-eio2", root);
+    snprintf(d_unowned, sizeof d_unowned, "%s/rep-sync-unowned", root);
+    assert(mkdir(d_enolck, 0700) == 0 && mkdir(d_persist, 0700) == 0 && mkdir(d_sync, 0700) == 0);
+    assert(mkdir(d_sync2, 0700) == 0 && mkdir(d_unowned, 0700) == 0);
+
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_lens lens = {.opacity = 1.0f, .band = 6.0f, .deviation = 3.0f, .reach = 4.0f, .backdrop = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .w = 32, .h = 32, .colour = UINT32_MAX},
+        {.kind = UMBER_LENS, .element = 2, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+    };
+    umber_frame shapes_fr = {.commands = cmds, .count = 1};
+    umber_frame glass_fr = {.commands = cmds, .count = 2, .lenses = &lens, .lens_count = 1};
+    cache_repair_snap base_snap, winner_snap;
+    cache_repair_stderr cap;
+
+    fail_tmpfile_always_errno = EOPNOTSUPP;
+
+    /* 2a/2b. Unlocked startup overlap (base-zero, base-short, glass-zero, glass-short): zero warnings, exact winner. */
+    for (int i = 0; i < 4; i++) {
+        bool second = i >= 2;
+        size_t prefix = (i & 1) ? 72 : 0;
+        opts.pipeline_cache_dir = d_overlap[i];
+        fail_flock_always_errno = EOPNOTSUPP;
+        tracked_unlink_calls = 0;
+
+        umber_backend *w = umber_vulkan_open(&opts, why, sizeof why);
+        umber *gw = umber_open(w, NULL, 0, why, sizeof why);
+        umber_target *tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+        assert(w != NULL && gw != NULL && tw != NULL);
+        if (second) {
+            assert(umber_draw(gw, tw, &shapes_fr, NULL) && umber_finish(gw, NULL));
+            assert(find_cache_entries(d_overlap[i], base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+            cache_repair_read_snap(base_file, &base_snap);
+        }
+        pthread_t thr;
+        excl_draw_args args = {gw, tw, second ? &glass_fr : &shapes_fr};
+        start_paused_excl_draw(&thr, &args, prefix);
+        assert(find_cache_entries(d_overlap[i], base_file, sizeof base_file, glass_file, sizeof glass_file) ==
+               (second ? 2 : 1));
+        const char *win_path = second ? glass_file : base_file;
+        struct stat st_mid = {0};
+        assert(stat(win_path, &st_mid) == 0 && st_mid.st_size == (off_t)prefix);
+
+        reset_last_cache_initial();
+        cache_repair_stderr_begin(&cap, root, overlap_names[i]);
+        umber_backend *r = umber_vulkan_open(&opts, why, sizeof why);
+        umber *gr = umber_open(r, NULL, 0, why, sizeof why);
+        umber_target *tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+        assert(r != NULL && gr != NULL && tr != NULL && umber_draw(gr, tr, &shapes_fr, NULL));
+        if (second) {
+            assert(strstr(umber_vulkan_describe(r), "pipeline_cache=loaded") != NULL);
+            cache_repair_assert_seed(&base_snap);
+        } else {
+            assert(strstr(umber_vulkan_describe(r), "pipeline_cache=absent") != NULL);
+            assert(pipeline_cache_create_calls == 1 && !last_cache_had_initial_data && last_cache_initial_size == 0);
+        }
+        resume_paused_excl_draw(thr);
+        cache_repair_read_snap(win_path, &winner_snap);
+        assert(winner_snap.st.st_size >= 104 && winner_snap.st.st_ino == st_mid.st_ino);
+        for (int f = 0; f < 4; f++) {
+            assert(umber_draw(gr, tr, second ? &glass_fr : &shapes_fr, NULL));
+        }
+        cache_repair_recover_device(gr, tr, &shapes_fr);
+        cache_repair_assert_seed(&winner_snap);
+        if (!second) {
+            assert(umber_draw(gr, tr, &glass_fr, NULL) && umber_finish(gr, NULL));
+        }
+        umber_target_close(tr);
+        umber_close(gr);
+        umber_backend_close(r);
+        cache_repair_stderr_end(&cap, err_buf, sizeof err_buf);
+        assert(err_buf[0] == '\0');
+        umber_target_close(tw);
+        umber_close(gw);
+        umber_backend_close(w);
+        assert(tracked_unlink_calls == 0);
+        assert(find_cache_entries(d_overlap[i], base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+        cache_repair_assert_same(second ? glass_file : base_file, &winner_snap);
+        if (second) {
+            cache_repair_assert_same(base_file, &base_snap);
+        }
+    }
+
+    /* 2c. Transient flock failure (ENOLCK) skips startup read without warning or disabling; publication recovers. */
+    opts.pipeline_cache_dir = d_enolck;
+    fail_flock_always_errno = ENOLCK;
+    tracked_unlink_calls = 0;
+    cache_repair_stderr_begin(&cap, root, "enolck");
+    umber_backend *r = umber_vulkan_open(&opts, why, sizeof why);
+    assert(r != NULL && strstr(umber_vulkan_describe(r), "pipeline_cache=absent") != NULL);
+    umber *gr = umber_open(r, NULL, 0, why, sizeof why);
+    umber_target *tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+    assert(gr != NULL && tr != NULL && umber_draw(gr, tr, &shapes_fr, NULL));
+    assert(find_cache_entries(d_enolck, base_file, sizeof base_file, glass_file, sizeof glass_file) == 0);
+    fail_flock_always_errno = 0;
+    assert(umber_draw(gr, tr, &glass_fr, NULL) && umber_finish(gr, NULL));
+    assert(find_cache_entries(d_enolck, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    umber_target_close(tr);
+    umber_close(gr);
+    umber_backend_close(r);
+    cache_repair_stderr_end(&cap, err_buf, sizeof err_buf);
+    assert(err_buf[0] == '\0' && tracked_unlink_calls == 0);
+
+    /* 2d. Persistent 72-byte base under EOPNOTSUPP stops frame retries, warns at teardown, never writes -glass. */
+    opts.pipeline_cache_dir = d_persist;
+    fail_flock_always_errno = EOPNOTSUPP;
+    tracked_unlink_calls = 0;
+    umber_backend *w = umber_vulkan_open(&opts, why, sizeof why);
+    umber *gw = umber_open(w, NULL, 0, why, sizeof why);
+    umber_target *tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+    fail_excl_write_after = 72;
+    fail_excl_write_errno = ENOSPC;
+    fail_excl_write_armed = true;
+    assert(w != NULL && gw != NULL && tw != NULL && umber_draw(gw, tw, &shapes_fr, NULL));
+    assert(!fail_excl_write_armed);
+    assert(find_cache_entries(d_persist, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    cache_repair_read_snap(base_file, &base_snap);
+    assert(base_snap.st.st_size == 72);
+    umber_target_close(tw);
+    umber_close(gw);
+    umber_backend_close(w);
+
+    reset_last_cache_initial();
+    cache_repair_stderr_begin(&cap, root, "persist");
+    r = umber_vulkan_open(&opts, why, sizeof why);
+    gr = umber_open(r, NULL, 0, why, sizeof why);
+    tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+    assert(r != NULL && gr != NULL && tr != NULL);
+    for (int f = 0; f < 12; f++) {
+        assert(umber_draw(gr, tr, &glass_fr, NULL));
+    }
+    unsigned cap_attempts = openat_excl_calls;
+    for (int f = 0; f < 4; f++) {
+        assert(umber_draw(gr, tr, &glass_fr, NULL));
+    }
+    assert(openat_excl_calls == cap_attempts);
+    umber_target_close(tr);
+    umber_close(gr);
+    umber_backend_close(r);
+    cache_repair_stderr_end(&cap, err_buf, sizeof err_buf);
+    assert(strstr(err_buf, "is damaged") != NULL);
+    assert(pipeline_cache_create_calls == 1 && !last_cache_had_initial_data && last_cache_initial_size == 0);
+    assert(find_cache_entries(d_persist, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    cache_repair_assert_same(base_file, &base_snap);
+    assert(tracked_unlink_calls == 0);
+
+    /* 3a. sync-eio: owned fallback entry requires a later successful fsync of the exact same inode before settling. */
+    opts.pipeline_cache_dir = d_sync;
+    fail_flock_always_errno = 0;
+    tracked_unlink_calls = 0;
+    tracked_fsync_successes = 0;
+    tracked_fsync_failures = 0;
+    tracked_fsync_dev = 0;
+    tracked_fsync_ino = 0;
+    tracked_fsync_auto_excl = true;
+    track_fsync_inode = true;
+    fail_excl_fsync_errno = EIO;
+    w = umber_vulkan_open(&opts, why, sizeof why);
+    gw = umber_open(w, NULL, 0, why, sizeof why);
+    tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+    assert(w != NULL && gw != NULL && tw != NULL && umber_draw(gw, tw, &shapes_fr, NULL));
+    assert(find_cache_entries(d_sync, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    cache_repair_read_snap(base_file, &base_snap);
+    assert((unsigned long long)base_snap.st.st_dev == tracked_fsync_dev &&
+           (unsigned long long)base_snap.st.st_ino == tracked_fsync_ino);
+    assert(tracked_fsync_failures == 1 && tracked_fsync_successes == 0);
+    assert(umber_draw(gw, tw, &shapes_fr, NULL) && umber_finish(gw, NULL));
+    assert(tracked_fsync_successes == 0);
+    umber_target_close(tw);
+    umber_close(gw);
+    umber_backend_close(w);
+    assert(tracked_fsync_failures == 1 && tracked_fsync_successes == 1 && tracked_unlink_calls == 0);
+    reset_last_cache_initial();
+    r = umber_vulkan_open(&opts, why, sizeof why);
+    gr = umber_open(r, NULL, 0, why, sizeof why);
+    tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+    assert(r != NULL && gr != NULL && tr != NULL && umber_draw(gr, tr, &shapes_fr, NULL) && umber_finish(gr, NULL));
+    cache_repair_assert_seed(&base_snap);
+    umber_target_close(tr);
+    umber_close(gr);
+    umber_backend_close(r);
+    cache_repair_assert_same(base_file, &base_snap);
+
+    /* 3b. Repeated sync EIO keeps owned entry unsettled and defers -glass until a later fsync succeeds. */
+    opts.pipeline_cache_dir = d_sync2;
+    tracked_unlink_calls = 0;
+    tracked_fsync_successes = 0;
+    tracked_fsync_failures = 0;
+    tracked_fsync_dev = 0;
+    tracked_fsync_ino = 0;
+    tracked_fsync_auto_excl = true;
+    fail_excl_fsync_errno = EIO;
+    w = umber_vulkan_open(&opts, why, sizeof why);
+    gw = umber_open(w, NULL, 0, why, sizeof why);
+    tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+    assert(w != NULL && gw != NULL && tw != NULL && umber_draw(gw, tw, &shapes_fr, NULL));
+    assert(tracked_fsync_failures == 1 && tracked_fsync_successes == 0);
+    fail_fsync_errno = EIO;
+    assert(umber_draw(gw, tw, &glass_fr, NULL) && umber_finish(gw, NULL));
+    assert(fail_fsync_errno == 0 && tracked_fsync_failures == 2 && tracked_fsync_successes == 0);
+    assert(find_cache_entries(d_sync2, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    umber_target_close(tw);
+    umber_close(gw);
+    umber_backend_close(w);
+    assert(tracked_fsync_failures == 2 && tracked_fsync_successes == 1 && tracked_unlink_calls == 0);
+    assert(find_cache_entries(d_sync2, base_file, sizeof base_file, glass_file, sizeof glass_file) == 2);
+
+    /* 3c. Negative control: ordinary EEXIST loser must not call fsync on an unowned pre-existing cache inode. */
+    opts.pipeline_cache_dir = d_unowned;
+    tracked_unlink_calls = 0;
+    track_fsync_inode = false;
+    w = umber_vulkan_open(&opts, why, sizeof why);
+    r = umber_vulkan_open(&opts, why, sizeof why);
+    gw = umber_open(w, NULL, 0, why, sizeof why);
+    tw = umber_offscreen_target(w, 32, 32, why, sizeof why);
+    gr = umber_open(r, NULL, 0, why, sizeof why);
+    tr = umber_offscreen_target(r, 32, 32, why, sizeof why);
+    assert(w != NULL && r != NULL && gw != NULL && tw != NULL && gr != NULL && tr != NULL);
+    assert(umber_draw(gw, tw, &shapes_fr, NULL) && umber_finish(gw, NULL));
+    assert(find_cache_entries(d_unowned, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    cache_repair_read_snap(base_file, &base_snap);
+    tracked_fsync_dev = (unsigned long long)base_snap.st.st_dev;
+    tracked_fsync_ino = (unsigned long long)base_snap.st.st_ino;
+    tracked_fsync_successes = 0;
+    tracked_fsync_failures = 0;
+    tracked_fsync_auto_excl = false;
+    track_fsync_inode = true;
+    assert(umber_draw(gr, tr, &shapes_fr, NULL));
+    cache_repair_recover_device(gr, tr, &shapes_fr);
+    cache_repair_assert_seed(&base_snap);
+    umber_target_close(tr);
+    umber_close(gr);
+    umber_backend_close(r);
+    umber_target_close(tw);
+    umber_close(gw);
+    umber_backend_close(w);
+    assert(tracked_fsync_successes == 0 && tracked_fsync_failures == 0 && tracked_unlink_calls == 0);
+    cache_repair_assert_same(base_file, &base_snap);
+
+    track_fsync_inode = false;
+    tracked_fsync_auto_excl = false;
+    fail_tmpfile_always_errno = 0;
+    fail_flock_always_errno = 0;
+    fail_excl_fsync_errno = 0;
+    fail_fsync_errno = 0;
+    tracked_excl_fd = -1;
+
+    for (int i = 0; i < 4; i++) {
+        remove_cache_dir(d_overlap[i]);
+    }
+    remove_cache_dir(d_enolck);
+    remove_cache_dir(d_persist);
+    remove_cache_dir(d_sync);
+    remove_cache_dir(d_sync2);
+    remove_cache_dir(d_unowned);
+}
+
+static void check_cache_publication_repairs(const char *root) {
+    stamp_pipeline_cache_payload = 300;
+    check_cache_repair_glass_survival(root);
+    check_cache_repair_unlocked_and_sync(root);
+    stamp_pipeline_cache_payload = 0;
+}
+
 #ifdef UMBER_TEST_WRAP_MALLOC
 static size_t write_padded_cache_copy(const char *src, const char *dst, size_t pad_bytes) {
     uint8_t raw[65536];
@@ -3875,6 +4428,7 @@ static void test_pipeline_cache_dirty_tracking(void) {
     check_cache_cross_config_race(root);
     check_cache_excl_fallback(root);
     check_cache_excl_concurrent_race(root);
+    check_cache_publication_repairs(root);
 
     umber_vulkan_options opts = {
         .frames_in_flight = 1,

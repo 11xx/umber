@@ -664,30 +664,41 @@ cache's UUID, a 32-bit compiled-pipeline and configuration bitmask, the data's s
 hash), then the driver's data. Unknown bits in the bitmask, or a nonzero bitmask with no pipeline
 bits set, are rejected as `corrupt`. When the bitmask is nonzero, the FNV-1a hash covers both the
 little-endian 32-bit bitmask and the driver payload; legacy files with a zero bitmask hash the
-driver payload alone and are treated as having unknown glass coverage. At open, umber opens `-glass`
-first and falls back to the base file when `-glass` is absent, using
-`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifying `S_ISREG` so symlinks (including
-dangling symlinks), FIFOs and directories are refused cleanly as `foreign` without blocking or
-falling back to base. When `-glass` is valid (`loaded`) but carries configuration bits from another
-pipeline configuration, umber also inspects the base file and prefers a valid base file whose
-configuration matches the active backend while still keeping the `-glass` tier sealed. Transient
-read resource failures (such as payload allocation failure or `EMFILE`/`ENFILE`/`ENOMEM`/`EIO`) skip
-loading without classifying the file as `corrupt` or `foreign`. `umber_vulkan_describe` reports what
-lay there at open (`pipeline_cache=`):
+driver payload alone and are treated as having unknown glass coverage. At open, umber takes a non-blocking shared `flock` on the cache directory (`LOCK_SH | LOCK_NB`): a
+busy lock (`EWOULDBLOCK`) or transient lock/directory-open error skips startup inspection and leaves
+`pipeline_cache=absent` with publication retryable, while an explicitly unsupported advisory lock
+(`EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`, `EINVAL`) reads unlocked and treats a zero-byte or recognizable
+truncated umber entry as provisional without warning, disabling caching, or discarding a separately
+valid base (completed foreign, stale, or corrupt entries remain immediate non-destructive refusals).
+umber inspects `-glass` first and falls back to the base file when `-glass` is absent (or
+provisional while unlocked), using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifying
+`S_ISREG` so symlinks (including dangling symlinks), FIFOs, directories, and an empty `-glass` file
+observed under a held shared lock are refused cleanly as `foreign` without blocking or falling back
+to base. When `-glass` is a recognizable interrupted umber publication (carrying umber's header and
+truncated before its declared size) under a held lock, `-glass` is diagnosed as `corrupt` and sealed
+against writes, while an independently validated base file is still inspected and retained as the
+`VkPipelineCache` seed. When `-glass` is valid (`loaded`) but carries configuration bits from
+another pipeline configuration, umber also inspects the base file and prefers a valid base file
+whose configuration matches the active backend while still keeping the `-glass` tier sealed.
+Transient read resource failures (such as payload allocation failure or
+`EMFILE`/`ENFILE`/`ENOMEM`/`EIO`) skip loading without classifying the file as `corrupt` or
+`foreign`. `umber_vulkan_describe` reports what lay there at open (`pipeline_cache=`):
 
 | Found | Meaning | Read | Written |
 | --- | --- | --- | --- |
 | `none` | no directory given | no | no |
-| `absent` | neither file present, or an open-time transient read failure (e.g. out-of-memory or transient I/O error) skipped loading when a file may already exist | no | base once into place, then `-glass` once if glass pipelines later compile; after a transient read failure, existing files stay untouched and cache writes remain retryable |
-| `loaded` | umber's header, this device and driver, valid bitmask, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing (including preferring a configuration-matching base cache when a cross-configuration `-glass` file exists) | yes | no when `-glass` already exists (even if a matching base payload was preferred) or when the active configuration's glass pipelines are covered by base; `-glass` once if loaded from base with `-glass` absent and uncovered glass pipelines compile |
+| `absent` | neither file present, an unlocked open saw a provisional incomplete entry, or an open-time lock/read busy or transient failure skipped loading when a file may already exist | no | base once into place, then `-glass` once if glass pipelines later compile; existing files stay untouched and cache writes remain retryable |
+| `loaded` | umber's header, this device and driver, valid bitmask, the data whole, its Vulkan header a version-one header of exactly 32 bytes agreeing (including preferring a configuration-matching base cache when a cross-configuration `-glass` file exists) | yes | no when `-glass` already exists (even if a matching base payload was preferred) or when the active configuration's glass pipelines are covered by base; `-glass` once if loaded from base with `-glass` absent (or provisional while unlocked) and uncovered glass pipelines compile |
 | `stale` | umber's header, another driver version of the same UUID | no | no |
-| `corrupt` | umber's header, the file short or long, unknown bitmask bits, its hash or its Vulkan header wrong | no | no |
+| `corrupt` | umber's header, the file short or long, unknown bitmask bits, its hash or its Vulkan header wrong | no (except an independently validated base retained alongside a recognizable interrupted `-glass` file) | no |
 | `foreign` | a file not umber's, a non-regular entry (symlink, FIFO, directory), or one that cannot be read (outside transient read failures) | no | no |
 
 When an inspected file is refused as `stale`, `corrupt` or `foreign` (whether `-glass` or base), it
 is left untouched, nothing is written in its place, and umber names that file once on standard error
-for a person to remove; an open-time transient read failure likewise leaves any existing file
-untouched without warning or disabling cache publication. Publication writes the whole file and
+for a person to remove; refusing an occupied `-glass` entry seals `-glass` against further writes
+without clearing a validated base payload already retained by the backend. An open-time transient
+read failure or busy lock likewise leaves any existing file untouched without warning or disabling
+cache publication. Publication writes the whole file and
 syncs it into an unnamed file in the cache directory
 (`O_TMPFILE`), then links it into place with `linkat` (`AT_EMPTY_PATH`, falling back to
 `/proc/self/fd` only on capability or unsupported-mode errors, never masking transient I/O errors
@@ -697,29 +708,41 @@ as its descriptor closes. When `O_TMPFILE` or `linkat` is denied by filesystem s
 policy (such as SELinux denying `link` on Android application data directories, or a filesystem
 lacking `O_TMPFILE` or rejecting `linkat` with `EINVAL`), publication falls back non-destructively
 to pre-assembling the complete header-and-payload image in memory, taking a non-blocking advisory
-exclusive `flock` on the cache directory when supported (leaving publication retryable on
-`EWOULDBLOCK` without stalling or deadlocking, while startup reads take a matching non-blocking
-shared `flock`), opening the destination exclusively with
-`openat(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)`, writing and syncing it
-once, and remembering the fallback for subsequent writes to that cache path; allocation failure
-before `openat` leaves no file on disk and stays retryable, while a write or sync failure leaves
-any partial file untouched without unlinking so checksum verification rejects it. On `EEXIST` (from either `linkat` or `openat`), the losing backend takes a matching non-blocking
-shared `flock` on the cache directory (deferring retry on `EWOULDBLOCK`) and inspects the existing
-on-disk entry rather than treating its own export as the winner: a valid base file supplies its
-actual coverage mask and payload (skipping `-glass` if the winner already covers glass for the
-active configuration, or publishing `-glass` immediately when the loser has glass and the winner
-lacks it), a valid `-glass` file seals the glass tier and supplies its payload (keeping a retained
-matching base seed when the `-glass` winner belongs to another configuration), transient read
-resource failures preserve any retained seed and leave retry armed without disabling caching, an
-empty or partially written umber entry seen on non-teardown `EEXIST` stays retryable (for a bounded
-number of frames and again on teardown) so a concurrent writer can finish before reconciliation, and
-any foreign, corrupt or stale entry (including an incomplete file still present at teardown) stops
-caching non-destructively. umber's cache code holds no call that removes, moves or truncates a path,
-so nothing at the place is ever lost, and the files of drivers no longer installed stay for a person
-to remove. After a publication succeeds (or an `EEXIST` loser adopts a valid on-disk file), the
-backend retains that payload in memory so same-device recovery seeds `VkPipelineCache` from it.
-Permanent directory inability (such as a read-only or missing
-directory) is reported once on standard error and disables further attempts for that device;
+exclusive `flock` on the cache directory when supported (deferring retry on `EWOULDBLOCK`, leaving
+transient lock or directory-open errors retryable without performing an unlocked write, and
+proceeding unlocked only when advisory locks are explicitly unsupported), opening the destination
+exclusively with `openat(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)`, writing
+and syncing it once, and remembering the fallback for subsequent writes to that cache path;
+allocation failure before `openat` leaves no file on disk and stays retryable, while a write failure
+leaves any partial file untouched without unlinking so checksum verification rejects it. If `write`
+completes on the exclusively created inode and `fsync` fails, the backend retains that inode's
+`(st_dev, st_ino)` identity, does not settle or adopt the entry as durably published, and leaves
+retry armed. On `EEXIST` (from either `linkat` or `openat`), the losing backend takes a matching
+non-blocking shared `flock` on the cache directory (deferring retry on `EWOULDBLOCK`, leaving
+transient lock/open errors retryable, and proceeding unlocked only when advisory locks are
+explicitly unsupported) and inspects the existing on-disk entry rather than treating its own export
+as the winner: if the backend owns a pending writeback-failed fallback entry for that path and the
+reopened regular file (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) matches both the created
+descriptor's `(st_dev, st_ino)` and the current pathname's `lstat` identity and validates cleanly,
+the backend requires a successful `fsync` on that inode before clearing the pending sync failure and
+adopting the entry (remaining unsettled and retryable if `fsync` fails again, and falling back to
+ordinary read-only winner reconciliation without syncing an unowned file when identity cannot be
+proved or for any pre-existing cache). Otherwise, a valid base file supplies its actual coverage
+mask and payload (skipping `-glass` if the winner already covers glass for the active configuration,
+or publishing `-glass` immediately when the loser has glass and the winner lacks it), a valid
+`-glass` file seals the glass tier and supplies its payload (keeping a retained matching base seed
+when the `-glass` winner belongs to another configuration), transient read resource failures
+preserve any retained seed and leave retry armed without disabling caching, an empty or partially
+written umber entry seen on non-teardown `EEXIST` stays retryable (for a bounded number of frames
+and again on teardown) so a concurrent writer can finish before reconciliation, and any foreign,
+corrupt or stale entry (including an incomplete file still present at teardown) stops caching
+non-destructively while retaining any independently validated base seed when `-glass` is refused.
+umber's cache code holds no call that removes, moves or truncates a path, so nothing at the place is
+ever lost, and the files of drivers no longer installed stay for a person to remove. After a
+publication succeeds (or an `EEXIST` loser adopts a valid on-disk file, after a successful `fsync`
+when settling its own fallback inode), the backend retains that payload in memory so same-device
+recovery seeds `VkPipelineCache` from it. Permanent directory inability (such as a read-only or
+missing directory) is reported once on standard error and disables further attempts for that device;
 transient write, sync, link or resource failures skip steady-state per-frame retries while leaving
 publication armed for teardown or the next newly compiled pipeline.
 

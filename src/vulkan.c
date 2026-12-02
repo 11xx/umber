@@ -486,6 +486,9 @@ struct vk {
     bool cache_dirty;
     bool cache_frame_flush;
     uint32_t cache_excl_retries;
+    int cache_unsynced_tier;
+    dev_t cache_unsynced_dev;
+    ino_t cache_unsynced_ino;
     bool unrecoverable;
     bool abandoned_device;
     bool unproven;
@@ -3023,6 +3026,9 @@ static bool start_device_pipelines(vk *v, const VkPhysicalDeviceProperties *prop
             v->cache_dirty = false;
             v->cache_frame_flush = false;
             v->cache_excl_retries = 0;
+            v->cache_unsynced_tier = CACHE_TIER_NONE;
+            v->cache_unsynced_dev = 0;
+            v->cache_unsynced_ino = 0;
             load_cache(v, props);
         }
     }
@@ -4138,8 +4144,98 @@ static bool cache_payload_valid(const uint8_t *data, const VkPhysicalDevicePrope
            memcmp(data + 16, props->pipelineCacheUUID, VK_UUID_SIZE) == 0;
 }
 
-static int read_cache_file(const char *path, const VkPhysicalDeviceProperties *props, void **data_out, size_t *size_out,
-                           uint32_t *pipes_out, bool *retry_out, bool *incomplete_out) {
+typedef struct cache_owned {
+    dev_t dev;
+    ino_t ino;
+} cache_owned;
+
+static bool sync_fd(int fd) {
+    while (fsync(fd) != 0) {
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool cache_stat_is_owned(const struct stat *st, const cache_owned *owned) {
+    return S_ISREG(st->st_mode) && st->st_dev == owned->dev && st->st_ino == owned->ino;
+}
+
+static bool sync_owned_cache_fd(int fd, const char *path, const struct stat *fd_st, const cache_owned *owned) {
+    if (owned == NULL || !cache_stat_is_owned(fd_st, owned)) {
+        return true;
+    }
+    struct stat path_st;
+    if (lstat(path, &path_st) != 0 || !cache_stat_is_owned(&path_st, owned)) {
+        return true;
+    }
+    return sync_fd(fd);
+}
+
+static int read_cache_body(int fd, const struct stat *st, const VkPhysicalDeviceProperties *props, void **data_out,
+                           size_t *size_out, uint32_t *pipes_out, bool *retry_out, bool *incomplete_out) {
+    int status = CACHE_FOREIGN;
+    bool incomplete = false;
+    cache_header h;
+    uint8_t *data = NULL;
+    uint8_t extra = 0;
+    int hdr_err = 0;
+    size_t got = read_exact(fd, &h, sizeof h, &hdr_err);
+    if (cache_read_transient(hdr_err)) {
+        *retry_out = true;
+        status = CACHE_ABSENT;
+    } else if (got < sizeof h.magic || memcmp(h.magic, CACHE_MAGIC, sizeof h.magic) != 0) {
+        status = CACHE_FOREIGN;
+        incomplete = got < sizeof h.magic && (got == 0 || memcmp(h.magic, CACHE_MAGIC, got) == 0);
+    } else if (got != sizeof h) {
+        status = CACHE_CORRUPT;
+        incomplete = true;
+    } else if (h.vendor != props->vendorID || h.device != props->deviceID || h.driver != props->driverVersion ||
+               memcmp(h.uuid, props->pipelineCacheUUID, VK_UUID_SIZE) != 0) {
+        status = CACHE_STALE;
+    } else if (h.pipelines != 0 &&
+               ((h.pipelines & ~CACHE_PIPE_KNOWN_MASK) != 0 || (h.pipelines & CACHE_PIPE_ALL) == 0)) {
+        status = CACHE_CORRUPT;
+    } else if (h.size < VULKAN_HEADER || h.size > CACHE_MOST || st->st_size < 0 ||
+               (uint64_t)st->st_size != sizeof h + h.size) {
+        status = CACHE_CORRUPT;
+        incomplete = h.size >= VULKAN_HEADER && h.size <= CACHE_MOST && st->st_size >= 0 &&
+                     (uint64_t)st->st_size < sizeof h + h.size;
+    } else if ((data = malloc((size_t)h.size)) == NULL) {
+        *retry_out = true;
+        status = CACHE_ABSENT;
+    } else {
+        int data_err = 0, extra_err = 0;
+        size_t got_data = read_exact(fd, data, (size_t)h.size, &data_err);
+        size_t got_extra = got_data == (size_t)h.size ? read_exact(fd, &extra, 1, &extra_err) : 0;
+        if (cache_read_transient(data_err) || cache_read_transient(extra_err)) {
+            *retry_out = true;
+            status = CACHE_ABSENT;
+        } else if (got_data != (size_t)h.size || got_extra != 0 ||
+                   cache_checksum(h.pipelines, data, (size_t)h.size) != h.sum) {
+            status = CACHE_CORRUPT;
+            incomplete = got_data < (size_t)h.size;
+        } else {
+            status = cache_payload_valid(data, props) ? CACHE_LOADED : CACHE_CORRUPT;
+        }
+    }
+    if (incomplete_out != NULL) {
+        *incomplete_out = incomplete;
+    }
+    if (status == CACHE_LOADED) {
+        *data_out = data;
+        *size_out = (size_t)h.size;
+        *pipes_out = h.pipelines;
+    } else {
+        free(data);
+    }
+    return status;
+}
+
+static int read_cache_file(const char *path, const VkPhysicalDeviceProperties *props, const cache_owned *owned,
+                           void **data_out, size_t *size_out, uint32_t *pipes_out, bool *retry_out,
+                           bool *incomplete_out) {
     *retry_out = false;
     if (incomplete_out != NULL) {
         *incomplete_out = false;
@@ -4172,64 +4268,25 @@ static int read_cache_file(const char *path, const VkPhysicalDeviceProperties *p
         close(fd);
         return CACHE_FOREIGN;
     }
-    int status = CACHE_FOREIGN;
-    bool incomplete = false;
-    cache_header h;
-    uint8_t *data = NULL;
-    uint8_t extra = 0;
-    int hdr_err = 0;
-    size_t got = read_exact(fd, &h, sizeof h, &hdr_err);
-    if (cache_read_transient(hdr_err)) {
+    int status = read_cache_body(fd, &st, props, data_out, size_out, pipes_out, retry_out, incomplete_out);
+    if (status == CACHE_LOADED && !sync_owned_cache_fd(fd, path, &st, owned)) {
+        free(*data_out);
+        *data_out = NULL;
+        *size_out = 0;
+        *pipes_out = 0;
         *retry_out = true;
         status = CACHE_ABSENT;
-    } else if (got < sizeof h.magic || memcmp(h.magic, CACHE_MAGIC, sizeof h.magic) != 0) {
-        status = CACHE_FOREIGN;
-        incomplete = got < sizeof h.magic && (got == 0 || memcmp(h.magic, CACHE_MAGIC, got) == 0);
-    } else if (got != sizeof h) {
-        status = CACHE_CORRUPT;
-        incomplete = true;
-    } else if (h.vendor != props->vendorID || h.device != props->deviceID || h.driver != props->driverVersion ||
-               memcmp(h.uuid, props->pipelineCacheUUID, VK_UUID_SIZE) != 0) {
-        status = CACHE_STALE;
-    } else if (h.pipelines != 0 &&
-               ((h.pipelines & ~CACHE_PIPE_KNOWN_MASK) != 0 || (h.pipelines & CACHE_PIPE_ALL) == 0)) {
-        status = CACHE_CORRUPT;
-    } else if (h.size < VULKAN_HEADER || h.size > CACHE_MOST || st.st_size < 0 ||
-               (uint64_t)st.st_size != sizeof h + h.size) {
-        status = CACHE_CORRUPT;
-        incomplete = h.size >= VULKAN_HEADER && h.size <= CACHE_MOST && st.st_size >= 0 &&
-                     (uint64_t)st.st_size < sizeof h + h.size;
-    } else if ((data = malloc((size_t)h.size)) == NULL) {
-        *retry_out = true;
-        status = CACHE_ABSENT;
-    } else {
-        int data_err = 0, extra_err = 0;
-        size_t got_data = read_exact(fd, data, (size_t)h.size, &data_err);
-        size_t got_extra = got_data == (size_t)h.size ? read_exact(fd, &extra, 1, &extra_err) : 0;
-        if (cache_read_transient(data_err) || cache_read_transient(extra_err)) {
-            *retry_out = true;
-            status = CACHE_ABSENT;
-        } else if (got_data != (size_t)h.size || got_extra != 0 ||
-                   cache_checksum(h.pipelines, data, (size_t)h.size) != h.sum) {
-            status = CACHE_CORRUPT;
-            incomplete = got_data < (size_t)h.size;
-        } else {
-            status = cache_payload_valid(data, props) ? CACHE_LOADED : CACHE_CORRUPT;
-        }
     }
     close(fd);
-    if (incomplete_out != NULL) {
-        *incomplete_out = incomplete;
-    }
-    if (status == CACHE_LOADED) {
-        *data_out = data;
-        *size_out = (size_t)h.size;
-        *pipes_out = h.pipelines;
-    } else {
-        free(data);
-    }
     return status;
 }
+
+enum cache_lock {
+    CACHE_LOCK_HELD,
+    CACHE_LOCK_BUSY,
+    CACHE_LOCK_UNSUPPORTED,
+    CACHE_LOCK_TRANSIENT,
+};
 
 static bool cache_lock_busy(int err) {
     return err == EWOULDBLOCK
@@ -4239,27 +4296,40 @@ static bool cache_lock_busy(int err) {
         ;
 }
 
+static bool cache_lock_unsupported(int err) {
+    return err == EOPNOTSUPP
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+           || err == ENOTSUP
+#endif
+           || err == ENOSYS || err == EINVAL;
+}
+
 /* platform: advisory non-blocking directory flock serializes O_CREAT|O_EXCL writers without stalling or deadlocking. */
-static int lock_cache_dir(const char *where, int op, bool *busy_out) {
-    *busy_out = false;
+static enum cache_lock lock_cache_dir(const char *where, int op, int *fd_out) {
+    *fd_out = -1;
     int fd;
     do {
         fd = open(where, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        return -1;
+        return CACHE_LOCK_TRANSIENT;
     }
     while (flock(fd, op | LOCK_NB) != 0) {
-        if (errno == EINTR) {
+        int err = errno;
+        if (err == EINTR) {
             continue;
         }
-        if (cache_lock_busy(errno)) {
-            *busy_out = true;
-        }
         close(fd);
-        return -1;
+        if (cache_lock_busy(err)) {
+            return CACHE_LOCK_BUSY;
+        }
+        if (cache_lock_unsupported(err)) {
+            return CACHE_LOCK_UNSUPPORTED;
+        }
+        return CACHE_LOCK_TRANSIENT;
     }
-    return fd;
+    *fd_out = fd;
+    return CACHE_LOCK_HELD;
 }
 
 static void warn_cache_file(const char *path, int status) {
@@ -4271,12 +4341,30 @@ static void warn_cache_file(const char *path, int status) {
                                       : "not umber's, or cannot be read");
 }
 
-static void load_cache_locked(vk *v, const VkPhysicalDeviceProperties *props) {
+static void load_cache_base_fallback(vk *v, const VkPhysicalDeviceProperties *props) {
+    void *base_data = NULL;
+    size_t base_size = 0;
+    uint32_t base_pipes = 0;
+    bool base_retry = false;
+    int base_status =
+        read_cache_file(v->cache_path, props, NULL, &base_data, &base_size, &base_pipes, &base_retry, NULL);
+    if (!base_retry && base_status == CACHE_LOADED) {
+        v->cache_data = base_data;
+        v->cache_size = base_size;
+        v->cache_data_pipes = base_pipes;
+        v->cache_base_pipes = base_pipes;
+    } else {
+        free(base_data);
+    }
+}
+
+static void load_cache_locked(vk *v, const VkPhysicalDeviceProperties *props, bool unlocked) {
     void *data = NULL;
     size_t size = 0;
     uint32_t pipes = 0;
     bool retry = false;
-    int glass = read_cache_file(v->cache_glass_path, props, &data, &size, &pipes, &retry, NULL);
+    bool glass_incomplete = false;
+    int glass = read_cache_file(v->cache_glass_path, props, NULL, &data, &size, &pipes, &retry, &glass_incomplete);
     if (retry) {
         v->cache_found = CACHE_ABSENT;
         return;
@@ -4288,7 +4376,7 @@ static void load_cache_locked(vk *v, const VkPhysicalDeviceProperties *props) {
             uint32_t base_pipes = 0;
             bool base_retry = false;
             int base_status =
-                read_cache_file(v->cache_path, props, &base_data, &base_size, &base_pipes, &base_retry, NULL);
+                read_cache_file(v->cache_path, props, NULL, &base_data, &base_size, &base_pipes, &base_retry, NULL);
             if (!base_retry && base_status == CACHE_LOADED && cache_cfg_matches(v, base_pipes)) {
                 free(data);
                 data = base_data;
@@ -4306,14 +4394,19 @@ static void load_cache_locked(vk *v, const VkPhysicalDeviceProperties *props) {
         v->cache_tier = CACHE_TIER_GLASS;
         return;
     }
-    if (glass != CACHE_ABSENT) {
+    if (glass != CACHE_ABSENT && !(unlocked && glass_incomplete)) {
         v->cache_found = glass;
         v->cache_disabled = true;
+        v->cache_tier = CACHE_TIER_GLASS;
         warn_cache_file(v->cache_glass_path, glass);
+        if (glass == CACHE_CORRUPT && glass_incomplete) {
+            load_cache_base_fallback(v, props);
+        }
         return;
     }
-    int base = read_cache_file(v->cache_path, props, &data, &size, &pipes, &retry, NULL);
-    if (retry) {
+    bool base_incomplete = false;
+    int base = read_cache_file(v->cache_path, props, NULL, &data, &size, &pipes, &retry, &base_incomplete);
+    if (retry || (unlocked && base != CACHE_ABSENT && base_incomplete)) {
         v->cache_found = CACHE_ABSENT;
         return;
     }
@@ -4331,13 +4424,13 @@ static void load_cache_locked(vk *v, const VkPhysicalDeviceProperties *props) {
 }
 
 static void load_cache(vk *v, const VkPhysicalDeviceProperties *props) {
-    bool busy = false;
-    int lock_fd = lock_cache_dir(v->cache_dir, LOCK_SH, &busy);
-    if (busy) {
+    int lock_fd = -1;
+    enum cache_lock lock = lock_cache_dir(v->cache_dir, LOCK_SH, &lock_fd);
+    if (lock == CACHE_LOCK_BUSY || lock == CACHE_LOCK_TRANSIENT) {
         v->cache_found = CACHE_ABSENT;
         return;
     }
-    load_cache_locked(v, props);
+    load_cache_locked(v, props, lock == CACHE_LOCK_UNSUPPORTED);
     if (lock_fd >= 0) {
         close(lock_fd);
     }
@@ -4358,15 +4451,6 @@ static bool write_all(int fd, const void *buf, size_t size) {
         }
         p += (size_t)n;
         size -= (size_t)n;
-    }
-    return true;
-}
-
-static bool sync_fd(int fd) {
-    while (fsync(fd) != 0) {
-        if (errno != EINTR) {
-            return false;
-        }
     }
     return true;
 }
@@ -4494,8 +4578,9 @@ static enum cache_publish link_cache_fd(int fd, int place, const char *where, co
 }
 
 /* platform: non-destructive fallback when O_TMPFILE or linkat is denied (e.g. Android SELinux). */
-static enum cache_publish publish_cache_excl(vk *v, const char *where, const char *name, const char *target_path,
-                                             int place, const cache_header *h, const uint8_t *data, size_t size) {
+static enum cache_publish publish_cache_excl(vk *v, int tier, const char *where, const char *name,
+                                             const char *target_path, int place, const cache_header *h,
+                                             const uint8_t *data, size_t size) {
     bool own_place = place < 0;
     if (own_place) {
         do {
@@ -4527,15 +4612,17 @@ static enum cache_publish publish_cache_excl(vk *v, const char *where, const cha
     }
     memcpy(buf, h, sizeof *h);
     memcpy(buf + sizeof *h, data, size);
-    bool busy = false;
-    int lock_fd = lock_cache_dir(where, LOCK_EX, &busy);
-    if (busy) {
-        v->cache_no_link = true;
+    int lock_fd = -1;
+    enum cache_lock lock = lock_cache_dir(where, LOCK_EX, &lock_fd);
+    if (lock == CACHE_LOCK_BUSY || lock == CACHE_LOCK_TRANSIENT) {
+        if (lock == CACHE_LOCK_BUSY) {
+            v->cache_no_link = true;
+        }
         free(buf);
         if (own_place) {
             close(place);
         }
-        return CACHE_PUBLISH_BUSY;
+        return lock == CACHE_LOCK_BUSY ? CACHE_PUBLISH_BUSY : CACHE_PUBLISH_FAILED;
     }
     int out;
     do {
@@ -4553,8 +4640,20 @@ static enum cache_publish publish_cache_excl(vk *v, const char *where, const cha
         }
     } else {
         v->cache_no_link = true;
-        if (write_all(out, buf, total) && sync_fd(out)) {
-            pub = CACHE_PUBLISH_CREATED;
+        if (v->cache_unsynced_tier == tier) {
+            v->cache_unsynced_tier = CACHE_TIER_NONE;
+        }
+        if (write_all(out, buf, total)) {
+            if (sync_fd(out)) {
+                pub = CACHE_PUBLISH_CREATED;
+            } else {
+                struct stat st;
+                if (fstat(out, &st) == 0 && S_ISREG(st.st_mode)) {
+                    v->cache_unsynced_tier = tier;
+                    v->cache_unsynced_dev = st.st_dev;
+                    v->cache_unsynced_ino = st.st_ino;
+                }
+            }
         }
         close(out);
     }
@@ -4569,8 +4668,8 @@ static enum cache_publish publish_cache_excl(vk *v, const char *where, const cha
 }
 
 /* platform: writes pipeline cache via O_TMPFILE + linkat, falling back to O_CREAT|O_EXCL when denied. */
-static enum cache_publish publish_cache_file(vk *v, const char *target_path, const cache_header *h, const uint8_t *data,
-                                             size_t size) {
+static enum cache_publish publish_cache_file(vk *v, int tier, const char *target_path, const cache_header *h,
+                                             const uint8_t *data, size_t size) {
     char *dir = strdup(target_path);
     char *slash = dir != NULL ? strrchr(dir, '/') : NULL;
     if (slash == NULL) {
@@ -4581,7 +4680,7 @@ static enum cache_publish publish_cache_file(vk *v, const char *target_path, con
     const char *where = dir[0] != '\0' ? dir : "/";
     const char *name = slash + 1;
     if (v->cache_no_link) {
-        enum cache_publish pub = publish_cache_excl(v, where, name, target_path, -1, h, data, size);
+        enum cache_publish pub = publish_cache_excl(v, tier, where, name, target_path, -1, h, data, size);
         free(dir);
         return pub;
     }
@@ -4593,7 +4692,7 @@ static enum cache_publish publish_cache_file(vk *v, const char *target_path, con
     if (fd < 0) {
         int err = errno;
         if (cache_tmpfile_fallback(err)) {
-            pub = publish_cache_excl(v, where, name, target_path, -1, h, data, size);
+            pub = publish_cache_excl(v, tier, where, name, target_path, -1, h, data, size);
         } else if (cache_dir_permanent(err)) {
             disable_cache_dir(
                 v, "umber: the pipeline cache's directory %s cannot hold an unnamed file (%s), so no cache is kept\n",
@@ -4632,7 +4731,7 @@ static enum cache_publish publish_cache_file(vk *v, const char *target_path, con
     }
     close(fd);
     if (fallback) {
-        pub = publish_cache_excl(v, where, name, target_path, place, h, data, size);
+        pub = publish_cache_excl(v, tier, where, name, target_path, place, h, data, size);
     }
     close(place);
     free(dir);
@@ -4646,8 +4745,10 @@ static void cache_adopt_data(vk *v, void *data, size_t size, uint32_t pipes) {
     v->cache_data_pipes = pipes;
 }
 
-static void cache_refuse_occupied(vk *v, const char *path, int status) {
-    cache_adopt_data(v, NULL, 0, 0);
+static void cache_refuse_occupied(vk *v, const char *path, int status, bool keep_seed) {
+    if (!keep_seed) {
+        cache_adopt_data(v, NULL, 0, 0);
+    }
     v->cache_found = status;
     v->cache_disabled = true;
     v->cache_dirty = false;
@@ -4662,17 +4763,23 @@ static void cache_defer_excl_retry(vk *v, bool teardown) {
     }
 }
 
-static int read_cache_existing(const vk *v, const char *path, const VkPhysicalDeviceProperties *props, void **data_out,
-                               size_t *size_out, uint32_t *pipes_out, bool *busy_out, bool *retry_out,
-                               bool *incomplete_out) {
+static int read_cache_existing(const vk *v, const char *path, const VkPhysicalDeviceProperties *props,
+                               const cache_owned *owned, void **data_out, size_t *size_out, uint32_t *pipes_out,
+                               bool *busy_out, bool *retry_out, bool *incomplete_out) {
     *busy_out = false;
     *retry_out = false;
     *incomplete_out = false;
-    int lock_fd = lock_cache_dir(v->cache_dir, LOCK_SH, busy_out);
-    if (*busy_out) {
+    int lock_fd = -1;
+    enum cache_lock lock = lock_cache_dir(v->cache_dir, LOCK_SH, &lock_fd);
+    if (lock == CACHE_LOCK_BUSY) {
+        *busy_out = true;
         return CACHE_ABSENT;
     }
-    int status = read_cache_file(path, props, data_out, size_out, pipes_out, retry_out, incomplete_out);
+    if (lock == CACHE_LOCK_TRANSIENT) {
+        *retry_out = true;
+        return CACHE_ABSENT;
+    }
+    int status = read_cache_file(path, props, owned, data_out, size_out, pipes_out, retry_out, incomplete_out);
     if (lock_fd >= 0) {
         close(lock_fd);
     }
@@ -4681,7 +4788,7 @@ static int read_cache_existing(const vk *v, const char *path, const VkPhysicalDe
 
 static void publish_glass_cache(vk *v, const VkPhysicalDeviceProperties *props, const cache_header *h, uint8_t **data,
                                 size_t size, bool teardown) {
-    enum cache_publish pub = publish_cache_file(v, v->cache_glass_path, h, *data, size);
+    enum cache_publish pub = publish_cache_file(v, CACHE_TIER_GLASS, v->cache_glass_path, h, *data, size);
     if (pub == CACHE_PUBLISH_CREATED) {
         v->cache_tier = CACHE_TIER_GLASS;
         v->cache_dirty = false;
@@ -4698,14 +4805,16 @@ static void publish_glass_cache(vk *v, const VkPhysicalDeviceProperties *props, 
     if (pub != CACHE_PUBLISH_EXISTS) {
         return;
     }
+    cache_owned owned = {v->cache_unsynced_dev, v->cache_unsynced_ino};
+    const cache_owned *owned_ptr = v->cache_unsynced_tier == CACHE_TIER_GLASS ? &owned : NULL;
     void *disk_data = NULL;
     size_t disk_size = 0;
     uint32_t disk_pipes = 0;
     bool busy = false;
     bool retry = false;
     bool incomplete = false;
-    int disk = read_cache_existing(v, v->cache_glass_path, props, &disk_data, &disk_size, &disk_pipes, &busy, &retry,
-                                   &incomplete);
+    int disk = read_cache_existing(v, v->cache_glass_path, props, owned_ptr, &disk_data, &disk_size, &disk_pipes, &busy,
+                                   &retry, &incomplete);
     if (busy) {
         cache_defer_excl_retry(v, teardown);
         return;
@@ -4714,6 +4823,9 @@ static void publish_glass_cache(vk *v, const VkPhysicalDeviceProperties *props, 
         return;
     }
     if (disk == CACHE_LOADED) {
+        if (v->cache_unsynced_tier == CACHE_TIER_GLASS) {
+            v->cache_unsynced_tier = CACHE_TIER_NONE;
+        }
         v->cache_tier = CACHE_TIER_GLASS;
         v->cache_dirty = false;
         v->cache_found = CACHE_LOADED;
@@ -4726,13 +4838,17 @@ static void publish_glass_cache(vk *v, const VkPhysicalDeviceProperties *props, 
     } else if (!teardown && incomplete) {
         cache_defer_excl_retry(v, false);
     } else {
-        cache_refuse_occupied(v, v->cache_glass_path, disk);
+        if (v->cache_unsynced_tier == CACHE_TIER_GLASS) {
+            v->cache_unsynced_tier = CACHE_TIER_NONE;
+        }
+        v->cache_tier = CACHE_TIER_GLASS;
+        cache_refuse_occupied(v, v->cache_glass_path, disk, true);
     }
 }
 
 static void publish_base_cache(vk *v, const VkPhysicalDeviceProperties *props, const cache_header *h, uint8_t **data,
                                size_t size, bool teardown) {
-    enum cache_publish pub = publish_cache_file(v, v->cache_path, h, *data, size);
+    enum cache_publish pub = publish_cache_file(v, CACHE_TIER_BASE, v->cache_path, h, *data, size);
     if (pub == CACHE_PUBLISH_CREATED) {
         v->cache_tier = CACHE_TIER_BASE;
         v->cache_base_pipes = h->pipelines;
@@ -4751,14 +4867,16 @@ static void publish_base_cache(vk *v, const VkPhysicalDeviceProperties *props, c
     if (pub != CACHE_PUBLISH_EXISTS) {
         return;
     }
+    cache_owned owned = {v->cache_unsynced_dev, v->cache_unsynced_ino};
+    const cache_owned *owned_ptr = v->cache_unsynced_tier == CACHE_TIER_BASE ? &owned : NULL;
     void *disk_data = NULL;
     size_t disk_size = 0;
     uint32_t disk_pipes = 0;
     bool busy = false;
     bool retry = false;
     bool incomplete = false;
-    int disk =
-        read_cache_existing(v, v->cache_path, props, &disk_data, &disk_size, &disk_pipes, &busy, &retry, &incomplete);
+    int disk = read_cache_existing(v, v->cache_path, props, owned_ptr, &disk_data, &disk_size, &disk_pipes, &busy,
+                                   &retry, &incomplete);
     if (busy) {
         cache_defer_excl_retry(v, teardown);
         return;
@@ -4767,6 +4885,9 @@ static void publish_base_cache(vk *v, const VkPhysicalDeviceProperties *props, c
         return;
     }
     if (disk == CACHE_LOADED) {
+        if (v->cache_unsynced_tier == CACHE_TIER_BASE) {
+            v->cache_unsynced_tier = CACHE_TIER_NONE;
+        }
         v->cache_tier = CACHE_TIER_BASE;
         v->cache_base_pipes = disk_pipes;
         v->cache_found = CACHE_LOADED;
@@ -4780,7 +4901,10 @@ static void publish_base_cache(vk *v, const VkPhysicalDeviceProperties *props, c
     } else if (!teardown && incomplete) {
         cache_defer_excl_retry(v, false);
     } else {
-        cache_refuse_occupied(v, v->cache_path, disk);
+        if (v->cache_unsynced_tier == CACHE_TIER_BASE) {
+            v->cache_unsynced_tier = CACHE_TIER_NONE;
+        }
+        cache_refuse_occupied(v, v->cache_path, disk, false);
     }
 }
 
