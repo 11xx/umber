@@ -142,6 +142,451 @@ def check_wayland_overlay(scratch: Path, icd: tuple[Path, str] | None, vk_cflags
                   [str(sanitized), *args, "note10", driver], env, 180, capture_validation=True)
 
 
+AUTOPSY_CLI_WRAP_C = r"""
+#include "autopsy.h"
+#include "umber.h"
+#include "umber_vulkan.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+umber_backend *__real_umber_vulkan_open(const umber_vulkan_options *options, char *why, size_t why_size);
+umber *__real_umber_open(umber_backend *backend, const umber_face *faces, int face_count, char *why, size_t why_size);
+umber_target *__real_umber_offscreen_target(umber_backend *backend, int w, int h, char *why, size_t why_size);
+void __real_umber_target_close(umber_target *target);
+void __real_umber_close(umber *g);
+void __real_umber_backend_close(umber_backend *backend);
+void __real_umber_vulkan_validation(umber_backend *b, uint32_t *errors, uint32_t *warnings);
+int __real_umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot_count,
+                                         const umber_capture *capture, umber_autopsy_report *out_reports, char *why,
+                                         size_t why_size);
+int __real_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
+
+enum { MAX_LIVE = 64 };
+typedef struct handle_slot {
+    const void *ptr;
+    unsigned id;
+} handle_slot;
+
+static FILE *g_log = NULL;
+static const char *g_fail_op = NULL;
+static unsigned g_fail_at = 0;
+static unsigned g_backend_calls = 0;
+static unsigned g_core_calls = 0;
+static unsigned g_target_calls = 0;
+static unsigned g_interleaved_calls = 0;
+static unsigned g_validation_calls = 0;
+static unsigned g_next_id = 0;
+static handle_slot g_backends[MAX_LIVE];
+static handle_slot g_cores[MAX_LIVE];
+static handle_slot g_targets[MAX_LIVE];
+
+static void init_wrap(void) {
+    if (g_log != NULL) {
+        return;
+    }
+    const char *path = getenv("WRAP_LOG");
+    if (path != NULL && path[0] != '\0') {
+        g_log = fopen(path, "w");
+    }
+    g_fail_op = getenv("WRAP_FAIL_OP");
+    const char *at = getenv("WRAP_FAIL_AT");
+    if (at != NULL && at[0] != '\0') {
+        g_fail_at = (unsigned)strtoul(at, NULL, 10);
+    }
+}
+
+static unsigned add_handle(handle_slot *tab, const void *ptr) {
+    for (unsigned i = 0; i < MAX_LIVE; i++) {
+        if (tab[i].ptr == NULL) {
+            tab[i].ptr = ptr;
+            tab[i].id = ++g_next_id;
+            return tab[i].id;
+        }
+    }
+    abort();
+}
+
+static unsigned find_handle(const handle_slot *tab, const void *ptr) {
+    for (unsigned i = 0; i < MAX_LIVE; i++) {
+        if (tab[i].ptr == ptr) {
+            return tab[i].id;
+        }
+    }
+    return 0;
+}
+
+static int take_handle(handle_slot *tab, const void *ptr) {
+    if (ptr == NULL) {
+        return 0;
+    }
+    for (unsigned i = 0; i < MAX_LIVE; i++) {
+        if (tab[i].ptr == ptr) {
+            unsigned id = tab[i].id;
+            tab[i].ptr = NULL;
+            tab[i].id = 0;
+            return (int)id;
+        }
+    }
+    return -1;
+}
+
+static int should_fail(const char *op, unsigned count) {
+    return g_fail_op != NULL && strcmp(g_fail_op, op) == 0 && g_fail_at > 0 && count == g_fail_at;
+}
+
+static void set_reason(char *why, size_t why_size, const char *msg) {
+    if (why != NULL && why_size > 0) {
+        snprintf(why, why_size, "%s", msg);
+    }
+}
+
+umber_backend *__wrap_umber_vulkan_open(const umber_vulkan_options *options, char *why, size_t why_size) {
+    init_wrap();
+    unsigned n = ++g_backend_calls;
+    if (should_fail("backend", n)) {
+        if (g_log != NULL) {
+            fprintf(g_log, "FAIL backend %u\n", n);
+            fflush(g_log);
+        }
+        set_reason(why, why_size, "injected backend open failure");
+        return NULL;
+    }
+    umber_backend *b = __real_umber_vulkan_open(options, why, why_size);
+    if (b != NULL) {
+        unsigned id = add_handle(g_backends, b);
+        if (g_log != NULL) {
+            fprintf(g_log, "OPEN backend %u\n", id);
+            fflush(g_log);
+        }
+    }
+    return b;
+}
+
+umber *__wrap_umber_open(umber_backend *backend, const umber_face *faces, int face_count, char *why, size_t why_size) {
+    init_wrap();
+    unsigned n = ++g_core_calls;
+    if (should_fail("core", n)) {
+        if (g_log != NULL) {
+            fprintf(g_log, "FAIL core %u\n", n);
+            fflush(g_log);
+        }
+        set_reason(why, why_size, "injected core open failure");
+        return NULL;
+    }
+    umber *g = __real_umber_open(backend, faces, face_count, why, why_size);
+    if (g != NULL) {
+        unsigned id = add_handle(g_cores, g);
+        unsigned bid = find_handle(g_backends, backend);
+        if (g_log != NULL) {
+            fprintf(g_log, "OPEN core %u %u\n", id, bid);
+            fflush(g_log);
+        }
+    }
+    return g;
+}
+
+umber_target *__wrap_umber_offscreen_target(umber_backend *backend, int w, int h, char *why, size_t why_size) {
+    init_wrap();
+    unsigned n = ++g_target_calls;
+    if (should_fail("target", n)) {
+        if (g_log != NULL) {
+            fprintf(g_log, "FAIL target %u\n", n);
+            fflush(g_log);
+        }
+        set_reason(why, why_size, "injected target open failure");
+        return NULL;
+    }
+    umber_target *t = __real_umber_offscreen_target(backend, w, h, why, why_size);
+    if (t != NULL) {
+        unsigned id = add_handle(g_targets, t);
+        unsigned bid = find_handle(g_backends, backend);
+        if (g_log != NULL) {
+            fprintf(g_log, "OPEN target %u %u\n", id, bid);
+            fflush(g_log);
+        }
+    }
+    return t;
+}
+
+void __wrap_umber_target_close(umber_target *target) {
+    init_wrap();
+    int id = take_handle(g_targets, target);
+    if (g_log != NULL) {
+        fprintf(g_log, "CLOSE target %d\n", id);
+        fflush(g_log);
+    }
+    __real_umber_target_close(target);
+}
+
+void __wrap_umber_close(umber *g) {
+    init_wrap();
+    int id = take_handle(g_cores, g);
+    if (g_log != NULL) {
+        fprintf(g_log, "CLOSE core %d\n", id);
+        fflush(g_log);
+    }
+    __real_umber_close(g);
+}
+
+void __wrap_umber_backend_close(umber_backend *backend) {
+    init_wrap();
+    int id = take_handle(g_backends, backend);
+    if (g_log != NULL) {
+        fprintf(g_log, "CLOSE backend %d\n", id);
+        fflush(g_log);
+    }
+    __real_umber_backend_close(backend);
+}
+
+void __wrap_umber_vulkan_validation(umber_backend *b, uint32_t *errors, uint32_t *warnings) {
+    init_wrap();
+    unsigned n = ++g_validation_calls;
+    __real_umber_vulkan_validation(b, errors, warnings);
+    if (should_fail("validation", n)) {
+        if (g_log != NULL) {
+            fprintf(g_log, "FAIL validation %u\n", n);
+            fflush(g_log);
+        }
+        if (errors != NULL) {
+            *errors += 1;
+        }
+    }
+}
+
+int __wrap_umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot_count,
+                                         const umber_capture *capture, umber_autopsy_report *out_reports, char *why,
+                                         size_t why_size) {
+    init_wrap();
+    unsigned n = ++g_interleaved_calls;
+    if (g_log != NULL) {
+        fprintf(g_log, "INTERLEAVED %u\n", slot_count);
+        fflush(g_log);
+    }
+    if (should_fail("interleaved", n)) {
+        if (g_log != NULL) {
+            fprintf(g_log, "FAIL interleaved %u\n", n);
+            fflush(g_log);
+        }
+        set_reason(why, why_size, "injected interleaved run failure");
+        return 0;
+    }
+    return __real_umber_autopsy_run_interleaved(slots, slot_count, capture, out_reports, why, why_size);
+}
+
+int __wrap_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record) {
+    init_wrap();
+    unsigned cid = find_handle(g_cores, g);
+    if (g_log != NULL) {
+        fprintf(g_log, "DRAW %u %u\n", cid, frame != NULL ? frame->count : 0u);
+        fflush(g_log);
+    }
+    return __real_umber_draw(g, target, frame, record);
+}
+"""
+
+
+def parse_compare_wrap_log(log_path: Path) -> tuple[list[tuple[str, ...]], dict[str, dict[str, str]]]:
+    events = [tuple(line.split()) for line in log_path.read_text().splitlines() if line.strip()]
+    owners: dict[str, dict[str, str]] = {}
+    for ev in events:
+        if ev[0] == "OPEN" and ev[1] == "backend":
+            assert ev[2] not in owners, f"duplicate backend open {ev[2]}"
+            owners[ev[2]] = {"backend": ev[2]}
+        elif ev[0] == "OPEN" and ev[1] in ("core", "target"):
+            assert ev[3] in owners and ev[1] not in owners[ev[3]], f"unexpected {ev}"
+            owners[ev[3]][ev[1]] = ev[2]
+    return events, owners
+
+
+def assert_owner_cleanup(events: list[tuple[str, ...]], owners: dict[str, dict[str, str]],
+                         expected_counts: tuple[int, int, int]) -> None:
+    open_b = [ev[2] for ev in events if ev[:2] == ("OPEN", "backend")]
+    open_c = [ev[2] for ev in events if ev[:2] == ("OPEN", "core")]
+    open_t = [ev[2] for ev in events if ev[:2] == ("OPEN", "target")]
+    assert (len(open_b), len(open_c), len(open_t)) == expected_counts, (
+        f"open counts {(len(open_b), len(open_c), len(open_t))} != {expected_counts}"
+    )
+
+    close_pos: dict[tuple[str, str], int] = {}
+    for idx, ev in enumerate(events):
+        if ev[0] == "CLOSE":
+            kind, handle = ev[1], ev[2]
+            assert int(handle) > 0, f"spurious/invalid close: {ev}"
+            assert (kind, handle) not in close_pos, f"double close: {ev}"
+            close_pos[(kind, handle)] = idx
+
+    expected_closes = (
+        {("backend", h) for h in open_b}
+        | {("core", h) for h in open_c}
+        | {("target", h) for h in open_t}
+    )
+    assert set(close_pos) == expected_closes, f"close mismatch: {set(close_pos)} != {expected_closes}"
+    for b, handles in owners.items():
+        b_idx = close_pos[("backend", b)]
+        if "core" in handles:
+            c_idx = close_pos[("core", handles["core"])]
+            assert c_idx < b_idx, f"core closed after backend for {b}"
+            if "target" in handles:
+                t_idx = close_pos[("target", handles["target"])]
+                assert t_idx < c_idx, f"target closed after core for {b}"
+        elif "target" in handles:
+            t_idx = close_pos[("target", handles["target"])]
+            assert t_idx < b_idx, f"target closed after backend for {b}"
+
+
+def check_autopsy_compare_owners(scratch: Path, autopsy_dir: Path, cap: Path, vk_env: dict[str, str],
+                                 vk_cflags: list[str], libs: list[str]) -> None:
+    start = time.monotonic()
+    wrap_src = scratch / "autopsy_cli_wrap.c"
+    wrap_bin = scratch / "umber-autopsy-wrap"
+    wrap_src.write_text(AUTOPSY_CLI_WRAP_C)
+    wraps = [
+        "-Wl,--wrap=umber_vulkan_open",
+        "-Wl,--wrap=umber_open",
+        "-Wl,--wrap=umber_offscreen_target",
+        "-Wl,--wrap=umber_target_close",
+        "-Wl,--wrap=umber_close",
+        "-Wl,--wrap=umber_backend_close",
+        "-Wl,--wrap=umber_vulkan_validation",
+        "-Wl,--wrap=umber_autopsy_run_interleaved",
+        "-Wl,--wrap=umber_draw",
+    ]
+    run([
+        CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+        *vk_cflags, f"-I{ROOT / 'include'}", f"-I{ROOT / 'extensions/autopsy'}",
+        str(wrap_src), str(OUT / "umber-autopsy.o"),
+        str(OUT / "libumber_autopsy.a"), str(OUT / "libumber.a"),
+        *wraps, *libs, "-o", str(wrap_bin),
+    ])
+
+    expected_profiles = [
+        "vk13/full", "vk13/reduced", "vk13/fallback",
+        "vk11/full", "vk11/reduced", "vk11/fallback",
+    ]
+    expected_glasses = ["full", "reduced", "fallback", "full", "reduced", "fallback"]
+    base_args = [
+        "compare", "--cpu", "--cpu-lenses", "--validation",
+        "--profiles", "vk13,vk11", "--glasses", "full,reduced,fallback",
+        "--seed", "7", "--no-elements", "--no-primitives", "--gpu-clock-path", "/dev/null",
+    ]
+
+    # 1. Partial matrix open, measurement, and validation failure cleanup.
+    fail_cases = [
+        ("backend", 4, (3, 3, 3), 0),
+        ("core", 3, (3, 2, 2), 0),
+        ("target", 3, (3, 3, 2), 0),
+        ("interleaved", 1, (6, 6, 6), 1),
+        ("validation", 2, (6, 6, 6), 1),
+    ]
+    for op, at, counts, exp_interleaved in fail_cases:
+        log = autopsy_dir / f"wrap-fail-{op}.log"
+        out_json = autopsy_dir / f"wrap-fail-{op}.json"
+        env = dict(vk_env, WRAP_LOG=str(log), WRAP_FAIL_OP=op, WRAP_FAIL_AT=str(at))
+        rounds = "1" if op in ("interleaved", "validation") else "2"
+        res = subprocess.run(
+            [str(wrap_bin), *base_args, "--rounds", rounds, "--warmup", "0", "--json", str(out_json), str(cap)],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert res.returncode == 1, f"fail {op}@{at}: expected rc=1, got {res.returncode}"
+        assert not out_json.exists(), f"fail {op}@{at}: unexpected JSON output {out_json}"
+        events, owners = parse_compare_wrap_log(log)
+        assert_owner_cleanup(events, owners, counts)
+        interleaved_calls = [ev for ev in events if ev[0] == "INTERLEAVED"]
+        assert len(interleaved_calls) == exp_interleaved, f"fail {op}@{at}: interleaved={interleaved_calls}"
+        assert any(ev[:2] == ("FAIL", op) for ev in events), f"fail {op}@{at}: injection did not trigger"
+
+    # 2. Two-profile, three-tier interleaved matrix: 6 isolated owners, profile-major output, shuffled visits.
+    mat_log = autopsy_dir / "wrap-matrix.log"
+    mat_json = autopsy_dir / "wrap-matrix.json"
+    res = subprocess.run(
+        [str(wrap_bin), *base_args, "--rounds", "3", "--warmup", "1", "--json", str(mat_json), str(cap)],
+        env=dict(vk_env, WRAP_LOG=str(mat_log)), capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, f"matrix interleaved failed: {res.stderr}"
+    events, owners = parse_compare_wrap_log(mat_log)
+    assert_owner_cleanup(events, owners, (6, 6, 6))
+    interleaved_idx = [i for i, ev in enumerate(events) if ev == ("INTERLEAVED", "6")]
+    assert len(interleaved_idx) == 1, f"expected one INTERLEAVED 6 call, got {interleaved_idx}"
+    first_close = min(i for i, ev in enumerate(events) if ev[0] == "CLOSE")
+    last_open = max(i for i, ev in enumerate(events) if ev[0] == "OPEN")
+    last_draw = max(i for i, ev in enumerate(events) if ev[0] == "DRAW")
+    assert last_open < interleaved_idx[0] < last_draw < first_close, "lifecycle ordering violated"
+
+    core_to_slot = {ev[2]: slot for slot, ev in enumerate(ev for ev in events if ev[:2] == ("OPEN", "core"))}
+    draws = [(core_to_slot[ev[1]], int(ev[2])) for ev in events if ev[0] == "DRAW"]
+    assert len(draws) == 6 + 3 * 6 * 2, f"unexpected draw count {len(draws)}"
+    assert [slot for slot, cmds in draws[:6]] == list(range(6)) and all(cmds > 0 for _, cmds in draws[:6])
+    measured = draws[6:]
+    round_orders: list[list[int]] = []
+    for r in range(3):
+        block = measured[r * 12:(r + 1) * 12]
+        order = []
+        for pair_i in range(0, 12, 2):
+            s0, c0 = block[pair_i]
+            s1, c1 = block[pair_i + 1]
+            assert s0 == s1 and (c0 > 0) != (c1 > 0), f"round {r} pair {pair_i} broken: {block[pair_i:pair_i + 2]}"
+            order.append(s0)
+        assert sorted(order) == list(range(6)), f"round {r} missing slots: {order}"
+        round_orders.append(order)
+    assert any(order != list(range(6)) for order in round_orders), f"expected shuffled visits, got {round_orders}"
+
+    dmat = json.loads(mat_json.read_text())
+    assert dmat["format"] == "umber-autopsy-compare/2"
+    assert [r["profile"] for r in dmat["runs"]] == expected_profiles
+    assert [r["glass"] for r in dmat["runs"]] == expected_glasses
+    assert len(dmat["diffs"]) == 5
+    assert all(d["base_profile"] == "vk13/full" for d in dmat["diffs"])
+    assert [d["candidate_profile"] for d in dmat["diffs"]] == expected_profiles[1:]
+    for r in dmat["runs"][:3]:
+        assert "rendering=dynamic" in r["backend"] and "textures=bindless" in r["backend"]
+    for r in dmat["runs"][3:]:
+        assert "rendering=renderpass" in r["backend"] and "textures=paged" in r["backend"]
+
+    # 3. Explicit --sequential mode keeps isolated per-row resources and profile-major reporting.
+    seq_log = autopsy_dir / "wrap-seq.log"
+    seq_json = autopsy_dir / "wrap-seq.json"
+    res = subprocess.run(
+        [str(wrap_bin), *base_args, "--sequential", "--rounds", "2", "--warmup", "1", "--json", str(seq_json), str(cap)],
+        env=dict(vk_env, WRAP_LOG=str(seq_log)), capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, f"matrix sequential failed: {res.stderr}"
+    sevents, sowners = parse_compare_wrap_log(seq_log)
+    assert_owner_cleanup(sevents, sowners, (6, 6, 6))
+    assert not any(ev[0] == "INTERLEAVED" for ev in sevents), "sequential mode invoked interleaved runner"
+    live_backends = 0
+    max_live_backends = 0
+    for ev in sevents:
+        if ev[:2] == ("OPEN", "backend"):
+            live_backends += 1
+            max_live_backends = max(max_live_backends, live_backends)
+        elif ev[:2] == ("CLOSE", "backend"):
+            live_backends -= 1
+    assert max_live_backends == 1 and live_backends == 0, f"sequential max_live_backends={max_live_backends}"
+    dseq = json.loads(seq_json.read_text())
+    assert dseq["format"] == "umber-autopsy-compare/2"
+    assert [r["profile"] for r in dseq["runs"]] == expected_profiles
+    assert [r["glass"] for r in dseq["runs"]] == expected_glasses
+    assert [d["candidate_profile"] for d in dseq["diffs"]] == expected_profiles[1:]
+
+    # 4. Prebuilt production CLI binary direct control.
+    prod_json = autopsy_dir / "prod-matrix.json"
+    res = subprocess.run(
+        [str(OUT / "umber-autopsy"), *base_args, "--rounds", "2", "--warmup", "1", "--json", str(prod_json), str(cap)],
+        env=vk_env, capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, f"prebuilt CLI matrix failed: {res.stderr}"
+    assert not re.search(r"umber: validation (?:error|warning):", res.stderr), f"validation diagnostic: {res.stderr}"
+    dprod = json.loads(prod_json.read_text())
+    assert [r["profile"] for r in dprod["runs"]] == expected_profiles
+    assert len(dprod["diffs"]) == 5
+
+    elapsed = time.monotonic() - start
+    assert elapsed < 30.0, f"autopsy compare owner regression exceeded 30s budget ({elapsed:.2f}s)"
+    print(f"autopsy_compare_owners OK ({elapsed:.2f}s)")
+
+
 def main() -> int:
     check_font_digests()
     run([sys.executable, str(ROOT / "tests/test_pinned.py")])
@@ -375,6 +820,7 @@ def main() -> int:
         assert ddiff["base_gpu_available"] is True and ddiff["candidate_gpu_available"] is True
         assert ddiff["full_gpu"]["comparable"] is True and isinstance(ddiff["counts_delta"]["draws"], int)
         assert all("in_base" in p and "in_candidate" in p and "comparable" in p for p in ddiff["primitives"])
+        check_autopsy_compare_owners(scratch, autopsy_dir, synth_cap, vk_env, vk_cflags, libs)
         print("umber-autopsy CLI OK")
 
     print("ALL TESTS OK")

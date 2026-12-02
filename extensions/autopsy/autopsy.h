@@ -296,8 +296,9 @@ double umber_autopsy_sample_gpu_mhz(const char *clock_path);
 int umber_autopsy_run(umber *g, umber_target *target, const umber_capture *capture,
                       const umber_autopsy_options *options, umber_autopsy_report *out, char *why, size_t why_size);
 
-/* Runs multiple slots on CAPTURE with rounds interleaved across slots to prevent DVFS skew.
- * Slots may share one core/target when only glass or filters differ. Returns 1 on success. */
+/* Runs slots on CAPTURE with rounds interleaved across slots to reduce thermal and DVFS skew.
+ * Shared core/target slots are valid but share writable renderer state and live backend residency;
+ * pass separate backend, core, and target owners per slot to isolate steady-state tier costs. */
 int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot_count, const umber_capture *capture,
                                   umber_autopsy_report *out_reports, char *why, size_t why_size);
 

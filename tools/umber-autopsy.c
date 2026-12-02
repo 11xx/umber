@@ -18,7 +18,15 @@ enum {
     MAX_FILTER_IDS = 128,
     MAX_PROFILES = 8,
     MAX_GLASSES = 3,
+    MAX_COMPARE_SLOTS = MAX_PROFILES * MAX_GLASSES,
 };
+
+typedef struct compare_owner {
+    umber_backend *backend;
+    umber *core;
+    umber_target *target;
+    char label[64];
+} compare_owner;
 
 typedef struct profile_spec {
     char name[32];
@@ -632,8 +640,12 @@ static bool run_single_profile(const umber_capture *cap, const cli_opts *o, cons
     umber_target *t = g != NULL ? umber_offscreen_target(b, cap->width, cap->height, why, sizeof why) : NULL;
     if (g == NULL || t == NULL) {
         fprintf(stderr, "error: core/target open: %s\n", why);
-        umber_target_close(t);
-        umber_close(g);
+        if (t != NULL) {
+            umber_target_close(t);
+        }
+        if (g != NULL) {
+            umber_close(g);
+        }
         umber_backend_close(b);
         return false;
     }
@@ -797,94 +809,102 @@ static bool resolve_compare_matrix(cli_opts *o) {
     return true;
 }
 
+static bool open_compare_owner(const umber_capture *cap, const cli_opts *o, const profile_spec *prof, umber_glass glass,
+                               compare_owner *owner, umber_autopsy_slot *slot) {
+    char why[512] = "";
+    umber_vulkan_options vopts = {
+        .frames_in_flight = 2,
+        .validation = o->validation,
+        .cpu = o->cpu,
+        .cpu_lenses = o->cpu_lenses,
+        .compat_flags = prof->compat_flags,
+    };
+    owner->backend = umber_vulkan_open(&vopts, why, sizeof why);
+    if (owner->backend == NULL) {
+        fprintf(stderr, "error: umber_vulkan_open (%s/%s): %s\n", prof->name, umber_autopsy_glass_name(glass), why);
+        return false;
+    }
+    owner->core = umber_open(owner->backend, NULL, 0, why, sizeof why);
+    owner->target =
+        owner->core != NULL ? umber_offscreen_target(owner->backend, cap->width, cap->height, why, sizeof why) : NULL;
+    if (owner->core == NULL || owner->target == NULL) {
+        fprintf(stderr, "error: core/target open (%s/%s): %s\n", prof->name, umber_autopsy_glass_name(glass), why);
+        return false;
+    }
+    const char *bdesc = umber_vulkan_describe(owner->backend);
+    format_effective_profile(prof->name, bdesc, glass, owner->label);
+    *slot = (umber_autopsy_slot){
+        .core = owner->core,
+        .target = owner->target,
+        .options =
+            {
+                .rounds = o->rounds,
+                .warmup = o->warmup,
+                .warmup_disabled = o->warmup_set && o->warmup == 0,
+                .top_elements = o->top_elements,
+                .all_elements = o->all_elements,
+                .no_primitives = o->no_primitives,
+                .no_elements = o->no_elements,
+                .seed = o->seed,
+                .glass = glass,
+                .filter =
+                    {
+                        .without_kinds = o->without_kinds,
+                        .only_kinds = o->only_kinds,
+                        .without_elements = o->without_elems,
+                        .without_element_count = o->without_elem_count,
+                        .only_elements = o->only_elems,
+                        .only_element_count = o->only_elem_count,
+                    },
+                .profile_name = owner->label,
+                .backend_desc = bdesc,
+                .gpu_clock_path = o->gpu_clock_path,
+            },
+    };
+    return true;
+}
+
+static void close_compare_owners(compare_owner *owners, uint32_t count, bool check_validation, bool *ok) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (owners[i].target != NULL) {
+            umber_target_close(owners[i].target);
+        }
+        if (owners[i].core != NULL) {
+            umber_close(owners[i].core);
+        }
+        if (owners[i].backend != NULL) {
+            uint32_t errs = 0, warns = 0;
+            umber_vulkan_validation(owners[i].backend, &errs, &warns);
+            umber_backend_close(owners[i].backend);
+            if (check_validation && (errs > 0 || warns > 0)) {
+                fprintf(stderr, "error: Vulkan validation reported %u errors, %u warnings\n", errs, warns);
+                *ok = false;
+            }
+        }
+    }
+}
+
 static bool run_compare_interleaved(const umber_capture *cap, const cli_opts *o, umber_autopsy_report *runs,
                                     uint32_t *done_out) {
-    uint32_t pcnt = o->profile_count;
-    uint32_t total = pcnt * o->glass_count;
-    umber_backend *backends[MAX_PROFILES] = {0};
-    umber *cores[MAX_PROFILES] = {0};
-    umber_target *targets[MAX_PROFILES] = {0};
-    umber_autopsy_slot slots[MAX_PROFILES * MAX_GLASSES];
-    char labels[MAX_PROFILES * MAX_GLASSES][64];
+    uint32_t total = o->profile_count * o->glass_count;
+    compare_owner owners[MAX_COMPARE_SLOTS] = {0};
+    umber_autopsy_slot slots[MAX_COMPARE_SLOTS];
     char why[512] = "";
     bool ok = true;
-    for (uint32_t pi = 0; ok && pi < pcnt; pi++) {
-        umber_vulkan_options vopts = {
-            .frames_in_flight = 2,
-            .validation = o->validation,
-            .cpu = o->cpu,
-            .cpu_lenses = o->cpu_lenses,
-            .compat_flags = o->profiles[pi].compat_flags,
-        };
-        backends[pi] = umber_vulkan_open(&vopts, why, sizeof why);
-        if (backends[pi] == NULL) {
-            fprintf(stderr, "error: umber_vulkan_open (%s): %s\n", o->profiles[pi].name, why);
-            ok = false;
-            break;
-        }
-        cores[pi] = umber_open(backends[pi], NULL, 0, why, sizeof why);
-        targets[pi] =
-            cores[pi] != NULL ? umber_offscreen_target(backends[pi], cap->width, cap->height, why, sizeof why) : NULL;
-        if (cores[pi] == NULL || targets[pi] == NULL) {
-            fprintf(stderr, "error: core/target open (%s): %s\n", o->profiles[pi].name, why);
-            ok = false;
+    uint32_t idx = 0;
+    for (uint32_t pi = 0; ok && pi < o->profile_count; pi++) {
+        for (uint32_t gi = 0; ok && gi < o->glass_count; gi++) {
+            ok = open_compare_owner(cap, o, &o->profiles[pi], o->glasses[gi], &owners[idx], &slots[idx]);
+            idx++;
         }
     }
     if (ok) {
-        uint32_t idx = 0;
-        for (uint32_t pi = 0; pi < pcnt; pi++) {
-            const char *bdesc = umber_vulkan_describe(backends[pi]);
-            for (uint32_t gi = 0; gi < o->glass_count; gi++) {
-                format_effective_profile(o->profiles[pi].name, bdesc, o->glasses[gi], labels[idx]);
-                slots[idx] = (umber_autopsy_slot){
-                    .core = cores[pi],
-                    .target = targets[pi],
-                    .options =
-                        {
-                            .rounds = o->rounds,
-                            .warmup = o->warmup,
-                            .warmup_disabled = o->warmup_set && o->warmup == 0,
-                            .top_elements = o->top_elements,
-                            .all_elements = o->all_elements,
-                            .no_primitives = o->no_primitives,
-                            .no_elements = o->no_elements,
-                            .seed = o->seed,
-                            .glass = o->glasses[gi],
-                            .filter =
-                                {
-                                    .without_kinds = o->without_kinds,
-                                    .only_kinds = o->only_kinds,
-                                    .without_elements = o->without_elems,
-                                    .without_element_count = o->without_elem_count,
-                                    .only_elements = o->only_elems,
-                                    .only_element_count = o->only_elem_count,
-                                },
-                            .profile_name = labels[idx],
-                            .backend_desc = bdesc,
-                            .gpu_clock_path = o->gpu_clock_path,
-                        },
-                };
-                idx++;
-            }
-        }
         ok = umber_autopsy_run_interleaved(slots, total, cap, runs, why, sizeof why) == 1;
         if (!ok) {
             fprintf(stderr, "error: interleaved autopsy run: %s\n", why);
         }
     }
-    for (uint32_t pi = 0; pi < pcnt; pi++) {
-        umber_target_close(targets[pi]);
-        umber_close(cores[pi]);
-        if (backends[pi] != NULL) {
-            uint32_t errs = 0, warns = 0;
-            umber_vulkan_validation(backends[pi], &errs, &warns);
-            umber_backend_close(backends[pi]);
-            if (o->validation && (errs > 0 || warns > 0)) {
-                fprintf(stderr, "error: Vulkan validation reported %u errors, %u warnings\n", errs, warns);
-                ok = false;
-            }
-        }
-    }
+    close_compare_owners(owners, total, o->validation, &ok);
     *done_out = ok ? total : 0;
     if (!ok) {
         for (uint32_t i = 0; i < total; i++) {

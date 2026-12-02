@@ -153,10 +153,46 @@ performance changes.
   `--profile vk13|vk11|custom`, `--compat-flags MASK`, `--cpu`, `--cpu-lenses`, `--validation`,
   and repeatable `--without prim=KIND|element=ID` / `--only prim=KIND|element=ID`.
 - `umber-autopsy compare [options] CAPTURE.umbf` — runs the capture across `--profiles P1,P2,...`
-  and `--glasses G1,G2,...` and prints a side-by-side table plus diffs against the first run.
+  and `--glasses G1,G2,...` (interleaved by round by default, or one row at a time with
+  `--sequential`) and prints a side-by-side table plus diffs against the first run.
 - `umber-autopsy diff BASE.json CANDIDATE.json [--json OUT.json]` — compares two saved JSON reports.
 - `umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N]` — generates a
   self-contained synthetic multi-primitive UI capture.
+
+### Interleaved comparison ownership and residency
+
+`umber_autopsy_run_interleaved` interleaves measurement rounds across slots (shuffled
+deterministically per round while keeping per-slot warmup and full/floor pairing) to mitigate
+thermal and frequency drift across compared configurations. Caller-supplied `umber_autopsy_slot`
+entries may share a `core` and `target` when shared renderer state is intended, but shared slots
+share writable backend state (including per-frame-slot Vulkan lens scratch images) and live backend
+residency: alternating glass tiers with different scratch extents on one backend can recreate
+scratch images during measured draws and carry retained lens scratch into a `fallback` slot's
+`memory_allocated` snapshot. Passing a separately owned backend, core, and offscreen target per
+slot is the caller contract for measuring each tier's steady-state cost and residency in isolation.
+
+In default interleaved mode, `umber-autopsy compare` opens one Vulkan backend (with two frames in
+flight), one `umber` core, and one offscreen target per `(profile, glass)` matrix row before
+profiling, passes all slots in profile-major order to `umber_autopsy_run_interleaved`, emits
+reports and base-row diffs in profile-major order, and releases every initialized owner in
+`target`, `core`, `backend` order on both success and failure (including partial matrix
+initialization, measurement failure, and validation failure). Ownership is bounded by the CLI
+matrix limits of up to 8 profiles and 3 glass tiers per profile (at most 24 concurrent backends,
+each with two foreground frame slots; single-tier comparisons open one backend per profile). With
+`--sequential`, each `(profile, glass)` row runs with its own isolated backend, core, and target
+and releases them before opening the next row.
+
+Isolating each interleaved row trades higher concurrent process memory and setup cost for isolated
+per-row residency and steady-state measurements; it does not reduce total process memory and
+implies no hardware timing gain or lower latency. On a reference 96x96 single-lens capture under
+software Vulkan (`llvmpipe` with validation, two frames in flight), an interleaved three-tier
+(`full`, `reduced`, `fallback`) single-profile comparison isolates each row's live backend snapshot
+(4,493,312 B for `full`, 4,455,424 B for `reduced`, and 4,362,240 B for `fallback`, eliminating
+112,128 B of retained lens scratch carryover on `fallback`), while aggregate live backend snapshots
+sum to 13,310,976 B across the three owners, combined peak live lens scratch rises by 93,184 B
+(224,256 B vs 131,072 B with one shared owner), and peak process RSS rises to ~213 MiB (~218,116
+KiB) versus ~127 MiB (~129,904 KiB) with one shared owner; exact figures vary with driver, capture
+geometry, and matrix size.
 
 ## Android `arm64-v8a` cross-build
 
