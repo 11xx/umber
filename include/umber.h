@@ -506,6 +506,39 @@ int umber_backend_lost(umber_backend *backend);
 int umber_backend_query_info(const umber_backend *backend, umber_backend_info *out);
 /* Convenience wrapper querying the backend attached to core G; returns 0 if G has no backend or args are NULL. */
 int umber_query_backend_info(const umber *g, umber_backend_info *out);
+
+typedef enum umber_device_kind {
+    UMBER_DEVICE_UNKNOWN = 0,
+    UMBER_DEVICE_DISCRETE_GPU,
+    UMBER_DEVICE_INTEGRATED_GPU,
+    UMBER_DEVICE_VIRTUAL_GPU,
+    UMBER_DEVICE_CPU,
+    UMBER_DEVICE_OTHER,
+} umber_device_kind;
+
+typedef enum umber_device_id_flag {
+    UMBER_DEVICE_ID_DRM_PRIMARY = 1u << 0, /* drm_primary_major / drm_primary_minor valid */
+    UMBER_DEVICE_ID_DRM_RENDER = 1u << 1, /* drm_render_major / drm_render_minor valid */
+    UMBER_DEVICE_ID_PCI_BDF = 1u << 2, /* pci_domain / pci_bus / pci_device / pci_function valid */
+} umber_device_id_flag;
+
+/* Kernel-level identity of the active rendering device; generation is 0 when inactive. */
+typedef struct umber_device_identity {
+    uint64_t generation; /* monotonic non-zero device generation on this backend */
+    umber_device_kind kind;
+    uint32_t flags; /* umber_device_id_flag bitmask */
+    int64_t drm_primary_major;
+    int64_t drm_primary_minor;
+    int64_t drm_render_major;
+    int64_t drm_render_minor;
+    uint32_t pci_domain;
+    uint32_t pci_bus;
+    uint32_t pci_device;
+    uint32_t pci_function;
+} umber_device_identity;
+
+/* Writes G's active rendering device identity into *OUT; returns 1 if available, else 0 leaving *OUT zeroed. */
+int umber_device_info(const umber *g, umber_device_identity *out);
 /* Resizes TARGET to W x H pixels without blocking; returns 0 on failure. */
 int umber_target_resize(umber_target *target, int w, int h);
 /* Writes TARGET's current pixel dimensions into *W and *H. */

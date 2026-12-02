@@ -757,6 +757,20 @@ int umber_query_backend_info(const umber *g, umber_backend_info *out) {
     }
     return umber_backend_query_info(g->backend, out);
 }
+int umber_device_info(const umber *g, umber_device_identity *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+    }
+    if (g == NULL || out == NULL || g->backend == NULL || g->backend->ops == NULL ||
+        g->backend->ops->device_identity == NULL) {
+        return 0;
+    }
+    if (!g->backend->ops->device_identity(g->backend, out) || out->generation == 0) {
+        memset(out, 0, sizeof *out);
+        return 0;
+    }
+    return 1;
+}
 
 void umber_target_close(umber_target *t) {
     if (t != NULL) {

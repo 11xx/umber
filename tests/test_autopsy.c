@@ -1,13 +1,16 @@
 /* Tests for .umbf capture round-trip/validation, Vulkan compat_flags parity,
  * finer lens pass timestamps, per-kind telemetry, autopsy ablation, JSON and diff.
  * Usage: test_autopsy FONT.ttf SCRATCH_DIR [ICD_LIBRARY] */
+#define _POSIX_C_SOURCE 200809L
 #include "autopsy.h"
 #include "backend.h"
 #include "umber.h"
 #include "umber_vulkan.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
@@ -15,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define RGBA(r, g, b, a) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | (uint32_t)(a) << 24)
 
@@ -1133,6 +1138,15 @@ typedef struct mock_backend {
     const char *clock_script_path;
     const char *clock_script[6];
     uint32_t clock_step;
+    bool has_identity;
+    umber_device_identity identity;
+    const char *unlink_path;
+    uint32_t unlink_at_frame;
+    uint32_t watch_frame_calls;
+    bool mutate_on_finish;
+    uint32_t mutate_at_finish;
+    uint32_t watch_finish_calls;
+    umber_device_identity mutated_identity;
     uint64_t override_fill_pixels;
     uint64_t call_idx;
     uint64_t last_gpu_ns;
@@ -1308,6 +1322,13 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
     rec->cpu_ns[UMBER_SPAN_RECORD] = cpu;
     m->last_gpu_ns = gpu;
     m->last_is_watch = (t == m->watch_target);
+    if (m->last_is_watch) {
+        m->watch_frame_calls++;
+        if (m->unlink_path != NULL && m->watch_frame_calls == m->unlink_at_frame) {
+            assert(unlink(m->unlink_path) == 0);
+            m->unlink_path = NULL;
+        }
+    }
     m->last_pass_count = 1;
     snprintf(m->last_passes[0].name, sizeof m->last_passes[0].name, "main");
     m->last_passes[0].element = 0;
@@ -1349,6 +1370,22 @@ static int mock_finish(umber_backend *b, umber_record *rec) {
             memcpy(rec->passes, m->last_passes, m->last_pass_count * sizeof *rec->passes);
         }
     }
+    if (m->last_is_watch) {
+        m->watch_finish_calls++;
+        if (m->mutate_on_finish && m->watch_finish_calls == m->mutate_at_finish) {
+            m->identity = m->mutated_identity;
+            m->mutate_on_finish = false;
+        }
+    }
+    return 1;
+}
+static int mock_device_identity(umber_backend *b, umber_device_identity *out) {
+    mock_backend *m = (mock_backend *)b;
+    if (!m->has_identity || m->identity.generation == 0) {
+        memset(out, 0, sizeof *out);
+        return 0;
+    }
+    *out = m->identity;
     return 1;
 }
 static int mock_prepare(umber_backend *b, const umber_plan *plan) {
@@ -1382,6 +1419,7 @@ static const umber_backend_ops MOCK_OPS = {
     .finish = mock_finish,
     .prepare = mock_prepare,
     .memory = mock_memory,
+    .device_identity = mock_device_identity,
     .error = mock_error,
     .destroy = mock_destroy,
 };
@@ -6084,6 +6122,976 @@ static void test_face_blob_deduplication(const char *font_path, const char *dir)
     printf("test_face_blob_deduplication OK (6x %zu B -> %ld B)\n", font_size, six_file_sz);
 }
 
+typedef struct vk_clock_inject_cfg {
+    bool active;
+    VkPhysicalDeviceType device_type;
+    uint32_t api_version; /* 0 keeps real lavapipe apiVersion */
+    bool adv_drm;
+    bool has_primary;
+    int64_t primary_major;
+    int64_t primary_minor;
+    bool has_render;
+    int64_t render_major;
+    int64_t render_minor;
+    bool adv_pci;
+    uint32_t pci_domain;
+    uint32_t pci_bus;
+    uint32_t pci_device;
+    uint32_t pci_function;
+} vk_clock_inject_cfg;
+
+static struct {
+    void *lib;
+    PFN_vkGetInstanceProcAddr real_gipa;
+    PFN_vkEnumerateDeviceExtensionProperties real_enum_ext;
+    PFN_vkGetPhysicalDeviceProperties real_props;
+    PFN_vkGetPhysicalDeviceProperties2 real_props2;
+    PFN_vkGetDeviceProcAddr real_gdpa;
+    PFN_vkQueueSubmit real_submit;
+    PFN_vkQueueSubmit2 real_submit2;
+    vk_clock_inject_cfg cfg;
+    bool has_recovery_cfg;
+    vk_clock_inject_cfg recovery_cfg;
+    uint32_t lost_after_submits;
+    uint32_t lost_injected;
+} g_clk_vk;
+
+static void clk_vk_load_real(void) {
+    if (g_clk_vk.real_gipa != NULL) {
+        return;
+    }
+    g_clk_vk.lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    assert(g_clk_vk.lib != NULL);
+    g_clk_vk.real_gipa = (PFN_vkGetInstanceProcAddr)dlsym(g_clk_vk.lib, "vkGetInstanceProcAddr");
+    assert(g_clk_vk.real_gipa != NULL);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL clk_vk_enum_dev_ext(VkPhysicalDevice phys, const char *layer, uint32_t *count,
+                                                          VkExtensionProperties *props) {
+    assert(g_clk_vk.real_enum_ext != NULL);
+    if (!g_clk_vk.cfg.active || layer != NULL) {
+        return g_clk_vk.real_enum_ext(phys, layer, count, props);
+    }
+    uint32_t real_n = 0;
+    VkResult r = g_clk_vk.real_enum_ext(phys, NULL, &real_n, NULL);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    VkExtensionProperties *tmp = real_n > 0 ? calloc(real_n, sizeof *tmp) : NULL;
+    assert(real_n == 0 || tmp != NULL);
+    uint32_t got = real_n;
+    if (real_n > 0) {
+        r = g_clk_vk.real_enum_ext(phys, NULL, &got, tmp);
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+            free(tmp);
+            return r;
+        }
+    }
+    bool need_drm = g_clk_vk.cfg.adv_drm;
+    bool need_pci = g_clk_vk.cfg.adv_pci;
+    for (uint32_t i = 0; i < got; i++) {
+        if (strcmp(tmp[i].extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) == 0) {
+            need_drm = false;
+        }
+        if (strcmp(tmp[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) == 0) {
+            need_pci = false;
+        }
+    }
+    uint32_t extra = (need_drm ? 1u : 0u) + (need_pci ? 1u : 0u);
+    uint32_t total = got + extra;
+    if (props == NULL) {
+        *count = total;
+        free(tmp);
+        return VK_SUCCESS;
+    }
+    uint32_t cap = *count;
+    uint32_t out_n = 0;
+    for (uint32_t i = 0; i < got && out_n < cap; i++) {
+        props[out_n++] = tmp[i];
+    }
+    free(tmp);
+    if (need_drm && out_n < cap) {
+        memset(&props[out_n], 0, sizeof props[out_n]);
+        snprintf(props[out_n].extensionName, sizeof props[out_n].extensionName, "%s",
+                 VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
+        props[out_n].specVersion = 1;
+        out_n++;
+    }
+    if (need_pci && out_n < cap) {
+        memset(&props[out_n], 0, sizeof props[out_n]);
+        snprintf(props[out_n].extensionName, sizeof props[out_n].extensionName, "%s",
+                 VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+        props[out_n].specVersion = 2;
+        out_n++;
+    }
+    *count = out_n;
+    return out_n < total ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL clk_vk_get_props(VkPhysicalDevice phys, VkPhysicalDeviceProperties *props) {
+    assert(g_clk_vk.real_props != NULL);
+    g_clk_vk.real_props(phys, props);
+    if (g_clk_vk.cfg.active) {
+        props->deviceType = g_clk_vk.cfg.device_type;
+        if (g_clk_vk.cfg.api_version != 0) {
+            props->apiVersion = g_clk_vk.cfg.api_version;
+        }
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL clk_vk_get_props2(VkPhysicalDevice phys, VkPhysicalDeviceProperties2 *props2) {
+    assert(g_clk_vk.real_props2 != NULL);
+    if (!g_clk_vk.cfg.active) {
+        g_clk_vk.real_props2(phys, props2);
+        return;
+    }
+    VkPhysicalDeviceDrmPropertiesEXT *drm = NULL;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT *pci = NULL;
+    void *orig_next = props2->pNext;
+    VkBaseOutStructure *saved_nodes[16];
+    void *saved_next[16];
+    size_t saved_n = 0;
+    VkBaseOutStructure *prev = (VkBaseOutStructure *)props2;
+    VkBaseOutStructure *cur = (VkBaseOutStructure *)props2->pNext;
+    while (cur != NULL) {
+        assert(saved_n < 16);
+        saved_nodes[saved_n] = cur;
+        saved_next[saved_n] = cur->pNext;
+        saved_n++;
+        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT) {
+            drm = (VkPhysicalDeviceDrmPropertiesEXT *)cur;
+            prev->pNext = cur->pNext;
+            cur = (VkBaseOutStructure *)cur->pNext;
+            continue;
+        }
+        if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT) {
+            pci = (VkPhysicalDevicePCIBusInfoPropertiesEXT *)cur;
+            prev->pNext = cur->pNext;
+            cur = (VkBaseOutStructure *)cur->pNext;
+            continue;
+        }
+        prev = cur;
+        cur = (VkBaseOutStructure *)cur->pNext;
+    }
+    g_clk_vk.real_props2(phys, props2);
+    props2->pNext = orig_next;
+    for (size_t i = 0; i < saved_n; i++) {
+        saved_nodes[i]->pNext = saved_next[i];
+    }
+    props2->properties.deviceType = g_clk_vk.cfg.device_type;
+    if (g_clk_vk.cfg.api_version != 0) {
+        props2->properties.apiVersion = g_clk_vk.cfg.api_version;
+    }
+    if (drm != NULL) {
+        drm->hasPrimary = g_clk_vk.cfg.has_primary ? VK_TRUE : VK_FALSE;
+        drm->primaryMajor = g_clk_vk.cfg.primary_major;
+        drm->primaryMinor = g_clk_vk.cfg.primary_minor;
+        drm->hasRender = g_clk_vk.cfg.has_render ? VK_TRUE : VK_FALSE;
+        drm->renderMajor = g_clk_vk.cfg.render_major;
+        drm->renderMinor = g_clk_vk.cfg.render_minor;
+    }
+    if (pci != NULL) {
+        pci->pciDomain = g_clk_vk.cfg.pci_domain;
+        pci->pciBus = g_clk_vk.cfg.pci_bus;
+        pci->pciDevice = g_clk_vk.cfg.pci_device;
+        pci->pciFunction = g_clk_vk.cfg.pci_function;
+    }
+}
+
+static bool clk_vk_trigger_loss(void) {
+    if (g_clk_vk.lost_after_submits == 0) {
+        return false;
+    }
+    g_clk_vk.lost_after_submits--;
+    if (g_clk_vk.lost_after_submits > 0) {
+        return false;
+    }
+    if (g_clk_vk.has_recovery_cfg) {
+        g_clk_vk.cfg = g_clk_vk.recovery_cfg;
+        g_clk_vk.has_recovery_cfg = false;
+    }
+    g_clk_vk.lost_injected++;
+    return true;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL clk_vk_queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits,
+                                                         VkFence fence) {
+    if (clk_vk_trigger_loss()) {
+        return VK_ERROR_DEVICE_LOST;
+    }
+    assert(g_clk_vk.real_submit != NULL);
+    return g_clk_vk.real_submit(queue, count, submits, fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL clk_vk_queue_submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits,
+                                                          VkFence fence) {
+    if (clk_vk_trigger_loss()) {
+        return VK_ERROR_DEVICE_LOST;
+    }
+    assert(g_clk_vk.real_submit2 != NULL);
+    return g_clk_vk.real_submit2(queue, count, submits, fence);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL clk_vk_get_dev_proc(VkDevice dev, const char *name) {
+    assert(g_clk_vk.real_gdpa != NULL);
+    PFN_vkVoidFunction real = g_clk_vk.real_gdpa(dev, name);
+    if (real != NULL && (strcmp(name, "vkQueueSubmit2") == 0 || strcmp(name, "vkQueueSubmit2KHR") == 0)) {
+        g_clk_vk.real_submit2 = (PFN_vkQueueSubmit2)real;
+        return (PFN_vkVoidFunction)clk_vk_queue_submit2;
+    }
+    return real;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL clk_vk_get_inst_proc(VkInstance inst, const char *name) {
+    clk_vk_load_real();
+    PFN_vkVoidFunction real = g_clk_vk.real_gipa(inst, name);
+    if (inst == VK_NULL_HANDLE || real == NULL) {
+        return real;
+    }
+    if (strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0) {
+        g_clk_vk.real_enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)real;
+        return (PFN_vkVoidFunction)clk_vk_enum_dev_ext;
+    }
+    if (strcmp(name, "vkGetPhysicalDeviceProperties") == 0) {
+        g_clk_vk.real_props = (PFN_vkGetPhysicalDeviceProperties)real;
+        return (PFN_vkVoidFunction)clk_vk_get_props;
+    }
+    if (strcmp(name, "vkGetPhysicalDeviceProperties2") == 0) {
+        g_clk_vk.real_props2 = (PFN_vkGetPhysicalDeviceProperties2)real;
+        return (PFN_vkVoidFunction)clk_vk_get_props2;
+    }
+    if (strcmp(name, "vkGetDeviceProcAddr") == 0) {
+        g_clk_vk.real_gdpa = (PFN_vkGetDeviceProcAddr)real;
+        return (PFN_vkVoidFunction)clk_vk_get_dev_proc;
+    }
+    if (strcmp(name, "vkQueueSubmit") == 0) {
+        g_clk_vk.real_submit = (PFN_vkQueueSubmit)real;
+        return (PFN_vkVoidFunction)clk_vk_queue_submit;
+    }
+    return real;
+}
+
+static void rm_tree_contents(const char *dir) {
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0 ||
+            strcmp(ent->d_name, ".umber-synthetic-sysfs") == 0) {
+            continue;
+        }
+        char child[1024];
+        int n = snprintf(child, sizeof child, "%s/%s", dir, ent->d_name);
+        assert(n > 0 && (size_t)n < sizeof child);
+        struct stat st;
+        assert(lstat(child, &st) == 0);
+        if (S_ISDIR(st.st_mode)) {
+            rm_tree_contents(child);
+            assert(rmdir(child) == 0);
+        } else {
+            assert(unlink(child) == 0);
+        }
+    }
+    closedir(d);
+}
+
+static void mk_dir_p(const char *path) {
+    char tmp[1024];
+    int n = snprintf(tmp, sizeof tmp, "%s", path);
+    assert(n > 0 && (size_t)n < sizeof tmp);
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0700) != 0) {
+                assert(errno == EEXIST);
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0700) != 0) {
+        assert(errno == EEXIST);
+    }
+}
+
+static void mk_link(const char *target, const char *link_path) {
+    assert(symlink(target, link_path) == 0);
+}
+
+static void reset_synth_sysfs(void) {
+    assert(access("/sys/.umber-synthetic-sysfs", F_OK) == 0);
+    rm_tree_contents("/sys");
+    mk_dir_p("/sys/class/drm");
+    mk_dir_p("/sys/class/devfreq");
+    mk_dir_p("/sys/class/kgsl");
+    mk_dir_p("/sys/bus/pci/devices");
+    mk_dir_p("/sys/dev/char");
+    mk_dir_p("/sys/kernel/gpu");
+    mk_dir_p("/sys/devices/pci0000:00/0000:00:02.0");
+    mk_dir_p("/sys/devices/pci0000:00/0000:00:03.0");
+    mk_link("../../../bus/pci", "/sys/devices/pci0000:00/0000:00:02.0/subsystem");
+    mk_link("../../../bus/pci", "/sys/devices/pci0000:00/0000:00:03.0/subsystem");
+    mk_link("../../../devices/pci0000:00/0000:00:02.0", "/sys/bus/pci/devices/0000:00:02.0");
+    mk_link("../../../devices/pci0000:00/0000:00:03.0", "/sys/bus/pci/devices/0000:00:03.0");
+    write_small_text("/sys/kernel/gpu/gpu_clock", "1093000000\n");
+}
+
+static void add_drm_nodes(const char *bdf, int card_idx, int render_minor, const char *gt_freq) {
+    char card_dir[256], rend_dir[256], buf[320], link[256];
+    snprintf(card_dir, sizeof card_dir, "/sys/devices/pci0000:00/%s/drm/card%d", bdf, card_idx);
+    snprintf(rend_dir, sizeof rend_dir, "/sys/devices/pci0000:00/%s/drm/renderD%d", bdf, render_minor);
+    mk_dir_p(card_dir);
+    mk_dir_p(rend_dir);
+
+    snprintf(buf, sizeof buf, "%s/dev", card_dir);
+    char devtxt[32];
+    snprintf(devtxt, sizeof devtxt, "226:%d\n", card_idx);
+    write_small_text(buf, devtxt);
+    snprintf(buf, sizeof buf, "%s/device", card_dir);
+    snprintf(link, sizeof link, "/sys/devices/pci0000:00/%s", bdf);
+    mk_link(link, buf);
+    snprintf(buf, sizeof buf, "%s/subsystem", card_dir);
+    mk_link("/sys/class/drm", buf);
+    if (gt_freq != NULL) {
+        snprintf(buf, sizeof buf, "%s/gt_act_freq_mhz", card_dir);
+        write_small_text(buf, gt_freq);
+    }
+
+    snprintf(buf, sizeof buf, "%s/dev", rend_dir);
+    snprintf(devtxt, sizeof devtxt, "226:%d\n", render_minor);
+    write_small_text(buf, devtxt);
+    snprintf(buf, sizeof buf, "%s/device", rend_dir);
+    mk_link(link, buf);
+    snprintf(buf, sizeof buf, "%s/subsystem", rend_dir);
+    mk_link("/sys/class/drm", buf);
+
+    snprintf(buf, sizeof buf, "/sys/dev/char/226:%d", card_idx);
+    mk_link(card_dir, buf);
+    snprintf(buf, sizeof buf, "/sys/dev/char/226:%d", render_minor);
+    mk_link(rend_dir, buf);
+    snprintf(buf, sizeof buf, "/sys/class/drm/card%d", card_idx);
+    mk_link(card_dir, buf);
+    snprintf(buf, sizeof buf, "/sys/class/drm/renderD%d", render_minor);
+    mk_link(rend_dir, buf);
+}
+
+static void assert_clock_mhz_and_cycles(const umber_autopsy_report *r, double expected_mhz) {
+    assert(r->gpu_available && r->full.gpu.p50_ns > 0.0);
+    assert(r->clock_available && r->paired_cycles && r->scene_cycles_available && !r->dvfs_drift);
+    assert(fabs(r->gpu_clock_p50_mhz - expected_mhz) < 1e-6);
+    assert(fabs(r->gpu_clock_min_mhz - expected_mhz) < 1e-6);
+    assert(fabs(r->gpu_clock_max_mhz - expected_mhz) < 1e-6);
+    double expected_full = r->full.gpu.p50_ns * expected_mhz / 1000.0;
+    assert(fabs(r->full_gpu_cycles - expected_full) <= 0.01);
+}
+
+static void assert_clock_unavailable(const umber_autopsy_report *r, bool expect_gpu) {
+    assert(r->gpu_available == expect_gpu);
+    assert(r->full.cpu.p50_ns > 0.0);
+    assert(!r->clock_available && !r->paired_cycles && !r->scene_cycles_available && !r->dvfs_drift);
+    assert(r->gpu_clock_p50_mhz == 0.0 && r->full_gpu_cycles == 0.0 && r->scene_gpu_cycles == 0.0);
+}
+
+typedef struct clk_vk_owner {
+    umber_backend *backend;
+    umber *core;
+    umber_target *target;
+} clk_vk_owner;
+
+static clk_vk_owner open_clk_vk_owner(const vk_clock_inject_cfg *cfg, bool cpu, bool cpu_retry, uint32_t compat) {
+    char why[512] = "";
+    g_clk_vk.cfg = *cfg;
+    umber_vulkan_options vo = {
+        .frames_in_flight = 2,
+        .cpu = cpu,
+        .cpu_retry = cpu_retry,
+        .compat_flags = compat,
+        .get_instance_proc_addr = clk_vk_get_inst_proc,
+    };
+    clk_vk_owner o = {0};
+    o.backend = umber_vulkan_open(&vo, why, sizeof why);
+    if (o.backend == NULL) {
+        fprintf(stderr, "open_clk_vk_owner backend failed: %s\n", why);
+        abort();
+    }
+    o.core = umber_open(o.backend, NULL, 0, why, sizeof why);
+    o.target = umber_offscreen_target(o.backend, 64, 64, why, sizeof why);
+    assert(o.core != NULL && o.target != NULL);
+    return o;
+}
+
+static void close_clk_vk_owner(clk_vk_owner *o) {
+    umber_target_close(o->target);
+    umber_close(o->core);
+    umber_backend_close(o->backend);
+    memset(o, 0, sizeof *o);
+}
+
+static void test_clock_device_proof_positive(const umber_capture *cap) {
+    char why[512] = "";
+    unsetenv("UMBER_AUTOPSY_GPU_CLOCK_PATH");
+
+    /* 1. DRM primary+render gt_act_freq_mhz: normal order, inverted card indices + enumeration precedence,
+     * separate interleaved owners, forced Vulkan 1.1, DRM render-only, and PCI BDF-only. */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:02.0", 0, 128, "733\n");
+    add_drm_nodes("0000:00:03.0", 1, 129, "1291\n");
+
+    vk_clock_inject_cfg dev_a = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 0,
+        .has_render = true, .render_major = 226, .render_minor = 128,
+        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 2, .pci_function = 0,
+    };
+    vk_clock_inject_cfg dev_b_vk11 = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, .api_version = VK_API_VERSION_1_1,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 1,
+        .has_render = true, .render_major = 226, .render_minor = 129,
+        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 3, .pci_function = 0,
+    };
+    clk_vk_owner oa = open_clk_vk_owner(&dev_a, false, false, 0);
+    clk_vk_owner ob = open_clk_vk_owner(&dev_b_vk11, false, false, UMBER_VULKAN_COMPAT_VK11);
+    umber_device_identity ida = {0}, idb = {0};
+    assert(umber_device_info(oa.core, &ida) == 1 && ida.generation == 1 && ida.kind == UMBER_DEVICE_DISCRETE_GPU);
+    assert(umber_device_info(ob.core, &idb) == 1 && idb.generation == 1 && idb.kind == UMBER_DEVICE_INTEGRATED_GPU);
+    umber_autopsy_slot slots[2] = {
+        {.core = oa.core, .target = oa.target,
+         .options = {.rounds = 3, .warmup = 1, .seed = 7, .no_primitives = true, .no_elements = true,
+                     .profile_name = "devA-vk13"}},
+        {.core = ob.core, .target = ob.target,
+         .options = {.rounds = 3, .warmup = 1, .seed = 7, .no_primitives = true, .no_elements = true,
+                     .profile_name = "devB-vk11"}},
+    };
+    umber_autopsy_report reps[2] = {0};
+    assert(umber_autopsy_run_interleaved(slots, 2, cap, reps, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&reps[0], 733.0);
+    assert_clock_mhz_and_cycles(&reps[1], 1291.0);
+    umber_autopsy_free(&reps[0]);
+    umber_autopsy_free(&reps[1]);
+    close_clk_vk_owner(&oa);
+    close_clk_vk_owner(&ob);
+
+    /* Invert card indices so 1291 MHz (0000:00:03.0) is card0/226:0 (first in enumeration) and 733 MHz is card1. */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:03.0", 0, 128, "1291\n");
+    add_drm_nodes("0000:00:02.0", 1, 129, "733\n");
+
+    vk_clock_inject_cfg inv_a = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 1,
+        .has_render = true, .render_major = 226, .render_minor = 129,
+    };
+    vk_clock_inject_cfg inv_b = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api_version = VK_API_VERSION_1_1,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 0,
+        .has_render = true, .render_major = 226, .render_minor = 128,
+    };
+    oa = open_clk_vk_owner(&inv_a, false, false, 0);
+    ob = open_clk_vk_owner(&inv_b, false, false, UMBER_VULKAN_COMPAT_VK11);
+    slots[0].core = oa.core;
+    slots[0].target = oa.target;
+    slots[1].core = ob.core;
+    slots[1].target = ob.target;
+    assert(umber_autopsy_run_interleaved(slots, 2, cap, reps, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&reps[0], 733.0);
+    assert_clock_mhz_and_cycles(&reps[1], 1291.0);
+    umber_autopsy_free(&reps[0]);
+    umber_autopsy_free(&reps[1]);
+    close_clk_vk_owner(&oa);
+    close_clk_vk_owner(&ob);
+
+    /* DRM render-only (no primary) and PCI BDF-only (no DRM extension) under inverted card indices. */
+    vk_clock_inject_cfg render_only_a = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true, .has_primary = false, .has_render = true, .render_major = 226, .render_minor = 129,
+    };
+    vk_clock_inject_cfg pci_only_a = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 2, .pci_function = 0,
+    };
+    oa = open_clk_vk_owner(&render_only_a, false, false, 0);
+    ob = open_clk_vk_owner(&pci_only_a, false, false, UMBER_VULKAN_COMPAT_VK11);
+    slots[0].core = oa.core;
+    slots[0].target = oa.target;
+    slots[1].core = ob.core;
+    slots[1].target = ob.target;
+    assert(umber_autopsy_run_interleaved(slots, 2, cap, reps, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&reps[0], 733.0);
+    assert_clock_mhz_and_cycles(&reps[1], 733.0);
+    umber_autopsy_free(&reps[0]);
+    umber_autopsy_free(&reps[1]);
+    close_clk_vk_owner(&oa);
+    close_clk_vk_owner(&ob);
+
+    /* 2. pp_dpm_sclk resolver family (inverted card order, PCI BDF + DRM). */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:03.0", 0, 128, NULL);
+    add_drm_nodes("0000:00:02.0", 1, 129, NULL);
+    write_small_text("/sys/devices/pci0000:00/0000:00:02.0/pp_dpm_sclk", "0: 300Mhz \n1: 733Mhz *\n");
+    write_small_text("/sys/devices/pci0000:00/0000:00:03.0/pp_dpm_sclk", "0: 500Mhz \n1: 1291Mhz *\n");
+    vk_clock_inject_cfg pci_only_b = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 3, .pci_function = 0,
+    };
+    oa = open_clk_vk_owner(&pci_only_a, false, false, 0);
+    ob = open_clk_vk_owner(&pci_only_b, false, false, 0);
+    slots[0].core = oa.core;
+    slots[0].target = oa.target;
+    slots[1].core = ob.core;
+    slots[1].target = ob.target;
+    assert(umber_autopsy_run_interleaved(slots, 2, cap, reps, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&reps[0], 733.0);
+    assert_clock_mhz_and_cycles(&reps[1], 1291.0);
+    umber_autopsy_free(&reps[0]);
+    umber_autopsy_free(&reps[1]);
+    close_clk_vk_owner(&oa);
+    close_clk_vk_owner(&ob);
+
+    /* 3. devfreq resolver family: name-matched unrelated and common-parent entries are ignored;
+     * exact topology link to gpu_dev wins. */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:03.0", 0, 128, NULL);
+    add_drm_nodes("0000:00:02.0", 1, 129, NULL);
+    mk_dir_p("/sys/devices/pci0000:00/0000:00:03.0/devfreq/0000-gpu");
+    mk_link("/sys/devices/pci0000:00/0000:00:03.0", "/sys/devices/pci0000:00/0000:00:03.0/devfreq/0000-gpu/device");
+    write_small_text("/sys/devices/pci0000:00/0000:00:03.0/devfreq/0000-gpu/cur_freq", "1291000000\n");
+    mk_link("/sys/devices/pci0000:00/0000:00:03.0/devfreq/0000-gpu", "/sys/class/devfreq/0000-gpu");
+
+    mk_dir_p("/sys/devices/pci0000:00/devfreq/0001-gpu-parent");
+    mk_link("/sys/devices/pci0000:00", "/sys/devices/pci0000:00/devfreq/0001-gpu-parent/device");
+    write_small_text("/sys/devices/pci0000:00/devfreq/0001-gpu-parent/cur_freq", "999000000\n");
+    mk_link("/sys/devices/pci0000:00/devfreq/0001-gpu-parent", "/sys/class/devfreq/0001-gpu-parent");
+
+    mk_dir_p("/sys/devices/pci0000:00/0000:00:02.0/devfreq/zzz-target");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0", "/sys/devices/pci0000:00/0000:00:02.0/devfreq/zzz-target/device");
+    write_small_text("/sys/devices/pci0000:00/0000:00:02.0/devfreq/zzz-target/cur_freq", "733000000\n");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0/devfreq/zzz-target", "/sys/class/devfreq/zzz-target");
+
+    oa = open_clk_vk_owner(&inv_a, false, false, 0);
+    ob = open_clk_vk_owner(&inv_b, false, false, 0);
+    slots[0].core = oa.core;
+    slots[0].target = oa.target;
+    slots[1].core = ob.core;
+    slots[1].target = ob.target;
+    assert(umber_autopsy_run_interleaved(slots, 2, cap, reps, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&reps[0], 733.0);
+    assert_clock_mhz_and_cycles(&reps[1], 1291.0);
+    umber_autopsy_free(&reps[0]);
+    umber_autopsy_free(&reps[1]);
+    close_clk_vk_owner(&oa);
+    close_clk_vk_owner(&ob);
+
+    /* 4. KGSL resolver family: devfreq/cur_freq (including deduplicated /sys/class/devfreq alias) and gpuclk. */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:03.0", 0, 128, NULL);
+    add_drm_nodes("0000:00:02.0", 1, 129, NULL);
+    mk_dir_p("/sys/devices/pci0000:00/0000:00:03.0/kgsl/kgsl-3d0/devfreq");
+    mk_link("/sys/devices/pci0000:00/0000:00:03.0", "/sys/devices/pci0000:00/0000:00:03.0/kgsl/kgsl-3d0/device");
+    mk_link("/sys/devices/pci0000:00/0000:00:03.0",
+            "/sys/devices/pci0000:00/0000:00:03.0/kgsl/kgsl-3d0/devfreq/device");
+    write_small_text("/sys/devices/pci0000:00/0000:00:03.0/kgsl/kgsl-3d0/devfreq/cur_freq", "1291000000\n");
+    mk_link("/sys/devices/pci0000:00/0000:00:03.0/kgsl/kgsl-3d0", "/sys/class/kgsl/kgsl-3d0");
+
+    mk_dir_p("/sys/devices/pci0000:00/0000:00:02.0/kgsl/kgsl-3d1/devfreq");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0", "/sys/devices/pci0000:00/0000:00:02.0/kgsl/kgsl-3d1/device");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0",
+            "/sys/devices/pci0000:00/0000:00:02.0/kgsl/kgsl-3d1/devfreq/device");
+    write_small_text("/sys/devices/pci0000:00/0000:00:02.0/kgsl/kgsl-3d1/devfreq/cur_freq", "733000000\n");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0/kgsl/kgsl-3d1", "/sys/class/kgsl/kgsl-3d1");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0/kgsl/kgsl-3d1/devfreq", "/sys/class/devfreq/kgsl-alias");
+
+    oa = open_clk_vk_owner(&inv_a, false, false, 0);
+    ob = open_clk_vk_owner(&inv_b, false, false, 0);
+    slots[0].core = oa.core;
+    slots[0].target = oa.target;
+    slots[1].core = ob.core;
+    slots[1].target = ob.target;
+    assert(umber_autopsy_run_interleaved(slots, 2, cap, reps, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&reps[0], 733.0);
+    assert_clock_mhz_and_cycles(&reps[1], 1291.0);
+    umber_autopsy_free(&reps[0]);
+    umber_autopsy_free(&reps[1]);
+
+    /* KGSL gpuclk fallback on matched KGSL endpoint when devfreq/cur_freq is absent. */
+    assert(unlink("/sys/devices/pci0000:00/0000:00:02.0/kgsl/kgsl-3d1/devfreq/cur_freq") == 0);
+    write_small_text("/sys/devices/pci0000:00/0000:00:02.0/kgsl/kgsl-3d1/gpuclk", "733000000\n");
+    umber_autopsy_report kgsl_rep = {0};
+    umber_autopsy_options opts = {.rounds = 3, .warmup = 1, .seed = 7, .no_primitives = true, .no_elements = true};
+    assert(umber_autopsy_run(oa.core, oa.target, cap, &opts, &kgsl_rep, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&kgsl_rep, 733.0);
+    umber_autopsy_free(&kgsl_rep);
+    close_clk_vk_owner(&oa);
+    close_clk_vk_owner(&ob);
+    puts("test_clock_device_proof_positive OK");
+}
+
+static void test_clock_device_proof_refusals_and_overrides(const umber_capture *cap, const char *dir) {
+    char why[512] = "";
+    unsetenv("UMBER_AUTOPSY_GPU_CLOCK_PATH");
+    umber_autopsy_options opts = {.rounds = 3, .warmup = 1, .seed = 7, .no_primitives = true, .no_elements = true};
+
+    /* 1. CPU renderer (even if DRM/PCI props were advertised) and unidentifiable GPU stay unavailable
+     * despite readable DRM, devfreq, KGSL and global clocks. */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:02.0", 0, 128, "733\n");
+    add_drm_nodes("0000:00:03.0", 1, 129, "1291\n");
+    vk_clock_inject_cfg cpu_with_ids = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_CPU,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 0,
+        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 2, .pci_function = 0,
+    };
+    vk_clock_inject_cfg unid_gpu = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+    };
+    clk_vk_owner o = open_clk_vk_owner(&cpu_with_ids, true, false, 0);
+    umber_autopsy_report r = {0};
+    assert(umber_autopsy_run(o.core, o.target, cap, &opts, &r, why, sizeof why) == 1);
+    assert_clock_unavailable(&r, true);
+    umber_autopsy_free(&r);
+    close_clk_vk_owner(&o);
+
+    o = open_clk_vk_owner(&unid_gpu, false, false, 0);
+    assert(umber_autopsy_run(o.core, o.target, cap, &opts, &r, why, sizeof why) == 1);
+    assert_clock_unavailable(&r, true);
+    umber_autopsy_free(&r);
+    close_clk_vk_owner(&o);
+
+    /* 2. Conflicting DRM vs PCI identity -> unavailable. */
+    vk_clock_inject_cfg conflict = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 0,
+        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 3, .pci_function = 0,
+    };
+    o = open_clk_vk_owner(&conflict, false, false, 0);
+    assert(umber_autopsy_run(o.core, o.target, cap, &opts, &r, why, sizeof why) == 1);
+    assert_clock_unavailable(&r, true);
+    umber_autopsy_free(&r);
+    close_clk_vk_owner(&o);
+
+    /* 3. Only global clock + common bus parent devfreq + malformed matched clock -> unavailable. */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:02.0", 0, 128, "malformed\n");
+    add_drm_nodes("0000:00:03.0", 1, 129, "1291\n");
+    mk_dir_p("/sys/devices/pci0000:00/devfreq/parent-gpu");
+    mk_link("/sys/devices/pci0000:00", "/sys/devices/pci0000:00/devfreq/parent-gpu/device");
+    write_small_text("/sys/devices/pci0000:00/devfreq/parent-gpu/cur_freq", "947000000\n");
+    mk_link("/sys/devices/pci0000:00/devfreq/parent-gpu", "/sys/class/devfreq/parent-gpu");
+    vk_clock_inject_cfg dev_a = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 0,
+    };
+    o = open_clk_vk_owner(&dev_a, false, false, 0);
+    assert(umber_autopsy_run(o.core, o.target, cap, &opts, &r, why, sizeof why) == 1);
+    assert_clock_unavailable(&r, true);
+    umber_autopsy_free(&r);
+
+    /* 4. Ambiguous topology: two distinct devfreq instances or two distinct DRM cards on the same gpu_dev. */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:02.0", 0, 128, NULL);
+    mk_dir_p("/sys/devices/pci0000:00/0000:00:02.0/devfreq/df0");
+    mk_dir_p("/sys/devices/pci0000:00/0000:00:02.0/devfreq/df1");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0", "/sys/devices/pci0000:00/0000:00:02.0/devfreq/df0/device");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0", "/sys/devices/pci0000:00/0000:00:02.0/devfreq/df1/device");
+    write_small_text("/sys/devices/pci0000:00/0000:00:02.0/devfreq/df0/cur_freq", "733000000\n");
+    write_small_text("/sys/devices/pci0000:00/0000:00:02.0/devfreq/df1/cur_freq", "1291000000\n");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0/devfreq/df0", "/sys/class/devfreq/df0");
+    mk_link("/sys/devices/pci0000:00/0000:00:02.0/devfreq/df1", "/sys/class/devfreq/df1");
+    assert(umber_autopsy_run(o.core, o.target, cap, &opts, &r, why, sizeof why) == 1);
+    assert_clock_unavailable(&r, true);
+    umber_autopsy_free(&r);
+
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:02.0", 0, 128, "733\n");
+    add_drm_nodes("0000:00:02.0", 1, 129, "1291\n");
+    vk_clock_inject_cfg pci_ambig = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 2, .pci_function = 0,
+    };
+    clk_vk_owner o_amb = open_clk_vk_owner(&pci_ambig, false, false, 0);
+    assert(umber_autopsy_run(o_amb.core, o_amb.target, cap, &opts, &r, why, sizeof why) == 1);
+    assert_clock_unavailable(&r, true);
+    umber_autopsy_free(&r);
+    close_clk_vk_owner(&o_amb);
+
+    /* Device-less core and NULL core return unavailable from umber_device_info. */
+    umber_device_identity none_id = {.generation = 99};
+    assert(umber_device_info(NULL, &none_id) == 0 && none_id.generation == 0);
+    umber *headless = umber_open(NULL, NULL, 0, why, sizeof why);
+    assert(headless != NULL);
+    none_id.generation = 77;
+    assert(umber_device_info(headless, &none_id) == 0 && none_id.generation == 0);
+    umber_close(headless);
+
+    /* 5. Explicit override precedence, empty string fallback, malformed explicit refusal, standalone sampler. */
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:02.0", 0, 128, "733\n");
+    char opt_clk[512], env_clk[512], bad_clk[512];
+    snprintf(opt_clk, sizeof opt_clk, "%s/clk_opt.txt", dir);
+    snprintf(env_clk, sizeof env_clk, "%s/clk_env.txt", dir);
+    snprintf(bad_clk, sizeof bad_clk, "%s/clk_bad.txt", dir);
+    write_small_text(opt_clk, "551000000\n");
+    write_small_text(env_clk, "883000000\n");
+    write_small_text(bad_clk, "not-a-clock\n");
+
+    assert(setenv("UMBER_AUTOPSY_GPU_CLOCK_PATH", env_clk, 1) == 0);
+    umber_autopsy_options o_exp = opts;
+    o_exp.gpu_clock_path = opt_clk;
+    assert(umber_autopsy_run(o.core, o.target, cap, &o_exp, &r, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&r, 551.0);
+    umber_autopsy_free(&r);
+
+    o_exp.gpu_clock_path = "";
+    assert(umber_autopsy_run(o.core, o.target, cap, &o_exp, &r, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&r, 883.0);
+    umber_autopsy_free(&r);
+
+    assert(setenv("UMBER_AUTOPSY_GPU_CLOCK_PATH", "", 1) == 0);
+    assert(umber_autopsy_run(o.core, o.target, cap, &o_exp, &r, why, sizeof why) == 1);
+    assert_clock_mhz_and_cycles(&r, 733.0);
+    umber_autopsy_free(&r);
+
+    o_exp.gpu_clock_path = bad_clk;
+    assert(umber_autopsy_run(o.core, o.target, cap, &o_exp, &r, why, sizeof why) == 1);
+    assert_clock_unavailable(&r, true);
+    umber_autopsy_free(&r);
+
+    unsetenv("UMBER_AUTOPSY_GPU_CLOCK_PATH");
+    assert(fabs(umber_autopsy_sample_gpu_mhz(NULL) - 1093.0) < 1e-6);
+    close_clk_vk_owner(&o);
+    puts("test_clock_device_proof_refusals_and_overrides OK");
+}
+
+static void test_clock_device_proof_midrun_and_recovery(const umber_capture *cap, const char *dir) {
+    char why[512] = "";
+    unsetenv("UMBER_AUTOPSY_GPU_CLOCK_PATH");
+    reset_synth_sysfs();
+    add_drm_nodes("0000:00:02.0", 0, 128, "733\n");
+    add_drm_nodes("0000:00:03.0", 1, 129, "1291\n");
+
+    /* 1. Mock backend: verified automatic variable-frequency paired cycles witness. */
+    mock_backend *m0 = calloc(1, sizeof *m0);
+    assert(m0 != NULL);
+    m0->base.ops = &MOCK_OPS;
+    m0->gpu_timed = true;
+    m0->has_identity = true;
+    m0->identity = (umber_device_identity){
+        .generation = 1,
+        .kind = UMBER_DEVICE_DISCRETE_GPU,
+        .flags = UMBER_DEVICE_ID_DRM_PRIMARY,
+        .drm_primary_major = 226,
+        .drm_primary_minor = 0,
+    };
+    umber *g0 = umber_open(&m0->base, NULL, 0, why, sizeof why);
+    umber_target *t0 = umber_offscreen_target(&m0->base, 64, 64, why, sizeof why);
+    assert(g0 != NULL && t0 != NULL);
+    m0->watch_target = t0;
+    const char *auto_clk_path = "/sys/devices/pci0000:00/0000:00:02.0/drm/card0/gt_act_freq_mhz";
+    write_small_text(auto_clk_path, "1000\n");
+    m0->clock_script_path = auto_clk_path;
+    m0->clock_step = 0;
+    const char *var_clks[6] = {"1000\n", "200\n", "1600\n", "100\n", "100\n", "300\n"};
+    memcpy(m0->clock_script, var_clks, sizeof var_clks);
+    umber_autopsy_options mopts = {
+        .rounds = 3, .warmup = 0, .warmup_disabled = true, .seed = 3, .no_primitives = true, .no_elements = true};
+    umber_autopsy_report r = {0};
+    assert(umber_autopsy_run(g0, t0, cap, &mopts, &r, why, sizeof why) == 1);
+    assert(m0->clock_step == 6);
+    assert(r.clock_available && r.paired_cycles && r.scene_cycles_available && r.dvfs_drift);
+    assert(fabs(r.gpu_clock_p50_mhz - 900.0) < 1e-6);
+    assert(fabs(r.full_gpu_cycles - 100.0) < 1e-6 && fabs(r.scene_gpu_cycles - 76.0) < 1e-6);
+    umber_autopsy_free(&r);
+    m0->clock_script_path = NULL;
+    m0->clock_step = 0;
+
+    /* 1b. Verified automatic clock disappears mid-run -> clock unavailable, timings intact. */
+    write_small_text(auto_clk_path, "733\n");
+    m0->watch_frame_calls = 0;
+    m0->unlink_path = auto_clk_path;
+    m0->unlink_at_frame = 3;
+    mopts.seed = 7;
+    assert(umber_autopsy_run(g0, t0, cap, &mopts, &r, why, sizeof why) == 1);
+    assert_clock_unavailable(&r, true);
+    assert(r.full.gpu.p50_ns > 0.0);
+    umber_autopsy_free(&r);
+
+    /* 2. Interleaved 2 separate mock owners: slot 0 mutates identity inside finish (between timing and clk_post);
+     * slot 0 invalidates clock/cycles/drift while keeping timings, slot 1 stays 1291 MHz with exact cycles. */
+    write_small_text("/sys/devices/pci0000:00/0000:00:02.0/drm/card0/gt_act_freq_mhz", "733\n");
+    mock_backend *m1 = calloc(1, sizeof *m1);
+    assert(m1 != NULL);
+    m1->base.ops = &MOCK_OPS;
+    m1->gpu_timed = true;
+    m1->has_identity = true;
+    m1->identity = (umber_device_identity){
+        .generation = 1,
+        .kind = UMBER_DEVICE_DISCRETE_GPU,
+        .flags = UMBER_DEVICE_ID_DRM_PRIMARY,
+        .drm_primary_major = 226,
+        .drm_primary_minor = 1,
+    };
+    umber *g1 = umber_open(&m1->base, NULL, 0, why, sizeof why);
+    umber_target *t1 = umber_offscreen_target(&m1->base, 64, 64, why, sizeof why);
+    assert(g1 != NULL && t1 != NULL);
+    m0->watch_frame_calls = 0;
+    m0->watch_finish_calls = 0;
+    m0->mutate_on_finish = true;
+    m0->mutate_at_finish = 3;
+    m0->mutated_identity = (umber_device_identity){
+        .generation = 2,
+        .kind = UMBER_DEVICE_DISCRETE_GPU,
+        .flags = UMBER_DEVICE_ID_DRM_PRIMARY,
+        .drm_primary_major = 226,
+        .drm_primary_minor = 1,
+    };
+    umber_autopsy_slot mslots[2] = {
+        {.core = g0, .target = t0, .options = mopts},
+        {.core = g1, .target = t1, .options = mopts},
+    };
+    umber_autopsy_report mreps[2] = {0};
+    assert(umber_autopsy_run_interleaved(mslots, 2, cap, mreps, why, sizeof why) == 1);
+    assert(!m0->mutate_on_finish);
+    assert_clock_unavailable(&mreps[0], true);
+    assert(mreps[0].full.gpu.p50_ns > 0.0);
+    assert_clock_mhz_and_cycles(&mreps[1], 1291.0);
+    umber_autopsy_free(&mreps[0]);
+    umber_autopsy_free(&mreps[1]);
+
+    /* 3. Timestamp absence (gpu_timed = false): verified auto and explicit keep MHz, cycles null/0, CPU valid. */
+    m1->gpu_timed = false;
+    assert(umber_autopsy_run(g1, t1, cap, &mopts, &r, why, sizeof why) == 1);
+    assert(!r.gpu_available && r.full.cpu.p50_ns > 0.0);
+    assert(r.clock_available && !r.paired_cycles && !r.scene_cycles_available);
+    assert(fabs(r.gpu_clock_p50_mhz - 1291.0) < 1e-6 && r.full_gpu_cycles == 0.0 && r.scene_gpu_cycles == 0.0);
+    umber_autopsy_free(&r);
+
+    char opt_clk[512];
+    snprintf(opt_clk, sizeof opt_clk, "%s/clk_notime.txt", dir);
+    write_small_text(opt_clk, "551000000\n");
+    umber_autopsy_options exp_notime = mopts;
+    exp_notime.gpu_clock_path = opt_clk;
+    m1->has_identity = false;
+    assert(umber_autopsy_run(g1, t1, cap, &exp_notime, &r, why, sizeof why) == 1);
+    assert(!r.gpu_available && r.full.cpu.p50_ns > 0.0);
+    assert(r.clock_available && !r.paired_cycles && !r.scene_cycles_available);
+    assert(fabs(r.gpu_clock_p50_mhz - 551.0) < 1e-6 && r.full_gpu_cycles == 0.0 && r.scene_gpu_cycles == 0.0);
+    umber_autopsy_free(&r);
+
+    umber_target_close(t0);
+    umber_close(g0);
+    umber_backend_close(&m0->base);
+    umber_target_close(t1);
+    umber_close(g1);
+    umber_backend_close(&m1->base);
+
+    /* 4. Real Vulkan device recovery over lavapipe:
+     * 4a. Pre-draw recovery during warmup (Device A 733 -> Device B 1291): cannot retain retired 733 MHz. */
+    vk_clock_inject_cfg dev_a = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 0,
+    };
+    vk_clock_inject_cfg dev_b = {
+        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 1,
+    };
+    vk_clock_inject_cfg dev_cpu = {.active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_CPU};
+
+    clk_vk_owner o = open_clk_vk_owner(&dev_a, false, false, 0);
+    umber_device_identity id = {0};
+    assert(umber_device_info(o.core, &id) == 1 && id.generation == 1 && id.drm_primary_minor == 0);
+    g_clk_vk.lost_injected = 0;
+    g_clk_vk.has_recovery_cfg = true;
+    g_clk_vk.recovery_cfg = dev_b;
+    g_clk_vk.lost_after_submits = 2; /* triggers during warmup draw (after umber_prepare) */
+    umber_autopsy_options vopts = {.rounds = 3, .warmup = 1, .seed = 7, .no_primitives = true, .no_elements = true};
+    assert(umber_autopsy_run(o.core, o.target, cap, &vopts, &r, why, sizeof why) == 1);
+    assert(g_clk_vk.lost_injected == 1);
+    assert(umber_device_info(o.core, &id) == 1 && id.generation == 2 && id.drm_primary_minor == 1);
+    assert_clock_mhz_and_cycles(&r, 1291.0);
+    umber_autopsy_free(&r);
+    close_clk_vk_owner(&o);
+
+    /* 4b. Pre-draw recovery during warmup to CPU (cpu_retry): retired 733 MHz is never retained. */
+    o = open_clk_vk_owner(&dev_a, false, true, 0);
+    g_clk_vk.lost_injected = 0;
+    g_clk_vk.has_recovery_cfg = true;
+    g_clk_vk.recovery_cfg = dev_cpu;
+    g_clk_vk.lost_after_submits = 2;
+    assert(umber_autopsy_run(o.core, o.target, cap, &vopts, &r, why, sizeof why) == 1);
+    assert(g_clk_vk.lost_injected == 1);
+    assert(umber_device_info(o.core, &id) == 1 && id.generation == 2 && id.kind == UMBER_DEVICE_CPU);
+    assert_clock_unavailable(&r, true);
+    umber_autopsy_free(&r);
+    close_clk_vk_owner(&o);
+
+    /* 4c. Mid-measurement recovery (Device A 733 -> Device B 1291 during measured rounds):
+     * invalidates clock/cycles/drift for the run while preserving valid timings. */
+    o = open_clk_vk_owner(&dev_a, false, false, 0);
+    g_clk_vk.lost_injected = 0;
+    g_clk_vk.has_recovery_cfg = true;
+    g_clk_vk.recovery_cfg = dev_b;
+    g_clk_vk.lost_after_submits = 4; /* after prepare (1) + warmup (1) + first round draws */
+    assert(umber_autopsy_run(o.core, o.target, cap, &vopts, &r, why, sizeof why) == 1);
+    assert(g_clk_vk.lost_injected == 1);
+    assert(umber_device_info(o.core, &id) == 1 && id.generation == 2 && id.drm_primary_minor == 1);
+    assert_clock_unavailable(&r, true);
+    assert(r.full.gpu.p50_ns > 0.0);
+    umber_autopsy_free(&r);
+    close_clk_vk_owner(&o);
+    puts("test_clock_device_proof_midrun_and_recovery OK");
+}
+
+static void run_clock_device_proof_child(const char *dir) {
+    umber_command cmd = {.kind = UMBER_FILL, .element = 1, .x = 4, .y = 6, .w = 32, .h = 24, .colour = RGBA(56, 129, 224, 255)};
+    umber_frame fr = {.clear = RGBA(17, 34, 51, 255), .commands = &cmd, .count = 1};
+    umber_capture cap = {.width = 64, .height = 64, .frames = &fr, .frame_count = 1};
+    test_clock_device_proof_positive(&cap);
+    test_clock_device_proof_refusals_and_overrides(&cap, dir);
+    test_clock_device_proof_midrun_and_recovery(&cap, dir);
+    puts("test_clock_device_proof OK");
+}
+
+static void run_clock_device_proof_sandboxed(const char *self, const char *font, const char *dir, const char *icd) {
+    char synth_sys[512], marker[560];
+    int n = snprintf(synth_sys, sizeof synth_sys, "%s/clock-sysfs", dir);
+    assert(n > 0 && (size_t)n < sizeof synth_sys);
+    mk_dir_p(synth_sys);
+    snprintf(marker, sizeof marker, "%s/.umber-synthetic-sysfs", synth_sys);
+    write_small_text(marker, "synthetic\n");
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        const char *argv[20];
+        int ac = 0;
+        argv[ac++] = "bwrap";
+        argv[ac++] = "--die-with-parent";
+        argv[ac++] = "--dev-bind";
+        argv[ac++] = "/";
+        argv[ac++] = "/";
+        argv[ac++] = "--dev";
+        argv[ac++] = "/dev";
+        argv[ac++] = "--bind";
+        argv[ac++] = synth_sys;
+        argv[ac++] = "/sys";
+        argv[ac++] = "--";
+        argv[ac++] = self;
+        argv[ac++] = "--clock-device-proof";
+        argv[ac++] = font;
+        argv[ac++] = dir;
+        if (icd != NULL) {
+            argv[ac++] = icd;
+        }
+        argv[ac] = NULL;
+        execvp("bwrap", (char *const *)argv);
+        perror("execvp bwrap");
+        _exit(127);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(int argc, char **argv) {
 #ifdef UMBER_TEST_WRAP_CALLOC
     if (argc == 2 && strcmp(argv[1], "--test-overflow-oom") == 0) {
@@ -6091,6 +7099,18 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+    if ((argc == 4 || argc == 5) && strcmp(argv[1], "--clock-device-proof") == 0) {
+        if (argc == 5) {
+            void *icd = dlopen(argv[4], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+            assert(icd != NULL && dlclose(icd) == 0);
+        }
+        run_clock_device_proof_child(argv[3]);
+        return 0;
+    }
+    if ((argc == 4 || argc == 5) && strcmp(argv[1], "--run-clock-device-proof") == 0) {
+        run_clock_device_proof_sandboxed(argv[0], argv[2], argv[3], argc == 5 ? argv[4] : NULL);
+        return 0;
+    }
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf SCRATCH_DIR [ICD_LIBRARY]\n", argv[0]);
         return 2;
@@ -6099,6 +7119,7 @@ int main(int argc, char **argv) {
         void *icd = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
         assert(icd != NULL && dlclose(icd) == 0);
     }
+    run_clock_device_proof_sandboxed(argv[0], argv[1], argv[2], argc == 4 ? argv[3] : NULL);
     test_capture_roundtrip_and_validation(argv[1], argv[2]);
     test_recording_off_and_pixel_accuracy(argv[1]);
     test_compat_profiles_and_parity(argv[1]);

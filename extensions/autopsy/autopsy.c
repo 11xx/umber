@@ -1,5 +1,8 @@
 /* umber autopsy extension: .umbf frame capture I/O, leave-one-out ablation engine,
  * JSON codec and report differ. Built against include/umber.h alone. */
+#if defined(__linux__)
+#define _XOPEN_SOURCE 700
+#endif
 #include "autopsy.h"
 
 #include <ctype.h>
@@ -12,6 +15,8 @@
 #include <string.h>
 #if defined(__linux__)
 #include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 enum {
@@ -2864,30 +2869,44 @@ static char *dup_string(const char *s) {
     return copy;
 }
 
-static double sample_or_resolve_gpu_clock(const char *override_path, char **out_path, bool *oom) {
-    if (out_path != NULL) {
-        *out_path = NULL;
+typedef enum clock_mode {
+    CLOCK_MODE_NONE = 0,
+    CLOCK_MODE_EXPLICIT,
+    CLOCK_MODE_AUTO,
+} clock_mode;
+
+typedef struct slot_clock {
+    clock_mode mode;
+    bool invalidated;
+    char *path;
+    umber_device_identity bound;
+} slot_clock;
+
+static void slot_clock_free(slot_clock *clk) {
+    free(clk->path);
+    memset(clk, 0, sizeof *clk);
+}
+
+static bool device_identity_equal(const umber_device_identity *a, const umber_device_identity *b) {
+    return a->generation != 0 && a->generation == b->generation && a->kind == b->kind && a->flags == b->flags &&
+           a->drm_primary_major == b->drm_primary_major && a->drm_primary_minor == b->drm_primary_minor &&
+           a->drm_render_major == b->drm_render_major && a->drm_render_minor == b->drm_render_minor &&
+           a->pci_domain == b->pci_domain && a->pci_bus == b->pci_bus && a->pci_device == b->pci_device &&
+           a->pci_function == b->pci_function;
+}
+
+static const char *explicit_clock_override(const char *override_path) {
+    if (override_path != NULL && override_path[0] != '\0') {
+        return override_path;
     }
-    if (oom != NULL) {
-        *oom = false;
-    }
-    const char *explicit_path =
-        (override_path != NULL && override_path[0] != '\0') ? override_path : getenv("UMBER_AUTOPSY_GPU_CLOCK_PATH");
-    if (explicit_path != NULL && explicit_path[0] != '\0') {
-        double mhz = read_clock_file_mhz(explicit_path);
-        if (mhz <= 0.0) {
-            return 0.0;
-        }
-        if (out_path != NULL) {
-            *out_path = dup_string(explicit_path);
-            if (*out_path == NULL) {
-                if (oom != NULL) {
-                    *oom = true;
-                }
-                return 0.0;
-            }
-        }
-        return mhz;
+    const char *env_path = getenv("UMBER_AUTOPSY_GPU_CLOCK_PATH");
+    return (env_path != NULL && env_path[0] != '\0') ? env_path : NULL;
+}
+
+static double sample_standalone_gpu_clock(const char *override_path) {
+    const char *explicit_path = explicit_clock_override(override_path);
+    if (explicit_path != NULL) {
+        return read_clock_file_mhz(explicit_path);
     }
     static const char *const CANDIDATES[] = {
         "/sys/kernel/gpu/gpu_clock",
@@ -2901,15 +2920,6 @@ static double sample_or_resolve_gpu_clock(const char *override_path, char **out_
     for (size_t i = 0; i < sizeof CANDIDATES / sizeof *CANDIDATES; i++) {
         double mhz = read_clock_file_mhz(CANDIDATES[i]);
         if (mhz > 0.0) {
-            if (out_path != NULL) {
-                *out_path = dup_string(CANDIDATES[i]);
-                if (*out_path == NULL) {
-                    if (oom != NULL) {
-                        *oom = true;
-                    }
-                    return 0.0;
-                }
-            }
             return mhz;
         }
     }
@@ -2929,23 +2939,15 @@ static double sample_or_resolve_gpu_clock(const char *override_path, char **out_
             char *path = malloc(need);
             if (path == NULL) {
                 closedir(dir);
-                if (oom != NULL) {
-                    *oom = true;
-                }
                 return 0.0;
             }
             snprintf(path, need, "/sys/class/devfreq/%s/cur_freq", ent->d_name);
             double mhz = read_clock_file_mhz(path);
+            free(path);
             if (mhz > 0.0) {
                 closedir(dir);
-                if (out_path != NULL) {
-                    *out_path = path;
-                } else {
-                    free(path);
-                }
                 return mhz;
             }
-            free(path);
         }
         closedir(dir);
     }
@@ -2953,8 +2955,476 @@ static double sample_or_resolve_gpu_clock(const char *override_path, char **out_
     return 0.0;
 }
 
+#if defined(__linux__)
+static char *join_path(const char *a, const char *b, bool *oom) {
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    if (la > SIZE_MAX - lb - 2u) {
+        if (oom != NULL) {
+            *oom = true;
+        }
+        return NULL;
+    }
+    char *out = malloc(la + lb + 2u);
+    if (out == NULL) {
+        if (oom != NULL) {
+            *oom = true;
+        }
+        return NULL;
+    }
+    memcpy(out, a, la);
+    out[la] = '/';
+    memcpy(out + la + 1u, b, lb + 1u);
+    return out;
+}
+
+static char *canonical_sys_path(const char *path, bool want_dir, bool *oom) {
+    errno = 0;
+    char *resolved = realpath(path, NULL);
+    if (resolved == NULL) {
+        if (errno == ENOMEM && oom != NULL) {
+            *oom = true;
+        }
+        return NULL;
+    }
+    if (strncmp(resolved, "/sys/", 5) != 0) {
+        free(resolved);
+        return NULL;
+    }
+    struct stat st;
+    if (stat(resolved, &st) != 0 || (want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))) {
+        free(resolved);
+        return NULL;
+    }
+    return resolved;
+}
+
+static bool has_digits_suffix(const char *name, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (strncmp(name, prefix, plen) != 0) {
+        return false;
+    }
+    const char *p = name + plen;
+    if (*p == '\0') {
+        return false;
+    }
+    while (*p != '\0') {
+        if (!isdigit((unsigned char)*p)) {
+            return false;
+        }
+        p++;
+    }
+    return true;
+}
+
+static bool verify_dev_major_minor(const char *dev_path, int64_t want_major, int64_t want_minor) {
+    FILE *fp = fopen(dev_path, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+    char buf[64];
+    size_t n = fread(buf, 1, sizeof buf - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    if (!isdigit((unsigned char)buf[0])) {
+        return false;
+    }
+    char *end = NULL;
+    errno = 0;
+    long long maj = strtoll(buf, &end, 10);
+    if (errno != 0 || end == buf || *end != ':' || !isdigit((unsigned char)end[1])) {
+        return false;
+    }
+    char *end2 = NULL;
+    long long min = strtoll(end + 1, &end2, 10);
+    if (errno != 0 || end2 == end + 1) {
+        return false;
+    }
+    while (*end2 != '\0') {
+        if (!isspace((unsigned char)*end2)) {
+            return false;
+        }
+        end2++;
+    }
+    return maj == want_major && min == want_minor;
+}
+
+static bool subsystem_matches(const char *dir, const char *expected, bool required, bool *oom) {
+    char *sub_link = join_path(dir, "subsystem", oom);
+    if (sub_link == NULL) {
+        return false;
+    }
+    struct stat st;
+    if (lstat(sub_link, &st) != 0) {
+        free(sub_link);
+        return !required;
+    }
+    char *sub = canonical_sys_path(sub_link, true, oom);
+    free(sub_link);
+    bool ok = sub != NULL && strcmp(sub, expected) == 0;
+    free(sub);
+    return ok;
+}
+
+static bool resolve_drm_char_node(int64_t major, int64_t minor, bool primary, char **node_out, char **dev_out,
+                                  bool *oom) {
+    if (major < 0 || minor < 0) {
+        return false;
+    }
+    char char_path[96];
+    snprintf(char_path, sizeof char_path, "/sys/dev/char/%lld:%lld", (long long)major, (long long)minor);
+    char *node = canonical_sys_path(char_path, true, oom);
+    if (node == NULL) {
+        return false;
+    }
+    const char *base = strrchr(node, '/');
+    base = base != NULL ? base + 1 : node;
+    if (!has_digits_suffix(base, primary ? "card" : "renderD") ||
+        !subsystem_matches(node, "/sys/class/drm", true, oom)) {
+        free(node);
+        return false;
+    }
+    char *dev_attr = join_path(node, "dev", oom);
+    if (dev_attr == NULL || !verify_dev_major_minor(dev_attr, major, minor)) {
+        free(dev_attr);
+        free(node);
+        return false;
+    }
+    free(dev_attr);
+    char *dev_link = join_path(node, "device", oom);
+    char *dev = dev_link != NULL ? canonical_sys_path(dev_link, true, oom) : NULL;
+    free(dev_link);
+    if (dev == NULL || strcmp(dev, node) == 0) {
+        free(dev);
+        free(node);
+        return false;
+    }
+    if (node_out != NULL) {
+        *node_out = node;
+    } else {
+        free(node);
+    }
+    *dev_out = dev;
+    return true;
+}
+
+static bool resolve_pci_endpoint(const umber_device_identity *id, char **dev_out, bool *oom) {
+    if (id->pci_bus > 0xffu || id->pci_device > 0x1fu || id->pci_function > 0x7u) {
+        return false;
+    }
+    char pci_path[96];
+    snprintf(pci_path, sizeof pci_path, "/sys/bus/pci/devices/%04x:%02x:%02x.%u", id->pci_domain, id->pci_bus,
+             id->pci_device, id->pci_function);
+    char *dev = canonical_sys_path(pci_path, true, oom);
+    if (dev == NULL) {
+        return false;
+    }
+    if (!subsystem_matches(dev, "/sys/bus/pci", false, oom)) {
+        free(dev);
+        return false;
+    }
+    *dev_out = dev;
+    return true;
+}
+
+static bool merge_endpoint(char **gpu_dev, char *cand_dev) {
+    if (*gpu_dev == NULL) {
+        *gpu_dev = cand_dev;
+        return true;
+    }
+    bool same = strcmp(*gpu_dev, cand_dev) == 0;
+    free(cand_dev);
+    return same;
+}
+
+static bool resolve_gpu_endpoint(const umber_device_identity *id, char **gpu_dev_out, char **primary_card_out,
+                                 bool *oom) {
+    *gpu_dev_out = NULL;
+    *primary_card_out = NULL;
+    uint32_t known = id->flags & (UMBER_DEVICE_ID_DRM_PRIMARY | UMBER_DEVICE_ID_DRM_RENDER | UMBER_DEVICE_ID_PCI_BDF);
+    if (known == 0) {
+        return false;
+    }
+    char *gpu_dev = NULL;
+    char *primary_card = NULL;
+    bool ok = true;
+    if (ok && (id->flags & UMBER_DEVICE_ID_DRM_PRIMARY) != 0) {
+        char *dev = NULL;
+        ok = resolve_drm_char_node(id->drm_primary_major, id->drm_primary_minor, true, &primary_card, &dev, oom) &&
+             merge_endpoint(&gpu_dev, dev);
+    }
+    if (ok && (id->flags & UMBER_DEVICE_ID_DRM_RENDER) != 0) {
+        char *dev = NULL;
+        ok = resolve_drm_char_node(id->drm_render_major, id->drm_render_minor, false, NULL, &dev, oom) &&
+             merge_endpoint(&gpu_dev, dev);
+    }
+    if (ok && (id->flags & UMBER_DEVICE_ID_PCI_BDF) != 0) {
+        char *dev = NULL;
+        ok = resolve_pci_endpoint(id, &dev, oom) && merge_endpoint(&gpu_dev, dev);
+    }
+    if (!ok || gpu_dev == NULL) {
+        free(gpu_dev);
+        free(primary_card);
+        return false;
+    }
+    *gpu_dev_out = gpu_dev;
+    *primary_card_out = primary_card;
+    return true;
+}
+
+static void find_unique_class_dir(const char *class_root, const char *digit_prefix, const char *gpu_dev, char **dir_out,
+                                  bool *ambiguous, bool *oom) {
+    *dir_out = NULL;
+    DIR *dir = opendir(class_root);
+    if (dir == NULL) {
+        return;
+    }
+    char *matched = NULL;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL && !*ambiguous && !*oom) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        if (digit_prefix != NULL && !has_digits_suffix(ent->d_name, digit_prefix)) {
+            continue;
+        }
+        char *entry = join_path(class_root, ent->d_name, oom);
+        char *dev_link = entry != NULL ? join_path(entry, "device", oom) : NULL;
+        char *dev = dev_link != NULL ? canonical_sys_path(dev_link, true, oom) : NULL;
+        free(dev_link);
+        if (dev != NULL && strcmp(dev, gpu_dev) == 0) {
+            char *canon = canonical_sys_path(entry, true, oom);
+            if (canon != NULL && strcmp(canon, gpu_dev) != 0) {
+                if (matched == NULL) {
+                    matched = canon;
+                } else if (strcmp(matched, canon) != 0) {
+                    *ambiguous = true;
+                    free(canon);
+                } else {
+                    free(canon);
+                }
+            } else {
+                free(canon);
+            }
+        }
+        free(dev);
+        free(entry);
+    }
+    closedir(dir);
+    if (*ambiguous || *oom) {
+        free(matched);
+        return;
+    }
+    *dir_out = matched;
+}
+
+static bool record_clock_candidate(const char *raw_path, char **chosen, double *chosen_mhz, bool *ambiguous,
+                                   bool *oom) {
+    char *canon = canonical_sys_path(raw_path, false, oom);
+    if (canon == NULL) {
+        return false;
+    }
+    if (*chosen != NULL && strcmp(*chosen, canon) == 0) {
+        free(canon);
+        return true;
+    }
+    double mhz = read_clock_file_mhz(canon);
+    if (mhz <= 0.0) {
+        free(canon);
+        return false;
+    }
+    if (*chosen == NULL) {
+        *chosen = canon;
+        *chosen_mhz = mhz;
+        return true;
+    }
+    *ambiguous = true;
+    free(canon);
+    return true;
+}
+
+static void record_joined_clock(const char *dir, const char *leaf, char **chosen, double *chosen_mhz, bool *ambiguous,
+                                bool *oom) {
+    if (*ambiguous || *oom || dir == NULL) {
+        return;
+    }
+    char *path = join_path(dir, leaf, oom);
+    if (path != NULL) {
+        record_clock_candidate(path, chosen, chosen_mhz, ambiguous, oom);
+        free(path);
+    }
+}
+
+static void scan_kgsl_clocks(const char *gpu_dev, char **chosen, double *chosen_mhz, bool *ambiguous, bool *oom) {
+    if (*ambiguous || *oom) {
+        return;
+    }
+    char *kgsl_dir = NULL;
+    find_unique_class_dir("/sys/class/kgsl", NULL, gpu_dev, &kgsl_dir, ambiguous, oom);
+    if (*ambiguous || *oom || kgsl_dir == NULL) {
+        free(kgsl_dir);
+        return;
+    }
+    char *df_dev_link = join_path(kgsl_dir, "devfreq/device", oom);
+    if (df_dev_link != NULL) {
+        struct stat st;
+        if (lstat(df_dev_link, &st) == 0) {
+            char *df_dev = canonical_sys_path(df_dev_link, true, oom);
+            if (df_dev == NULL || strcmp(df_dev, gpu_dev) != 0) {
+                *ambiguous = true;
+            }
+            free(df_dev);
+        }
+        free(df_dev_link);
+    }
+    char *df_cur = (!*ambiguous && !*oom) ? join_path(kgsl_dir, "devfreq/cur_freq", oom) : NULL;
+    bool got_df = df_cur != NULL && record_clock_candidate(df_cur, chosen, chosen_mhz, ambiguous, oom);
+    free(df_cur);
+    if (!got_df && !*ambiguous && !*oom) {
+        record_joined_clock(kgsl_dir, "gpuclk", chosen, chosen_mhz, ambiguous, oom);
+    }
+    free(kgsl_dir);
+}
+
+static void scan_devfreq_clocks(const char *gpu_dev, char **chosen, double *chosen_mhz, bool *ambiguous, bool *oom) {
+    if (*ambiguous || *oom) {
+        return;
+    }
+    char *df_dir = NULL;
+    find_unique_class_dir("/sys/class/devfreq", NULL, gpu_dev, &df_dir, ambiguous, oom);
+    if (!*ambiguous && !*oom && df_dir != NULL) {
+        record_joined_clock(df_dir, "cur_freq", chosen, chosen_mhz, ambiguous, oom);
+    }
+    free(df_dir);
+}
+
+static double resolve_bound_sysfs_clock(const umber_device_identity *id, char **out_path, bool *oom) {
+    char *gpu_dev = NULL;
+    char *primary_card = NULL;
+    if (!resolve_gpu_endpoint(id, &gpu_dev, &primary_card, oom)) {
+        return 0.0;
+    }
+    bool ambiguous = false;
+    if (primary_card == NULL) {
+        find_unique_class_dir("/sys/class/drm", "card", gpu_dev, &primary_card, &ambiguous, oom);
+        if (primary_card != NULL && !subsystem_matches(primary_card, "/sys/class/drm", false, oom)) {
+            free(primary_card);
+            primary_card = NULL;
+        }
+    }
+    char *chosen = NULL;
+    double chosen_mhz = 0.0;
+    record_joined_clock(primary_card, "gt_act_freq_mhz", &chosen, &chosen_mhz, &ambiguous, oom);
+    record_joined_clock(gpu_dev, "pp_dpm_sclk", &chosen, &chosen_mhz, &ambiguous, oom);
+    scan_kgsl_clocks(gpu_dev, &chosen, &chosen_mhz, &ambiguous, oom);
+    scan_devfreq_clocks(gpu_dev, &chosen, &chosen_mhz, &ambiguous, oom);
+    free(primary_card);
+    free(gpu_dev);
+    if (*oom || ambiguous || chosen == NULL) {
+        free(chosen);
+        return 0.0;
+    }
+    *out_path = chosen;
+    return chosen_mhz;
+}
+#else
+static double resolve_bound_sysfs_clock(const umber_device_identity *id, char **out_path, bool *oom) {
+    (void)id;
+    (void)out_path;
+    (void)oom;
+    return 0.0;
+}
+#endif
+
+static void slot_clock_resolve(slot_clock *clk, const umber *core, const char *override_path, bool *oom) {
+    slot_clock_free(clk);
+    if (oom != NULL) {
+        *oom = false;
+    }
+    const char *explicit_path = explicit_clock_override(override_path);
+    if (explicit_path != NULL) {
+        if (read_clock_file_mhz(explicit_path) <= 0.0) {
+            return;
+        }
+        clk->path = dup_string(explicit_path);
+        if (clk->path == NULL) {
+            if (oom != NULL) {
+                *oom = true;
+            }
+            return;
+        }
+        clk->mode = CLOCK_MODE_EXPLICIT;
+        return;
+    }
+    umber_device_identity id = {0};
+    if (!umber_device_info(core, &id) || id.kind == UMBER_DEVICE_CPU || id.kind == UMBER_DEVICE_UNKNOWN) {
+        return;
+    }
+    char *bound_path = NULL;
+    bool local_oom = false;
+    double mhz = resolve_bound_sysfs_clock(&id, &bound_path, &local_oom);
+    if (local_oom) {
+        free(bound_path);
+        if (oom != NULL) {
+            *oom = true;
+        }
+        return;
+    }
+    if (mhz <= 0.0 || bound_path == NULL) {
+        free(bound_path);
+        return;
+    }
+    clk->mode = CLOCK_MODE_AUTO;
+    clk->path = bound_path;
+    clk->bound = id;
+}
+
+static double clock_sample_pre(const umber *g, slot_clock *clk) {
+    if (clk == NULL || clk->mode == CLOCK_MODE_NONE || clk->path == NULL) {
+        return 0.0;
+    }
+    if (clk->mode == CLOCK_MODE_AUTO) {
+        umber_device_identity cur = {0};
+        if (!umber_device_info(g, &cur) || !device_identity_equal(&cur, &clk->bound)) {
+            clk->mode = CLOCK_MODE_NONE;
+            clk->invalidated = true;
+            return 0.0;
+        }
+    }
+    double mhz = read_clock_file_mhz(clk->path);
+    if (mhz <= 0.0 && clk->mode == CLOCK_MODE_AUTO) {
+        clk->mode = CLOCK_MODE_NONE;
+        clk->invalidated = true;
+    }
+    return mhz;
+}
+
+static double clock_sample_post(const umber *g, slot_clock *clk) {
+    if (clk == NULL || clk->mode == CLOCK_MODE_NONE || clk->path == NULL) {
+        return 0.0;
+    }
+    if (clk->mode == CLOCK_MODE_AUTO) {
+        umber_device_identity cur = {0};
+        if (!umber_device_info(g, &cur) || !device_identity_equal(&cur, &clk->bound)) {
+            clk->mode = CLOCK_MODE_NONE;
+            clk->invalidated = true;
+            return 0.0;
+        }
+    }
+    double mhz = read_clock_file_mhz(clk->path);
+    if (clk->mode == CLOCK_MODE_AUTO) {
+        umber_device_identity after = {0};
+        if (mhz <= 0.0 || !umber_device_info(g, &after) || !device_identity_equal(&after, &clk->bound)) {
+            clk->mode = CLOCK_MODE_NONE;
+            clk->invalidated = true;
+            return 0.0;
+        }
+    }
+    return mhz;
+}
+
 double umber_autopsy_sample_gpu_mhz(const char *clock_path) {
-    return sample_or_resolve_gpu_clock(clock_path, NULL, NULL);
+    return sample_standalone_gpu_clock(clock_path);
 }
 
 static bool seq_has_tagged_elements(const filtered_seq *seq) {
@@ -3065,27 +3535,26 @@ static void accumulate_seq_counters(seq_counters *counters, const umber_record *
 }
 
 static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq, bool empty_floor, umber_record *rec,
-                        const char *clock_path, round_sample *sample, seq_counters *counters, char *why,
-                        size_t why_size) {
+                        slot_clock *clk, round_sample *sample, seq_counters *counters, char *why, size_t why_size) {
     memset(sample, 0, sizeof *sample);
     if (counters != NULL) {
         memset(counters, 0, sizeof *counters);
     }
     bool all_gpu = true;
-    bool all_clk = clock_path != NULL && seq->count > 0;
+    bool all_clk = clk != NULL && clk->mode != CLOCK_MODE_NONE && seq->count > 0;
     bool all_vp_ext = seq->count > 0;
     int vp_w = 0, vp_h = 0;
     double clk_sum = 0.0;
     double cycles_sum = 0.0;
     for (uint32_t f = 0; f < seq->count; f++) {
-        double clk_pre = all_clk ? read_clock_file_mhz(clock_path) : 0.0;
+        double clk_pre = all_clk ? clock_sample_pre(g, clk) : 0.0;
         umber_frame empty = {.clear = seq->frames[f].frame.clear};
         const umber_frame *fr = empty_floor ? &empty : &seq->frames[f].frame;
         if (!umber_draw(g, target, fr, rec) || !umber_finish(g, rec)) {
             set_why(why, why_size, "draw/finish frame %u: %s", f, umber_error(g));
             return false;
         }
-        double clk_post = all_clk ? read_clock_file_mhz(clock_path) : 0.0;
+        double clk_post = all_clk ? clock_sample_post(g, clk) : 0.0;
         if ((rec->flags & UMBER_RECORD_SKIPPED) != 0 || (!empty_floor && rec->instances > 0 && rec->draws == 0)) {
             set_why(why, why_size, "frame %u draw was skipped by the backend", f);
             return false;
@@ -3842,8 +4311,8 @@ static bool build_ablation_variants(const umber_autopsy_options *opts, const fil
 }
 
 static bool run_one_round(umber *g, umber_target *target, const filtered_seq *full_seq, variant *vars,
-                          uint32_t var_count, uint32_t round_idx, uint64_t *rng, umber_record *rec,
-                          const char *clock_path, uint32_t *order, char *why, size_t why_size) {
+                          uint32_t var_count, uint32_t round_idx, uint64_t *rng, umber_record *rec, slot_clock *clk,
+                          uint32_t *order, char *why, size_t why_size) {
     for (uint32_t i = 0; i < var_count; i++) {
         order[i] = i;
     }
@@ -3857,13 +4326,13 @@ static bool run_one_round(umber *g, umber_target *target, const filtered_seq *fu
         variant *v = &vars[order[step]];
         const filtered_seq *seq = (v->type == VAR_FULL || v->type == VAR_FLOOR) ? full_seq : &v->seq;
         seq_counters *cnt = round_idx == 0 ? &v->counters : NULL;
-        const char *cp = (v->type == VAR_FULL || v->type == VAR_FLOOR) ? clock_path : NULL;
+        slot_clock *sc = (v->type == VAR_FULL || v->type == VAR_FLOOR) ? clk : NULL;
         bool want_vp_area = round_idx == 0 && (v->type == VAR_FULL || v->type == VAR_FLOOR);
         if (want_vp_area) {
             umber_recording(g, AUTOPSY_BASE_RECORD | UMBER_RECORD_VIEWPORT_AREA);
         }
         bool ok =
-            measure_seq(g, target, seq, v->type == VAR_FLOOR, rec, cp, &v->samples[round_idx], cnt, why, why_size);
+            measure_seq(g, target, seq, v->type == VAR_FLOOR, rec, sc, &v->samples[round_idx], cnt, why, why_size);
         if (want_vp_area) {
             umber_recording(g, AUTOPSY_BASE_RECORD);
         }
@@ -3926,9 +4395,9 @@ static void compute_audit(const variant *vars, uint32_t var_count, uint32_t roun
                               : (out->full.cpu.p50_ns <= 0.0 || out->audit.median_rel_mad_cpu > 0.15);
 }
 
-static void compute_clock_and_cycles(const variant *vars, uint32_t rounds, bool all_gpu, stats_scratch *sc,
-                                     umber_autopsy_report *out) {
-    if (rounds == 0) {
+static void compute_clock_and_cycles(const variant *vars, uint32_t rounds, bool all_gpu, bool clock_invalidated,
+                                     stats_scratch *sc, umber_autopsy_report *out) {
+    if (rounds == 0 || clock_invalidated) {
         return;
     }
     bool all_full_clk = true;
@@ -3984,7 +4453,8 @@ static void compute_clock_and_cycles(const variant *vars, uint32_t rounds, bool 
 }
 
 static bool populate_report(const umber_capture *cap, const variant *vars, uint32_t var_count, uint32_t prim_count,
-                            uint32_t elem_count, umber_autopsy_report *out, char *why, size_t why_size) {
+                            uint32_t elem_count, bool clock_invalidated, umber_autopsy_report *out, char *why,
+                            size_t why_size) {
     stats_scratch sc = {0};
     if (!stats_scratch_init(&sc, out->rounds, var_count)) {
         set_why(why, why_size, "out of memory allocating statistics scratch buffers");
@@ -4065,7 +4535,7 @@ static bool populate_report(const umber_capture *cap, const variant *vars, uint3
         qsort(out->elements, ei, sizeof *out->elements, all_gpu ? cmp_elem_result_gpu : cmp_elem_result_cpu);
     }
     compute_audit(vars, var_count, out->rounds, &sc, out);
-    compute_clock_and_cycles(vars, out->rounds, all_gpu, &sc, out);
+    compute_clock_and_cycles(vars, out->rounds, all_gpu, clock_invalidated, &sc, out);
     stats_scratch_free(&sc);
     return true;
 }
@@ -4085,7 +4555,7 @@ typedef struct slot_state {
     uint32_t elem_count;
     uint32_t *order;
     uint64_t rng;
-    char *clock_path;
+    slot_clock clock;
     umber_record *rec;
     uint32_t prev_optimizer;
     bool saved_optimizer;
@@ -4169,7 +4639,7 @@ static void slot_state_free(slot_state *st) {
     variants_free(st->vars, st->var_count);
     free(st->elems);
     free(st->order);
-    free(st->clock_path);
+    slot_clock_free(&st->clock);
     if (st->core != NULL && st->rec != NULL) {
         umber_forget_record(st->core, st->rec);
     }
@@ -4199,12 +4669,6 @@ static bool slot_prepare(slot_state *st, const umber_autopsy_slot *in, const umb
         st->opts.glass = UMBER_GLASS_FALLBACK;
     }
     st->rng = st->opts.seed;
-    bool clock_oom = false;
-    sample_or_resolve_gpu_clock(st->opts.gpu_clock_path, &st->clock_path, &clock_oom);
-    if (clock_oom) {
-        set_why(why, why_size, "out of memory storing GPU clock path");
-        return false;
-    }
     if (first_on_core && !setup_capture_on_core(st->core, st->target, cap, st->opts.glass, why, why_size)) {
         return false;
     }
@@ -4282,6 +4746,12 @@ static bool slots_run_phases(slot_state *st, uint32_t count, char *why, size_t w
             set_why(why, why_size, "out of memory allocating round order");
             return false;
         }
+        bool clock_oom = false;
+        slot_clock_resolve(&st[i].clock, st[i].core, st[i].opts.gpu_clock_path, &clock_oom);
+        if (clock_oom) {
+            set_why(why, why_size, "out of memory storing GPU clock path");
+            return false;
+        }
     }
     uint32_t *slot_order = malloc(count * sizeof *slot_order);
     if (slot_order == NULL) {
@@ -4306,8 +4776,7 @@ static bool slots_run_phases(slot_state *st, uint32_t count, char *why, size_t w
             }
             umber_glass_mode(s->core, s->opts.glass);
             umber_optimizer(s->core, s->opts.optimizer_disable);
-            const char *cp = (s->clock_path != NULL && s->clock_path[0] != '\0') ? s->clock_path : NULL;
-            if (!run_one_round(s->core, s->target, &s->full_seq, s->vars, s->var_count, r, &s->rng, s->rec, cp,
+            if (!run_one_round(s->core, s->target, &s->full_seq, s->vars, s->var_count, r, &s->rng, s->rec, &s->clock,
                                s->order, why, why_size)) {
                 free(slot_order);
                 return false;
@@ -4401,7 +4870,8 @@ int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot
                         st[i].opts.profile_name != NULL ? st[i].opts.profile_name : "default");
         copy_utf8_trunc(out->backend, sizeof out->backend,
                         st[i].opts.backend_desc != NULL ? st[i].opts.backend_desc : "");
-        ok = populate_report(cap, st[i].vars, st[i].var_count, st[i].prim_count, st[i].elem_count, out, why, why_size);
+        ok = populate_report(cap, st[i].vars, st[i].var_count, st[i].prim_count, st[i].elem_count,
+                             st[i].clock.invalidated, out, why, why_size);
     }
     for (uint32_t i = slot_count; i > 0; i--) {
         if (st[i - 1].saved_optimizer && st[i - 1].core != NULL) {

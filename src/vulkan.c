@@ -605,6 +605,10 @@ struct vk {
     int last;
     bool cpu;
     bool device_is_cpu;
+    VkPhysicalDeviceType device_type;
+    uint64_t device_generation_seq;
+    umber_device_identity pending_identity;
+    umber_device_identity device_identity;
     bool cpu_retry;
     bool cpu_lenses;
     uint32_t compat_flags;
@@ -3013,6 +3017,7 @@ static bool select_physical_device(vk *v, const device_candidate *cand, VkPhysic
                                    uint32_t *queue_count) {
     v->physical = cand->physical;
     vkGetPhysicalDeviceProperties(v->physical, props);
+    v->device_type = props->deviceType;
     v->device_is_cpu = props->deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     v->api = props->apiVersion < v->instance_api ? props->apiVersion : v->instance_api;
     if (v->api < VK_API_VERSION_1_1) {
@@ -3051,6 +3056,12 @@ enum device_extension {
     PRESENT_WAIT,
     PRESENT_ID2,
     PRESENT_WAIT2,
+#ifdef VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME
+    DRM_PROPS,
+#endif
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+    PCI_BUS_INFO,
+#endif
     DEVICE_EXTENSIONS
 };
 
@@ -3071,6 +3082,12 @@ static const char *const extension_names[DEVICE_EXTENSIONS] = {
     [PRESENT_WAIT] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
     [PRESENT_ID2] = VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
     [PRESENT_WAIT2] = VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME,
+#ifdef VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME
+    [DRM_PROPS] = VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+#endif
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+    [PCI_BUS_INFO] = VK_EXT_PCI_BUS_INFO_EXTENSION_NAME,
+#endif
 };
 
 typedef struct device_features {
@@ -3153,12 +3170,81 @@ static void finish_present_wait_features(vk *v, device_features *f, uint32_t mas
     enable[PRESENT_WAIT] = can_w1;
 }
 
+static umber_device_kind device_kind_of(VkPhysicalDeviceType type) {
+    switch (type) {
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+        return UMBER_DEVICE_DISCRETE_GPU;
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+        return UMBER_DEVICE_INTEGRATED_GPU;
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+        return UMBER_DEVICE_VIRTUAL_GPU;
+    case VK_PHYSICAL_DEVICE_TYPE_CPU:
+        return UMBER_DEVICE_CPU;
+    default:
+        return UMBER_DEVICE_OTHER;
+    }
+}
+
+static void query_device_identity(vk *v, uint32_t mask) {
+    umber_device_identity id = {.kind = device_kind_of(v->device_type)};
+    void *next = NULL;
+#ifdef VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME
+    VkPhysicalDeviceDrmPropertiesEXT drm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+    bool has_drm = (mask & (1u << DRM_PROPS)) != 0;
+    chain(&next, &drm, has_drm);
+#endif
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    bool has_pci = (mask & (1u << PCI_BUS_INFO)) != 0;
+    chain(&next, &pci, has_pci);
+#endif
+    if (next != NULL) {
+        VkPhysicalDeviceProperties2 props2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = next};
+        vkGetPhysicalDeviceProperties2(v->physical, &props2);
+#ifdef VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME
+        if (has_drm) {
+            if (drm.hasPrimary && drm.primaryMajor >= 0 && drm.primaryMinor >= 0) {
+                id.flags |= UMBER_DEVICE_ID_DRM_PRIMARY;
+                id.drm_primary_major = drm.primaryMajor;
+                id.drm_primary_minor = drm.primaryMinor;
+            }
+            if (drm.hasRender && drm.renderMajor >= 0 && drm.renderMinor >= 0) {
+                id.flags |= UMBER_DEVICE_ID_DRM_RENDER;
+                id.drm_render_major = drm.renderMajor;
+                id.drm_render_minor = drm.renderMinor;
+            }
+        }
+#endif
+#ifdef VK_EXT_PCI_BUS_INFO_EXTENSION_NAME
+        if (has_pci && pci.pciBus <= 0xffu && pci.pciDevice <= 0x1fu && pci.pciFunction <= 0x7u) {
+            id.flags |= UMBER_DEVICE_ID_PCI_BDF;
+            id.pci_domain = pci.pciDomain;
+            id.pci_bus = pci.pciBus;
+            id.pci_device = pci.pciDevice;
+            id.pci_function = pci.pciFunction;
+        }
+#endif
+    }
+    v->pending_identity = id;
+}
+
+static void publish_device_identity(vk *v) {
+    v->device_identity = v->pending_identity;
+    v->device_identity.generation = ++v->device_generation_seq;
+}
+
+static void clear_device_identity(vk *v) {
+    memset(&v->pending_identity, 0, sizeof v->pending_identity);
+    memset(&v->device_identity, 0, sizeof v->device_identity);
+}
+
 static bool query_features(vk *v, device_features *f, void **features) {
     uint32_t mask = offered(v, v->physical, extension_names, DEVICE_EXTENSIONS);
     if (v->error[0]) {
         return false;
     }
     query_buffer_limit(v, mask);
+    query_device_identity(v, mask);
     bool core12 = v->api >= VK_API_VERSION_1_2, core13 = v->api >= VK_API_VERSION_1_3;
     bool dynamic_ext =
         (mask & (1u << DYNAMIC)) && (core12 || ((mask & (1u << RENDERPASS2)) && (mask & (1u << DEPTH_RESOLVE))));
@@ -4042,6 +4128,7 @@ umber_backend *umber_vulkan_open(const umber_vulkan_options *o, char *why, size_
         return NULL;
     }
     v->device_generation = 1u;
+    publish_device_identity(v);
     describe(v);
     return &v->base;
 }
@@ -4294,6 +4381,7 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
 }
 
 static bool prepare_device_teardown(vk *v) {
+    clear_device_identity(v);
     if (v->abandoned_device) {
         v->unrecoverable = true;
         v->lost = true;
@@ -4472,6 +4560,8 @@ static bool recover_candidate(vk *v, const device_candidate *cand, recovery_plan
     snprintf(why, sizeof why, "%s", v->error);
     if (!v->abandoned_device) {
         close_device(v);
+    } else {
+        clear_device_identity(v);
     }
     snprintf(v->error, sizeof v->error, "%s", why);
     return false;
@@ -4561,6 +4651,7 @@ static bool recover(vk *v, recovery_plan *rp) {
         return false;
     }
     v->device_generation++;
+    publish_device_identity(v);
     describe(v);
     v->error[0] = '\0';
     v->atlas_whole = true;
@@ -4737,6 +4828,7 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
         }
         if (present) {
             v->device_generation++;
+            publish_device_identity(v);
             describe(v);
             v->atlas_whole = true;
             on_the_cpu(v, gpu);
@@ -10873,6 +10965,8 @@ static void reset_device_state(vk *v) {
     v->physical = VK_NULL_HANDLE;
     v->device = VK_NULL_HANDLE;
     v->device_is_cpu = false;
+    v->device_type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    clear_device_identity(v);
     v->sampler = VK_NULL_HANDLE;
     reset_pipeline_handles(v);
     v->compact_active = false;
@@ -10972,6 +11066,17 @@ static void op_destroy(umber_backend *b) {
     free(v);
 }
 
+static int op_device_identity(umber_backend *b, umber_device_identity *out) {
+    vk *v = (vk *)b;
+    if (v->device == VK_NULL_HANDLE || v->physical == VK_NULL_HANDLE || broken(v) || v->device_lost ||
+        v->unrecoverable || v->abandoned_device || v->device_identity.generation == 0) {
+        memset(out, 0, sizeof *out);
+        return 0;
+    }
+    *out = v->device_identity;
+    return 1;
+}
+
 static const umber_backend_ops OPS = {
     .image = op_image,
     .drop_image = op_drop_image,
@@ -10993,6 +11098,7 @@ static const umber_backend_ops OPS = {
     .info = op_info,
     .prepare = op_prepare,
     .memory = op_memory,
+    .device_identity = op_device_identity,
     .error = op_error,
     .destroy = op_destroy,
 };
