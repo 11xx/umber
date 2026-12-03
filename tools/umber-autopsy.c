@@ -465,13 +465,32 @@ static void print_lens_breakdown(const umber_autopsy_report *r) {
     double down = lp->pass_delta_gpu_ns[UMBER_AUTOPSY_PASS_LENS_DOWN];
     double bx = lp->pass_delta_gpu_ns[UMBER_AUTOPSY_PASS_LENS_BLUR_X];
     double by = lp->pass_delta_gpu_ns[UMBER_AUTOPSY_PASS_LENS_BLUR_Y];
-    double blur = down + bx + by;
+    double blur_sum = down + bx + by;
     double main_d = lp->pass_delta_gpu_ns[UMBER_AUTOPSY_PASS_MAIN];
-    printf("\nLens Breakdown (ablation pass attribution, %u lenses, %+d breaks):\n", r->full.lenses,
-           lp->pass_breaks_delta);
-    printf("  blur passes    %8.1f us  (down=%.1f  blur-x=%.1f  blur-y=%.1f)\n", us(blur), us(down), us(bx), us(by));
-    printf("  break+comp     %8.1f us  (main pass delta: tile store/load + composite)\n", us(main_d));
-    printf("  total lens     %8.1f us\n", us(lp->delta_gpu_ns));
+    const char *gname = umber_autopsy_glass_name(r->glass);
+    if (r->frame_count == 1) {
+        const char *scope = "";
+        if (r->full.lenses == 0 && r->full.lens_fallbacks > 0) {
+            scope = ", fallback-only";
+        } else if (r->full.lenses > 0 && r->full.lens_fallbacks > 0) {
+            scope = ", mixed";
+        }
+        printf("\nLens Leave-One-Out Ablation (1 frame, glass=%s, full lenses=%u, counted fallbacks=%u, break "
+               "delta=%+d%s):\n",
+               gname, r->full.lenses, r->full.lens_fallbacks, lp->pass_breaks_delta, scope);
+    } else {
+        printf("\nLens Leave-One-Out Ablation (%u frames, glass=%s, rounded per-frame: full lenses=%u, counted "
+               "fallbacks=%u, break delta=%+d):\n",
+               r->frame_count, gname, r->full.lenses, r->full.lens_fallbacks, lp->pass_breaks_delta);
+    }
+    printf("  Lens pass deltas     %8.1f us  (sum of 3 paired medians: down=%.1f  blur-x=%.1f  blur-y=%.1f)\n",
+           us(blur_sum), us(down), us(bx), us(by));
+    printf("  Main pass delta      %8.1f us  (break/composite attribution unavailable; removing lens and fallback "
+           "block can change other draws)\n",
+           us(main_d));
+    printf("  Total ablation delta %8.1f us  (paired full-minus-without GPU median; pass medians need not sum to "
+           "total)\n",
+           us(lp->delta_gpu_ns));
 }
 
 static void print_primitive_row(const umber_autopsy_primitive *p, double vp_px, double scene_g, bool gpu_available) {

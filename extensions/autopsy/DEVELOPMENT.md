@@ -190,6 +190,39 @@ reconstructing them from raw pixel counts.
 - `umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N]` — generates a
   self-contained synthetic multi-primitive UI capture.
 
+### Lens ablation breakdown and JSON semantics
+
+When a capture contains `UMBER_LENS` commands and GPU timestamps are available, both the
+`umber-autopsy run` breakdown and the `"umber-autopsy/2"` JSON / C API `lens` primitive row report
+signed paired leave-one-out ablation deltas (`median(full[r] - without_lens[r])`), where removing
+`UMBER_LENS` also removes its following `lens.fallbacks` command block:
+
+- `primitives[kind="lens"].pass_delta_gpu_ns.main` (`Main pass delta` in CLI output) is the signed
+  paired median change in the `main` pass across that ablation. It reflects every main-pass change
+  caused by removing the lenses and their fallback blocks — including any pass breaks and glass
+  compositing, fallback draws, and surrounding draws altered by occlusion or batching — and cannot
+  isolate pass-break or composite cost from fallback or other main-pass work. Values may be
+  positive, zero, or negative.
+- `primitives[kind="lens"].delta_gpu_ns` (`Total ablation delta` in CLI output) is the signed paired
+  median change in total GPU time across the whole lens ablation. Each pass delta (`lens-down`,
+  `lens-blur-x`, `lens-blur-y`, `main`, etc.) is an independently paired per-pass median, so
+  `Lens pass deltas` reports the sum of three independently paired medians (`down + blur-x + blur-y`)
+  rather than a paired median of their sum, and pass deltas need not sum to `delta_gpu_ns`.
+- `primitives[kind="lens"].us_per_mpx` divides the whole lens ablation `delta_gpu_ns` by the
+  baseline lens kind's viewport-intersected quad area when defined (`viewport_pixels_available` with
+  `viewport_pixels > 0` and `gpu_available`). It is a normalized scene sensitivity rather than an
+  isolated glass shader rate; zero viewport area leaves `us_per_mpx` undefined (`null`/`n/a`) even
+  when offscreen glass passes execute.
+- `full.counts.lenses`, `full.counts.lens_fallbacks`, and `full.counts.pass_breaks` are rounded
+  per-frame means, and `pass_breaks_delta` is the difference of rounded per-frame means. CLI output
+  marks `fallback-only` only on a single-frame report with `full.lenses == 0` and
+  `full.lens_fallbacks > 0` (and `mixed` on a single-frame report with both positive). A zero
+  rounded count in a multi-frame capture does not prove absence of lenses or fallbacks, and
+  `lens_fallbacks == 0` does not exclude effects of a fallback block (for example, a zero-opacity
+  lens that skips planning before incrementing `lens_fallbacks`). When `gpu_available` is `false` or
+  the `lens` row is absent, numeric lens ablation timing is suppressed. Saved-report `diff` compares
+  whole primitive `delta_gpu_ns` and raw pixels under the existing availability rules.
+
 ### Interleaved comparison ownership and residency
 
 `umber_autopsy_run_interleaved` interleaves measurement rounds across slots (shuffled

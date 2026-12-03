@@ -832,6 +832,81 @@ def main() -> int:
         assert ddiff["base_gpu_available"] is True and ddiff["candidate_gpu_available"] is True
         assert ddiff["full_gpu"]["comparable"] is True and isinstance(ddiff["counts_delta"]["draws"], int)
         assert all("in_base" in p and "in_candidate" in p and "comparable" in p for p in ddiff["primitives"])
+
+        # Native CLI lens ablation attribution: fallback witness, active glass control, multi-frame scope, and diff.
+        tiny_multi_cap = autopsy_dir / "tiny64-multi.umbf"
+        run([str(cli), "synth", str(tiny_multi_cap), "--width", "64", "--height", "64", "--frames", "2",
+             "--font", str(REGULAR)])
+        lens_reports: dict[str, dict] = {}
+        lens_cases = [
+            ("fallback", tiny_cap, "fallback", 1, True),
+            ("active", tiny_cap, "full", 1, False),
+            ("multi-fallback", tiny_multi_cap, "fallback", 2, False),
+        ]
+        for label, cap_path, glass, exp_frames, exp_fallback_only in lens_cases:
+            out_json = autopsy_dir / f"lens-{label}.json"
+            res = subprocess.run([
+                str(cli), "run", "--cpu", "--cpu-lenses", "--validation",
+                "--profile", "vk13", "--glass", glass, "--rounds", "2", "--warmup", "0",
+                "--no-elements", "--gpu-clock-path", "/dev/null", "--json", str(out_json), str(cap_path),
+            ], env=vk_env, capture_output=True, text=True, timeout=30)
+            assert res.returncode == 0, f"lens CLI {label} failed: {res.stderr}"
+            assert not re.search(r"umber: validation (?:error|warning):", res.stderr), f"{label}: {res.stderr}"
+            rep = json.loads(out_json.read_text())
+            lens_reports[label] = rep
+            assert rep["format"] == "umber-autopsy/2" and rep["gpu_available"] is True
+            assert rep["frame_count"] == exp_frames and rep["glass"] == glass
+            counts = rep["full"]["counts"]
+            lrows = [p for p in rep["primitives"] if p["kind"] == "lens"]
+            assert len(lrows) == 1, f"{label}: expected 1 lens row, got {len(lrows)}"
+            lp = lrows[0]
+            if glass == "fallback":
+                assert counts["lenses"] == 0 and counts["lens_fallbacks"] > 0 and lp["pass_breaks_delta"] == 0
+                assert all(lp["pass_delta_gpu_ns"][k] == 0 for k in ("lens-down", "lens-blur-x", "lens-blur-y"))
+            else:
+                assert counts["lenses"] > 0 and counts["lens_fallbacks"] == 0 and lp["pass_breaks_delta"] > 0
+                assert any(lp["pass_delta_gpu_ns"][k] > 0 for k in ("lens-down", "lens-blur-x", "lens-blur-y"))
+            txt = res.stdout.lower()
+            assert "break+comp" not in txt and "tile store/load" not in txt, f"{label}: stale breakdown prose"
+            assert not re.search(r"total lens\s+-?[\d.]+ us", txt), f"{label}: stale total lens label"
+            assert "lens leave-one-out ablation" in txt and "break/composite attribution unavailable" in txt
+            assert "sum of 3 paired medians" in txt
+            assert ("fallback-only" in txt) == exp_fallback_only, f"{label}: fallback-only mismatch"
+            assert ("rounded per-frame:" in txt) == (exp_frames > 1), f"{label}: frame-scope mismatch"
+            m_blur = re.search(r"lens pass deltas\s+(-?[\d.]+) us", txt)
+            m_main = re.search(r"main pass delta\s+(-?[\d.]+) us", txt)
+            m_tot = re.search(r"total ablation delta\s+(-?[\d.]+) us", txt)
+            assert m_blur and m_main and m_tot, f"{label}: missing expected lens breakdown lines"
+            blur_sum_ns = sum(lp["pass_delta_gpu_ns"][k] for k in ("lens-down", "lens-blur-x", "lens-blur-y"))
+            assert abs(float(m_blur[1]) - blur_sum_ns / 1000.0) <= 0.051, f"{label}: blur sum mismatch"
+            assert abs(float(m_main[1]) - lp["pass_delta_gpu_ns"]["main"] / 1000.0) <= 0.051, f"{label}: main mismatch"
+            assert abs(float(m_tot[1]) - lp["delta_gpu_ns"] / 1000.0) <= 0.051, f"{label}: total mismatch"
+
+        no_lens_json = autopsy_dir / "lens-filtered.json"
+        res_nl = subprocess.run([
+            str(cli), "run", "--cpu", "--cpu-lenses", "--validation",
+            "--profile", "vk13", "--glass", "full", "--rounds", "2", "--warmup", "0",
+            "--without", "prim=lens", "--no-elements", "--gpu-clock-path", "/dev/null",
+            "--json", str(no_lens_json), str(tiny_cap),
+        ], env=vk_env, capture_output=True, text=True, timeout=30)
+        assert res_nl.returncode == 0, f"lens-filtered failed: {res_nl.stderr}"
+        assert not re.search(r"umber: validation (?:error|warning):", res_nl.stderr)
+        assert not any(p["kind"] == "lens" for p in json.loads(no_lens_json.read_text())["primitives"])
+        assert not re.search(r"(break\+comp|main pass delta|total ablation delta)", res_nl.stdout, re.I)
+
+        lens_diff_json = autopsy_dir / "lens-active-vs-fallback-diff.json"
+        run([str(cli), "diff", str(autopsy_dir / "lens-active.json"), str(autopsy_dir / "lens-fallback.json"),
+             "--json", str(lens_diff_json)])
+        dlens = json.loads(lens_diff_json.read_text())
+        assert dlens["format"] == "umber-autopsy-diff/2" and dlens["gpu_available"] is True
+        assert dlens["counts_delta"]["pass_breaks"] < 0
+        dlrow = [p for p in dlens["primitives"] if p["kind"] == "lens"]
+        assert len(dlrow) == 1 and dlrow[0]["in_base"] is True and dlrow[0]["in_candidate"] is True
+        assert dlrow[0]["gpu"]["comparable"] is True
+        base_l = [p for p in lens_reports["active"]["primitives"] if p["kind"] == "lens"][0]
+        cand_l = [p for p in lens_reports["fallback"]["primitives"] if p["kind"] == "lens"][0]
+        assert abs(dlrow[0]["gpu"]["delta_ns"] - (cand_l["delta_gpu_ns"] - base_l["delta_gpu_ns"])) <= 0.002
+
         check_autopsy_compare_owners(scratch, autopsy_dir, synth_cap, vk_env, vk_cflags, libs)
         print("umber-autopsy CLI OK")
 
