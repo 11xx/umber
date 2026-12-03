@@ -3457,6 +3457,18 @@ typedef struct recovery_plan {
     bool cpu_fallback;
 } recovery_plan;
 
+static bool plan_images_fit(vk *v, const umber_plan *plan) {
+    for (uint32_t i = 0; i < plan->instance_count && v->evicted_count > 0; i++) {
+        const umber_instance *in = &plan->instances[i];
+        uint32_t ref = in->meta[1];
+        if (in->meta[0] == UMBER_I_IMAGE && ref >= 1 && ref <= UMBER_IMAGES && v->evicted[ref] &&
+            !image_fits(v, v->kept[ref].w, v->kept[ref].h)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
     if (rp == NULL || rp->orig == NULL) {
         return true;
@@ -3466,7 +3478,7 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
     /* Once replan has touched core scratch buffers, rp->orig's op/instance pointers are stale. */
     if (!rp->dirty_core && !plan_needs_rebuild(v, plan)) {
         rp->rebuilt_valid = false;
-        return frame_pipelines(v, plan);
+        return plan_images_fit(v, plan) && frame_pipelines(v, plan);
     }
     if (!plan->replay && plan->replan != NULL) {
         rp->dirty_core = true;
@@ -3481,7 +3493,7 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
             rp->replan_failed = true;
             return false;
         }
-        if (!frame_pipelines(v, &rp->rebuilt)) {
+        if (!plan_images_fit(v, &rp->rebuilt) || !frame_pipelines(v, &rp->rebuilt)) {
             return false;
         }
         rp->rebuilt_valid = true;
@@ -5119,6 +5131,9 @@ static bool surviving_pipelines(vk *v, const umber_plan *plan) {
     if (plan->replay && ((v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
                          !takes_fit_lenses(v, plan->ops, plan->op_count))) {
         return true;
+    }
+    if (!plan_images_fit(v, plan)) {
+        return false;
     }
     bool need_lens = false;
     bool need_punch = false;

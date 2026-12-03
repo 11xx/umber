@@ -63,6 +63,11 @@ static VkResult fail_create_image = VK_SUCCESS;
 static uint32_t fail_create_image_width;
 static bool drop_list_on_image_fail;
 static uint32_t image_side_limit;
+static const char *image_side_limit_name;
+static uint32_t image_side_limit_for_name;
+static uint32_t track_create_image_width;
+static uint32_t track_create_image_height;
+static atomic_uint tracked_image_creates;
 static bool fake_timestamp_wrap;
 static uint32_t wrapped_queries_seen;
 static bool track_desc_pool;
@@ -218,6 +223,10 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
         p->limits.maxFramebufferWidth = 16384;
         p->limits.maxFramebufferHeight = 16384;
     }
+    if (l != NULL && image_side_limit_for_name != 0 && image_side_limit_name != NULL && l->name != NULL &&
+        strcmp(l->name, image_side_limit_name) == 0) {
+        p->limits.maxImageDimension2D = image_side_limit_for_name;
+    }
     if (image_side_limit != 0) {
         p->limits.maxImageDimension2D = image_side_limit;
     }
@@ -365,6 +374,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
 }
 
 VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAllocationCallbacks *a, VkImage *image) {
+    if ((track_create_image_width != 0 && info->extent.width == track_create_image_width) ||
+        (track_create_image_height != 0 && info->extent.height == track_create_image_height)) {
+        tracked_image_creates++;
+    }
     if (fail_create_image_width != 0 && info->extent.width == fail_create_image_width) {
         fail_create_image_width = 0;
         if (drop_list_on_image_fail) {
@@ -5912,6 +5925,351 @@ static void test_recovery_replan_fail_target_alloc_fallback(void) {
     free(rec);
 }
 
+static void fill_solid_rgba(uint8_t *dst, size_t pixels, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    for (size_t i = 0; i < pixels; i++) {
+        dst[i * 4 + 0] = r;
+        dst[i * 4 + 1] = g;
+        dst[i * 4 + 2] = b;
+        dst[i * 4 + 3] = a;
+    }
+}
+
+static void verify_sibling_green(umber *g, umber_target *other, umber_record *rec) {
+    umber_command green = {.kind = UMBER_FILL, .w = 13, .h = 17, .colour = 0xff00ff00u};
+    umber_frame fr = {.commands = &green, .count = 1};
+    uint8_t px[13 * 17 * 4] = {0};
+    umber_target_capture(other);
+    assert(umber_draw(g, other, &fr, rec) && umber_finish(g, rec));
+    assert(umber_target_read(other, px, sizeof px));
+    assert(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+}
+
+static void test_recovery_sampled_image_selection(void) {
+    static const list INIT_16K = {
+        "init-16k-img",
+        false,
+        1,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, false, "initial-gpu"}},
+    };
+    static const list INIT_4K_VP_16K_IMG = {
+        "init-4k-vp-16k-img",
+        false,
+        1,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, false, "initial-gpu"}},
+    };
+    static const list TWO_GPUS_4K_16K = {
+        "two-gpus-4k-16k-img",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "candidate-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 16384, false, "candidate-b"}},
+    };
+    static const list TWO_GPUS_4K_VP_4K_VS_16K = {
+        "two-gpus-4k-vp-img-split",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "candidate-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 4096, false, "candidate-b"}},
+    };
+    static const list GPU_4K_AND_CPU_16K = {
+        "gpu-4k-cpu-16k-img",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "candidate-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384, false, "fallback-cpu"}},
+    };
+    static const list ONLY_GPU_4K = {
+        "only-gpu-4k-img",
+        false,
+        1,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, false, "candidate-a"}},
+    };
+
+    uint8_t *big_rgba = malloc(5000 * 4);
+    uint8_t *small_rgba = malloc(32 * 32 * 4);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(big_rgba != NULL && small_rgba != NULL && rec != NULL);
+    fill_solid_rgba(big_rgba, 5000, 0xee, 0x44, 0x11, 0xff);
+    fill_solid_rgba(small_rgba, 32 * 32, 0x11, 0x88, 0xdd, 0xff);
+
+    umber_command plain_cmd = {.kind = UMBER_FILL, .w = 64, .h = 64, .colour = 0xff00ff00u};
+    umber_command img1_cmd = {.kind = UMBER_IMAGE, .w = 64, .h = 64, .colour = UINT32_MAX, .ref = 1};
+    umber_command img2_cmd = {.kind = UMBER_IMAGE, .w = 64, .h = 64, .colour = UINT32_MAX, .ref = 2};
+    umber_frame plain_fr = {.commands = &plain_cmd, .count = 1};
+    umber_frame img1_fr = {.commands = &img1_cmd, .count = 1};
+    umber_frame img2_fr = {.commands = &img2_cmd, .count = 1};
+
+    const struct {
+        const list *init_list;
+        const list *rec_list;
+        int img1_w;
+        int img1_h;
+        const umber_frame *recover_fr;
+        bool cpu_retry;
+        bool expect_ok;
+        bool expect_lost;
+        uint32_t expect_rec_dev;
+        uint32_t expect_rec_cpu;
+        uint32_t expect_big_creates;
+        const char *expect_device;
+        const char *expect_error;
+    } cases[] = {
+        /* 0: Sampled 5000x1 rejects A(4K), commits B(16K) with exact capture and one lazy upload. */
+        {&INIT_16K, &TWO_GPUS_4K_16K, 5000, 1, &img1_fr, false, true, false, 1, 0, 1, "device=candidate-b ", ""},
+        /* 1: Non-replan Path 1 with tall 1x5000 rejects A(4K) and commits B(4K vp / 16K img). */
+        {&INIT_4K_VP_16K_IMG, &TWO_GPUS_4K_VP_4K_VS_16K, 1, 5000, &img1_fr, false, true, false, 1, 0, 1,
+         "device=candidate-b ", ""},
+        /* 2: Unused 5000x1 does not reject A(4K) on a plain frame and triggers zero eager uploads. */
+        {&INIT_16K, &TWO_GPUS_4K_16K, 5000, 1, &plain_fr, false, true, false, 1, 0, 0, "device=candidate-a ", ""},
+        /* 3: Unused 5000x1 in slot 1 does not block A(4K) from sampling 32x32 slot 2. */
+        {&INIT_16K, &TWO_GPUS_4K_16K, 5000, 1, &img2_fr, false, true, false, 1, 0, 0, "device=candidate-a ", ""},
+        /* 4: GPU A(4K) rejected -> CPU fallback (16K) completes sampled 5000x1 frame. */
+        {&INIT_16K, &GPU_4K_AND_CPU_16K, 5000, 1, &img1_fr, true, true, false, 1, 1, 1, "device=fallback-cpu ", ""},
+        /* 5: Exhaustion with only GPU A(4K) marks backend lost with dimension diagnostic. */
+        {&INIT_16K, &ONLY_GPU_4K, 5000, 1, &img1_fr, false, false, true, 0, 0, 0, NULL,
+         "5000x1 exceeds maxImageDimension2D (4096)"},
+    };
+
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        active_list = cases[i].init_list;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = cases[i].cpu_retry, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+        umber_target *other = umber_offscreen_target(b, 13, 17, why, sizeof why);
+        assert(g != NULL && t != NULL && other != NULL);
+        assert(umber_image(g, 1, cases[i].img1_w, cases[i].img1_h, big_rgba));
+        assert(umber_image(g, 2, 32, 32, small_rgba));
+
+        uint8_t reference[64 * 64 * 4] = {0}, got[64 * 64 * 4] = {0};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, cases[i].recover_fr, rec) && umber_finish(g, rec));
+        assert(umber_target_read(t, reference, sizeof reference));
+        assert(umber_draw(g, t, &img1_fr, rec));
+
+        active_list = cases[i].rec_list;
+        image_side_limit_name = "candidate-a";
+        image_side_limit_for_name = 4096;
+        track_create_image_width = (uint32_t)(cases[i].img1_w == 5000 ? 5000 : 0);
+        track_create_image_height = (uint32_t)(cases[i].img1_h == 5000 ? 5000 : 0);
+        tracked_image_creates = 0;
+        lose_fence = true;
+        umber_target_capture(t);
+        int ok = umber_draw(g, t, cases[i].recover_fr, rec);
+        assert(!lose_fence);
+        assert((ok != 0) == cases[i].expect_ok);
+        assert((umber_backend_lost(b) != 0) == cases[i].expect_lost);
+        assert(rec->recovered_devices == cases[i].expect_rec_dev);
+        assert(rec->recovered_cpu == cases[i].expect_rec_cpu);
+        assert(tracked_image_creates == cases[i].expect_big_creates);
+        if (cases[i].expect_device != NULL) {
+            assert(strstr(umber_vulkan_describe(b), cases[i].expect_device) != NULL);
+        }
+        if (cases[i].expect_error[0] == '\0') {
+            assert(umber_error(g)[0] == '\0');
+        } else {
+            assert(strstr(umber_error(g), "no device opened again") != NULL);
+            assert(strstr(umber_error(g), cases[i].expect_error) != NULL);
+        }
+        if (cases[i].expect_ok) {
+            assert(umber_finish(g, rec));
+            assert(umber_target_read(t, got, sizeof got));
+            assert(memcmp(got, reference, sizeof got) == 0);
+            verify_sibling_green(g, other, rec);
+        }
+
+        image_side_limit_name = NULL;
+        image_side_limit_for_name = 0;
+        track_create_image_width = 0;
+        track_create_image_height = 0;
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(other);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    active_list = NULL;
+    free(big_rgba);
+    free(small_rgba);
+    free(rec);
+}
+
+typedef struct replan_image_probe {
+    uint32_t calls;
+    uint64_t frame;
+    bool emit_on_fallback;
+    uint32_t image_ref;
+    bool saw_recovered_on_replan;
+} replan_image_probe;
+
+static void replan_image_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    replan_image_probe *probe = data;
+    if (probe->calls++ == 0) {
+        probe->frame = view->record->frame;
+    } else if (view->record->recovered_devices == 1 && view->record->recovered_cpu == 0) {
+        probe->saw_recovered_on_replan = true;
+    }
+    assert(view->record->frame == probe->frame);
+    assert(view->record->lens_row_count == 1);
+    bool fallback = view->record->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET && view->record->lens_fallbacks > 0;
+    if (fallback) {
+        /* Grow core instance storage past initial capacity (4096) so prior rp->orig->instances is freed. */
+        for (uint32_t i = 0; i < 4100; i++) {
+            umber_command *fill = umber_overlay_command(sink);
+            assert(fill != NULL);
+            *fill = (umber_command){.kind = UMBER_FILL, .x = 0, .y = 0, .w = 2, .h = 2, .colour = 0xff204060u};
+        }
+    }
+    if (fallback == probe->emit_on_fallback) {
+        umber_command *img = umber_overlay_command(sink);
+        assert(img != NULL);
+        *img = (umber_command){
+            .kind = UMBER_IMAGE,
+            .x = 16,
+            .y = 16,
+            .w = 32,
+            .h = 32,
+            .colour = UINT32_MAX,
+            .ref = probe->image_ref,
+        };
+    }
+}
+
+static void test_recovery_replan_sampled_image_changes(void) {
+    static const list INIT_16K = {
+        "init-16k-replan-img",
+        false,
+        1,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, false, "initial-gpu"}},
+    };
+    static const list TWO_GPUS_4K_16K = {
+        "two-gpus-4k-16k-replan-img",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "candidate-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 16384, false, "candidate-b"}},
+    };
+    static const list TWO_GPUS_4K_AND_4K_VP_16K_IMG = {
+        "two-gpus-4k-and-4k-vp-16k-img",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, true, "candidate-a"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 4096, false, "candidate-b"}},
+    };
+
+    uint8_t *big_rgba = malloc(5000 * 4);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(big_rgba != NULL && rec != NULL);
+    fill_solid_rgba(big_rgba, 5000, 0xee, 0x44, 0x11, 0xff);
+
+    umber_lens lens = {.opacity = 1.0f, .deviation = 2.0f, .backdrop = 1, .fallbacks = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .w = 64, .h = 64, .colour = 0xff3060a0u},
+        {.kind = UMBER_LENS, .x = 0, .y = 0, .w = 4500, .h = 32, .ref = 0},
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 64, .h = 32, .colour = 0xff102030u},
+    };
+    umber_frame fr = {
+        .commands = cmds, .count = (uint32_t)(sizeof cmds / sizeof *cmds), .lenses = &lens, .lens_count = 1};
+
+    /* 0: Replan introduces 5000x1 on A(4K) after realloc -> A rejected, B(16K) replans to GLASS cleanly.
+     * 1: Replan introduces 5000x1 on A(4K) after realloc -> A rejected, B(4K vp / 16K img) renders 5000x1.
+     * 2: Replan removes 5000x1 on A(4K) after realloc -> A admitted with zero eager upload of slot 1. */
+    const struct {
+        const list *rec_list;
+        bool emit_on_fallback;
+        uint32_t expect_calls;
+        uint32_t expect_outcome;
+        uint32_t expect_big_creates;
+        const char *expect_device;
+    } cases[] = {
+        {&TWO_GPUS_4K_16K, true, 3, UMBER_LENS_GLASS, 0, "device=candidate-b "},
+        {&TWO_GPUS_4K_AND_4K_VP_16K_IMG, true, 3, UMBER_LENS_PAST_BUDGET, 1, "device=candidate-b "},
+        {&TWO_GPUS_4K_16K, false, 2, UMBER_LENS_PAST_BUDGET, 0, "device=candidate-a "},
+    };
+
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        active_list = &INIT_16K;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = false, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, 64, 64, why, sizeof why);
+        umber_target *other = umber_offscreen_target(b, 13, 17, why, sizeof why);
+        assert(g != NULL && t != NULL && other != NULL);
+        umber_recording(g, UMBER_RECORD_LENSES);
+        assert(umber_image(g, 1, 5000, 1, big_rgba));
+
+        replan_image_probe warm_probe = {.emit_on_fallback = cases[i].emit_on_fallback, .image_ref = 1};
+        assert(umber_overlay(g, replan_image_overlay, &warm_probe));
+        uint8_t initial_px[64 * 64 * 4] = {0}, recovered[64 * 64 * 4] = {0};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+        assert(umber_target_read(t, initial_px, sizeof initial_px));
+        if (!cases[i].emit_on_fallback) {
+            const uint8_t *center = initial_px + (24 * 64 + 32) * 4;
+            assert(center[0] == 0xee && center[1] == 0x44 && center[2] == 0x11 && center[3] == 0xff);
+        }
+        assert(umber_overlay(g, NULL, NULL));
+        assert(umber_draw(g, t, &fr, rec));
+        uint64_t expected_frame = rec->frame + 1;
+
+        replan_image_probe probe = {.emit_on_fallback = cases[i].emit_on_fallback, .image_ref = 1};
+        assert(umber_overlay(g, replan_image_overlay, &probe));
+        active_list = cases[i].rec_list;
+        image_side_limit_name = "candidate-a";
+        image_side_limit_for_name = 4096;
+        track_create_image_width = 5000;
+        track_create_image_height = 0;
+        tracked_image_creates = 0;
+        lose_fence = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+        assert(!lose_fence && !umber_backend_lost(b));
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        assert(rec->frame == expected_frame && probe.frame == expected_frame);
+        assert(probe.calls == cases[i].expect_calls && probe.saw_recovered_on_replan);
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == cases[i].expect_outcome);
+        assert(tracked_image_creates == cases[i].expect_big_creates);
+        assert(strstr(umber_vulkan_describe(b), cases[i].expect_device) != NULL);
+        assert(umber_target_read(t, recovered, sizeof recovered));
+        if (i == 0) {
+            assert(memcmp(recovered, initial_px, sizeof initial_px) == 0);
+        } else if (i == 1) {
+            const uint8_t *center = recovered + (24 * 64 + 32) * 4;
+            assert(center[0] == 0xee && center[1] == 0x44 && center[2] == 0x11 && center[3] == 0xff);
+        } else {
+            const uint8_t *center = recovered + (24 * 64 + 32) * 4;
+            assert(center[0] == 0x30 && center[1] == 0x20 && center[2] == 0x10 && center[3] == 0xff);
+        }
+        assert(umber_overlay(g, NULL, NULL));
+        verify_sibling_green(g, other, rec);
+
+        image_side_limit_name = NULL;
+        image_side_limit_for_name = 0;
+        track_create_image_width = 0;
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(other);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    active_list = NULL;
+    free(big_rgba);
+    free(rec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -5969,6 +6327,8 @@ int main(int argc, char **argv) {
     test_recovery_overlay_replan_pipelines();
     test_recovery_replan_realloc_stale_plan();
     test_recovery_replan_fail_target_alloc_fallback();
+    test_recovery_sampled_image_selection();
+    test_recovery_replan_sampled_image_changes();
     printf("test_interpose OK\n");
     return 0;
 }
