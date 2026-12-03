@@ -17,6 +17,7 @@ C_SOURCES = [
     "src/webgpu.c",
     "extensions/inspector/inspector.c",
     "extensions/autopsy/autopsy.c",
+    "extensions/material_ref/material_ref.c",
     "tools/umber-autopsy.c",
 ]
 C_HEADERS = [
@@ -27,6 +28,7 @@ C_HEADERS = [
     "src/text.h",
     "extensions/inspector/inspector.h",
     "extensions/autopsy/autopsy.h",
+    "extensions/material_ref/material_ref.h",
 ]
 SLANG_FILES = [
     "shaders/common.slang",

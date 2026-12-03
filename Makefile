@@ -23,13 +23,15 @@ SOURCES = src/core.c src/text.c src/vulkan.c
 OBJECTS = $(SOURCES:src/%.c=$(OUT)/%.o)
 INSPECTOR_OBJ = $(OUT)/inspector.o
 AUTOPSY_OBJ = $(OUT)/autopsy.o
+MATERIAL_REF_OBJ = $(OUT)/material_ref.o
 AUTOPSY_CLI_OBJ = $(OUT)/umber-autopsy.o
 HEADERS = src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
 
 SANITIZERS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 LDLIBS = $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
+MATERIAL_REF_CFLAGS = $(filter-out -Isrc,$(CFLAGS))
 
-all: $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a $(OUT)/umber-autopsy $(OUT)/umber.pc
+all: $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a $(OUT)/libumber_material_ref.a $(OUT)/umber-autopsy $(OUT)/umber.pc
 
 $(OUT)/libumber.a: $(OBJECTS)
 	ar rcs $@ $^
@@ -38,6 +40,9 @@ $(OUT)/libumber_inspector.a: $(INSPECTOR_OBJ)
 	ar rcs $@ $^
 
 $(OUT)/libumber_autopsy.a: $(AUTOPSY_OBJ)
+	ar rcs $@ $^
+
+$(OUT)/libumber_material_ref.a: $(MATERIAL_REF_OBJ)
 	ar rcs $@ $^
 
 $(OUT)/%.o: src/%.c $(HEADERS)
@@ -51,6 +56,10 @@ $(OUT)/inspector.o: extensions/inspector/inspector.c extensions/inspector/inspec
 $(OUT)/autopsy.o: extensions/autopsy/autopsy.c extensions/autopsy/autopsy.h include/umber.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -Iextensions/autopsy -c $< -o $@
+
+$(OUT)/material_ref.o: extensions/material_ref/material_ref.c extensions/material_ref/material_ref.h include/umber.h
+	@mkdir -p $(OUT)
+	$(CC) $(MATERIAL_REF_CFLAGS) -Iextensions/material_ref -c $< -o $@
 
 $(OUT)/umber-autopsy.o: tools/umber-autopsy.c extensions/autopsy/autopsy.h include/umber.h include/umber_vulkan.h
 	@mkdir -p $(OUT)
@@ -72,7 +81,8 @@ libs:
 
 sanitized:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitized CFLAGS='-O0 -g $(SANITIZERS)' \
-		$(OUT)/sanitized/libumber.a $(OUT)/sanitized/libumber_inspector.a $(OUT)/sanitized/libumber_autopsy.a
+		$(OUT)/sanitized/libumber.a $(OUT)/sanitized/libumber_inspector.a $(OUT)/sanitized/libumber_autopsy.a \
+		$(OUT)/sanitized/libumber_material_ref.a
 
 sanitized-libs:
 	@echo $(SANITIZERS) $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
@@ -82,7 +92,9 @@ install: all
 	install -m 644 include/umber.h include/umber_vulkan.h include/umber_webgpu.h $(DESTDIR)$(INCLUDEDIR)/
 	install -m 644 extensions/inspector/inspector.h $(DESTDIR)$(INCLUDEDIR)/umber/inspector.h
 	install -m 644 extensions/autopsy/autopsy.h $(DESTDIR)$(INCLUDEDIR)/umber/autopsy.h
-	install -m 644 $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a $(DESTDIR)$(LIBDIR)/
+	install -m 644 extensions/material_ref/material_ref.h $(DESTDIR)$(INCLUDEDIR)/umber/material_ref.h
+	install -m 644 $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a \
+		$(OUT)/libumber_material_ref.a $(DESTDIR)$(LIBDIR)/
 	install -m 644 $(OUT)/umber.pc $(DESTDIR)$(PKGCONFIGDIR)/umber.pc
 
 check-style:
@@ -107,11 +119,14 @@ check-install:
 	  '#include <umber.h>' \
 	  '#include <umber/inspector.h>' \
 	  '#include <umber/autopsy.h>' \
+	  '#include <umber/material_ref.h>' \
 	  '#include <string.h>' \
 	  'int main(void) {' \
 	  '  char why[128] = "";' \
 	  '  if (strcmp(UMBER_VERSION, "$(VERSION)") != 0) return 2;' \
 	  '  if (strcmp(umber_autopsy_kind_name(UMBER_LENS), "lens") != 0) return 5;' \
+	  '  umber_ref_material mat = umber_ref_default_material();' \
+	  '  if (mat.ior < 1.0f) return 6;' \
 	  '  umber *g = umber_open(NULL, NULL, 0, why, sizeof why);' \
 	  '  if (!g) return 3;' \
 	  '  umber_inspector *ins = umber_inspector_open(g, 0, 1.0f);' \
@@ -120,7 +135,7 @@ check-install:
 	  '}' > "$$stage/consumer.c" && \
 	$(CC) -std=c11 -Wall -Wextra -Werror "$$stage/consumer.c" \
 		$$(pkg-config --cflags --static umber) \
-		$$(pkg-config --libs-only-L umber) -lumber_inspector -lumber_autopsy \
+		$$(pkg-config --libs-only-L umber) -lumber_inspector -lumber_autopsy -lumber_material_ref \
 		$$(pkg-config --static --libs umber) \
 		-o "$$stage/consumer" && \
 	"$$stage/consumer" && \

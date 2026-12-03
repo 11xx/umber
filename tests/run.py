@@ -615,6 +615,20 @@ def main() -> int:
         ])
         run([str(text_bin), str(REGULAR), str(BOLD), str(FALLBACK)])
 
+        # 1b. Sanitized GPU-free normative material reference and frozen corpus parity tests.
+        mat_ref_bin = scratch / "test_material_ref"
+        run([
+            CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'extensions/material_ref'}", f"-I{ROOT / 'tests/corpus'}",
+            str(ROOT / "tests/test_material_ref.c"),
+            str(OUT / "sanitized/libumber_material_ref.a"),
+            "-lm",
+            "-o", str(mat_ref_bin),
+        ])
+        run([str(mat_ref_bin), str(ROOT / "tests/corpus")])
+
         # 2. Vulkan rendering, lifecycle, pipeline cache, interposer, and example.
         vk_env = dict(os.environ)
         icd = find_lavapipe_icd(vk_env)
