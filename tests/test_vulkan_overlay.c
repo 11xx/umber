@@ -119,10 +119,50 @@ static bool is_held_fence(VkFence fence) {
 static struct {
     VkSwapchainKHR swapchain;
     VkSurfaceKHR surface;
+    VkDevice owner;
 } live_swapchains[32];
 static unsigned live_swapchain_count;
 static unsigned surface_destroyed_with_live_swapchain;
 static unsigned surfaces_destroyed_count;
+static bool overlay_fake_list_only;
+static VkPhysicalDevice opening_physical;
+static VkPhysicalDevice cand_a_physical;
+static VkPhysicalDevice cand_b_physical;
+static VkDevice cand_a_device;
+static VkDevice cand_b_device;
+static unsigned cand_a_opens;
+static unsigned cand_b_opens;
+static unsigned cand_a_create_fails;
+static unsigned cand_b_create_fails;
+static unsigned cand_a_images_fails;
+static unsigned cand_a_swap_sem_fails;
+static unsigned cand_a_swap_view_fails;
+static unsigned cand_a_swap_fb_fails;
+static VkResult inject_swap_create_a;
+static VkResult inject_swap_create_b;
+static VkSurfaceKHR inject_swap_create_only_surface;
+static bool inject_swap_create_a_once;
+static VkResult inject_swap_images_a;
+static unsigned inject_swap_sem_fail_at_a;
+static unsigned inject_swap_view_fail_at_a;
+static unsigned inject_swap_fb_fail_at_a;
+static bool track_cand_a;
+static unsigned cand_a_swapchains_created;
+static unsigned cand_a_swapchains_destroyed;
+static unsigned cand_a_swap_sems_created;
+static unsigned cand_a_swap_sems_destroyed;
+static unsigned cand_a_swap_views_created;
+static unsigned cand_a_swap_views_destroyed;
+static unsigned cand_a_swap_fbs_created;
+static unsigned cand_a_swap_fbs_destroyed;
+static unsigned cand_a_images_created;
+static unsigned cand_a_images_destroyed;
+static unsigned cand_a_devices_destroyed;
+static unsigned cand_a_order_violations;
+static VkSemaphore cand_a_swap_sems[16];
+static VkImageView cand_a_swap_views[16];
+static VkFramebuffer cand_a_swap_fbs[16];
+static uint32_t cand_a_max_image_dim;
 static struct {
     VkFence fence;
     VkDevice device;
@@ -186,8 +226,95 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhys
     return REAL(vkGetPhysicalDeviceSurfaceCapabilities2KHR)(device, info, caps);
 }
 
+static void reset_cand_tracking(void) {
+    opening_physical = VK_NULL_HANDLE;
+    cand_a_physical = VK_NULL_HANDLE;
+    cand_b_physical = VK_NULL_HANDLE;
+    cand_a_device = VK_NULL_HANDLE;
+    cand_b_device = VK_NULL_HANDLE;
+    cand_a_opens = 0;
+    cand_b_opens = 0;
+    cand_a_create_fails = 0;
+    cand_b_create_fails = 0;
+    cand_a_images_fails = 0;
+    cand_a_swap_sem_fails = 0;
+    cand_a_swap_view_fails = 0;
+    cand_a_swap_fb_fails = 0;
+    inject_swap_create_a = VK_SUCCESS;
+    inject_swap_create_b = VK_SUCCESS;
+    inject_swap_create_only_surface = VK_NULL_HANDLE;
+    inject_swap_create_a_once = false;
+    inject_swap_images_a = VK_SUCCESS;
+    inject_swap_sem_fail_at_a = 0;
+    inject_swap_view_fail_at_a = 0;
+    inject_swap_fb_fail_at_a = 0;
+    track_cand_a = false;
+    cand_a_swapchains_created = 0;
+    cand_a_swapchains_destroyed = 0;
+    cand_a_swap_sems_created = 0;
+    cand_a_swap_sems_destroyed = 0;
+    cand_a_swap_views_created = 0;
+    cand_a_swap_views_destroyed = 0;
+    cand_a_swap_fbs_created = 0;
+    cand_a_swap_fbs_destroyed = 0;
+    cand_a_images_created = 0;
+    cand_a_images_destroyed = 0;
+    cand_a_devices_destroyed = 0;
+    cand_a_order_violations = 0;
+    memset(cand_a_swap_sems, 0, sizeof cand_a_swap_sems);
+    memset(cand_a_swap_views, 0, sizeof cand_a_swap_views);
+    memset(cand_a_swap_fbs, 0, sizeof cand_a_swap_fbs);
+    cand_a_max_image_dim = 0;
+}
+
+static void bind_opening_device(VkDevice device) {
+    if (opening_physical == VK_NULL_HANDLE) {
+        return;
+    }
+    if (opening_physical == cand_a_physical) {
+        cand_a_device = device;
+    } else if (opening_physical == cand_b_physical) {
+        cand_b_device = device;
+    }
+    opening_physical = VK_NULL_HANDLE;
+}
+
+static bool cand_a_live_swap_fbs(void) {
+    return cand_a_swap_fbs_created > cand_a_swap_fbs_destroyed;
+}
+
+static bool cand_a_live_swap_views(void) {
+    return cand_a_swap_views_created > cand_a_swap_views_destroyed;
+}
+
+static bool cand_a_live_swapchains(void) {
+    return cand_a_swapchains_created > cand_a_swapchains_destroyed;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                                                     const VkAllocationCallbacks *allocator, VkSwapchainKHR *out) {
+    for (unsigned i = 0; i < live_swapchain_count; i++) {
+        if (live_swapchains[i].swapchain == info->oldSwapchain) {
+            assert(live_swapchains[i].owner == device);
+        }
+    }
+    bool surf_match =
+        inject_swap_create_only_surface == VK_NULL_HANDLE || info->surface == inject_swap_create_only_surface;
+    if (surf_match && inject_swap_create_a != VK_SUCCESS && device == cand_a_device) {
+        VkResult r = inject_swap_create_a;
+        cand_a_create_fails++;
+        if (inject_swap_create_a_once) {
+            inject_swap_create_a = VK_SUCCESS;
+            inject_swap_create_a_once = false;
+        }
+        *out = VK_NULL_HANDLE;
+        return r;
+    }
+    if (surf_match && inject_swap_create_b != VK_SUCCESS && device == cand_b_device) {
+        cand_b_create_fails++;
+        *out = VK_NULL_HANDLE;
+        return inject_swap_create_b;
+    }
     last_swapchain_create_flags = info->flags;
     VkSwapchainCreateInfoKHR local = *info;
     if (test_sim_present_wait > 0) {
@@ -201,7 +328,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwa
         if (live_swapchain_count < sizeof live_swapchains / sizeof *live_swapchains) {
             live_swapchains[live_swapchain_count].swapchain = *out;
             live_swapchains[live_swapchain_count].surface = info->surface;
+            live_swapchains[live_swapchain_count].owner = device;
             live_swapchain_count++;
+        }
+        if (track_cand_a && device == cand_a_device) {
+            cand_a_swapchains_created++;
         }
     }
     return result;
@@ -214,11 +345,126 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR
     }
     for (unsigned i = 0; i < live_swapchain_count; i++) {
         if (live_swapchains[i].swapchain == swapchain) {
+            assert(live_swapchains[i].owner == device);
             live_swapchains[i] = live_swapchains[--live_swapchain_count];
             break;
         }
     }
+    if (track_cand_a && device == cand_a_device && swapchain != VK_NULL_HANDLE) {
+        if (cand_a_live_swap_fbs() || cand_a_live_swap_views()) {
+            cand_a_order_violations++;
+        }
+        cand_a_swapchains_destroyed++;
+    }
     REAL(vkDestroySwapchainKHR)(device, swapchain, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32_t *count,
+                                                       VkImage *images) {
+    if (inject_swap_images_a != VK_SUCCESS && device == cand_a_device) {
+        cand_a_images_fails++;
+        return inject_swap_images_a;
+    }
+    return REAL(vkGetSwapchainImagesKHR)(device, swapchain, count, images);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *info,
+                                                 const VkAllocationCallbacks *allocator, VkSemaphore *out) {
+    if (track_cand_a && device == cand_a_device && cand_a_live_swapchains()) {
+        if (inject_swap_sem_fail_at_a != 0 && cand_a_swap_sems_created + 1 == inject_swap_sem_fail_at_a) {
+            cand_a_swap_sem_fails++;
+            *out = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+    VkResult r = REAL(vkCreateSemaphore)(device, info, allocator, out);
+    if (r == VK_SUCCESS && track_cand_a && device == cand_a_device && cand_a_live_swapchains()) {
+        if (cand_a_swap_sems_created < sizeof cand_a_swap_sems / sizeof *cand_a_swap_sems) {
+            cand_a_swap_sems[cand_a_swap_sems_created] = *out;
+        }
+        cand_a_swap_sems_created++;
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImageView(VkDevice device, const VkImageViewCreateInfo *info,
+                                                 const VkAllocationCallbacks *allocator, VkImageView *out) {
+    if (track_cand_a && device == cand_a_device && cand_a_live_swapchains()) {
+        if (inject_swap_view_fail_at_a != 0 && cand_a_swap_views_created + 1 == inject_swap_view_fail_at_a) {
+            cand_a_swap_view_fails++;
+            *out = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+    VkResult r = REAL(vkCreateImageView)(device, info, allocator, out);
+    if (r == VK_SUCCESS && track_cand_a && device == cand_a_device && cand_a_live_swapchains()) {
+        if (cand_a_swap_views_created < sizeof cand_a_swap_views / sizeof *cand_a_swap_views) {
+            cand_a_swap_views[cand_a_swap_views_created] = *out;
+        }
+        cand_a_swap_views_created++;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyImageView(VkDevice device, VkImageView view,
+                                              const VkAllocationCallbacks *allocator) {
+    if (track_cand_a && device == cand_a_device && view != VK_NULL_HANDLE) {
+        for (unsigned i = 0; i < cand_a_swap_views_created && i < sizeof cand_a_swap_views / sizeof *cand_a_swap_views;
+             i++) {
+            if (cand_a_swap_views[i] == view) {
+                if (cand_a_live_swap_fbs()) {
+                    cand_a_order_violations++;
+                }
+                cand_a_swap_views[i] = VK_NULL_HANDLE;
+                cand_a_swap_views_destroyed++;
+                break;
+            }
+        }
+    }
+    REAL(vkDestroyImageView)(device, view, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo *info,
+                                                   const VkAllocationCallbacks *allocator, VkFramebuffer *out) {
+    if (track_cand_a && device == cand_a_device && cand_a_live_swapchains()) {
+        if (inject_swap_fb_fail_at_a != 0 && cand_a_swap_fbs_created + 1 == inject_swap_fb_fail_at_a) {
+            cand_a_swap_fb_fails++;
+            *out = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+    VkResult r = REAL(vkCreateFramebuffer)(device, info, allocator, out);
+    if (r == VK_SUCCESS && track_cand_a && device == cand_a_device && cand_a_live_swapchains()) {
+        if (cand_a_swap_fbs_created < sizeof cand_a_swap_fbs / sizeof *cand_a_swap_fbs) {
+            cand_a_swap_fbs[cand_a_swap_fbs_created] = *out;
+        }
+        cand_a_swap_fbs_created++;
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(VkDevice device, VkFramebuffer fb,
+                                                const VkAllocationCallbacks *allocator) {
+    if (track_cand_a && device == cand_a_device && fb != VK_NULL_HANDLE) {
+        for (unsigned i = 0; i < cand_a_swap_fbs_created && i < sizeof cand_a_swap_fbs / sizeof *cand_a_swap_fbs;
+             i++) {
+            if (cand_a_swap_fbs[i] == fb) {
+                cand_a_swap_fbs[i] = VK_NULL_HANDLE;
+                cand_a_swap_fbs_destroyed++;
+                break;
+            }
+        }
+    }
+    REAL(vkDestroyFramebuffer)(device, fb, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(VkDevice device, const VkImageCreateInfo *info,
+                                             const VkAllocationCallbacks *allocator, VkImage *out) {
+    VkResult r = REAL(vkCreateImage)(device, info, allocator, out);
+    if (r == VK_SUCCESS && track_cand_a && device == cand_a_device) {
+        cand_a_images_created++;
+    }
+    return r;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
@@ -273,6 +519,12 @@ static const test_fake_device *overlay_fake_device(VkPhysicalDevice device) {
 }
 
 static void on_overlay_create_device(VkPhysicalDevice d) {
+    opening_physical = d;
+    if (cand_a_physical != VK_NULL_HANDLE && d == cand_a_physical) {
+        cand_a_opens++;
+    } else if (cand_b_physical != VK_NULL_HANDLE && d == cand_b_physical) {
+        cand_b_opens++;
+    }
     if (grow_on_open_device != VK_NULL_HANDLE && d == grow_on_open_device) {
         grow_device_opens++;
         forced_extent = grow_to_extent;
@@ -285,6 +537,7 @@ static void on_overlay_create_device(VkPhysicalDevice d) {
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *info,
                                                    const VkAllocationCallbacks *allocator, VkCommandPool *pool) {
+    bind_opening_device(device);
     last_cmd_pool_queue_family = info->queueFamilyIndex;
     if (test_extra_graphics_families > 0 && info->queueFamilyIndex > 0) {
         VkCommandPoolCreateInfo adjusted = *info;
@@ -304,7 +557,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDevices(VkInstance instance, u
         return r;
     }
     test_real_physical_device = overlay_real_device;
-    uint32_t total = test_fake_device_count + 1;
+    uint32_t total = test_fake_device_count + (overlay_fake_list_only ? 0u : 1u);
     if (out == NULL) {
         *count = total;
         return VK_SUCCESS;
@@ -369,6 +622,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysi
         caps->supportedUsageFlags &= ~(VkImageUsageFlags)VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
     return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice device, VkSurfaceKHR surface,
+                                                                         uint32_t *count, VkPresentModeKHR *modes) {
+    const test_fake_device *fake = overlay_fake_device(device);
+    VkPhysicalDevice query = fake != NULL ? overlay_real_device : device;
+    return REAL(vkGetPhysicalDeviceSurfacePresentModesKHR)(query, surface, count, modes);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice device, VkSurfaceKHR surface,
@@ -505,14 +765,19 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device, uint32_t count, 
     return REAL(vkWaitForFences)(device, count, fences, all, timeout);
 }
 
-#ifdef UMBER_TEST_WRAP_REALLOC
 VKAPI_ATTR void VKAPI_CALL vkDestroyImage(VkDevice device, VkImage img, const VkAllocationCallbacks *allocator) {
+#ifdef UMBER_TEST_WRAP_REALLOC
     if (track_unconfirmed_destroys) {
         destroyed_images_buffers++;
+    }
+#endif
+    if (track_cand_a && device == cand_a_device && img != VK_NULL_HANDLE) {
+        cand_a_images_destroyed++;
     }
     REAL(vkDestroyImage)(device, img, allocator);
 }
 
+#ifdef UMBER_TEST_WRAP_REALLOC
 VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buf, const VkAllocationCallbacks *allocator) {
     if (track_unconfirmed_destroys) {
         destroyed_images_buffers++;
@@ -551,12 +816,30 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(VkDevice device, VkSemaphore semap
     if (track_unconfirmed_destroys && (semaphore == last_cleanup_sem || semaphore == last_acquire_sem)) {
         destroyed_unconfirmed++;
     }
+    if (track_cand_a && device == cand_a_device && semaphore != VK_NULL_HANDLE) {
+        for (unsigned i = 0; i < cand_a_swap_sems_created && i < sizeof cand_a_swap_sems / sizeof *cand_a_swap_sems;
+             i++) {
+            if (cand_a_swap_sems[i] == semaphore) {
+                cand_a_swap_sems[i] = VK_NULL_HANDLE;
+                cand_a_swap_sems_destroyed++;
+                break;
+            }
+        }
+    }
     REAL(vkDestroySemaphore)(device, semaphore, allocator);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator) {
     if (track_unconfirmed_destroys) {
         destroyed_unconfirmed++;
+    }
+    if (track_cand_a && device == cand_a_device && device != VK_NULL_HANDLE) {
+        if (cand_a_live_swap_fbs() || cand_a_live_swap_views() || cand_a_live_swapchains() ||
+            cand_a_swap_sems_created != cand_a_swap_sems_destroyed ||
+            cand_a_images_created != cand_a_images_destroyed) {
+            cand_a_order_violations++;
+        }
+        cand_a_devices_destroyed++;
     }
     REAL(vkDestroyDevice)(device, allocator);
 }
@@ -2608,6 +2891,795 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
     puts("Wayland window extent limit creation and recovery OK");
 }
 
+static VKAPI_ATTR void VKAPI_CALL cand_a_get_physical_device_properties(VkPhysicalDevice d,
+                                                                        VkPhysicalDeviceProperties *props) {
+    vkGetPhysicalDeviceProperties(d, props);
+    if (cand_a_max_image_dim != 0 && d == cand_a_physical) {
+        props->limits.maxImageDimension2D = cand_a_max_image_dim;
+    }
+}
+
+static PFN_vkVoidFunction VKAPI_CALL active_window_vk_proc(VkInstance instance, const char *name) {
+    if (strcmp(name, "vkGetPhysicalDeviceProperties") == 0) {
+        return (PFN_vkVoidFunction)cand_a_get_physical_device_properties;
+    }
+    return test_vk_proc(instance, name);
+}
+
+typedef struct {
+    window win;
+    unsigned calls;
+} counted_window;
+
+static VkSurfaceKHR make_counted_surface(void *data, VkInstance instance) {
+    counted_window *cw = data;
+    cw->calls++;
+    return make_surface(&cw->win, instance);
+}
+
+static void invalid_replan_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    bool *armed = data;
+    if (!*armed || view->record == NULL || view->record->recovered_devices == 0) {
+        return;
+    }
+    umber_command *cmd = umber_overlay_command(sink);
+    if (cmd != NULL) {
+        *cmd = (umber_command){.kind = UMBER_TEXT, .text = "x", .length = 1, .p = {NAN, 400}};
+    }
+}
+
+static void assert_sibling_green(umber *g, umber_target *other, const umber_frame *green_fr, umber_record *rec) {
+    uint8_t small[13 * 17 * 4];
+    memset(small, 0, sizeof small);
+    umber_target_capture(other);
+    assert(umber_draw(g, other, green_fr, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(umber_target_read(other, small, sizeof small) == 1);
+    assert(small[0] == 20 && small[1] == 220 && small[2] == 30 && small[3] == 255);
+}
+
+static void check_active_window_recovery(wayland *wl, const char *font, const char *cache) {
+    const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+    const umber_face face = {.path = font, .weight = 400};
+    const umber_command red_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(220, 20, 30, 255)};
+    const umber_command green_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(20, 220, 30, 255)};
+    const umber_command blue_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(30, 40, 230, 255)};
+    const umber_frame red_fr = {.commands = &red_cmd, .count = 1};
+    const umber_frame green_fr = {.commands = &green_cmd, .count = 1};
+    const umber_frame blue_fr = {.commands = &blue_cmd, .count = 1};
+    const test_fake_device two_gpus[2] = {
+        {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
+         16384u, true, true, false, false, true},
+        {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3,
+         16384u, true, true, false, false, true},
+    };
+    const test_fake_device gpu_and_cpu[2] = {
+        {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
+         16384u, true, true, false, false, true},
+        {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_CPU, VK_API_VERSION_1_3, 16384u, true,
+         true, false, false, true},
+    };
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    char why[512] = "";
+    uint8_t pixel[4];
+
+    /* 1-5. Candidate A failure during swapchain creation, post-creation images, mid-resource dependents, and
+     * provisional DEVICE_LOST all tear down A cleanly and present the same draw on B; healthy A succeeds on A. */
+    const int modes = test_profile == NOTE_10 ? 7 : 6;
+    for (int mode = 0; mode < modes; mode++) {
+        reset_cand_tracking();
+        const umber_vulkan_options opts = {
+            .frames_in_flight = 1,
+            .validation = true,
+            .cpu = false,
+            .cpu_retry = false,
+            .cpu_lenses = true,
+            .instance_extensions = extensions,
+            .instance_extension_count = sizeof extensions / sizeof *extensions,
+            .pipeline_cache_dir = cache,
+            .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+        };
+        test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        window dormant_win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        umber_target *t = open_target(b, &win);
+        umber_target *dormant = open_target(b, &dormant_win);
+        umber_target *other = umber_offscreen_target(b, 13, 17, why, sizeof why);
+        assert(other != NULL);
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        done = false;
+        assert(draw_frame(g, dormant, &dormant_win, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 &&
+               done);
+
+        unsigned surf_destroys_before = surfaces_destroyed_count;
+        surface_destroyed_with_live_swapchain = 0;
+        test_fake_devices = two_gpus;
+        test_fake_device_count = 2;
+        overlay_fake_list_only = true;
+        cand_a_physical = two_gpus[0].handle;
+        cand_b_physical = two_gpus[1].handle;
+        track_cand_a = true;
+        test_on_create_device = on_overlay_create_device;
+        if (mode == 0) {
+            inject_swap_create_a = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        } else if (mode == 1) {
+            inject_swap_images_a = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        } else if (mode == 2) {
+            inject_swap_sem_fail_at_a = 2;
+        } else if (mode == 3) {
+            inject_swap_view_fail_at_a = 2;
+        } else if (mode == 4) {
+            inject_swap_create_a = VK_ERROR_DEVICE_LOST;
+        } else if (mode == 6) {
+            inject_swap_fb_fail_at_a = 2;
+        }
+        lose_device_on_fence_status = true;
+        done = false;
+        assert(draw_frame(g, t, &win, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(!lose_device_on_fence_status && !umber_backend_lost(b));
+        assert(umber_vulkan_window_presented(t) == 1 && umber_finish(g, rec) == 1);
+        assert(rec->recovered_devices == 1 && rec->recovered_cpu == 0);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+        assert(cand_a_order_violations == 0);
+        if (mode == 5) {
+            /* Healthy A-success control: A wins without touching B. */
+            assert(cand_a_opens == 1 && cand_b_opens == 0 && cand_a_devices_destroyed == 0);
+        } else {
+            assert(cand_a_opens == 1 && cand_b_opens == 1 && cand_a_devices_destroyed == 1);
+            assert(cand_a_images_created >= 3 && cand_a_images_destroyed == cand_a_images_created);
+            if (mode == 0 || mode == 4) {
+                assert(cand_a_create_fails == 1 && cand_a_swapchains_created == 0);
+            } else if (mode == 1) {
+                assert(cand_a_images_fails == 1 && cand_a_swapchains_created == 1 && cand_a_swapchains_destroyed == 1);
+            } else if (mode == 2) {
+                assert(cand_a_swap_sem_fails == 1 && cand_a_swapchains_created == 1 &&
+                       cand_a_swapchains_destroyed == 1);
+                assert(cand_a_swap_sems_created == 1 && cand_a_swap_sems_destroyed == 1);
+                assert(cand_a_swap_views_created == 1 && cand_a_swap_views_destroyed == 1);
+                if (test_profile == NOTE_10) {
+                    assert(cand_a_swap_fbs_created == 1 && cand_a_swap_fbs_destroyed == 1);
+                }
+            } else if (mode == 3) {
+                assert(cand_a_swap_view_fails == 1 && cand_a_swapchains_created == 1 &&
+                       cand_a_swapchains_destroyed == 1);
+                assert(cand_a_swap_sems_created == 2 && cand_a_swap_sems_destroyed == 2);
+                assert(cand_a_swap_views_created == 1 && cand_a_swap_views_destroyed == 1);
+            } else if (mode == 6) {
+                assert(cand_a_swap_fb_fails == 1 && cand_a_swapchains_created == 1 &&
+                       cand_a_swapchains_destroyed == 1);
+                assert(cand_a_swap_sems_created == 2 && cand_a_swap_sems_destroyed == 2);
+                assert(cand_a_swap_views_created == 2 && cand_a_swap_views_destroyed == 2);
+                assert(cand_a_swap_fbs_created == 1 && cand_a_swap_fbs_destroyed == 1);
+            }
+        }
+
+        /* Later draw on active window, sibling offscreen target, and dormant window all succeed cleanly. */
+        done = false;
+        assert(draw_frame(g, t, &win, &blue_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 30 && pixel[1] == 40 && pixel[2] == 230 && pixel[3] == 255);
+        assert_sibling_green(g, other, &green_fr, rec);
+        done = false;
+        assert(draw_frame(g, dormant, &dormant_win, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 &&
+               done);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+
+        track_cand_a = false;
+        test_on_create_device = NULL;
+        test_fake_devices = NULL;
+        test_fake_device_count = 0;
+        overlay_fake_list_only = false;
+        test_real_device_type = 0;
+        umber_forget_record(g, rec);
+        umber_target_close(other);
+        umber_target_close(dormant);
+        umber_target_close(t);
+        umber_close(g);
+        zero_validation(b);
+        umber_backend_close(b);
+        assert(surfaces_destroyed_count == surf_destroys_before + 2 && surface_destroyed_with_live_swapchain == 0 &&
+               live_swapchain_count == 0);
+        wl_surface_destroy(dormant_win.surface);
+        wl_surface_destroy(win.surface);
+    }
+
+    /* 6. Dormant-window swapchain failure on A does NOT block admission of A for an active window draw. */
+    {
+        reset_cand_tracking();
+        const umber_vulkan_options opts = {
+            .frames_in_flight = 1,
+            .validation = true,
+            .cpu = false,
+            .cpu_retry = false,
+            .cpu_lenses = true,
+            .instance_extensions = extensions,
+            .instance_extension_count = sizeof extensions / sizeof *extensions,
+            .pipeline_cache_dir = cache,
+            .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+        };
+        test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        window win_active = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        window win_dormant = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        umber_target *t_active = open_target(b, &win_active);
+        const umber_window_options dwo = {.width = WIDTH,
+                                          .height = HEIGHT,
+                                          .transparent = true,
+                                          .vsync = false,
+                                          .make_surface = make_surface,
+                                          .surface_context = &win_dormant};
+        VkSurfaceKHR dormant_surf = make_surface(&win_dormant, umber_vulkan_instance(b));
+        umber_target *t_dormant = umber_window_target(b, dormant_surf, &dwo, why, sizeof why);
+        assert(t_dormant != NULL);
+        bool done = false;
+        assert(draw_frame(g, t_active, &win_active, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 &&
+               done);
+
+        test_fake_devices = two_gpus;
+        test_fake_device_count = 2;
+        overlay_fake_list_only = true;
+        cand_a_physical = two_gpus[0].handle;
+        cand_b_physical = two_gpus[1].handle;
+        inject_swap_create_a = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        inject_swap_create_only_surface = dormant_surf;
+        test_on_create_device = on_overlay_create_device;
+        lose_device_on_fence_status = true;
+        done = false;
+        assert(draw_frame(g, t_active, &win_active, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 &&
+               done);
+        assert(cand_a_opens == 1 && cand_b_opens == 0 && cand_a_create_fails == 0);
+        assert(!umber_backend_lost(b));
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+
+        inject_swap_create_a = VK_SUCCESS;
+        inject_swap_create_only_surface = VK_NULL_HANDLE;
+        test_on_create_device = NULL;
+        test_fake_devices = NULL;
+        test_fake_device_count = 0;
+        overlay_fake_list_only = false;
+        test_real_device_type = 0;
+        umber_forget_record(g, rec);
+        umber_target_close(t_dormant);
+        umber_target_close(t_active);
+        umber_close(g);
+        zero_validation(b);
+        umber_backend_close(b);
+        wl_surface_destroy(win_dormant.surface);
+        wl_surface_destroy(win_active.surface);
+    }
+
+    /* 7. Zero-extent active window skips swapchain staging during recovery and preserves A admission. */
+    {
+        reset_cand_tracking();
+        const umber_vulkan_options opts = {
+            .frames_in_flight = 1,
+            .validation = true,
+            .cpu = false,
+            .cpu_retry = false,
+            .cpu_lenses = true,
+            .instance_extensions = extensions,
+            .instance_extension_count = sizeof extensions / sizeof *extensions,
+            .pipeline_cache_dir = cache,
+            .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+        };
+        test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        umber_target *t = open_target(b, &win);
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+        test_fake_devices = two_gpus;
+        test_fake_device_count = 2;
+        overlay_fake_list_only = true;
+        cand_a_physical = two_gpus[0].handle;
+        cand_b_physical = two_gpus[1].handle;
+        track_cand_a = true;
+        inject_swap_create_a = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        test_on_create_device = on_overlay_create_device;
+        zero_extent = true;
+        lose_device_on_fence_status = true;
+        done = false;
+        assert(!draw_frame(g, t, &win, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && !done);
+        zero_extent = false;
+        inject_swap_create_a = VK_SUCCESS;
+        assert(!lose_device_on_fence_status && !umber_backend_lost(b));
+        assert(cand_a_opens == 1 && cand_b_opens == 0 && cand_a_create_fails == 0 && cand_a_swapchains_created == 0);
+        done = false;
+        assert(draw_frame(g, t, &win, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+
+        track_cand_a = false;
+        test_on_create_device = NULL;
+        test_fake_devices = NULL;
+        test_fake_device_count = 0;
+        overlay_fake_list_only = false;
+        test_real_device_type = 0;
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        zero_validation(b);
+        umber_backend_close(b);
+        wl_surface_destroy(win.surface);
+    }
+
+    /* 8. VK_ERROR_SURFACE_LOST_KHR during swapchain staging preserves lost-surface callback and non-terminal state. */
+    for (int with_cb = 0; with_cb < 2; with_cb++) {
+        reset_cand_tracking();
+        const umber_vulkan_options opts = {
+            .frames_in_flight = 1,
+            .validation = true,
+            .cpu = false,
+            .cpu_retry = false,
+            .cpu_lenses = true,
+            .instance_extensions = extensions,
+            .instance_extension_count = sizeof extensions / sizeof *extensions,
+            .pipeline_cache_dir = cache,
+            .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+        };
+        test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        counted_window cw = {.win = {wl->display, wl_compositor_create_surface(wl->compositor)}, .calls = 0};
+        const umber_window_options wo = {
+            .width = WIDTH,
+            .height = HEIGHT,
+            .transparent = true,
+            .vsync = false,
+            .make_surface = with_cb ? make_counted_surface : NULL,
+            .surface_context = with_cb ? &cw : NULL,
+        };
+        umber_target *t = umber_window_target(b, make_surface(&cw.win, umber_vulkan_instance(b)), &wo, why, sizeof why);
+        umber_target *other = umber_offscreen_target(b, 13, 17, why, sizeof why);
+        assert(t != NULL && other != NULL);
+        bool done = false;
+        assert(draw_frame(g, t, &cw.win, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+        unsigned surf_destroys_before = surfaces_destroyed_count;
+        surface_destroyed_with_live_swapchain = 0;
+        test_fake_devices = two_gpus;
+        test_fake_device_count = 2;
+        overlay_fake_list_only = true;
+        cand_a_physical = two_gpus[0].handle;
+        cand_b_physical = two_gpus[1].handle;
+        inject_swap_create_a = VK_ERROR_SURFACE_LOST_KHR;
+        inject_swap_create_a_once = true;
+        test_on_create_device = on_overlay_create_device;
+        lose_device_on_fence_status = true;
+        if (with_cb) {
+            done = false;
+            assert(draw_frame(g, t, &cw.win, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+            assert(!umber_backend_lost(b) && umber_vulkan_surface_lost(t) == 0);
+            assert(cand_a_opens == 1 && cand_b_opens == 0 && cand_a_create_fails == 1);
+            assert(cw.calls == 1 && rec->recovered_devices == 1 && rec->recovered_surfaces == 1);
+            read_shm_pixel(wl, 40, 20, pixel);
+            assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+        } else {
+            assert(umber_draw(g, t, &green_fr, rec) == 0);
+            assert(!umber_backend_lost(b) && umber_vulkan_surface_lost(t) == 1);
+            assert(cand_a_opens == 1 && cand_b_opens == 0 && cand_a_create_fails == 1);
+            assert(strstr(umber_error(g), "surface was lost") != NULL);
+        }
+        assert_sibling_green(g, other, &green_fr, rec);
+
+        test_on_create_device = NULL;
+        test_fake_devices = NULL;
+        test_fake_device_count = 0;
+        overlay_fake_list_only = false;
+        test_real_device_type = 0;
+        umber_forget_record(g, rec);
+        umber_target_close(other);
+        umber_target_close(t);
+        umber_close(g);
+        zero_validation(b);
+        umber_backend_close(b);
+        assert(surfaces_destroyed_count == surf_destroys_before + (with_cb ? 2u : 1u) &&
+               surface_destroyed_with_live_swapchain == 0 && live_swapchain_count == 0);
+        wl_surface_destroy(cw.win.surface);
+    }
+
+    /* 9. Exhaustion when every candidate fails swapchain creation marks backend lost with clean teardown. */
+    {
+        reset_cand_tracking();
+        const umber_vulkan_options opts = {
+            .frames_in_flight = 1,
+            .validation = true,
+            .cpu = false,
+            .cpu_retry = false,
+            .cpu_lenses = true,
+            .instance_extensions = extensions,
+            .instance_extension_count = sizeof extensions / sizeof *extensions,
+            .pipeline_cache_dir = cache,
+            .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+        };
+        test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        umber_target *t = open_target(b, &win);
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+        unsigned surf_destroys_before = surfaces_destroyed_count;
+        surface_destroyed_with_live_swapchain = 0;
+        test_fake_devices = two_gpus;
+        test_fake_device_count = 2;
+        overlay_fake_list_only = true;
+        cand_a_physical = two_gpus[0].handle;
+        cand_b_physical = two_gpus[1].handle;
+        track_cand_a = true;
+        inject_swap_create_a = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        inject_swap_create_b = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        test_on_create_device = on_overlay_create_device;
+        lose_device_on_fence_status = true;
+        assert(umber_draw(g, t, &green_fr, rec) == 0);
+        assert(!lose_device_on_fence_status && umber_backend_lost(b) == 1 && !umber_vulkan_window_presented(t));
+        assert(cand_a_opens == 1 && cand_b_opens == 1 && cand_a_create_fails == 1 && cand_b_create_fails == 1);
+        assert(cand_a_devices_destroyed == 1 && cand_a_order_violations == 0);
+        assert(strstr(umber_error(g), "vkCreateSwapchainKHR") != NULL);
+
+        track_cand_a = false;
+        test_on_create_device = NULL;
+        test_fake_devices = NULL;
+        test_fake_device_count = 0;
+        overlay_fake_list_only = false;
+        test_real_device_type = 0;
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        zero_validation(b);
+        umber_backend_close(b);
+        assert(surfaces_destroyed_count == surf_destroys_before + 1 && surface_destroyed_with_live_swapchain == 0 &&
+               live_swapchain_count == 0);
+        wl_surface_destroy(win.surface);
+    }
+
+    /* 10. CPU fallback policy: cpu_retry=true falls back to CPU B on GPU A swapchain failure; cpu_retry=false stops. */
+    for (int allow_cpu = 0; allow_cpu < 2; allow_cpu++) {
+        reset_cand_tracking();
+        const umber_vulkan_options opts = {
+            .frames_in_flight = 1,
+            .validation = true,
+            .cpu = false,
+            .cpu_retry = allow_cpu != 0,
+            .cpu_lenses = true,
+            .instance_extensions = extensions,
+            .instance_extension_count = sizeof extensions / sizeof *extensions,
+            .pipeline_cache_dir = cache,
+            .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+        };
+        test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        umber_target *t = open_target(b, &win);
+        umber_target *other = umber_offscreen_target(b, 13, 17, why, sizeof why);
+        assert(other != NULL);
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+        test_fake_devices = gpu_and_cpu;
+        test_fake_device_count = 2;
+        overlay_fake_list_only = true;
+        cand_a_physical = gpu_and_cpu[0].handle;
+        cand_b_physical = gpu_and_cpu[1].handle;
+        track_cand_a = true;
+        inject_swap_create_a = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        test_on_create_device = on_overlay_create_device;
+        lose_device_on_fence_status = true;
+        if (allow_cpu) {
+            done = false;
+            assert(draw_frame(g, t, &win, &green_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+            assert(!umber_backend_lost(b) && umber_vulkan_window_presented(t) == 1);
+            assert(cand_a_opens == 1 && cand_b_opens == 1 && cand_a_create_fails == 1 && cand_a_devices_destroyed == 1 &&
+                   cand_a_order_violations == 0);
+            assert(rec->recovered_devices == 1 && rec->recovered_cpu == 1 && umber_vulkan_retried(b) != NULL);
+            read_shm_pixel(wl, 40, 20, pixel);
+            assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+            assert_sibling_green(g, other, &green_fr, rec);
+        } else {
+            assert(umber_draw(g, t, &green_fr, rec) == 0);
+            assert(umber_backend_lost(b) == 1 && !umber_vulkan_window_presented(t));
+            assert(cand_a_opens == 1 && cand_b_opens == 0 && cand_a_create_fails == 1 && cand_a_devices_destroyed == 1 &&
+                   cand_a_order_violations == 0);
+        }
+
+        track_cand_a = false;
+        test_on_create_device = NULL;
+        test_fake_devices = NULL;
+        test_fake_device_count = 0;
+        overlay_fake_list_only = false;
+        test_real_device_type = 0;
+        umber_forget_record(g, rec);
+        umber_target_close(other);
+        umber_target_close(t);
+        umber_close(g);
+        zero_validation(b);
+        umber_backend_close(b);
+        wl_surface_destroy(win.surface);
+    }
+
+    /* 11. Retained 5000x1 sampled image restores lazily on B when A fails swapchain creation on active window. */
+    {
+        reset_cand_tracking();
+        const umber_vulkan_options opts = {
+            .frames_in_flight = 1,
+            .validation = true,
+            .cpu = false,
+            .cpu_retry = false,
+            .cpu_lenses = true,
+            .instance_extensions = extensions,
+            .instance_extension_count = sizeof extensions / sizeof *extensions,
+            .pipeline_cache_dir = cache,
+            .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+        };
+        test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        uint8_t *strip = malloc(5000u * 4u);
+        assert(strip != NULL);
+        for (size_t i = 0; i < 5000u; i++) {
+            strip[i * 4 + 0] = 20;
+            strip[i * 4 + 1] = 220;
+            strip[i * 4 + 2] = 30;
+            strip[i * 4 + 3] = 255;
+        }
+        assert(umber_image(g, 1, 5000, 1, strip) == 1);
+        free(strip);
+        window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        umber_target *t = open_target(b, &win);
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+        const umber_command tex_cmd = {
+            .kind = UMBER_IMAGE, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .ref = 1, .colour = UINT32_MAX};
+        const umber_frame tex_fr = {.commands = &tex_cmd, .count = 1};
+        test_fake_devices = two_gpus;
+        test_fake_device_count = 2;
+        overlay_fake_list_only = true;
+        cand_a_physical = two_gpus[0].handle;
+        cand_b_physical = two_gpus[1].handle;
+        track_cand_a = true;
+        inject_swap_create_a = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        test_on_create_device = on_overlay_create_device;
+        lose_device_on_fence_status = true;
+        done = false;
+        assert(draw_frame(g, t, &win, &tex_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(!umber_backend_lost(b) && cand_a_opens == 1 && cand_b_opens == 1 && cand_a_create_fails == 1 &&
+               cand_a_devices_destroyed == 1 && cand_a_order_violations == 0);
+        read_shm_pixel(wl, 40, 20, pixel);
+        assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+
+        track_cand_a = false;
+        test_on_create_device = NULL;
+        test_fake_devices = NULL;
+        test_fake_device_count = 0;
+        overlay_fake_list_only = false;
+        test_real_device_type = 0;
+        umber_image_drop(g, 1);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        zero_validation(b);
+        umber_backend_close(b);
+        wl_surface_destroy(win.surface);
+    }
+
+    /* 12. i3 boundary: retained core replan error keeps A without staging swapchain and preserves unproven loss guard. */
+    {
+        reset_cand_tracking();
+        const umber_vulkan_options opts = {
+            .frames_in_flight = 1,
+            .validation = true,
+            .cpu = false,
+            .cpu_retry = false,
+            .cpu_lenses = true,
+            .instance_extensions = extensions,
+            .instance_extension_count = sizeof extensions / sizeof *extensions,
+            .pipeline_cache_dir = cache,
+            .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+        };
+        test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, &face, 1, why, sizeof why);
+        assert(g != NULL);
+        bool arm_bad_overlay = false;
+        assert(umber_overlay(g, invalid_replan_overlay, &arm_bad_overlay));
+        window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+        umber_target *t = open_target(b, &win);
+        bool done = false;
+        assert(draw_frame(g, t, &win, &red_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+
+        const test_fake_device replan_gpus[2] = {
+            {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
+             4096u, true, true, false, false, true},
+            {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3,
+             16384u, true, true, false, false, true},
+        };
+        test_fake_devices = replan_gpus;
+        test_fake_device_count = 2;
+        overlay_fake_list_only = true;
+        cand_a_physical = replan_gpus[0].handle;
+        cand_b_physical = replan_gpus[1].handle;
+        track_cand_a = true;
+        test_on_create_device = on_overlay_create_device;
+        arm_bad_overlay = true;
+        lose_device_on_fence_status = true;
+        assert(umber_draw(g, t, &green_fr, rec) == 0);
+        arm_bad_overlay = false;
+        assert(!lose_device_on_fence_status && !umber_backend_lost(b));
+        assert(cand_a_opens == 1 && cand_b_opens == 0 && cand_a_swapchains_created == 0);
+        assert(strstr(umber_error(g), "out of range") != NULL);
+
+        /* Genuine second DEVICE_LOST on unproven A before first submission remains terminal. */
+        inject_swap_create_a = VK_ERROR_DEVICE_LOST;
+        assert(umber_draw(g, t, &green_fr, rec) == 0);
+        assert(umber_backend_lost(b) == 1);
+        assert(strstr(umber_error(g), "before it drew a frame") != NULL);
+
+        track_cand_a = false;
+        inject_swap_create_a = VK_SUCCESS;
+        test_on_create_device = NULL;
+        test_fake_devices = NULL;
+        test_fake_device_count = 0;
+        overlay_fake_list_only = false;
+        test_real_device_type = 0;
+        assert(umber_overlay(g, NULL, NULL));
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        zero_validation(b);
+        umber_backend_close(b);
+        wl_surface_destroy(win.surface);
+    }
+
+    reset_cand_tracking();
+    free(rec);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland active-window recovery, provisional teardown, surface, CPU, i1 and i3 controls OK");
+}
+
+static void check_active_window_retained_image_limit(const char *font, const char *cache) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        wayland wl = {0};
+        wayland_open(&wl);
+        const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+        const umber_face face = {.path = font, .weight = 400};
+        const umber_command red_cmd = {
+            .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(220, 20, 30, 255)};
+        const umber_command blue_cmd = {
+            .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(30, 40, 230, 255)};
+        const umber_command tex_cmd = {
+            .kind = UMBER_IMAGE, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .ref = 1, .colour = UINT32_MAX};
+        const umber_frame red_fr = {.commands = &red_cmd, .count = 1};
+        const umber_frame blue_fr = {.commands = &blue_cmd, .count = 1};
+        const umber_frame tex_fr = {.commands = &tex_cmd, .count = 1};
+        const test_fake_device two_gpus[2] = {
+            {(VkPhysicalDevice)&overlay_fake_handles[0], VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3,
+             16384u, true, true, false, false, true},
+            {(VkPhysicalDevice)&overlay_fake_handles[1], VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3,
+             16384u, true, true, false, false, true},
+        };
+        umber_record *rec = calloc(1, sizeof *rec);
+        assert(rec != NULL);
+        char why[512] = "";
+        uint8_t pixel[4];
+
+        for (int sample_tex = 0; sample_tex < 2; sample_tex++) {
+            reset_cand_tracking();
+            const umber_vulkan_options opts = {
+                .frames_in_flight = 1,
+                .validation = true,
+                .cpu = false,
+                .cpu_retry = false,
+                .cpu_lenses = true,
+                .instance_extensions = extensions,
+                .instance_extension_count = sizeof extensions / sizeof *extensions,
+                .pipeline_cache_dir = cache,
+                .get_instance_proc_addr = active_window_vk_proc,
+            };
+            test_real_device_type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+            umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+            if (b == NULL) {
+                fprintf(stderr, "retained-image window open: %s\n", why);
+            }
+            assert(b != NULL);
+            umber *g = umber_open(b, &face, 1, why, sizeof why);
+            assert(g != NULL);
+            uint8_t *strip = malloc(5000u * 4u);
+            assert(strip != NULL);
+            for (size_t i = 0; i < 5000u; i++) {
+                strip[i * 4 + 0] = 20;
+                strip[i * 4 + 1] = 220;
+                strip[i * 4 + 2] = 30;
+                strip[i * 4 + 3] = 255;
+            }
+            assert(umber_image(g, 1, 5000, 1, strip) == 1);
+            free(strip);
+            window win = {wl.display, wl_compositor_create_surface(wl.compositor)};
+            umber_target *t = open_target(b, &win);
+            bool done = false;
+            assert(draw_frame(g, t, &win, &red_fr, rec, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+
+            test_fake_devices = two_gpus;
+            test_fake_device_count = 2;
+            overlay_fake_list_only = true;
+            cand_a_physical = two_gpus[0].handle;
+            cand_b_physical = two_gpus[1].handle;
+            cand_a_max_image_dim = 4096u;
+            track_cand_a = true;
+            test_on_create_device = on_overlay_create_device;
+            lose_device_on_fence_status = true;
+            done = false;
+            assert(draw_frame(g, t, &win, sample_tex ? &tex_fr : &blue_fr, rec, &done) &&
+                   wl_display_roundtrip(wl.display) >= 0 && done);
+            assert(!umber_backend_lost(b) && cand_a_order_violations == 0);
+            if (sample_tex) {
+                assert(cand_a_opens == 1 && cand_b_opens == 1 && cand_a_swapchains_created == 0 &&
+                       cand_a_devices_destroyed == 1);
+                read_shm_pixel(&wl, 40, 20, pixel);
+                assert(pixel[0] == 20 && pixel[1] == 220 && pixel[2] == 30 && pixel[3] == 255);
+            } else {
+                assert(cand_a_opens == 1 && cand_b_opens == 0 && cand_a_swapchains_created == 1 &&
+                       cand_a_devices_destroyed == 0);
+                read_shm_pixel(&wl, 40, 20, pixel);
+                assert(pixel[0] == 30 && pixel[1] == 40 && pixel[2] == 230 && pixel[3] == 255);
+            }
+
+            track_cand_a = false;
+            cand_a_max_image_dim = 0;
+            test_on_create_device = NULL;
+            test_fake_devices = NULL;
+            test_fake_device_count = 0;
+            overlay_fake_list_only = false;
+            test_real_device_type = 0;
+            umber_image_drop(g, 1);
+            umber_forget_record(g, rec);
+            umber_target_close(t);
+            umber_close(g);
+            zero_validation(b);
+            umber_backend_close(b);
+            wl_surface_destroy(win.surface);
+        }
+        free(rec);
+        wayland_close(&wl);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    puts("Wayland active-window i1 retained-image dimension limit control OK");
+}
+
 static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
     window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
     umber_target *t = open_target(b, &win);
@@ -3746,6 +4818,7 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
         check_retired_swapchain_surface_order(wl, b, g);
         check_direct_capture_bookkeeping(wl, b, g);
         check_window_extent_limits(wl, font, cache);
+        check_active_window_recovery(wl, font, cache);
         check_submitted_capture(wl, b, g);
         check_bounded_wsi_wait(wl, b, g);
         check_poll_record_and_backend_info(wl, b, g, font, cache);
@@ -3800,6 +4873,7 @@ int main(int argc, char **argv) {
     }
     unsigned process_fds = fd_count();
     if (reopen) {
+        check_active_window_retained_image_limit(argv[1], argv[2]);
         check_unconfirmed_teardown_keeps_handles(argv[1], argv[2]);
     }
     wayland wl = {0};

@@ -377,6 +377,11 @@ typedef struct target {
     VkExtent2D restore_extent;
     int restore_saved_w;
     int restore_saved_h;
+    bool restore_saved_stale;
+    bool restore_saved_surface_lost;
+    VkFormat restore_saved_swap_format;
+    bool restore_saved_swap_readable;
+    bool restore_saved_alpha_offered;
     bool restore_surface_lost;
     char described[512];
 } target;
@@ -2369,6 +2374,7 @@ static bool make_swap_resources(vk *v, target *t, VkFormat format, VkExtent2D ex
     VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < t->swap_count; i++) {
         if (!check(v, vkCreateSemaphore(v->device, &si, NULL, &t->rendered[i]), "vkCreateSemaphore")) {
+            t->rendered[i] = VK_NULL_HANDLE;
             return false;
         }
         if (!direct) {
@@ -2555,11 +2561,11 @@ static bool make_swapchain(vk *v, target *t, const umber_plan *plan, bool *empty
         t->swapchain = VK_NULL_HANDLE;
         return surface_check(v, t, made, "vkCreateSwapchainKHR");
     }
-    t->swap_count = MAX_SWAP;
-    if (!check(v, vkGetSwapchainImagesKHR(v->device, t->swapchain, &t->swap_count, t->swap_images),
-               "swapchain images")) {
+    uint32_t swap_count = MAX_SWAP;
+    if (!check(v, vkGetSwapchainImagesKHR(v->device, t->swapchain, &swap_count, t->swap_images), "swapchain images")) {
         return false;
     }
+    t->swap_count = swap_count;
     t->swap_format = chosen.format;
     t->swap_readable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
     if (!make_swap_resources(v, t, chosen.format, extent, can_direct)) {
@@ -4200,6 +4206,7 @@ static bool plan_needs_rebuild(const vk *v, const umber_plan *plan) {
 typedef struct recovery_plan {
     const umber_plan *orig;
     umber_record *rec;
+    target *active;
     umber_plan rebuilt;
     bool rebuilt_valid;
     bool dirty_core;
@@ -4364,6 +4371,11 @@ static bool check_targets_fit(vk *v) {
         t->restore_extent = (VkExtent2D){0, 0};
         t->restore_saved_w = t->w;
         t->restore_saved_h = t->h;
+        t->restore_saved_stale = t->stale;
+        t->restore_saved_surface_lost = t->surface_lost;
+        t->restore_saved_swap_format = t->swap_format;
+        t->restore_saved_swap_readable = t->swap_readable;
+        t->restore_saved_alpha_offered = t->alpha_offered;
         t->restore_surface_lost = false;
         if (!t->base.dynamic_extent) {
             if (!render_target_fits(v, t->w, t->h)) {
@@ -4379,19 +4391,28 @@ static bool check_targets_fit(vk *v) {
     return true;
 }
 
+static void rollback_targets(vk *v) {
+    for (target *u = v->targets; u != NULL; u = u->next) {
+        if (!v->abandoned_device) {
+            release_target(v, u);
+        }
+        u->w = u->restore_saved_w;
+        u->h = u->restore_saved_h;
+        u->stale = u->restore_saved_stale;
+        u->surface_lost = u->restore_saved_surface_lost;
+        u->swap_format = u->restore_saved_swap_format;
+        u->swap_readable = u->restore_saved_swap_readable;
+        u->alpha_offered = u->restore_saved_alpha_offered;
+    }
+}
+
 static bool allocate_targets(vk *v) {
     for (target *t = v->targets; t != NULL; t = t->next) {
         if (t->restore_extent.width == 0 || t->restore_extent.height == 0) {
             continue;
         }
         if (!make_target_image(v, t, (int)t->restore_extent.width, (int)t->restore_extent.height)) {
-            for (target *u = v->targets; u != NULL; u = u->next) {
-                if (!v->abandoned_device) {
-                    release_target(v, u);
-                }
-                u->w = u->restore_saved_w;
-                u->h = u->restore_saved_h;
-            }
+            rollback_targets(v);
             return false;
         }
     }
@@ -4406,11 +4427,37 @@ static bool allocate_targets(vk *v) {
     return true;
 }
 
+static bool stage_active_window(vk *v, recovery_plan *rp) {
+    if (rp == NULL || rp->active == NULL) {
+        return true;
+    }
+    target *t = rp->active;
+    if (t->surface == VK_NULL_HANDLE || !t->base.dynamic_extent || t->surface_lost || t->restore_surface_lost ||
+        t->restore_extent.width == 0 || t->restore_extent.height == 0) {
+        return true;
+    }
+    bool empty = false;
+    if (make_swapchain(v, t, NULL, &empty, NULL)) {
+        if (empty) {
+            t->stale = true;
+        }
+        return true;
+    }
+    if (t->surface_lost && !v->abandoned_device && !v->unrecoverable && !v->lost) {
+        t->stale = true;
+        return true;
+    }
+    return false;
+}
+
 static bool recover_candidate(vk *v, const device_candidate *cand, recovery_plan *rp) {
     if (open_candidate(v, cand, false) && check_targets_fit(v)) {
         bool warmed = warm_recovered_frame(v, rp);
         if ((warmed || (rp != NULL && rp->replan_failed)) && allocate_targets(v)) {
-            return true;
+            if (!warmed || stage_active_window(v, rp)) {
+                return true;
+            }
+            rollback_targets(v);
         }
     }
     if (rp != NULL) {
@@ -9761,7 +9808,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     unsigned char before[offsetof(umber_record, passes)];
     memcpy(before, rec, sizeof before);
     const umber_plan *active_plan = plan;
-    recovery_plan rp = {.orig = plan, .rec = rec};
+    recovery_plan rp = {.orig = plan, .rec = rec, .active = t};
     bool capture = t->capture;
     bool capture_presented = t->capture_presented;
     int drawn = 0;
