@@ -20,6 +20,7 @@ enum {
     OVER_TEXT_BLOCK = 64 << 10,
     BATCH_NODES = 256,
     CLEAR_SURV_LIMIT = 256,
+    OCCLUDER_LIMIT = 32,
 };
 
 typedef enum intake_status {
@@ -116,7 +117,6 @@ struct umber {
     umber_op *opt_ops;
     uint32_t opt_op_capacity;
     occ_box *opt_occs;
-    uint32_t opt_occ_capacity;
     uint8_t *opt_skip;
     uint32_t opt_skip_capacity;
     umber_instance *batch_tmp;
@@ -1430,14 +1430,15 @@ static bool push_occ(umber *g, uint32_t *occ_count, float occ_bbox[4], occ_box b
             i++;
         }
     }
-    if (*occ_count == g->opt_occ_capacity) {
-        uint32_t cap = g->opt_occ_capacity ? 2 * g->opt_occ_capacity : 128;
-        occ_box *grown = realloc(g->opt_occs, cap * sizeof *grown);
-        if (grown == NULL) {
+    /* At capacity a distinct box can still be drawn without tracking its coverage. */
+    if (*occ_count == OCCLUDER_LIMIT) {
+        return true;
+    }
+    if (!g->opt_occs) {
+        g->opt_occs = malloc(OCCLUDER_LIMIT * sizeof *g->opt_occs);
+        if (!g->opt_occs) {
             return false;
         }
-        g->opt_occs = grown;
-        g->opt_occ_capacity = cap;
     }
     if (*occ_count == 0) {
         occ_bbox[0] = b.x0;
