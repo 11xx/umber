@@ -29,8 +29,25 @@ typedef struct vp_mock_backend {
     int dynamic_h;
     bool seq_mismatch_second;
     uint32_t seq_draw_idx;
+    uint32_t total_draws;
+    uint32_t vp_area_draws;
+    uint32_t vp_area_ablation_draws;
+    uint32_t vp_area_before_r0;
+    uint32_t vp_area_after_r0;
+    uint32_t r0_start_draw;
+    uint32_t r0_end_draw;
+    uint32_t resize_after_draws;
+    int resize_w;
+    int resize_h;
+    bool mixed_gpu_by_kind;
+    uint32_t mismatch_variant_mode; /* 1=without_fill, 2=floor, 3=full */
+    uint32_t mismatch_on_visit;
+    bool mismatch_drop_submitted;
+    uint32_t variant_visits;
     uint64_t full_gpu_ns;
     uint64_t empty_gpu_ns;
+    uint64_t fill_gpu_ns;
+    uint64_t grad_gpu_ns;
     char error[128];
 } vp_mock_backend;
 
@@ -101,6 +118,23 @@ static int m_frame(umber_backend *b, umber_target *base, const umber_plan *plan,
         t->height = m->replan_h;
         return UMBER_FRAME_REPLAN;
     }
+    uint32_t draw_no = m->total_draws++;
+    if ((plan->recording & UMBER_RECORD_VIEWPORT_AREA) != 0) {
+        m->vp_area_draws++;
+        if (m->r0_start_draw > 0 && draw_no < m->r0_start_draw) {
+            m->vp_area_before_r0++;
+        }
+        if (m->r0_end_draw > 0 && draw_no >= m->r0_end_draw) {
+            m->vp_area_after_r0++;
+        }
+        if (plan->instance_count == 1) {
+            m->vp_area_ablation_draws++;
+        }
+    }
+    if (m->resize_after_draws > 0 && draw_no >= m->resize_after_draws) {
+        t->width = m->resize_w;
+        t->height = m->resize_h;
+    }
     if (t->base.dynamic_extent && m->dynamic_w > 0 && m->dynamic_h > 0) {
         t->width = m->dynamic_w;
         t->height = m->dynamic_h;
@@ -116,13 +150,32 @@ static int m_frame(umber_backend *b, umber_target *base, const umber_plan *plan,
     rec->cpu_ns[UMBER_SPAN_RECORD] = eff_instances > 0 ? 500u : 200u;
     int sub_w = t->width;
     int sub_h = t->height;
+    bool report_this = m->report_submitted;
     if (m->seq_mismatch_second) {
         uint32_t idx = m->seq_draw_idx++;
         if ((idx & 1u) == 1u) {
             sub_w = t->width > 20 ? t->width - 20 : t->width;
         }
     }
-    if (m->report_submitted) {
+    if (m->mismatch_variant_mode != 0 && draw_no > 0) {
+        bool match = false;
+        if (m->mismatch_variant_mode == 1) {
+            match = rec->kind_instances[UMBER_STAT_GRADIENT] == 1 && rec->kind_instances[UMBER_STAT_FILL] == 0;
+        } else if (m->mismatch_variant_mode == 2) {
+            match = plan->instance_count == 0 && rec->commands == 0;
+        } else if (m->mismatch_variant_mode == 3) {
+            match = plan->instance_count == 2;
+        }
+        if (match && ++m->variant_visits == m->mismatch_on_visit) {
+            if (m->mismatch_drop_submitted) {
+                report_this = false;
+            } else {
+                sub_w = 50;
+                sub_h = 100;
+            }
+        }
+    }
+    if (report_this) {
         t->base.submitted_width = sub_w;
         t->base.submitted_height = sub_h;
     }
@@ -138,7 +191,18 @@ static int m_finish(umber_backend *b, umber_record *rec) {
     vp_mock_backend *m = (vp_mock_backend *)b;
     if (m->gpu_timed) {
         rec->flags |= UMBER_RECORD_GPU_TIMED;
-        rec->gpu_ns = rec->instances > 0 ? m->full_gpu_ns : m->empty_gpu_ns;
+        if (m->mixed_gpu_by_kind) {
+            uint64_t ns = m->empty_gpu_ns;
+            if (rec->kind_instances[UMBER_STAT_FILL] > 0) {
+                ns += m->fill_gpu_ns;
+            }
+            if (rec->kind_instances[UMBER_STAT_GRADIENT] > 0) {
+                ns += m->grad_gpu_ns;
+            }
+            rec->gpu_ns = ns;
+        } else {
+            rec->gpu_ns = rec->instances > 0 ? m->full_gpu_ns : m->empty_gpu_ns;
+        }
         if (rec->recorded & UMBER_RECORD_PASSES) {
             rec->pass_count = 1;
             snprintf(rec->passes[0].name, sizeof rec->passes[0].name, "main");
@@ -224,27 +288,42 @@ static void test_core_viewport_accounting(void) {
     umber_command partial = {.kind = UMBER_FILL, .x = -37, .y = 69, .w = 100, .h = 40, .colour = RED, .element = 1};
     umber_frame fr_partial = {.commands = &partial, .count = 1, .clips = clip, .clip_count = 1, .clear = BLACK};
 
-    /* 1. Recording off or UMBER_RECORD_ELEMENTS alone skips viewport pixel tally. */
+    /* 1. Lightweight extent provenance is recorded without UMBER_RECORD_VIEWPORT_AREA, while area tally stays off. */
     umber_recording(g, 0);
     assert(umber_draw(g, t, &fr_partial, rec) == 1 && umber_finish(g, rec) == 1);
+    assert((rec->flags & UMBER_RECORD_VIEWPORT_EXTENT) != 0);
     assert((rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) == 0);
-    assert(rec->viewport_width == 0 && rec->viewport_height == 0 && rec->viewport_kind_pixels[UMBER_STAT_FILL] == 0);
+    assert(rec->viewport_width == 100 && rec->viewport_height == 100 &&
+           rec->viewport_kind_pixels[UMBER_STAT_FILL] == 0);
 
-    umber_recording(g, UMBER_RECORD_ELEMENTS);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_KINDS);
     assert(umber_draw(g, t, &fr_partial, rec) == 1 && umber_finish(g, rec) == 1);
+    assert((rec->flags & UMBER_RECORD_VIEWPORT_EXTENT) != 0);
     assert((rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) == 0);
-    assert(rec->viewport_width == 0 && rec->viewport_height == 0);
+    assert(rec->viewport_width == 100 && rec->viewport_height == 100);
+    assert(rec->kind_pixels[UMBER_STAT_FILL] == 4284 && rec->viewport_kind_pixels[UMBER_STAT_FILL] == 0);
 
-    /* 2. UMBER_RECORD_KINDS records both raw and viewport-intersected quad areas. */
-    umber_recording(g, UMBER_RECORD_KINDS | UMBER_RECORD_ELEMENTS);
+    char rjson[8192];
+    size_t rlen = umber_record_json(rec, rjson, sizeof rjson);
+    assert(rlen > 0 && rlen < sizeof rjson);
+    assert(strstr(rjson, "\"viewport\":{\"available\":true,\"width\":100,\"height\":100}") != NULL);
+    assert(strstr(rjson, "\"viewport_pixels\"") == NULL);
+
+    /* 1b. UMBER_RECORD_VIEWPORT_AREA alone tallies viewport pixels without raw kind pixels. */
+    umber_recording(g, UMBER_RECORD_VIEWPORT_AREA);
     assert(umber_draw(g, t, &fr_partial, rec) == 1 && umber_finish(g, rec) == 1);
-    assert((rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) != 0);
+    assert((rec->flags & UMBER_RECORD_VIEWPORT_EXTENT) != 0 && (rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) != 0);
+    assert(rec->kind_pixels[UMBER_STAT_FILL] == 0 && rec->viewport_kind_pixels[UMBER_STAT_FILL] == 2048);
+
+    /* 2. UMBER_RECORD_KINDS | UMBER_RECORD_VIEWPORT_AREA records both raw and viewport-intersected quad areas. */
+    umber_recording(g, UMBER_RECORD_KINDS | UMBER_RECORD_VIEWPORT_AREA | UMBER_RECORD_ELEMENTS);
+    assert(umber_draw(g, t, &fr_partial, rec) == 1 && umber_finish(g, rec) == 1);
+    assert((rec->flags & UMBER_RECORD_VIEWPORT_EXTENT) != 0 && (rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) != 0);
     assert(rec->viewport_width == 100 && rec->viewport_height == 100);
     assert(rec->kind_pixels[UMBER_STAT_FILL] == 4284 && rec->viewport_kind_pixels[UMBER_STAT_FILL] == 2048);
     assert(rec->elements[0].pixels == 4284);
 
-    char rjson[8192];
-    size_t rlen = umber_record_json(rec, rjson, sizeof rjson);
+    rlen = umber_record_json(rec, rjson, sizeof rjson);
     assert(rlen > 0 && rlen < sizeof rjson);
     assert(strstr(rjson, "\"viewport\":{\"available\":true,\"width\":100,\"height\":100}") != NULL);
     assert(strstr(rjson, "\"fill\":{\"instances\":1,\"pixels\":4284,\"viewport_pixels\":2048}") != NULL);
@@ -264,16 +343,18 @@ static void test_core_viewport_accounting(void) {
     /* 4. Skipped draw, failed draw, and unverified backend submission leave viewport unavailable. */
     m->skip_next = true;
     assert(umber_draw(g, t, &fr_partial, rec) == 1);
-    assert((rec->flags & UMBER_RECORD_SKIPPED) != 0 && (rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) == 0);
+    assert((rec->flags & UMBER_RECORD_SKIPPED) != 0 &&
+           (rec->flags & (UMBER_RECORD_VIEWPORT_EXTENT | UMBER_RECORD_VIEWPORT_PIXELS)) == 0);
     assert(rec->viewport_width == 0 && rec->viewport_height == 0 && rec->viewport_kind_pixels[UMBER_STAT_FILL] == 0);
 
     m->fail_next = true;
     assert(umber_draw(g, t, &fr_partial, rec) == 0);
-    assert((rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) == 0);
+    assert((rec->flags & (UMBER_RECORD_VIEWPORT_EXTENT | UMBER_RECORD_VIEWPORT_PIXELS)) == 0);
 
     m->report_submitted = false;
     assert(umber_draw(g, t, &fr_partial, rec) == 1 && umber_finish(g, rec) == 1);
-    assert((rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) == 0 && rec->kind_pixels[UMBER_STAT_FILL] == 4284);
+    assert((rec->flags & (UMBER_RECORD_VIEWPORT_EXTENT | UMBER_RECORD_VIEWPORT_PIXELS)) == 0 &&
+           rec->kind_pixels[UMBER_STAT_FILL] == 4284);
     assert(rec->viewport_kind_pixels[UMBER_STAT_FILL] == 0);
     rlen = umber_record_json(rec, rjson, sizeof rjson);
     assert(rlen > 0 && rlen < sizeof rjson);
@@ -581,9 +662,234 @@ static void test_json_codec_viewport_compat_and_validation(void) {
     puts("test_json_codec_viewport_compat_and_validation OK");
 }
 
+static const umber_autopsy_primitive *find_prim(const umber_autopsy_report *rep, uint16_t kind) {
+    for (uint32_t i = 0; i < rep->primitive_count; i++) {
+        if (rep->primitives[i].kind == kind) {
+            return &rep->primitives[i];
+        }
+    }
+    return NULL;
+}
+
+static void test_autopsy_multiround_and_recording_separation(void) {
+    char why[256] = "";
+    umber_command partial = {.kind = UMBER_FILL, .x = -37, .y = 69, .w = 100, .h = 40, .colour = RED, .element = 1};
+    umber_command mixed[2] = {
+        {.kind = UMBER_FILL, .x = -37, .y = 69, .w = 100, .h = 40, .colour = RED, .element = 1},
+        {.kind = UMBER_GRADIENT, .x = 20, .y = 20, .w = 10, .h = 10, .colour = GREEN, .colour2 = GREEN, .element = 2},
+    };
+    umber_frame fr_part = {.commands = &partial, .count = 1, .clear = BLACK};
+    umber_frame fr_mix = {.commands = mixed, .count = 2, .clear = BLACK};
+    umber_capture cap_part = {.width = 100, .height = 100, .frames = &fr_part, .frame_count = 1};
+    umber_capture cap_mix = {.width = 100, .height = 100, .frames = &fr_mix, .frame_count = 1};
+    umber_autopsy_options opts = {
+        .rounds = 3,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_elements = true,
+        .seed = 1,
+        .glass = UMBER_GLASS_FALLBACK,
+        .gpu_clock_path = "/dev/null",
+    };
+
+    /* 1. After-first-round resize (positive and negative signed GPU deltas): raw counts/deltas kept, vp unavailable. */
+    for (int neg = 0; neg < 2; neg++) {
+        vp_mock_backend *m = calloc(1, sizeof *m);
+        assert(m != NULL);
+        m->base.ops = &VP_MOCK_OPS;
+        m->gpu_timed = true;
+        m->report_submitted = true;
+        m->full_gpu_ns = neg ? 1000 : 3048;
+        m->empty_gpu_ns = neg ? 3048 : 1000;
+        /* Draw 0 is umber_prepare, draws 1..3 are round 0 (100x100), draws 4..9 are rounds 1..2 (50x100). */
+        m->resize_after_draws = 4;
+        m->resize_w = 50;
+        m->resize_h = 100;
+
+        umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(&m->base, 100, 100, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_autopsy_report rep = {0};
+        assert(umber_autopsy_run(g, t, &cap_part, &opts, &rep, why, sizeof why) == 1);
+        assert(!rep.full.viewport_pixels_available && rep.full.viewport_total_pixels == 0);
+        assert(!rep.floor.viewport_pixels_available && rep.floor.viewport_total_pixels == 0);
+        assert(rep.full.total_pixels == 4284 && rep.primitive_count == 1);
+        assert(!rep.primitives[0].viewport_pixels_available && rep.primitives[0].viewport_pixels == 0);
+        assert(rep.primitives[0].pixels == 4284 && rep.primitives[0].instances == 1);
+        assert(rep.gpu_available && fabs(rep.primitives[0].delta_gpu_ns - (neg ? -2048.0 : 2048.0)) < 1e-6);
+
+        size_t jlen = 0;
+        char *j = serialize_report(&rep, &jlen);
+        assert(strstr(j, "\"viewport_pixels_available\":false,\"viewport_total_pixels\":null") != NULL);
+        assert(strstr(j, "\"viewport_pixels_available\":false,\"viewport_pixels\":null,\"overdraw_x\":null,"
+                         "\"kpx_per_inst\":null,\"us_per_mpx\":null") != NULL);
+        umber_autopsy_report rt = {0};
+        assert(umber_autopsy_parse_json(j, jlen, &rt, why, sizeof why) == 1);
+        assert(!rt.full.viewport_pixels_available && !rt.floor.viewport_pixels_available &&
+               !rt.primitives[0].viewport_pixels_available);
+        umber_autopsy_free(&rt);
+        free(j);
+        umber_autopsy_free(&rep);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(&m->base);
+    }
+
+    /* 2. Variant-only mismatch and missing submission across full, floor, and individual primitive ablation. */
+    for (int drop = 0; drop < 2; drop++) {
+        for (uint32_t mode = 1; mode <= 3; mode++) {
+            vp_mock_backend *m = calloc(1, sizeof *m);
+            assert(m != NULL);
+            m->base.ops = &VP_MOCK_OPS;
+            m->gpu_timed = true;
+            m->report_submitted = true;
+            m->mixed_gpu_by_kind = true;
+            m->empty_gpu_ns = 1000;
+            m->fill_gpu_ns = 2048;
+            m->grad_gpu_ns = 144;
+            m->mismatch_variant_mode = mode;
+            m->mismatch_on_visit = 3; /* third measured visit (round 2) */
+            m->mismatch_drop_submitted = drop != 0;
+
+            umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+            umber_target *t = umber_offscreen_target(&m->base, 100, 100, why, sizeof why);
+            assert(g != NULL && t != NULL);
+            umber_autopsy_report rep = {0};
+            assert(umber_autopsy_run(g, t, &cap_mix, &opts, &rep, why, sizeof why) == 1);
+            const umber_autopsy_primitive *pf = find_prim(&rep, UMBER_FILL);
+            const umber_autopsy_primitive *pg = find_prim(&rep, UMBER_GRADIENT);
+            assert(pf != NULL && pg != NULL);
+            assert(rep.full.total_pixels == 4428 && pf->pixels == 4284 && pg->pixels == 144);
+            assert(fabs(pf->delta_gpu_ns - 2048.0) < 1e-6 && fabs(pg->delta_gpu_ns - 144.0) < 1e-6);
+
+            if (mode == 1) {
+                /* Only without_fill mismatched/missing: full, floor, and gradient stay valid; fill is unavailable. */
+                assert(rep.full.viewport_pixels_available && rep.full.viewport_total_pixels == 2192);
+                assert(rep.floor.viewport_pixels_available && rep.floor.viewport_total_pixels == 0);
+                assert(!pf->viewport_pixels_available && pf->viewport_pixels == 0);
+                assert(pg->viewport_pixels_available && pg->viewport_pixels == 144);
+            } else if (mode == 2) {
+                /* Only floor mismatched/missing: floor unavailable; full and both primitives stay valid. */
+                assert(rep.full.viewport_pixels_available && rep.full.viewport_total_pixels == 2192);
+                assert(!rep.floor.viewport_pixels_available && rep.floor.viewport_total_pixels == 0);
+                assert(pf->viewport_pixels_available && pf->viewport_pixels == 2048);
+                assert(pg->viewport_pixels_available && pg->viewport_pixels == 144);
+            } else {
+                /* Full mismatched/missing: full and all primitives unavailable; floor stays known zero. */
+                assert(!rep.full.viewport_pixels_available && rep.full.viewport_total_pixels == 0);
+                assert(rep.floor.viewport_pixels_available && rep.floor.viewport_total_pixels == 0);
+                assert(!pf->viewport_pixels_available && pf->viewport_pixels == 0);
+                assert(!pg->viewport_pixels_available && pg->viewport_pixels == 0);
+            }
+
+            size_t jlen = 0;
+            char *j = serialize_report(&rep, &jlen);
+            umber_autopsy_report rt = {0};
+            assert(umber_autopsy_parse_json(j, jlen, &rt, why, sizeof why) == 1);
+            assert(rt.full.viewport_pixels_available == rep.full.viewport_pixels_available);
+            assert(rt.floor.viewport_pixels_available == rep.floor.viewport_pixels_available);
+            assert(find_prim(&rt, UMBER_FILL)->viewport_pixels_available == pf->viewport_pixels_available);
+            assert(find_prim(&rt, UMBER_GRADIENT)->viewport_pixels_available == pg->viewport_pixels_available);
+            umber_autopsy_free(&rt);
+            free(j);
+            umber_autopsy_free(&rep);
+            umber_target_close(t);
+            umber_close(g);
+            umber_backend_close(&m->base);
+        }
+    }
+
+    /* 3. Recording separation: warmup, element ranking, timing-only rounds, and ablations skip viewport-area math. */
+    {
+        vp_mock_backend *m = calloc(1, sizeof *m);
+        assert(m != NULL);
+        m->base.ops = &VP_MOCK_OPS;
+        m->gpu_timed = true;
+        m->report_submitted = true;
+        m->mixed_gpu_by_kind = true;
+        m->empty_gpu_ns = 1000;
+        m->fill_gpu_ns = 2048;
+        m->grad_gpu_ns = 144;
+        /* Draw 0=prepare, 1..2=warmup(2), 3=probe_elements, 4..9=round 0 (6 variants), 10..21=rounds 1..2. */
+        m->r0_start_draw = 4;
+        m->r0_end_draw = 10;
+
+        umber_autopsy_options full_opts = opts;
+        full_opts.warmup = 2;
+        full_opts.warmup_disabled = false;
+        full_opts.no_elements = false;
+
+        umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(&m->base, 100, 100, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_autopsy_report rep = {0};
+        assert(umber_autopsy_run(g, t, &cap_mix, &full_opts, &rep, why, sizeof why) == 1);
+        assert(m->total_draws == 22);
+        assert(m->vp_area_draws == 2); /* only round-0 full and round-0 floor */
+        assert(m->vp_area_before_r0 == 0 && m->vp_area_after_r0 == 0 && m->vp_area_ablation_draws == 0);
+        assert(rep.full.viewport_pixels_available && rep.full.viewport_total_pixels == 2192);
+        assert(rep.floor.viewport_pixels_available && rep.floor.viewport_total_pixels == 0);
+        assert(find_prim(&rep, UMBER_FILL)->viewport_pixels_available &&
+               find_prim(&rep, UMBER_FILL)->viewport_pixels == 2048);
+        assert(find_prim(&rep, UMBER_GRADIENT)->viewport_pixels_available &&
+               find_prim(&rep, UMBER_GRADIENT)->viewport_pixels == 144);
+        assert(rep.element_count == 2);
+        umber_autopsy_free(&rep);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(&m->base);
+    }
+
+    /* 4. Interleaved slots isolate per-slot after-first-round resize without tainting a stable sibling slot. */
+    {
+        vp_mock_backend *m0 = calloc(1, sizeof *m0);
+        vp_mock_backend *m1 = calloc(1, sizeof *m1);
+        assert(m0 != NULL && m1 != NULL);
+        m0->base.ops = &VP_MOCK_OPS;
+        m0->gpu_timed = true;
+        m0->report_submitted = true;
+        m0->full_gpu_ns = 3048;
+        m0->empty_gpu_ns = 1000;
+        *m1 = *m0;
+        m1->resize_after_draws = 4;
+        m1->resize_w = 50;
+        m1->resize_h = 100;
+
+        umber *g0 = umber_open(&m0->base, NULL, 0, why, sizeof why);
+        umber *g1 = umber_open(&m1->base, NULL, 0, why, sizeof why);
+        umber_target *t0 = umber_offscreen_target(&m0->base, 100, 100, why, sizeof why);
+        umber_target *t1 = umber_offscreen_target(&m1->base, 100, 100, why, sizeof why);
+        assert(g0 != NULL && g1 != NULL && t0 != NULL && t1 != NULL);
+
+        umber_autopsy_slot slots[2] = {
+            {.core = g0, .target = t0, .options = opts},
+            {.core = g1, .target = t1, .options = opts},
+        };
+        umber_autopsy_report reps[2] = {{0}, {0}};
+        assert(umber_autopsy_run_interleaved(slots, 2, &cap_part, reps, why, sizeof why) == 1);
+        assert(reps[0].full.viewport_pixels_available && reps[0].full.viewport_total_pixels == 2048);
+        assert(reps[0].floor.viewport_pixels_available && reps[0].primitives[0].viewport_pixels_available);
+        assert(!reps[1].full.viewport_pixels_available && !reps[1].floor.viewport_pixels_available &&
+               !reps[1].primitives[0].viewport_pixels_available);
+        assert(reps[1].full.total_pixels == 4284 && fabs(reps[1].primitives[0].delta_gpu_ns - 2048.0) < 1e-6);
+
+        umber_autopsy_free(&reps[0]);
+        umber_autopsy_free(&reps[1]);
+        umber_target_close(t0);
+        umber_target_close(t1);
+        umber_close(g0);
+        umber_close(g1);
+        umber_backend_close(&m0->base);
+        umber_backend_close(&m1->base);
+    }
+
+    puts("test_autopsy_multiround_and_recording_separation OK");
+}
+
 int main(void) {
     test_core_viewport_accounting();
     test_autopsy_deterministic_and_edge_cases();
+    test_autopsy_multiround_and_recording_separation();
     test_json_codec_viewport_compat_and_validation();
     puts("test_viewport_overdraw OK");
     return 0;

@@ -91,8 +91,11 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
 
 1. **Setup and priming:** Validates the capture, resizes the target if needed, loads embedded faces
    and RGBA images, selects the configured glass tier, enables `UMBER_RECORD_ELEMENTS |
-   UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS`, primes caches with
-   `umber_prepare`, and runs `warmup` full passes (default 3) with `umber_finish` synchronization.
+   UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS` (adding
+   `UMBER_RECORD_VIEWPORT_AREA` only during first-round full and floor draws so warmup, element
+   ranking, timing-only rounds, and ablations avoid discarded per-instance viewport work), primes
+   caches with `umber_prepare`, and runs `warmup` full passes (default 3) with `umber_finish`
+   synchronization.
 2. **Variant construction:**
    - **Full baseline:** the capture verbatim when no commands match any configured `without`/`only`
      filter, or the filtered sequence when commands are excluded.
@@ -153,8 +156,13 @@ optional viewport-intersected surviving scene quad areas (`viewport_pixels_avail
 `viewport_total_pixels`, `kinds.<k>.viewport_pixels`, and primitive `viewport_pixels`). Each value
 sums, with multiplicity and `UINT64_MAX` saturation, the floor/ceil-placed, padded, command-clipped
 scene quad areas intersected with the backend's verified submitted physical target viewport,
-excluding overlay instances and backend-folded deferred clear fills, and is marked unavailable when
-any frame lacks verified submitted dimensions or differs from the capture extent.
+excluding overlay instances and backend-folded deferred clear fills. Lightweight submitted extent
+provenance (`UMBER_RECORD_VIEWPORT_EXTENT`) is verified across every contributing measured round:
+`full` and `floor` require matching submitted dimensions on every frame of every measured round,
+and each primitive row requires matching submitted dimensions on both sides of its paired ablation
+comparison (`full` and its leave-one-out variant) across every measured round. A missing or
+mismatched submitted extent in any contributing round marks the affected baseline or primitive row
+unavailable while preserving raw counts and signed timing deltas.
 
 Derived CLI and JSON diagnostics (`overdraw_x` in multiples of viewport area, `kpx_per_inst` in
 thousands of viewport-intersected quad pixels per instance, and `us_per_mpx` in signed microseconds

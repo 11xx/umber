@@ -126,13 +126,15 @@ typedef enum umber_record_what {
     UMBER_RECORD_PASSES = 2, /* per-pass GPU timestamps */
     UMBER_RECORD_LENSES = 4, /* per-lens rows without element rows */
     UMBER_RECORD_KINDS = 8, /* per-primitive-kind instance and pixel counts */
+    UMBER_RECORD_VIEWPORT_AREA = 16, /* viewport-intersected per-kind quad pixel counts */
 } umber_record_what;
 
 typedef enum umber_record_flag {
     UMBER_RECORD_SKIPPED = 1, /* backend skipped drawing the frame */
     UMBER_RECORD_GPU_TIMED = 2, /* gpu_ns and passes came from backend timestamps */
     UMBER_RECORD_ELEMENTS_OVERFLOW = 4, /* frame had more distinct elements than UMBER_MAX_ELEMENTS */
-    UMBER_RECORD_VIEWPORT_PIXELS = 8, /* submitted viewport extent and viewport_kind_pixels are valid */
+    UMBER_RECORD_VIEWPORT_PIXELS = 8, /* viewport_kind_pixels matches submitted viewport extent */
+    UMBER_RECORD_VIEWPORT_EXTENT = 16, /* viewport_width and viewport_height hold verified submitted extent */
 } umber_record_flag;
 
 typedef struct umber_pass_time {
@@ -182,8 +184,8 @@ typedef struct umber_record {
     uint32_t commands, instances, draws, pipeline_binds, descriptor_binds, pass_breaks;
     uint32_t kind_instances[UMBER_STAT_KINDS];
     uint64_t kind_pixels[UMBER_STAT_KINDS]; /* clipped quad pixel area per instance kind */
-    int viewport_width; /* submitted physical target width when UMBER_RECORD_VIEWPORT_PIXELS is set */
-    int viewport_height; /* submitted physical target height when UMBER_RECORD_VIEWPORT_PIXELS is set */
+    int viewport_width; /* submitted physical target width when UMBER_RECORD_VIEWPORT_EXTENT is set */
+    int viewport_height; /* submitted physical target height when UMBER_RECORD_VIEWPORT_EXTENT is set */
     uint64_t viewport_kind_pixels[UMBER_STAT_KINDS]; /* viewport-intersected quad area per instance kind */
     uint32_t lenses, lens_fallbacks;
     uint64_t bytes_uploaded, instance_bytes, glyph_bytes, image_bytes;

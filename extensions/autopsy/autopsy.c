@@ -1618,6 +1618,9 @@ typedef struct round_sample {
     bool gpu_valid;
     bool clock_valid;
     bool elements_overflow;
+    bool viewport_extent_valid;
+    int viewport_width;
+    int viewport_height;
     double gpu_ns;
     double cpu_ns;
     double gpu_clock_mhz;
@@ -1802,9 +1805,40 @@ typedef struct seq_counters {
     u128_sum viewport_kind_pixels[UMBER_STAT_KINDS];
 } seq_counters;
 
+enum {
+    AUTOPSY_BASE_RECORD = UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS,
+};
+
+static void accumulate_viewport_extent(const umber_record *rec, bool *valid, int *vp_w, int *vp_h) {
+    bool has_ext =
+        (rec->flags & UMBER_RECORD_VIEWPORT_EXTENT) != 0 && rec->viewport_width > 0 && rec->viewport_height > 0;
+    if (!has_ext) {
+        *valid = false;
+    } else if (*vp_w == 0) {
+        *vp_w = rec->viewport_width;
+        *vp_h = rec->viewport_height;
+    } else if (rec->viewport_width != *vp_w || rec->viewport_height != *vp_h) {
+        *valid = false;
+    }
+}
+
+static bool samples_match_extent(const round_sample *samples, uint32_t rounds, int width, int height) {
+    if (rounds == 0 || width <= 0 || height <= 0) {
+        return false;
+    }
+    for (uint32_t r = 0; r < rounds; r++) {
+        if (!samples[r].viewport_extent_valid || samples[r].viewport_width != width ||
+            samples[r].viewport_height != height) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void accumulate_viewport_counters(seq_counters *counters, const umber_record *rec) {
-    bool has_vp =
-        (rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) != 0 && rec->viewport_width > 0 && rec->viewport_height > 0;
+    bool has_vp = (rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) != 0 &&
+                  (rec->flags & UMBER_RECORD_VIEWPORT_EXTENT) != 0 && rec->viewport_width > 0 &&
+                  rec->viewport_height > 0;
     if (!counters->viewport_pixels_seen) {
         counters->viewport_pixels_seen = true;
         if (has_vp) {
@@ -1858,6 +1892,8 @@ static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq,
     }
     bool all_gpu = true;
     bool all_clk = clock_path != NULL && seq->count > 0;
+    bool all_vp_ext = seq->count > 0;
+    int vp_w = 0, vp_h = 0;
     double clk_sum = 0.0;
     double cycles_sum = 0.0;
     for (uint32_t f = 0; f < seq->count; f++) {
@@ -1876,6 +1912,7 @@ static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq,
         if ((rec->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0) {
             sample->elements_overflow = true;
         }
+        accumulate_viewport_extent(rec, &all_vp_ext, &vp_w, &vp_h);
         double frame_clk = (clk_pre > 0.0 && clk_post > 0.0) ? 0.5 * (clk_pre + clk_post) : 0.0;
         if (frame_clk <= 0.0) {
             all_clk = false;
@@ -1906,6 +1943,9 @@ static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq,
     }
     sample->gpu_valid = all_gpu;
     sample->clock_valid = all_clk;
+    sample->viewport_extent_valid = all_vp_ext;
+    sample->viewport_width = all_vp_ext ? vp_w : 0;
+    sample->viewport_height = all_vp_ext ? vp_h : 0;
     double denom = (double)seq->count;
     sample->gpu_clock_mhz = all_clk ? clk_sum / denom : 0.0;
     sample->gpu_ns = all_gpu ? sample->gpu_ns / denom : 0.0;
@@ -2160,8 +2200,8 @@ static void fill_baseline(umber_autopsy_baseline *dst, const round_sample *sampl
     dst->image_bytes = u128_div_u32(c->image_bytes, frame_count, false);
     dst->total_pixels = u128_div_u32(c->total_pixels, frame_count, false);
     dst->memory_allocated = c->memory_allocated;
-    bool vp_ok = c->viewport_pixels_seen && c->viewport_pixels_valid && width > 0 && height > 0 &&
-                 c->viewport_width == width && c->viewport_height == height;
+    bool vp_ok = c->viewport_pixels_seen && c->viewport_pixels_valid && c->viewport_width == width &&
+                 c->viewport_height == height && samples_match_extent(samples, rounds, width, height);
     dst->viewport_pixels_available = vp_ok;
     dst->viewport_total_pixels = vp_ok ? u128_div_u32(c->viewport_total_pixels, frame_count, false) : 0;
     for (int k = 0; k < UMBER_STAT_KINDS; k++) {
@@ -2283,7 +2323,7 @@ static bool setup_capture_on_core(umber *g, umber_target *target, const umber_ca
         }
     }
     umber_glass_mode(g, glass);
-    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS);
+    umber_recording(g, AUTOPSY_BASE_RECORD);
     return true;
 }
 
@@ -2380,7 +2420,16 @@ static bool run_one_round(umber *g, umber_target *target, const filtered_seq *fu
         const filtered_seq *seq = (v->type == VAR_FULL || v->type == VAR_FLOOR) ? full_seq : &v->seq;
         seq_counters *cnt = round_idx == 0 ? &v->counters : NULL;
         const char *cp = (v->type == VAR_FULL || v->type == VAR_FLOOR) ? clock_path : NULL;
-        if (!measure_seq(g, target, seq, v->type == VAR_FLOOR, rec, cp, &v->samples[round_idx], cnt, why, why_size)) {
+        bool want_vp_area = round_idx == 0 && (v->type == VAR_FULL || v->type == VAR_FLOOR);
+        if (want_vp_area) {
+            umber_recording(g, AUTOPSY_BASE_RECORD | UMBER_RECORD_VIEWPORT_AREA);
+        }
+        bool ok =
+            measure_seq(g, target, seq, v->type == VAR_FLOOR, rec, cp, &v->samples[round_idx], cnt, why, why_size);
+        if (want_vp_area) {
+            umber_recording(g, AUTOPSY_BASE_RECORD);
+        }
+        if (!ok) {
             return false;
         }
     }
@@ -2544,8 +2593,10 @@ static bool populate_report(const umber_capture *cap, const variant *vars, uint3
             p->commands_removed = u128_mean_u32((u128_sum){.lo = v->seq.removed}, fc);
             p->instances = out->full.kind_instances[sk];
             p->pixels = out->full.kind_pixels[sk];
-            p->viewport_pixels_available = out->full.viewport_pixels_available;
-            p->viewport_pixels = out->full.viewport_pixels_available ? out->full.viewport_kind_pixels[sk] : 0;
+            bool prim_vp_ok = out->full.viewport_pixels_available &&
+                              samples_match_extent(v->samples, out->rounds, cap->width, cap->height);
+            p->viewport_pixels_available = prim_vp_ok;
+            p->viewport_pixels = prim_vp_ok ? out->full.viewport_kind_pixels[sk] : 0;
             p->draws_delta = d_draws;
             p->pass_breaks_delta = d_breaks;
             paired_ablation_stats(vars[0].samples, v->samples, out->rounds, all_gpu, &sc, &p->without_gpu,
