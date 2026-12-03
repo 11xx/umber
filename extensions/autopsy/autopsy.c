@@ -1794,7 +1794,37 @@ typedef struct seq_counters {
     uint64_t memory_allocated;
     u128_sum kind_instances[UMBER_STAT_KINDS];
     u128_sum kind_pixels[UMBER_STAT_KINDS];
+    bool viewport_pixels_seen;
+    bool viewport_pixels_valid;
+    int viewport_width;
+    int viewport_height;
+    u128_sum viewport_total_pixels;
+    u128_sum viewport_kind_pixels[UMBER_STAT_KINDS];
 } seq_counters;
+
+static void accumulate_viewport_counters(seq_counters *counters, const umber_record *rec) {
+    bool has_vp =
+        (rec->flags & UMBER_RECORD_VIEWPORT_PIXELS) != 0 && rec->viewport_width > 0 && rec->viewport_height > 0;
+    if (!counters->viewport_pixels_seen) {
+        counters->viewport_pixels_seen = true;
+        if (has_vp) {
+            counters->viewport_pixels_valid = true;
+            counters->viewport_width = rec->viewport_width;
+            counters->viewport_height = rec->viewport_height;
+        }
+    } else if (counters->viewport_pixels_valid) {
+        if (!has_vp || rec->viewport_width != counters->viewport_width ||
+            rec->viewport_height != counters->viewport_height) {
+            counters->viewport_pixels_valid = false;
+        }
+    }
+    if (counters->viewport_pixels_valid) {
+        for (int k = 0; k < UMBER_STAT_KINDS; k++) {
+            u128_add(&counters->viewport_kind_pixels[k], rec->viewport_kind_pixels[k]);
+            u128_add(&counters->viewport_total_pixels, rec->viewport_kind_pixels[k]);
+        }
+    }
+}
 
 static void accumulate_seq_counters(seq_counters *counters, const umber_record *rec) {
     u128_add(&counters->commands, rec->commands);
@@ -1816,6 +1846,7 @@ static void accumulate_seq_counters(seq_counters *counters, const umber_record *
         u128_add(&counters->kind_pixels[k], rec->kind_pixels[k]);
         u128_add(&counters->total_pixels, rec->kind_pixels[k]);
     }
+    accumulate_viewport_counters(counters, rec);
 }
 
 static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq, bool empty_floor, umber_record *rec,
@@ -2090,7 +2121,8 @@ static void variants_free(variant *vars, uint32_t count) {
 }
 
 static void fill_baseline(umber_autopsy_baseline *dst, const round_sample *samples, uint32_t rounds,
-                          const seq_counters *c, uint32_t frame_count, bool gpu_ok, stats_scratch *sc) {
+                          const seq_counters *c, uint32_t frame_count, int width, int height, bool gpu_ok,
+                          stats_scratch *sc) {
     if (gpu_ok) {
         for (uint32_t r = 0; r < rounds; r++) {
             sc->buf[r] = samples[r].gpu_ns;
@@ -2128,9 +2160,14 @@ static void fill_baseline(umber_autopsy_baseline *dst, const round_sample *sampl
     dst->image_bytes = u128_div_u32(c->image_bytes, frame_count, false);
     dst->total_pixels = u128_div_u32(c->total_pixels, frame_count, false);
     dst->memory_allocated = c->memory_allocated;
+    bool vp_ok = c->viewport_pixels_seen && c->viewport_pixels_valid && width > 0 && height > 0 &&
+                 c->viewport_width == width && c->viewport_height == height;
+    dst->viewport_pixels_available = vp_ok;
+    dst->viewport_total_pixels = vp_ok ? u128_div_u32(c->viewport_total_pixels, frame_count, false) : 0;
     for (int k = 0; k < UMBER_STAT_KINDS; k++) {
         dst->kind_instances[k] = u128_mean_u32(c->kind_instances[k], frame_count);
         dst->kind_pixels[k] = u128_div_u32(c->kind_pixels[k], frame_count, false);
+        dst->viewport_kind_pixels[k] = vp_ok ? u128_div_u32(c->viewport_kind_pixels[k], frame_count, false) : 0;
     }
 }
 
@@ -2488,8 +2525,10 @@ static bool populate_report(const umber_capture *cap, const variant *vars, uint3
     }
     out->gpu_available = all_gpu;
     out->gpu_samples = all_gpu ? out->rounds : full_gpu_rounds;
-    fill_baseline(&out->full, vars[0].samples, out->rounds, &vars[0].counters, cap->frame_count, all_gpu, &sc);
-    fill_baseline(&out->floor, vars[1].samples, out->rounds, &vars[1].counters, cap->frame_count, all_gpu, &sc);
+    fill_baseline(&out->full, vars[0].samples, out->rounds, &vars[0].counters, cap->frame_count, cap->width,
+                  cap->height, all_gpu, &sc);
+    fill_baseline(&out->floor, vars[1].samples, out->rounds, &vars[1].counters, cap->frame_count, cap->width,
+                  cap->height, all_gpu, &sc);
     uint32_t pi = 0, ei = 0;
     uint32_t fc = cap->frame_count;
     for (uint32_t i = 2; i < var_count; i++) {
@@ -2505,6 +2544,8 @@ static bool populate_report(const umber_capture *cap, const variant *vars, uint3
             p->commands_removed = u128_mean_u32((u128_sum){.lo = v->seq.removed}, fc);
             p->instances = out->full.kind_instances[sk];
             p->pixels = out->full.kind_pixels[sk];
+            p->viewport_pixels_available = out->full.viewport_pixels_available;
+            p->viewport_pixels = out->full.viewport_pixels_available ? out->full.viewport_kind_pixels[sk] : 0;
             p->draws_delta = d_draws;
             p->pass_breaks_delta = d_breaks;
             paired_ablation_stats(vars[0].samples, v->samples, out->rounds, all_gpu, &sc, &p->without_gpu,
@@ -2928,22 +2969,35 @@ static size_t j_baseline(char *out, size_t cap, size_t n, const umber_autopsy_ba
         n = j_printf(out, cap, n, "%s\"%s\":", p ? "," : "", PASS_NAMES[p]);
         n = j_stats(out, cap, n, &b->passes[p]);
     }
-    double overdraw = vp_px > 0.0 ? (double)b->total_pixels / vp_px : 0.0;
     n = j_printf(out, cap, n,
                  "},\"counts\":{\"commands\":%u,\"instances\":%u,\"draws\":%u,\"pipeline_binds\":%u,"
                  "\"descriptor_binds\":%u,\"pass_breaks\":%u,\"lenses\":%u,\"lens_fallbacks\":%u,"
                  "\"glyphs_drawn\":%u,\"bytes_uploaded\":%llu,\"instance_bytes\":%llu,\"glyph_bytes\":%llu,"
-                 "\"image_bytes\":%llu,\"total_pixels\":%llu,\"memory_allocated\":%llu,\"overdraw_x\":",
+                 "\"image_bytes\":%llu,\"total_pixels\":%llu,\"viewport_pixels_available\":%s,"
+                 "\"viewport_total_pixels\":",
                  b->commands, b->instances, b->draws, b->pipeline_binds, b->descriptor_binds, b->pass_breaks, b->lenses,
                  b->lens_fallbacks, b->glyphs_drawn, (unsigned long long)b->bytes_uploaded,
                  (unsigned long long)b->instance_bytes, (unsigned long long)b->glyph_bytes,
                  (unsigned long long)b->image_bytes, (unsigned long long)b->total_pixels,
-                 (unsigned long long)b->memory_allocated);
-    n = j_fixed(out, cap, n, overdraw, 3);
+                 b->viewport_pixels_available ? "true" : "false");
+    n = b->viewport_pixels_available ? j_printf(out, cap, n, "%llu", (unsigned long long)b->viewport_total_pixels)
+                                     : j_printf(out, cap, n, "null");
+    n = j_printf(out, cap, n, ",\"memory_allocated\":%llu,\"overdraw_x\":", (unsigned long long)b->memory_allocated);
+    if (b->viewport_pixels_available && vp_px > 0.0) {
+        n = j_fixed(out, cap, n, (double)b->viewport_total_pixels / vp_px, 3);
+    } else {
+        n = j_printf(out, cap, n, "null");
+    }
     n = j_printf(out, cap, n, "},\"kinds\":{");
     for (int k = 0; k < UMBER_STAT_KINDS; k++) {
-        n = j_printf(out, cap, n, "%s\"%s\":{\"instances\":%u,\"pixels\":%llu}", k ? "," : "", STAT_KIND_NAMES[k],
-                     b->kind_instances[k], (unsigned long long)b->kind_pixels[k]);
+        if (b->viewport_pixels_available) {
+            n = j_printf(out, cap, n, "%s\"%s\":{\"instances\":%u,\"pixels\":%llu,\"viewport_pixels\":%llu}",
+                         k ? "," : "", STAT_KIND_NAMES[k], b->kind_instances[k], (unsigned long long)b->kind_pixels[k],
+                         (unsigned long long)b->viewport_kind_pixels[k]);
+        } else {
+            n = j_printf(out, cap, n, "%s\"%s\":{\"instances\":%u,\"pixels\":%llu}", k ? "," : "", STAT_KIND_NAMES[k],
+                         b->kind_instances[k], (unsigned long long)b->kind_pixels[k]);
+        }
     }
     return j_printf(out, cap, n, "}}");
 }
@@ -2958,23 +3012,35 @@ static size_t j_pass_deltas(char *out, size_t cap, size_t n, const double pd[UMB
 }
 
 static size_t j_primitives(char *out, size_t cap, size_t n, const umber_autopsy_report *r) {
-    double vp_px = (double)r->width * (double)r->height;
+    double vp_px = (r->width > 0 && r->height > 0) ? (double)r->width * (double)r->height : 0.0;
     n = j_printf(out, cap, n, ",\"primitives\":[");
     for (uint32_t i = 0; i < r->primitive_count; i++) {
         const umber_autopsy_primitive *p = &r->primitives[i];
-        double ov = vp_px > 0.0 ? (double)p->pixels / vp_px : 0.0;
-        double kpx = p->instances > 0 ? ((double)p->pixels / 1000.0) / (double)p->instances : 0.0;
-        double us_mpx =
-            (r->gpu_available && p->pixels > 0) ? (p->delta_gpu_ns / 1000.0) / ((double)p->pixels / 1e6) : 0.0;
-        n = j_printf(
-            out, cap, n,
-            "%s{\"kind\":\"%s\",\"commands_removed\":%u,\"instances\":%u,\"pixels\":%llu,\"overdraw_x\":", i ? "," : "",
-            umber_autopsy_kind_name(p->kind), p->commands_removed, p->instances, (unsigned long long)p->pixels);
-        n = j_fixed(out, cap, n, ov, 3);
+        n = j_printf(out, cap, n,
+                     "%s{\"kind\":\"%s\",\"commands_removed\":%u,\"instances\":%u,\"pixels\":%llu,"
+                     "\"viewport_pixels_available\":%s,\"viewport_pixels\":",
+                     i ? "," : "", umber_autopsy_kind_name(p->kind), p->commands_removed, p->instances,
+                     (unsigned long long)p->pixels, p->viewport_pixels_available ? "true" : "false");
+        n = p->viewport_pixels_available ? j_printf(out, cap, n, "%llu", (unsigned long long)p->viewport_pixels)
+                                         : j_printf(out, cap, n, "null");
+        n = j_printf(out, cap, n, ",\"overdraw_x\":");
+        if (p->viewport_pixels_available && vp_px > 0.0) {
+            n = j_fixed(out, cap, n, (double)p->viewport_pixels / vp_px, 3);
+        } else {
+            n = j_printf(out, cap, n, "null");
+        }
         n = j_printf(out, cap, n, ",\"kpx_per_inst\":");
-        n = j_fixed(out, cap, n, kpx, 2);
+        if (p->viewport_pixels_available && p->instances > 0) {
+            n = j_fixed(out, cap, n, ((double)p->viewport_pixels / 1000.0) / (double)p->instances, 3);
+        } else {
+            n = j_printf(out, cap, n, "null");
+        }
         n = j_printf(out, cap, n, ",\"us_per_mpx\":");
-        n = j_fixed(out, cap, n, us_mpx, 2);
+        if (r->gpu_available && p->viewport_pixels_available && p->viewport_pixels > 0) {
+            n = j_fixed(out, cap, n, (p->delta_gpu_ns / 1000.0) / ((double)p->viewport_pixels / 1e6), 3);
+        } else {
+            n = j_printf(out, cap, n, "null");
+        }
         n = j_printf(out, cap, n, ",\"draws_delta\":%d,\"pass_breaks_delta\":%d,\"delta_gpu_ns\":", p->draws_delta,
                      p->pass_breaks_delta);
         n = j_fixed(out, cap, n, p->delta_gpu_ns, 3);
@@ -3057,7 +3123,7 @@ static size_t j_audit(char *out, size_t cap, size_t n, const umber_autopsy_audit
 }
 
 size_t umber_autopsy_json(const umber_autopsy_report *r, char *out, size_t cap) {
-    double vp_px = (double)r->width * (double)r->height;
+    double vp_px = (r->width > 0 && r->height > 0) ? (double)r->width * (double)r->height : 0.0;
     size_t n = j_printf(out, cap, 0,
                         "{\"format\":\"umber-autopsy/2\",\"width\":%d,\"height\":%d,\"frame_count\":%u,"
                         "\"rounds\":%u,\"warmup\":%u,\"seed\":%llu,\"glass\":\"%s\",\"gpu_available\":%s,"
@@ -3760,7 +3826,29 @@ static bool jp_pass_deltas_obj(jp *p, double pd[UMBER_AUTOPSY_PASS_COUNT]) {
     return true;
 }
 
-static bool jp_counts_field(jp *p, const char *key, uint32_t *seen, umber_autopsy_baseline *b) {
+static bool jp_eat_null(jp *p);
+
+typedef struct jp_vp_meta {
+    bool seen_avail;
+    bool avail;
+    bool seen_total_num;
+    uint32_t kind_num_mask;
+} jp_vp_meta;
+
+static bool jp_u64_or_null(jp *p, uint64_t *out, bool *is_num) {
+    if (jp_eat_null(p)) {
+        *out = 0;
+        *is_num = false;
+        return true;
+    }
+    if (!jp_u64(p, out)) {
+        return false;
+    }
+    *is_num = true;
+    return true;
+}
+
+static bool jp_counts_field(jp *p, const char *key, uint32_t *seen, umber_autopsy_baseline *b, jp_vp_meta *vp) {
     if (strcmp(key, "commands") == 0) {
         return jp_claim(p, seen, 1u << 0) && jp_u32_range(p, &b->commands, 0, UINT32_MAX);
     }
@@ -3806,10 +3894,17 @@ static bool jp_counts_field(jp *p, const char *key, uint32_t *seen, umber_autops
     if (strcmp(key, "memory_allocated") == 0) {
         return jp_claim(p, seen, 1u << 14) && jp_u64(p, &b->memory_allocated);
     }
+    if (strcmp(key, "viewport_pixels_available") == 0) {
+        vp->seen_avail = true;
+        return jp_claim(p, seen, 1u << 15) && jp_bool(p, &vp->avail);
+    }
+    if (strcmp(key, "viewport_total_pixels") == 0) {
+        return jp_claim(p, seen, 1u << 16) && jp_u64_or_null(p, &b->viewport_total_pixels, &vp->seen_total_num);
+    }
     return jp_skip_val(p, 0);
 }
 
-static bool jp_counts_obj(jp *p, umber_autopsy_baseline *b) {
+static bool jp_counts_obj(jp *p, umber_autopsy_baseline *b, jp_vp_meta *vp) {
     if (!jp_expect(p, '{')) {
         return false;
     }
@@ -3819,7 +3914,7 @@ static bool jp_counts_obj(jp *p, umber_autopsy_baseline *b) {
     if (!jp_eat(p, '}')) {
         do {
             const char *key = jp_next_key(p, &ks);
-            if (key == NULL || !jp_counts_field(p, key, &seen, b)) {
+            if (key == NULL || !jp_counts_field(p, key, &seen, b, vp)) {
                 ok = false;
                 break;
             }
@@ -3832,14 +3927,14 @@ static bool jp_counts_obj(jp *p, umber_autopsy_baseline *b) {
     if (!ok) {
         return false;
     }
-    if (seen != ((1u << 15) - 1u)) {
+    if ((seen & ((1u << 15) - 1u)) != ((1u << 15) - 1u)) {
         p->err = true;
         return false;
     }
     return true;
 }
 
-static bool jp_kind_entry(jp *p, umber_autopsy_baseline *b, int idx) {
+static bool jp_kind_entry(jp *p, umber_autopsy_baseline *b, int idx, jp_vp_meta *vp) {
     if (!jp_expect(p, '{')) {
         return false;
     }
@@ -3857,6 +3952,12 @@ static bool jp_kind_entry(jp *p, umber_autopsy_baseline *b, int idx) {
                 ok = jp_claim(p, &seen_f, 1u << 0) && jp_u32_range(p, &b->kind_instances[idx], 0, UINT32_MAX);
             } else if (strcmp(fkey, "pixels") == 0) {
                 ok = jp_claim(p, &seen_f, 1u << 1) && jp_u64(p, &b->kind_pixels[idx]);
+            } else if (strcmp(fkey, "viewport_pixels") == 0) {
+                bool is_num = false;
+                ok = jp_claim(p, &seen_f, 1u << 2) && jp_u64_or_null(p, &b->viewport_kind_pixels[idx], &is_num);
+                if (ok && is_num) {
+                    vp->kind_num_mask |= 1u << (unsigned)idx;
+                }
             } else {
                 ok = jp_skip_val(p, 0);
             }
@@ -3869,14 +3970,14 @@ static bool jp_kind_entry(jp *p, umber_autopsy_baseline *b, int idx) {
     if (!ok) {
         return false;
     }
-    if (seen_f != 3u) {
+    if ((seen_f & 3u) != 3u) {
         p->err = true;
         return false;
     }
     return true;
 }
 
-static bool jp_kinds_obj(jp *p, umber_autopsy_baseline *b) {
+static bool jp_kinds_obj(jp *p, umber_autopsy_baseline *b, jp_vp_meta *vp) {
     if (!jp_expect(p, '{')) {
         return false;
     }
@@ -3897,7 +3998,7 @@ static bool jp_kinds_obj(jp *p, umber_autopsy_baseline *b) {
                 }
             }
             if (idx >= 0) {
-                ok = jp_claim(p, &seen_k, 1u << (unsigned)idx) && jp_kind_entry(p, b, idx);
+                ok = jp_claim(p, &seen_k, 1u << (unsigned)idx) && jp_kind_entry(p, b, idx, vp);
             } else {
                 ok = jp_skip_val(p, 0);
             }
@@ -3964,6 +4065,7 @@ static bool jp_baseline_obj(jp *p, umber_autopsy_baseline *b) {
         return false;
     }
     uint32_t seen = 0;
+    jp_vp_meta vp = {0};
     jp_keys ks = {0};
     bool ok = true;
     if (!jp_eat(p, '}')) {
@@ -3982,9 +4084,9 @@ static bool jp_baseline_obj(jp *p, umber_autopsy_baseline *b) {
             } else if (strcmp(key, "passes") == 0) {
                 ok = jp_claim(p, &seen, 1u << 3) && jp_stats_map(p, PASS_NAMES, UMBER_AUTOPSY_PASS_COUNT, b->passes);
             } else if (strcmp(key, "counts") == 0) {
-                ok = jp_claim(p, &seen, 1u << 4) && jp_counts_obj(p, b);
+                ok = jp_claim(p, &seen, 1u << 4) && jp_counts_obj(p, b, &vp);
             } else if (strcmp(key, "kinds") == 0) {
-                ok = jp_claim(p, &seen, 1u << 5) && jp_kinds_obj(p, b);
+                ok = jp_claim(p, &seen, 1u << 5) && jp_kinds_obj(p, b, &vp);
             } else {
                 ok = jp_skip_val(p, 0);
             }
@@ -3997,14 +4099,29 @@ static bool jp_baseline_obj(jp *p, umber_autopsy_baseline *b) {
     if (!ok) {
         return false;
     }
-    if (seen != ((1u << 6) - 1u)) {
+    uint32_t all_kinds = (1u << UMBER_STAT_KINDS) - 1u;
+    bool all_vp = vp.seen_total_num && vp.kind_num_mask == all_kinds;
+    bool no_vp = !vp.seen_total_num && vp.kind_num_mask == 0;
+    bool vp_ok = vp.seen_avail ? (vp.avail ? all_vp : no_vp) : (all_vp || no_vp);
+    if (seen != ((1u << 6) - 1u) || !vp_ok) {
         p->err = true;
         return false;
+    }
+    b->viewport_pixels_available = all_vp;
+    if (!all_vp) {
+        b->viewport_total_pixels = 0;
+        memset(b->viewport_kind_pixels, 0, sizeof b->viewport_kind_pixels);
     }
     return true;
 }
 
-static bool jp_prim_field(jp *p, const char *key, uint32_t *seen, umber_autopsy_primitive *pr) {
+typedef struct jp_prim_vp {
+    bool seen_avail;
+    bool avail;
+    bool seen_num;
+} jp_prim_vp;
+
+static bool jp_prim_field(jp *p, const char *key, uint32_t *seen, umber_autopsy_primitive *pr, jp_prim_vp *vp) {
     if (strcmp(key, "kind") == 0) {
         char ks[32];
         if (!jp_claim(p, seen, 1u << 0) || !jp_str(p, ks, sizeof ks) || !umber_autopsy_parse_kind(ks, &pr->kind)) {
@@ -4049,6 +4166,13 @@ static bool jp_prim_field(jp *p, const char *key, uint32_t *seen, umber_autopsy_
     if (strcmp(key, "pass_delta_gpu_ns") == 0) {
         return jp_claim(p, seen, 1u << 12) && jp_pass_deltas_obj(p, pr->pass_delta_gpu_ns);
     }
+    if (strcmp(key, "viewport_pixels_available") == 0) {
+        vp->seen_avail = true;
+        return jp_claim(p, seen, 1u << 13) && jp_bool(p, &vp->avail);
+    }
+    if (strcmp(key, "viewport_pixels") == 0) {
+        return jp_claim(p, seen, 1u << 14) && jp_u64_or_null(p, &pr->viewport_pixels, &vp->seen_num);
+    }
     return jp_skip_val(p, 0);
 }
 
@@ -4058,12 +4182,13 @@ static bool jp_prim_item(jp *p, umber_autopsy_primitive *pr) {
         return false;
     }
     uint32_t seen = 0;
+    jp_prim_vp vp = {0};
     jp_keys ks = {0};
     bool ok = true;
     if (!jp_eat(p, '}')) {
         do {
             const char *key = jp_next_key(p, &ks);
-            if (key == NULL || !jp_prim_field(p, key, &seen, pr)) {
+            if (key == NULL || !jp_prim_field(p, key, &seen, pr, &vp)) {
                 ok = false;
                 break;
             }
@@ -4076,9 +4201,14 @@ static bool jp_prim_item(jp *p, umber_autopsy_primitive *pr) {
     if (!ok) {
         return false;
     }
-    if (seen != ((1u << 13) - 1u)) {
+    bool vp_ok = !vp.seen_avail || (vp.avail == vp.seen_num);
+    if ((seen & ((1u << 13) - 1u)) != ((1u << 13) - 1u) || !vp_ok) {
         p->err = true;
         return false;
+    }
+    pr->viewport_pixels_available = vp.seen_num;
+    if (!vp.seen_num) {
+        pr->viewport_pixels = 0;
     }
     return true;
 }

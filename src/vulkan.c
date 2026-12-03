@@ -6332,6 +6332,8 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     }
     bool window = t->surface != VK_NULL_HANDLE, skip = false;
     t->base.folded_clear = false;
+    t->base.submitted_width = 0;
+    t->base.submitted_height = 0;
     int s = take(v, l);
     slot *r = &v->slots[s];
     if (!settle(v, s) || v->lost) {
@@ -6395,6 +6397,8 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     if (!submit_frame(v, l, t, r, s, plan, back, window, direct, swap, atlas_whole, did_capture)) {
         return v->lost ? 0 : unsubmit(v, l, t, r, &undo, window, swap);
     }
+    t->base.submitted_width = t->w;
+    t->base.submitted_height = t->h;
     uint64_t t4 = now_ns();
     int drawn = window ? present_frame(v, l, t, swap) : UMBER_FRAME_DRAWN;
     if (drawn == 0) {

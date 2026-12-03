@@ -499,6 +499,8 @@ static uint32_t count_descriptor_binds(const wg *w, uint32_t count, uint32_t tak
 static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan, umber_record *rec) {
     wg *w = (wg *)b;
     target *t = (target *)base;
+    t->base.submitted_width = 0;
+    t->base.submitted_height = 0;
     uint32_t count = 0;
     uint32_t steps = 0;
     uint32_t takes = 0;
@@ -533,6 +535,8 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     if (!wg_frame(&a)) {
         return failed(w, "drawing the frame");
     }
+    t->base.submitted_width = t->width;
+    t->base.submitted_height = t->height;
     if (t->capture) {
         t->captured = true;
         t->captured_w = t->width;

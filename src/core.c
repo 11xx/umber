@@ -635,9 +635,33 @@ static uint64_t span_u64(float a, float b) {
     return (!isfinite(d) || d >= 18446744073709551616.0) ? UINT64_MAX : (uint64_t)d;
 }
 
+static uint64_t span_clamped_u64(float a, float b, int limit) {
+    double lo = floor((double)a);
+    double hi = ceil((double)b);
+    if (!isfinite(lo) || !isfinite(hi) || limit <= 0) {
+        return 0;
+    }
+    if (lo < 0.0) {
+        lo = 0.0;
+    }
+    if (hi > (double)limit) {
+        hi = (double)limit;
+    }
+    if (hi <= lo) {
+        return 0;
+    }
+    return (uint64_t)((int64_t)hi - (int64_t)lo);
+}
+
 static uint64_t instance_pixels(const umber_instance *i) {
     uint64_t w = span_u64(i->quad[0], i->quad[2]);
     uint64_t h = span_u64(i->quad[1], i->quad[3]);
+    return w > 0 && h > UINT64_MAX / w ? UINT64_MAX : w * h;
+}
+
+static uint64_t instance_viewport_pixels(const umber_instance *i, int vp_w, int vp_h) {
+    uint64_t w = span_clamped_u64(i->quad[0], i->quad[2], vp_w);
+    uint64_t h = span_clamped_u64(i->quad[1], i->quad[3], vp_h);
     return w > 0 && h > UINT64_MAX / w ? UINT64_MAX : w * h;
 }
 
@@ -648,6 +672,7 @@ typedef struct clear_fold {
     float cover[2];
     umber_element_cost *ec;
     uint64_t other_fill_pixels;
+    uint64_t other_fill_vp_pixels;
     uint64_t other_ec_pixels;
 } clear_fold;
 
@@ -2047,10 +2072,11 @@ static umber_element_cost *find_element_cost(umber_record *r, uint32_t element, 
     return NULL;
 }
 
-static void tally_own_record(const umber *g, umber_record *r, clear_fold *cf) {
+static void tally_own_record(const umber *g, umber_record *r, clear_fold *cf, int vp_w, int vp_h) {
     r->instances = g->instance_count;
     bool kinds = (r->recorded & UMBER_RECORD_KINDS) != 0;
     bool elems = (r->recorded & UMBER_RECORD_ELEMENTS) != 0;
+    bool vp = kinds && vp_w > 0 && vp_h > 0;
     if (!kinds && !elems) {
         return;
     }
@@ -2065,6 +2091,13 @@ static void tally_own_record(const umber *g, umber_record *r, clear_fold *cf) {
             r->kind_pixels[sk] = sat_add_u64(r->kind_pixels[sk], pixels);
             if (other && sk == UMBER_STAT_FILL) {
                 cf->other_fill_pixels = sat_add_u64(cf->other_fill_pixels, pixels);
+            }
+            if (vp) {
+                uint64_t vp_pixels = instance_viewport_pixels(in, vp_w, vp_h);
+                r->viewport_kind_pixels[sk] = sat_add_u64(r->viewport_kind_pixels[sk], vp_pixels);
+                if (other && sk == UMBER_STAT_FILL) {
+                    cf->other_fill_vp_pixels = sat_add_u64(cf->other_fill_vp_pixels, vp_pixels);
+                }
             }
         }
         if (elems) {
@@ -2085,16 +2118,19 @@ static void tally_own_record(const umber *g, umber_record *r, clear_fold *cf) {
 }
 
 static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
-                            bool split, int tw, int th, bool defer_fold, clear_fold *cf) {
+                            bool split, int tw, int th, bool defer_fold, clear_fold *cf, uint32_t *own_instances_out) {
     g->instance_count = 0;
     g->op_count = 0;
     r->instances = 0;
+    r->viewport_width = 0;
+    r->viewport_height = 0;
+    r->flags &= ~(UMBER_RECORD_ELEMENTS_OVERFLOW | UMBER_RECORD_VIEWPORT_PIXELS);
     if (r->recorded & UMBER_RECORD_KINDS) {
         memset(r->kind_instances, 0, sizeof r->kind_instances);
         memset(r->kind_pixels, 0, sizeof r->kind_pixels);
+        memset(r->viewport_kind_pixels, 0, sizeof r->viewport_kind_pixels);
     }
     r->element_count = 0;
-    r->flags &= ~UMBER_RECORD_ELEMENTS_OVERFLOW;
     if (ov != NULL) {
         overflow_reset(ov);
     }
@@ -2126,7 +2162,10 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     if (!optimize_own_instances(g, split, cf)) {
         return starved(g, "instances");
     }
-    tally_own_record(g, r, cf);
+    tally_own_record(g, r, cf, tw, th);
+    if (own_instances_out != NULL) {
+        *own_instances_out = g->instance_count;
+    }
     first = g->instance_count;
     pipe = UMBER_PIPE_FLAT;
     if (over != NULL) {
@@ -2146,11 +2185,12 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
 }
 
 static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
-                        bool reset_text_counters, bool split, int tw, int th, bool defer_fold, clear_fold *cf) {
+                        bool reset_text_counters, bool split, int tw, int th, bool defer_fold, clear_fold *cf,
+                        uint32_t *own_instances_out) {
     umber_text_begin(g->text, reset_text_counters);
     intake_status taken;
     do {
-        taken = intake(g, frame, r, ov, over, split, tw, th, defer_fold, cf);
+        taken = intake(g, frame, r, ov, over, split, tw, th, defer_fold, cf, own_instances_out);
     } while (taken == INTAKE_FAILED && umber_text_retry(g->text));
     umber_text_end(g->text);
     return taken == INTAKE_DONE;
@@ -2202,6 +2242,7 @@ static void omit_folded_fill(umber_record *r, const clear_fold *cf) {
     if ((r->recorded & UMBER_RECORD_KINDS) != 0 && r->kind_instances[UMBER_STAT_FILL] > 0) {
         r->kind_instances[UMBER_STAT_FILL]--;
         r->kind_pixels[UMBER_STAT_FILL] = cf->other_fill_pixels;
+        r->viewport_kind_pixels[UMBER_STAT_FILL] = cf->other_fill_vp_pixels;
     }
     if ((r->recorded & UMBER_RECORD_ELEMENTS) != 0 && cf->ec != NULL && cf->ec->instances > 0) {
         cf->ec->instances--;
@@ -2218,6 +2259,9 @@ typedef struct live_plan_state {
     bool preparing;
     int tw;
     int th;
+    uint32_t own_instances;
+    int tallied_vp_w;
+    int tallied_vp_h;
     clear_fold cf;
     bool replan_failed;
 } live_plan_state;
@@ -2233,9 +2277,16 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
     uint64_t t0 = now_ns();
     overflow_set *ov = st->preparing ? NULL : &g->overflow_staging;
     st->cf = (clear_fold){0};
+    st->own_instances = 0;
+    st->tallied_vp_w = 0;
+    st->tallied_vp_h = 0;
     if (!intake_whole(g, st->frame, st->r, ov, st->over, first_attempt, split, st->tw, st->th,
-                      st->target->dynamic_extent, &st->cf)) {
+                      st->target->dynamic_extent, &st->cf, &st->own_instances)) {
         return false;
+    }
+    if ((st->r->recorded & UMBER_RECORD_KINDS) != 0 && st->tw > 0 && st->th > 0) {
+        st->tallied_vp_w = st->tw;
+        st->tallied_vp_h = st->th;
     }
     uint64_t t1 = now_ns();
     *out = frame_plan(g, &st->cf, st->r, st->target->background != 0, no_lenses, split, max_w, max_h);
@@ -2259,11 +2310,44 @@ static bool replan_live_plan(void *data, umber_plan *out) {
         st->g->error[0] = '\0';
         st->replan_failed = false;
     }
+    if (!st->preparing && st->target->backend->ops->size != NULL) {
+        st->target->backend->ops->size(st->target, &st->tw, &st->th);
+    }
     if (!build_live_plan(st, false, out)) {
         st->replan_failed = true;
         return false;
     }
     return true;
+}
+
+static void finalize_viewport_record(const umber *g, umber_record *r, const umber_target *target,
+                                     const live_plan_state *st, int drawn, bool folded) {
+    if ((r->recorded & UMBER_RECORD_KINDS) == 0) {
+        return;
+    }
+    if (!umber_frame_submitted(drawn) || target->submitted_width <= 0 || target->submitted_height <= 0) {
+        r->flags &= ~UMBER_RECORD_VIEWPORT_PIXELS;
+        r->viewport_width = 0;
+        r->viewport_height = 0;
+        memset(r->viewport_kind_pixels, 0, sizeof r->viewport_kind_pixels);
+        return;
+    }
+    int sw = target->submitted_width;
+    int sh = target->submitted_height;
+    if (sw != st->tallied_vp_w || sh != st->tallied_vp_h) {
+        uint64_t t0 = now_ns();
+        memset(r->viewport_kind_pixels, 0, sizeof r->viewport_kind_pixels);
+        uint32_t start = folded ? 1u : 0u;
+        for (uint32_t idx = start; idx < st->own_instances; idx++) {
+            uint64_t vp = instance_viewport_pixels(&g->instances[idx], sw, sh);
+            uint8_t sk = g->inst_kinds[idx];
+            r->viewport_kind_pixels[sk] = sat_add_u64(r->viewport_kind_pixels[sk], vp);
+        }
+        r->cpu_ns[UMBER_SPAN_BATCH] += now_ns() - t0;
+    }
+    r->viewport_width = sw;
+    r->viewport_height = sh;
+    r->flags |= UMBER_RECORD_VIEWPORT_PIXELS;
 }
 
 static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *frame, umber_record *r,
@@ -2279,10 +2363,16 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
         .th = th,
     };
     for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0 && !preparing && target->backend->ops->size != NULL) {
+            target->backend->ops->size(target, &st.tw, &st.th);
+        }
         umber_plan plan;
         if (!build_live_plan(&st, attempt == 0, &plan)) {
             return 0;
         }
+        target->folded_clear = false;
+        target->submitted_width = 0;
+        target->submitted_height = 0;
         int drawn = g->backend->ops->frame(g->backend, target, &plan, r);
         if (st.replan_failed) {
             const char *backend_err = g->backend->ops->error(g->backend);
@@ -2292,9 +2382,11 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
             return 0;
         }
         if (drawn != UMBER_FRAME_REPLAN) {
-            if (st.cf.defer && umber_frame_submitted(drawn) && target->folded_clear) {
+            bool folded = st.cf.defer && umber_frame_submitted(drawn) && target->folded_clear;
+            if (folded) {
                 omit_folded_fill(r, &st.cf);
             }
+            finalize_viewport_record(g, r, target, &st, drawn, folded);
             if (!target->background) {
                 umber_text_take(g->text, r);
                 if (!preparing) {
@@ -2397,7 +2489,7 @@ int umber_prepare(umber *g, const umber_frame *frame) {
     }
     if (g->backend == NULL || g->backend->ops->prepare == NULL) {
         clear_fold cf = {0};
-        int made = intake_whole(g, frame, scratch, NULL, NULL, true, false, 0, 0, false, &cf);
+        int made = intake_whole(g, frame, scratch, NULL, NULL, true, false, 0, 0, false, &cf, NULL);
         umber_text_take(g->text, scratch);
         g->instance_count = 0;
         g->op_count = 0;
@@ -2741,12 +2833,23 @@ static size_t json_write_rows(const umber_record *r, char *out, size_t capacity,
 }
 
 static size_t json_write_kinds(const umber_record *r, char *out, size_t capacity, size_t n) {
+    bool vp = (r->flags & UMBER_RECORD_VIEWPORT_PIXELS) != 0;
     n = json_appendf(out, capacity, n, ",\"kinds\":{");
     for (int k = 0; k < UMBER_STAT_KINDS; k++) {
-        n = json_appendf(out, capacity, n, "%s\"%s\":{\"instances\":%u,\"pixels\":%llu}", k ? "," : "", KIND_NAMES[k],
-                         r->kind_instances[k], (unsigned long long)r->kind_pixels[k]);
+        if (vp) {
+            n = json_appendf(out, capacity, n, "%s\"%s\":{\"instances\":%u,\"pixels\":%llu,\"viewport_pixels\":%llu}",
+                             k ? "," : "", KIND_NAMES[k], r->kind_instances[k], (unsigned long long)r->kind_pixels[k],
+                             (unsigned long long)r->viewport_kind_pixels[k]);
+        } else {
+            n = json_appendf(out, capacity, n, "%s\"%s\":{\"instances\":%u,\"pixels\":%llu}", k ? "," : "",
+                             KIND_NAMES[k], r->kind_instances[k], (unsigned long long)r->kind_pixels[k]);
+        }
     }
-    return json_appendf(out, capacity, n, "}");
+    if (vp) {
+        return json_appendf(out, capacity, n, "},\"viewport\":{\"available\":true,\"width\":%d,\"height\":%d}",
+                            r->viewport_width, r->viewport_height);
+    }
+    return json_appendf(out, capacity, n, "},\"viewport\":{\"available\":false}");
 }
 
 size_t umber_record_json(const umber_record *r, char *out, size_t capacity) {

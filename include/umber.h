@@ -132,6 +132,7 @@ typedef enum umber_record_flag {
     UMBER_RECORD_SKIPPED = 1, /* backend skipped drawing the frame */
     UMBER_RECORD_GPU_TIMED = 2, /* gpu_ns and passes came from backend timestamps */
     UMBER_RECORD_ELEMENTS_OVERFLOW = 4, /* frame had more distinct elements than UMBER_MAX_ELEMENTS */
+    UMBER_RECORD_VIEWPORT_PIXELS = 8, /* submitted viewport extent and viewport_kind_pixels are valid */
 } umber_record_flag;
 
 typedef struct umber_pass_time {
@@ -181,6 +182,9 @@ typedef struct umber_record {
     uint32_t commands, instances, draws, pipeline_binds, descriptor_binds, pass_breaks;
     uint32_t kind_instances[UMBER_STAT_KINDS];
     uint64_t kind_pixels[UMBER_STAT_KINDS]; /* clipped quad pixel area per instance kind */
+    int viewport_width; /* submitted physical target width when UMBER_RECORD_VIEWPORT_PIXELS is set */
+    int viewport_height; /* submitted physical target height when UMBER_RECORD_VIEWPORT_PIXELS is set */
+    uint64_t viewport_kind_pixels[UMBER_STAT_KINDS]; /* viewport-intersected quad area per instance kind */
     uint32_t lenses, lens_fallbacks;
     uint64_t bytes_uploaded, instance_bytes, glyph_bytes, image_bytes;
     uint32_t atlas_hits, atlas_misses, atlas_evictions;

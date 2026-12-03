@@ -387,8 +387,7 @@ static void format_effective_profile(const char *req_name, const char *backend_d
 }
 
 static void print_report_summary(const umber_autopsy_report *r) {
-    double vp_px = (double)r->width * (double)r->height;
-    double overdraw = vp_px > 0.0 ? (double)r->full.total_pixels / vp_px : 0.0;
+    double vp_px = (r->width > 0 && r->height > 0) ? (double)r->width * (double)r->height : 0.0;
     printf("umber-autopsy  profile=%s  glass=%s  viewport=%dx%d  frames=%u  rounds=%u  warmup=%u\n", r->profile,
            umber_autopsy_glass_name(r->glass), r->width, r->height, r->frame_count, r->rounds, r->warmup);
     if (r->backend[0] != '\0') {
@@ -420,10 +419,18 @@ static void print_report_summary(const umber_autopsy_report *r) {
         }
         printf("%s\n", r->dvfs_drift ? "  [DVFS DRIFT WARNING]" : "");
     }
-    printf("  counts cmds=%u inst=%u draws=%u pipe=%u desc=%u breaks=%u lenses=%u fb=%u px=%llu (%.2fx) up=%lluB\n",
-           r->full.commands, r->full.instances, r->full.draws, r->full.pipeline_binds, r->full.descriptor_binds,
-           r->full.pass_breaks, r->full.lenses, r->full.lens_fallbacks, (unsigned long long)r->full.total_pixels,
-           overdraw, (unsigned long long)r->full.bytes_uploaded);
+    printf("  counts cmds=%u inst=%u draws=%u pipe=%u desc=%u breaks=%u lenses=%u fb=%u px=%llu ", r->full.commands,
+           r->full.instances, r->full.draws, r->full.pipeline_binds, r->full.descriptor_binds, r->full.pass_breaks,
+           r->full.lenses, r->full.lens_fallbacks, (unsigned long long)r->full.total_pixels);
+    if (r->full.viewport_pixels_available && vp_px > 0.0) {
+        double overdraw = (double)r->full.viewport_total_pixels / vp_px;
+        printf("vp_px=%llu (%.2fx vp-quad est) ", (unsigned long long)r->full.viewport_total_pixels, overdraw);
+    } else if (r->full.viewport_pixels_available) {
+        printf("vp_px=%llu (n/a) ", (unsigned long long)r->full.viewport_total_pixels);
+    } else {
+        printf("vp_px=n/a (n/a) ");
+    }
+    printf("up=%lluB\n", (unsigned long long)r->full.bytes_uploaded);
     if (r->gpu_available) {
         printf("\nGPU Passes (p50 / p95 us):\n");
         for (int p = 0; p < UMBER_AUTOPSY_PASS_COUNT; p++) {
@@ -467,28 +474,42 @@ static void print_lens_breakdown(const umber_autopsy_report *r) {
     printf("  total lens     %8.1f us\n", us(lp->delta_gpu_ns));
 }
 
+static void print_primitive_row(const umber_autopsy_primitive *p, double vp_px, double scene_g, bool gpu_available) {
+    char vcol[24] = "n/a", ovcol[24] = "n/a", kcol[24] = "n/a", ucol[24] = "n/a";
+    if (p->viewport_pixels_available) {
+        snprintf(vcol, sizeof vcol, "%llu", (unsigned long long)p->viewport_pixels);
+        if (vp_px > 0.0) {
+            snprintf(ovcol, sizeof ovcol, "%.2fx", (double)p->viewport_pixels / vp_px);
+        }
+        if (p->instances > 0) {
+            snprintf(kcol, sizeof kcol, "%.1f", ((double)p->viewport_pixels / 1000.0) / (double)p->instances);
+        }
+        if (gpu_available && p->viewport_pixels > 0) {
+            snprintf(ucol, sizeof ucol, "%.1f", us(p->delta_gpu_ns) / ((double)p->viewport_pixels / 1e6));
+        }
+    }
+    if (gpu_available) {
+        double pct = scene_g > 0.0 ? 100.0 * p->delta_gpu_ns / scene_g : 0.0;
+        printf("  %-10s %6u %10llu %10s %6s %7s %10.1f %7.1f %6.1f%% %7s %10.1f %+6d\n",
+               umber_autopsy_kind_name(p->kind), p->instances, (unsigned long long)p->pixels, vcol, ovcol, kcol,
+               us(p->delta_gpu_ns), us(p->delta_gpu_mad_ns), pct, ucol, us(p->delta_cpu_ns), p->draws_delta);
+    } else {
+        printf("  %-10s %6u %10llu %10s %6s %7s %10s %7s %7s %7s %10.1f %+6d\n", umber_autopsy_kind_name(p->kind),
+               p->instances, (unsigned long long)p->pixels, vcol, ovcol, kcol, "n/a", "n/a", "n/a", "n/a",
+               us(p->delta_cpu_ns), p->draws_delta);
+    }
+}
+
 static void print_report_ablations(const umber_autopsy_report *r, bool no_elements) {
     double scene_g = r->audit.scene_gpu_ns;
-    double vp_px = (double)r->width * (double)r->height;
+    double vp_px = (r->width > 0 && r->height > 0) ? (double)r->width * (double)r->height : 0.0;
     if (r->primitive_count > 0) {
-        printf("\nPrimitive-Kind Leave-One-Out Ablation:\n");
-        printf("  %-10s %6s %10s %6s %7s %10s %7s %7s %7s %10s %6s\n", "kind", "inst", "pixels", "ovdrw", "kpx/i",
-               "dGPU(us)", "MAD", "%scene", "us/Mpx", "dCPU(us)", "dDraw");
+        printf("\nPrimitive-Kind Leave-One-Out Ablation (ovdrw, kpx/i, us/Mpx: viewport-intersected quad-area "
+               "estimate):\n");
+        printf("  %-10s %6s %10s %10s %6s %7s %10s %7s %7s %7s %10s %6s\n", "kind", "inst", "pixels", "vp_px", "ovdrw",
+               "kpx/i", "dGPU(us)", "MAD", "%scene", "us/Mpx", "dCPU(us)", "dDraw");
         for (uint32_t i = 0; i < r->primitive_count; i++) {
-            const umber_autopsy_primitive *p = &r->primitives[i];
-            double ov = vp_px > 0.0 ? (double)p->pixels / vp_px : 0.0;
-            double kpx = p->instances > 0 ? ((double)p->pixels / 1000.0) / (double)p->instances : 0.0;
-            if (r->gpu_available) {
-                double pct = scene_g > 0.0 ? 100.0 * p->delta_gpu_ns / scene_g : 0.0;
-                double us_mpx = p->pixels > 0 ? us(p->delta_gpu_ns) / ((double)p->pixels / 1e6) : 0.0;
-                printf("  %-10s %6u %10llu %5.2fx %7.1f %10.1f %7.1f %6.1f%% %7.1f %10.1f %+6d\n",
-                       umber_autopsy_kind_name(p->kind), p->instances, (unsigned long long)p->pixels, ov, kpx,
-                       us(p->delta_gpu_ns), us(p->delta_gpu_mad_ns), pct, us_mpx, us(p->delta_cpu_ns), p->draws_delta);
-            } else {
-                printf("  %-10s %6u %10llu %5.2fx %7.1f %10s %7s %7s %7s %10.1f %+6d\n",
-                       umber_autopsy_kind_name(p->kind), p->instances, (unsigned long long)p->pixels, ov, kpx, "n/a",
-                       "n/a", "n/a", "n/a", us(p->delta_cpu_ns), p->draws_delta);
-            }
+            print_primitive_row(&r->primitives[i], vp_px, scene_g, r->gpu_available);
         }
     }
     print_lens_breakdown(r);

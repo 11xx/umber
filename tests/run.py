@@ -716,6 +716,18 @@ def main() -> int:
                      [str(autopsy_bin), str(REGULAR), str(autopsy_dir), driver],
                      vk_env, 180, capture_validation=True)
 
+        vp_bin = scratch / "test_viewport_overdraw"
+        run([
+            CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}", f"-I{ROOT / 'extensions/autopsy'}",
+            str(ROOT / "tests/test_viewport_overdraw.c"),
+            str(OUT / "sanitized/libumber_autopsy.a"),
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
+            "-o", str(vp_bin),
+        ])
+        run([str(vp_bin)], env=vk_env)
+
         autopsy_oom_bin = scratch / "test_autopsy_oom"
         run([
             CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",

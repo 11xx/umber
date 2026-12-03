@@ -154,6 +154,8 @@ struct umber_target {
     bool dynamic_extent; /* extent may change during swapchain acquire */
     bool folded_clear; /* backend applied deferred fold_first_fill on last frame */
     bool last_drawn;
+    int submitted_width; /* physical target width submitted on last frame, or 0 if unverified */
+    int submitted_height; /* physical target height submitted on last frame, or 0 if unverified */
 };
 
 #endif

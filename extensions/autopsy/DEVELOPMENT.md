@@ -145,6 +145,29 @@ percentages (`has_pct = false`, `"delta_pct": null`), and item presence (`in_bas
 so measured values on either side are preserved and unavailable or one-sided deltas never fabricate
 performance changes.
 
+### Viewport-intersected quad-area diagnostics
+
+Alongside the command-clipped quad pixel tallies (`total_pixels`, `kinds.<k>.pixels`, primitive
+`pixels`, element `pixels`, and raw saved-diff `pixels_base`/`pixels_candidate`), Autopsy records
+optional viewport-intersected surviving scene quad areas (`viewport_pixels_available`,
+`viewport_total_pixels`, `kinds.<k>.viewport_pixels`, and primitive `viewport_pixels`). Each value
+sums, with multiplicity and `UINT64_MAX` saturation, the floor/ceil-placed, padded, command-clipped
+scene quad areas intersected with the backend's verified submitted physical target viewport,
+excluding overlay instances and backend-folded deferred clear fills, and is marked unavailable when
+any frame lacks verified submitted dimensions or differs from the capture extent.
+
+Derived CLI and JSON diagnostics (`overdraw_x` in multiples of viewport area, `kpx_per_inst` in
+thousands of viewport-intersected quad pixels per instance, and `us_per_mpx` in signed microseconds
+per viewport-intersected megapixel) use this viewport-intersected quad-area estimate rather than
+raw command-clipped area. The estimate includes quad padding and overlapping quads repeatedly, can
+exceed `1x`, and does not measure shaded fragments, hardware coverage, target writes, shader
+discards, tighter main-pass scissors around glass, or offscreen primitive work. A measured zero
+viewport area is valid (`overdraw_x` is `0`, `kpx_per_inst` is `0` when instances > 0) and leaves
+`us_per_mpx` undefined (`null` in JSON, `n/a` in CLI), as do absent GPU timestamps or a zero
+instance divisor for `kpx_per_inst`. Older saved reports without viewport counts parse and
+round-trip with `viewport_pixels_available = false` and `null`/`n/a` derived ratios rather than
+reconstructing them from raw pixel counts.
+
 ## Command-line tool (`umber-autopsy`)
 
 - `umber-autopsy run [options] CAPTURE.umbf` — runs an autopsy on a capture and prints a formatted

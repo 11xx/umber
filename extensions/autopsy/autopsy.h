@@ -114,6 +114,9 @@ typedef struct umber_autopsy_baseline {
     uint64_t memory_allocated;
     uint32_t kind_instances[UMBER_STAT_KINDS];
     uint64_t kind_pixels[UMBER_STAT_KINDS];
+    bool viewport_pixels_available; /* true when viewport-intersected quad area was measured at capture extent */
+    uint64_t viewport_total_pixels; /* viewport-intersected surviving scene quad area per frame */
+    uint64_t viewport_kind_pixels[UMBER_STAT_KINDS]; /* viewport-intersected quad area per instance kind */
 } umber_autopsy_baseline;
 
 typedef struct umber_autopsy_primitive {
@@ -123,6 +126,8 @@ typedef struct umber_autopsy_primitive {
     int32_t draws_delta;
     int32_t pass_breaks_delta;
     uint64_t pixels;
+    bool viewport_pixels_available; /* true when viewport_pixels was measured at capture extent */
+    uint64_t viewport_pixels; /* viewport-intersected quad area for this kind per frame */
     umber_autopsy_stats without_gpu;
     umber_autopsy_stats without_cpu;
     double delta_gpu_ns;
