@@ -34,11 +34,17 @@ static float smoothstep_range(float e0, float e1, float x) {
 
 static float srgb_to_linear(float c) {
     float x = clampf(c, 0.0f, 1.0f);
+    if (x >= 1.0f) {
+        return 1.0f;
+    }
     return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
 }
 
 static float linear_to_srgb(float c) {
     float x = clampf(c, 0.0f, 1.0f);
+    if (x >= 1.0f) {
+        return 1.0f;
+    }
     return x <= 0.0031308f ? x * 12.92f : 1.055f * powf(x, 1.0f / 2.4f) - 0.055f;
 }
 
@@ -124,14 +130,37 @@ static float folded_outline_raw(const umber_ref_placement *place, const float ra
 }
 
 static void folded_outline_eval(const umber_ref_placement *place, const float radii[4], float px, float py,
-                                float *out_d, float out_g[2], float *out_n) {
-    float d = folded_outline_raw(place, radii, px, py);
-    float gx = folded_outline_raw(place, radii, px + 0.5f, py) - folded_outline_raw(place, radii, px - 0.5f, py);
-    float gy = folded_outline_raw(place, radii, px, py + 0.5f) - folded_outline_raw(place, radii, px, py - 0.5f);
-    float n = hypotf(gx, gy);
-    *out_d = n > 0.0f ? d / n : d;
-    out_g[0] = gx;
-    out_g[1] = gy;
+                                bool legacy_fd, float *out_d, float out_g[2], float *out_n) {
+    if (legacy_fd) {
+        float d = folded_outline_raw(place, radii, px, py);
+        float gx = folded_outline_raw(place, radii, px + 0.5f, py) - folded_outline_raw(place, radii, px - 0.5f, py);
+        float gy = folded_outline_raw(place, radii, px, py + 0.5f) - folded_outline_raw(place, radii, px, py - 0.5f);
+        float n = hypotf(gx, gy);
+        *out_d = n > 0.0f ? d / n : d;
+        out_g[0] = gx;
+        out_g[1] = gy;
+        *out_n = n;
+        return;
+    }
+    float cx = place->box[0] + 0.5f * place->box[2];
+    float cy = place->box[1] + 0.5f * place->box[3];
+    float d_box = 0.0f;
+    float g[2] = {0.0f, 0.0f};
+    rounded_box_grad(px - cx, py - cy, 0.5f * place->box[2], 0.5f * place->box[3], radii, &d_box, g);
+    float d_fold = d_box;
+    if (place->waist > 0.0f && place->span > 0.0f) {
+        float t = (py - place->fold) / place->span;
+        if (fabsf(t) < 1.0f) {
+            float omt2 = 1.0f - t * t;
+            d_fold += place->waist * omt2 * omt2;
+            g[1] += -4.0f * place->waist * t * omt2 / place->span;
+        }
+    }
+    float n = hypotf(g[0], g[1]);
+    float d_norm = d_fold / fmaxf(n, 1.0f);
+    *out_d = d_fold > 0.0f ? fmaxf(d_box, d_norm) : d_norm;
+    out_g[0] = g[0];
+    out_g[1] = g[1];
     *out_n = n;
 }
 
@@ -180,67 +209,74 @@ static float legacy_edge_taper(float lx, float ly, float hx, float hy, const flo
 }
 
 static float side_edge_pos(float coord, float lo, float hi) {
-    float span = 0.5f * (hi - lo);
-    if (span <= 0.0f || coord <= lo || coord >= hi) {
+    float half_span = 0.5f * (hi - lo);
+    if (half_span <= 1e-6f || coord <= lo || coord >= hi) {
         return 0.0f;
     }
     float mid = 0.5f * (lo + hi);
-    return clampf(1.0f - fabsf(coord - mid) / fmaxf(span, 1.0f), 0.0f, 1.0f);
+    return clampf(1.0f - fabsf(coord - mid) / half_span, 0.0f, 1.0f);
 }
 
 static float continuous_edge_taper(float lx, float ly, float hx, float hy, const float r[4], float nx, float ny,
                                    float gain) {
-    float weight_pos = 0.0f;
-    if (hx >= hy) {
-        float u_top = side_edge_pos(lx, -hx + r[0], hx - r[1]);
-        float u_bot = side_edge_pos(lx, -hx + r[3], hx - r[2]);
-        float w_top = fmaxf(-ny, 0.0f);
-        float w_bot = fmaxf(ny, 0.0f);
-        weight_pos = (w_top * w_top) * smoothstep01(u_top) + (w_bot * w_bot) * smoothstep01(u_bot);
-    } else {
-        float u_left = side_edge_pos(ly, -hy + r[0], hy - r[3]);
-        float u_right = side_edge_pos(ly, -hy + r[1], hy - r[2]);
-        float w_left = fmaxf(-nx, 0.0f);
-        float w_right = fmaxf(nx, 0.0f);
-        weight_pos = (w_left * w_left) * smoothstep01(u_left) + (w_right * w_right) * smoothstep01(u_right);
-    }
+    float u_top = side_edge_pos(lx, -hx + r[0], hx - r[1]);
+    float u_bot = side_edge_pos(lx, -hx + r[3], hx - r[2]);
+    float u_left = side_edge_pos(ly, -hy + r[0], hy - r[3]);
+    float u_right = side_edge_pos(ly, -hy + r[1], hy - r[2]);
+    float w_top = fmaxf(-ny, 0.0f);
+    float w_bot = fmaxf(ny, 0.0f);
+    float w_left = fmaxf(-nx, 0.0f);
+    float w_right = fmaxf(nx, 0.0f);
+    float weight_pos = (w_top * w_top) * smoothstep01(u_top) + (w_bot * w_bot) * smoothstep01(u_bot) +
+                       (w_left * w_left) * smoothstep01(u_left) + (w_right * w_right) * smoothstep01(u_right);
     return 1.0f - 0.45f * gain * clampf(weight_pos, 0.0f, 1.0f);
 }
 
-static void eval_dome(const umber_ref_material *mat, const umber_ref_placement *place, float lx, float ly, float px,
-                      float py, float hx, float hy, float rho0, umber_ref_height_sample *out) {
-    (void)px;
-    if (mat->bulge == 0.0f || rho0 <= 0.0f) {
+static void eval_dome(const umber_ref_material *mat, const umber_ref_placement *place, float lx, float ly, float py,
+                      float hx, float hy, float rho0, umber_ref_height_sample *out) {
+    if (mat->bulge == 0.0f || !(rho0 > 0.0f)) {
         return;
     }
-    float dx = lx;
-    float dy = ly;
+    double dx = (double)lx;
+    double dy = (double)ly;
     if (hx >= hy) {
-        float half_spine = hx - hy;
-        dx = lx - clampf(lx, -half_spine, half_spine);
+        double half_spine = (double)hx - (double)hy;
+        double c = dx < -half_spine ? -half_spine : (dx > half_spine ? half_spine : dx);
+        dx -= c;
     } else {
-        float half_spine = hy - hx;
-        dy = ly - clampf(ly, -half_spine, half_spine);
+        double half_spine = (double)hy - (double)hx;
+        double c = dy < -half_spine ? -half_spine : (dy > half_spine ? half_spine : dy);
+        dy -= c;
     }
-    float inv_r2 = 1.0f / (rho0 * rho0);
-    float u = (dx * dx + dy * dy) * inv_r2;
-    float dux = 2.0f * dx * inv_r2;
-    float duy = 2.0f * dy * inv_r2;
+    double r0 = (double)rho0;
+    double nx = dx / r0;
+    double ny = dy / r0;
+    double u = nx * nx + ny * ny;
+    double dux_r0 = 2.0 * nx;
+    double duy_r0 = 2.0 * ny;
     if (place->waist > 0.0f && place->span > 0.0f) {
-        float wr = clampf(place->waist / rho0, 0.0f, 1.0f);
-        float alpha = wr * (2.0f - wr);
-        float t = (py - place->fold) / place->span;
-        if (fabsf(t) < 1.0f) {
-            float omt2 = 1.0f - t * t;
+        double wr = (double)place->waist / r0;
+        wr = wr < 0.0 ? 0.0 : (wr > 1.0 ? 1.0 : wr);
+        double alpha = wr * (2.0 - wr);
+        double t = ((double)py - (double)place->fold) / (double)place->span;
+        if (fabs(t) < 1.0) {
+            double omt2 = 1.0 - t * t;
             u += alpha * omt2 * omt2;
-            duy += alpha * (-4.0f * t * omt2) / place->span;
+            duy_r0 += alpha * (-4.0 * t * omt2) * (r0 / (double)place->span);
         }
     }
-    float m = fmaxf(1.0f - u, 0.0f);
-    out->h_dome = mat->bulge * rho0 * m * m;
-    float scale = -2.0f * mat->bulge * rho0 * m;
-    out->grad_dome[0] = scale * dux;
-    out->grad_dome[1] = scale * duy;
+    double m = u < 1.0 ? 1.0 - u : 0.0;
+    if (m <= 0.0) {
+        return;
+    }
+    double bulge = (double)mat->bulge;
+    float hf = (float)(bulge * r0 * m * m);
+    double scale = -2.0 * bulge * m;
+    float gxf = (float)(scale * dux_r0);
+    float gyf = (float)(scale * duy_r0);
+    out->h_dome = isfinite(hf) ? hf : 0.0f;
+    out->grad_dome[0] = isfinite(gxf) ? gxf : 0.0f;
+    out->grad_dome[1] = isfinite(gyf) ? gyf : 0.0f;
 }
 
 static void eval_rim(const umber_ref_material *mat, const umber_ref_placement *place, float px, float py, float lx,
@@ -248,7 +284,7 @@ static void eval_rim(const umber_ref_material *mat, const umber_ref_placement *p
                      umber_ref_height_sample *out) {
     float band_eff = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_BAND) ? fmaxf(mat->rim_band, 0.0f)
                                                                         : fminf(fmaxf(mat->rim_band, 0.0f), rho0);
-    if (band_eff <= 0.0f) {
+    if (band_eff <= 1e-18f) {
         return;
     }
     float r_opt[4];
@@ -260,11 +296,12 @@ static void eval_rim(const umber_ref_material *mat, const umber_ref_placement *p
     float g_rim[2] = {g_true[0], g_true[1]};
     float n_rim = n_true;
     bool folded = place->waist > 0.0f && place->span > 0.0f;
+    bool legacy_fd = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_FD_GRAD) != 0;
     if (folded) {
         if (!(mat->compat_flags & UMBER_REF_COMPAT_LEGACY_CORNERS)) {
-            folded_outline_eval(place, r_opt, px, py, &d_rim, g_rim, &n_rim);
+            folded_outline_eval(place, r_opt, px, py, legacy_fd, &d_rim, g_rim, &n_rim);
         }
-    } else if (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_FD_GRAD) {
+    } else if (legacy_fd) {
         d_rim = rounded_box_sdf(lx, ly, hx, hy, r_opt);
         if (-d_rim < band_eff) {
             g_rim[0] = rounded_box_sdf(lx + 0.5f, ly, hx, hy, r_opt) - rounded_box_sdf(lx - 0.5f, ly, hx, hy, r_opt);
@@ -398,6 +435,7 @@ void umber_ref_liquid_glass_preset(const umber_lens *lens, const float box[4], c
         m.rim_scatter = rim ? lens->scatter : 0.0f;
         m.vivid = lens->vivid;
         memcpy(m.tint, lens->tint, sizeof m.tint);
+        m.light_anchor = exact_940f6864 ? UMBER_REF_ANCHOR_ELEMENT : UMBER_REF_ANCHOR_SCREEN;
         m.studio_gain = 0.0f;
         m.compat_flags = exact_940f6864 ? UMBER_REF_COMPAT_LEGACY_940F6864 : UMBER_REF_COMPAT_NONE;
         p.opacity = lens->opacity;
@@ -710,16 +748,21 @@ umber_ref_height_sample umber_ref_eval_height(const umber_ref_material *mat, con
     float d_true = 0.0f;
     float g_true[2] = {0.0f, 0.0f};
     float n_true = 0.0f;
+    bool legacy_fd = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_FD_GRAD) != 0;
     if (place->waist > 0.0f && place->span > 0.0f) {
-        folded_outline_eval(place, place->radii, plx, ply, &d_true, g_true, &n_true);
+        folded_outline_eval(place, place->radii, plx, ply, legacy_fd, &d_true, g_true, &n_true);
     } else {
         d_true = rounded_box_sdf(lx, ly, hx, hy, place->radii);
     }
     out.sdf = d_true;
     out.coverage = clampf(0.5f - d_true, 0.0f, 1.0f);
-    out.dome_jacobian = rho0 > 0.0f ? 1.0f - 4.0f * mat->refraction * mat->bulge / rho0 : 1.0f;
+    if (mat->refraction != 0.0f && mat->bulge != 0.0f && rho0 > 0.0f) {
+        double jac = 1.0 - 4.0 * (double)mat->refraction * (double)mat->bulge / (double)rho0;
+        jac = jac < -1e30 ? -1e30 : (jac > 1e30 ? 1e30 : jac);
+        out.dome_jacobian = isfinite(jac) ? (float)jac : 1.0f;
+    }
     eval_rim(mat, place, plx, ply, lx, ly, hx, hy, rho0, d_true, g_true, n_true, &out);
-    eval_dome(mat, place, lx, ly, plx, ply, hx, hy, rho0, &out);
+    eval_dome(mat, place, lx, ly, ply, hx, hy, rho0, &out);
     out.height = out.h_rim + out.h_dome;
     out.grad_normal[0] = out.grad_rim[0] + out.grad_dome[0];
     out.grad_normal[1] = out.grad_rim[1] + out.grad_dome[1];
@@ -751,21 +794,36 @@ static float dot3(const float a[3], const float b[3]) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+static void duff_onb(const float n[3], float right[3], float up[3]) {
+    float s = n[2] >= 0.0f ? 1.0f : -1.0f;
+    float a = -1.0f / (s + n[2]);
+    float b = n[0] * n[1] * a;
+    right[0] = 1.0f + s * n[0] * n[0] * a;
+    right[1] = s * b;
+    right[2] = -s * n[0];
+    up[0] = b;
+    up[1] = s + n[1] * n[1] * a;
+    up[2] = -n[1];
+}
+
 static float eval_softbox_vis(const float R[3], const umber_ref_softbox *box, float ax, float ay, float roughness) {
     float shifted[3] = {box->dir[0] - 0.25f * ax, box->dir[1] - 0.25f * ay, box->dir[2]};
     float ldir[3];
     norm3(shifted, ldir);
+    float lright[3], lup[3];
     float r_hint[3] = {box->right[0], box->right[1], box->right[2]};
     if (dot3(r_hint, r_hint) < 1e-7f) {
-        r_hint[0] = fabsf(ldir[0]) < 0.9f ? 1.0f : 0.0f;
-        r_hint[1] = fabsf(ldir[0]) < 0.9f ? 0.0f : 1.0f;
-        r_hint[2] = 0.0f;
+        duff_onb(ldir, lright, lup);
+    } else {
+        float proj = dot3(r_hint, ldir);
+        float r_ortho[3] = {r_hint[0] - proj * ldir[0], r_hint[1] - proj * ldir[1], r_hint[2] - proj * ldir[2]};
+        if (dot3(r_ortho, r_ortho) < 1e-7f) {
+            duff_onb(ldir, lright, lup);
+        } else {
+            norm3(r_ortho, lright);
+            cross3(ldir, lright, lup);
+        }
     }
-    float proj = dot3(r_hint, ldir);
-    float r_ortho[3] = {r_hint[0] - proj * ldir[0], r_hint[1] - proj * ldir[1], r_hint[2] - proj * ldir[2]};
-    float lright[3], lup[3];
-    norm3(r_ortho, lright);
-    cross3(ldir, lright, lup);
     float hx = clampf(box->half_angle_x, 0.01f, 0.49f * REF_PI);
     float hy = clampf(box->half_angle_y, 0.01f, 0.49f * REF_PI);
     float cx = cosf(hx), sx = sinf(hx);
@@ -895,82 +953,99 @@ static void studio_diffuse_env(const umber_ref_material *mat, const umber_ref_st
     }
 }
 
-static void eval_exact_srgb_pixel(const umber_ref_material *mat, const umber_ref_studio *studio,
-                                  const umber_ref_placement *place, const umber_ref_take *take,
-                                  const umber_ref_height_sample *hs, const float tint[4], float px, float py,
-                                  float out_src[4], float *out_cover) {
+static bool is_legacy_glass_fastpath(const umber_ref_material *mat, const umber_ref_placement *place) {
+    return mat->frost_space == UMBER_REF_FROST_EXACT && (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_OVER) != 0 &&
+           mat->transmission >= 1.0f && !place->force_fallback && mat->studio_gain <= 0.0f && mat->metallic <= 0.0f &&
+           mat->ior <= 1.0f && mat->emission[3] <= 0.0f && mat->absorption[0] <= 0.0f && mat->absorption[1] <= 0.0f &&
+           mat->absorption[2] <= 0.0f;
+}
+
+static void eval_legacy_lens_pixel(const umber_ref_material *mat, const umber_ref_placement *place,
+                                   const umber_ref_take *take, const umber_ref_height_sample *hs, const float tint[4],
+                                   float px, float py, float out_src[4], float *out_cover) {
     float disp[2], smear[2];
     local_vec_to_screen(place, mat->refraction * hs->grad_disp[0], mat->refraction * hs->grad_disp[1], disp);
     local_vec_to_screen(place, hs->smear_dir[0], hs->smear_dir[1], smear);
     float q[2] = {px + disp[0], py + disp[1]};
     float sample[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    if (mat->transmission > 0.0f && !place->force_fallback && take != NULL && take->rgba != NULL) {
+    if (take != NULL && take->rgba != NULL) {
         sample_backdrop_with_smear(take, q, smear, sample);
-    } else if (mat->transmission > 0.0f && place->force_fallback) {
-        float fa = clampf(mat->fallback_colour[3], 0.0f, 1.0f);
-        sample[0] = mat->fallback_colour[0] * fa;
-        sample[1] = mat->fallback_colour[1] * fa;
-        sample[2] = mat->fallback_colour[2] * fa;
-        sample[3] = fa;
     }
-    float cov = hs->coverage * clampf(place->opacity, 0.0f, 1.0f);
-    *out_cover = cov;
+    float c[3] = {sample[0], sample[1], sample[2]};
+    apply_vivid_straight(c, mat->vivid, true);
+    for (int k = 0; k < 3; k++) {
+        c[k] = lerpf(c[k], tint[k], tint[3]);
+    }
     float noise = (ig_dither_noise(px, py) - 0.5f) * mat->dither / 255.0f;
-    if ((mat->compat_flags & UMBER_REF_COMPAT_LEGACY_OVER) != 0) {
-        float c[3] = {sample[0], sample[1], sample[2]};
-        apply_vivid_straight(c, mat->vivid, true);
+    for (int k = 0; k < 3; k++) {
+        out_src[k] = clampf(c[k] + noise, 0.0f, 1.0f);
+    }
+    out_src[3] = 1.0f;
+    *out_cover = hs->coverage * clampf(place->opacity, 0.0f, 1.0f);
+}
+
+static void eval_transmitted_term(const umber_ref_material *mat, const umber_ref_placement *place,
+                                  const umber_ref_take *take, const umber_ref_height_sample *hs, const float tint[4],
+                                  const float atten[3], float px, float py, float out_rgb[3], float *out_a) {
+    out_rgb[0] = out_rgb[1] = out_rgb[2] = 0.0f;
+    if (place->force_fallback || take == NULL || take->rgba == NULL) {
+        *out_a = 1.0f;
         for (int k = 0; k < 3; k++) {
-            c[k] = lerpf(c[k], tint[k], tint[3]);
+            out_rgb[k] = srgb_to_linear(mat->fallback_colour[k]) * atten[k];
         }
-        bool has_lin = mat->studio_gain > 0.0f || mat->metallic > 0.0f || mat->emission[3] > 0.0f ||
-                       mat->absorption[0] > 0.0f || mat->absorption[1] > 0.0f || mat->absorption[2] > 0.0f;
-        if (has_lin) {
-            float lstudio[3];
-            umber_ref_eval_studio(mat, studio, place, hs->grad_normal, px, py, lstudio);
-            float thick = fmaxf(mat->elevation, 0.0f) + fmaxf(hs->height, 0.0f);
+        return;
+    }
+    float disp[2], smear[2], sample[4];
+    local_vec_to_screen(place, mat->refraction * hs->grad_disp[0], mat->refraction * hs->grad_disp[1], disp);
+    local_vec_to_screen(place, hs->smear_dir[0], hs->smear_dir[1], smear);
+    float q[2] = {px + disp[0], py + disp[1]};
+    sample_backdrop_with_smear(take, q, smear, sample);
+    float tra = clampf(sample[3], 0.0f, 1.0f);
+    float ta = clampf(tint[3], 0.0f, 1.0f);
+    if (mat->frost_space == UMBER_REF_FROST_EXACT) {
+        float srgb[3] = {0.0f, 0.0f, 0.0f};
+        if (tra > 1e-6f) {
+            float st[3] = {clampf(sample[0] / tra, 0.0f, 1.0f), clampf(sample[1] / tra, 0.0f, 1.0f),
+                           clampf(sample[2] / tra, 0.0f, 1.0f)};
+            apply_vivid_straight(st, mat->vivid, true);
             for (int k = 0; k < 3; k++) {
-                float cl = srgb_to_linear(c[k]) * expf(-fmaxf(mat->absorption[k], 0.0f) * thick);
-                cl += lstudio[k] + srgb_to_linear(mat->emission[k]) * mat->emission[3];
-                c[k] = linear_to_srgb(cl);
+                srgb[k] = st[k] * tra;
             }
         }
         for (int k = 0; k < 3; k++) {
-            out_src[k] = (c[k] + noise) * cov;
+            srgb[k] = clampf(tint[k], 0.0f, 1.0f) * ta + srgb[k] * (1.0f - ta);
         }
-        out_src[3] = cov;
+        tra = clampf(ta + tra * (1.0f - ta), 0.0f, 1.0f);
+        if (tra > 1e-6f) {
+            for (int k = 0; k < 3; k++) {
+                out_rgb[k] = srgb_to_linear(srgb[k] / tra) * atten[k] * tra;
+            }
+        }
+        *out_a = tra;
         return;
     }
-    float sa = clampf(sample[3], 0.0f, 1.0f);
-    float srgb[3] = {sample[0], sample[1], sample[2]};
-    if (sa > 1e-6f) {
-        float st[3] = {srgb[0] / sa, srgb[1] / sa, srgb[2] / sa};
-        apply_vivid_straight(st, mat->vivid, true);
+    float trgb[3] = {0.0f, 0.0f, 0.0f};
+    if (tra > 1e-6f) {
+        float st[3] = {sample[0] / tra, sample[1] / tra, sample[2] / tra};
+        apply_vivid_straight(st, mat->vivid, false);
         for (int k = 0; k < 3; k++) {
-            srgb[k] = st[k] * sa;
+            trgb[k] = st[k] * atten[k] * tra;
         }
     }
-    float ta = clampf(tint[3], 0.0f, 1.0f);
     for (int k = 0; k < 3; k++) {
-        srgb[k] = tint[k] * ta + srgb[k] * (1.0f - ta);
+        out_rgb[k] = srgb_to_linear(tint[k]) * ta + trgb[k] * (1.0f - ta);
     }
-    sa = ta + sa * (1.0f - ta);
-    for (int k = 0; k < 3; k++) {
-        out_src[k] = clampf(srgb[k] + noise * sa, 0.0f, 1.0f);
-    }
-    out_src[3] = clampf(sa, 0.0f, 1.0f);
+    *out_a = clampf(ta + tra * (1.0f - ta), 0.0f, 1.0f);
 }
 
-static void eval_linear_pixel(const umber_ref_material *mat, const umber_ref_studio *studio,
-                              const umber_ref_placement *place, const umber_ref_take *take,
-                              const umber_ref_height_sample *hs, const float tint[4], float px, float py,
-                              float out_src[4], float *out_cover) {
-    float cov = hs->coverage * clampf(place->opacity, 0.0f, 1.0f);
-    *out_cover = cov;
+static void eval_surface_pixel(const umber_ref_material *mat, const umber_ref_studio *studio,
+                               const umber_ref_placement *place, const umber_ref_take *take,
+                               const umber_ref_height_sample *hs, const float tint[4], float px, float py,
+                               float out_src[4], float *out_cover) {
+    *out_cover = hs->coverage * clampf(place->opacity, 0.0f, 1.0f);
     float base_lin[3] = {srgb_to_linear(mat->base_colour[0]), srgb_to_linear(mat->base_colour[1]),
                          srgb_to_linear(mat->base_colour[2])};
     float base_a = clampf(mat->base_colour[3], 0.0f, 1.0f);
-    float tint_lin[3] = {srgb_to_linear(tint[0]), srgb_to_linear(tint[1]), srgb_to_linear(tint[2])};
-    float ta = clampf(tint[3], 0.0f, 1.0f);
     float thick = fmaxf(mat->elevation, 0.0f) + fmaxf(hs->height, 0.0f);
     float atten[3] = {expf(-fmaxf(mat->absorption[0], 0.0f) * thick), expf(-fmaxf(mat->absorption[1], 0.0f) * thick),
                       expf(-fmaxf(mat->absorption[2], 0.0f) * thick)};
@@ -981,32 +1056,8 @@ static void eval_linear_pixel(const umber_ref_material *mat, const umber_ref_stu
     float body_a = base_a;
     float trans = clampf(mat->transmission, 0.0f, 1.0f);
     if (trans > 0.0f) {
-        float trgb[3] = {0.0f, 0.0f, 0.0f};
-        float tra = 0.0f;
-        if (!place->force_fallback && take != NULL && take->rgba != NULL) {
-            float disp[2], smear[2], sample[4];
-            local_vec_to_screen(place, mat->refraction * hs->grad_disp[0], mat->refraction * hs->grad_disp[1], disp);
-            local_vec_to_screen(place, hs->smear_dir[0], hs->smear_dir[1], smear);
-            float q[2] = {px + disp[0], py + disp[1]};
-            sample_backdrop_with_smear(take, q, smear, sample);
-            tra = clampf(sample[3], 0.0f, 1.0f);
-            if (tra > 1e-6f) {
-                float st[3] = {sample[0] / tra, sample[1] / tra, sample[2] / tra};
-                apply_vivid_straight(st, mat->vivid, false);
-                for (int k = 0; k < 3; k++) {
-                    trgb[k] = st[k] * atten[k] * tra;
-                }
-            }
-            for (int k = 0; k < 3; k++) {
-                trgb[k] = tint_lin[k] * ta + trgb[k] * (1.0f - ta);
-            }
-            tra = ta + tra * (1.0f - ta);
-        } else {
-            tra = clampf(mat->fallback_colour[3], 0.0f, 1.0f);
-            for (int k = 0; k < 3; k++) {
-                trgb[k] = srgb_to_linear(mat->fallback_colour[k]) * atten[k] * tra;
-            }
-        }
+        float trgb[3], tra = 0.0f;
+        eval_transmitted_term(mat, place, take, hs, tint, atten, px, py, trgb, &tra);
         for (int k = 0; k < 3; k++) {
             body_rgb[k] = lerpf(body_rgb[k], trgb[k], trans);
         }
@@ -1036,7 +1087,7 @@ static void eval_linear_pixel(const umber_ref_material *mat, const umber_ref_stu
     float noise = (ig_dither_noise(px, py) - 0.5f) * mat->dither / 255.0f;
     for (int k = 0; k < 3; k++) {
         float enc = sa > 1e-6f ? linear_to_srgb(srgb_lin[k] / sa) * sa : 0.0f;
-        out_src[k] = clampf(enc + noise * sa, 0.0f, 1.0f);
+        out_src[k] = clampf(enc + noise * sa, 0.0f, sa);
     }
     out_src[3] = sa;
 }
@@ -1061,10 +1112,10 @@ void umber_ref_eval_pixel(const umber_ref_material *mat, const umber_ref_studio 
         return;
     }
     const float *tint = place->has_tint_override ? place->tint_override : mat->tint;
-    if (mat->frost_space == UMBER_REF_FROST_EXACT) {
-        eval_exact_srgb_pixel(mat, studio, place, take, &hs, tint, px, py, out_src, out_cover);
+    if (is_legacy_glass_fastpath(mat, place)) {
+        eval_legacy_lens_pixel(mat, place, take, &hs, tint, px, py, out_src, out_cover);
     } else {
-        eval_linear_pixel(mat, studio, place, take, &hs, tint, px, py, out_src, out_cover);
+        eval_surface_pixel(mat, studio, place, take, &hs, tint, px, py, out_src, out_cover);
     }
 }
 
@@ -1100,6 +1151,7 @@ static void composite_elevation_shadow(uint8_t *dst, int w, int h, const umber_r
     float hx = 0.5f * place->box[2];
     float hy = 0.5f * place->box[3];
     bool folded = place->waist > 0.0f && place->span > 0.0f;
+    bool legacy_fd = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_FD_GRAD) != 0;
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             float plx = 0.0f, ply = 0.0f;
@@ -1107,7 +1159,7 @@ static void composite_elevation_shadow(uint8_t *dst, int w, int h, const umber_r
             float d = 0.0f;
             if (folded) {
                 float g[2], n = 0.0f;
-                folded_outline_eval(place, place->radii, plx, ply, &d, g, &n);
+                folded_outline_eval(place, place->radii, plx, ply, legacy_fd, &d, g, &n);
             } else {
                 d = rounded_box_sdf(plx - cx, ply - cy, hx, hy, place->radii);
             }
@@ -1127,9 +1179,9 @@ static void composite_emission_glow(uint8_t *dst, int w, int h, const umber_ref_
     if (mat->emission_glow <= 0.0f || em_str <= 0.0f || place->opacity <= 0.0f) {
         return;
     }
-    float em_rgb[3] = {srgb_to_linear(mat->emission[0]) * em_str, srgb_to_linear(mat->emission[1]) * em_str,
-                       srgb_to_linear(mat->emission[2]) * em_str};
-    if (em_rgb[0] + em_rgb[1] + em_rgb[2] <= 0.0f) {
+    float em_col[3] = {clampf(mat->emission[0], 0.0f, 1.0f), clampf(mat->emission[1], 0.0f, 1.0f),
+                       clampf(mat->emission[2], 0.0f, 1.0f)};
+    if (em_col[0] + em_col[1] + em_col[2] <= 0.0f) {
         return;
     }
     float denom = mat->emission_glow * 0.5f * REF_SQRT2;
@@ -1137,19 +1189,33 @@ static void composite_emission_glow(uint8_t *dst, int w, int h, const umber_ref_
     float cy = place->box[1] + 0.5f * place->box[3];
     float hx = 0.5f * place->box[2];
     float hy = 0.5f * place->box[3];
+    float op = clampf(place->opacity, 0.0f, 1.0f);
+    bool folded = place->waist > 0.0f && place->span > 0.0f;
+    bool legacy_fd = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_FD_GRAD) != 0;
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             float plx = 0.0f, ply = 0.0f;
             to_local(place, (float)x + 0.5f, (float)y + 0.5f, &plx, &ply);
-            float d = rounded_box_sdf(plx - cx, ply - cy, hx, hy, place->radii);
-            float cov = clampf(0.5f - 0.5f * erf_approx(d / denom), 0.0f, 1.0f) * place->opacity;
-            if (cov <= 1e-5f) {
+            float d = 0.0f;
+            if (folded) {
+                float g[2], n = 0.0f;
+                folded_outline_eval(place, place->radii, plx, ply, legacy_fd, &d, g, &n);
+            } else {
+                d = rounded_box_sdf(plx - cx, ply - cy, hx, hy, place->radii);
+            }
+            float glow_cover = clampf(0.5f - 0.5f * erf_approx(d / denom), 0.0f, 1.0f);
+            float glow_a = clampf(em_str * glow_cover * op, 0.0f, 1.0f);
+            if (glow_a <= 1e-5f) {
                 continue;
             }
             uint8_t *px = &dst[(size_t)(y * w + x) * 4];
+            float dst_a = (float)px[3] / 255.0f;
+            float out_a = clampf(dst_a + glow_a, 0.0f, 1.0f);
+            px[3] = to_u8(out_a);
             for (int c = 0; c < 3; c++) {
-                float add_srgb = linear_to_srgb(em_rgb[c] * cov);
-                px[c] = to_u8((float)px[c] / 255.0f + add_srgb);
+                float dst_c = (float)px[c] / 255.0f;
+                float out_c = clampf(dst_c + em_col[c] * glow_a, 0.0f, out_a);
+                px[c] = to_u8(out_c);
             }
         }
     }
@@ -1168,8 +1234,7 @@ static void composite_rim_light(uint8_t *dst, int w, int h, const umber_ref_mate
     float angle = place->has_rim_light_override ? place->rim_light_angle_override : mat->rim_light_angle;
     float ux = cosf(angle * REF_PI / 180.0f);
     float uy = sinf(angle * REF_PI / 180.0f);
-    bool screen_anchor =
-        mat->light_anchor == UMBER_REF_ANCHOR_SCREEN && mat->frost_space != UMBER_REF_FROST_EXACT && !place->turned;
+    bool screen_anchor = mat->light_anchor == UMBER_REF_ANCHOR_SCREEN;
     float ref_w = screen_anchor ? fmaxf(place->viewport[0], 1.0f) : place->box[2];
     float ref_h = screen_anchor ? fmaxf(place->viewport[1], 1.0f) : place->box[3];
     float ref_cx = screen_anchor ? 0.5f * ref_w : place->box[0] + 0.5f * place->box[2];
@@ -1180,6 +1245,7 @@ static void composite_rim_light(uint8_t *dst, int w, int h, const umber_ref_mate
     float tail = clampf(mat->rim_light_tail, 0.0f, 1.0f);
     float thick = fminf(place->box[2], place->box[3]);
     bool folded = place->waist > 0.0f && place->span > 0.0f;
+    bool legacy_fd = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_FD_GRAD) != 0;
     float cx = place->box[0] + 0.5f * place->box[2];
     float cy = place->box[1] + 0.5f * place->box[3];
     float hx = 0.5f * place->box[2];
@@ -1193,7 +1259,7 @@ static void composite_rim_light(uint8_t *dst, int w, int h, const umber_ref_mate
             float d = 0.0f;
             if (folded) {
                 float g[2], n = 0.0f;
-                folded_outline_eval(place, place->radii, plx, ply, &d, g, &n);
+                folded_outline_eval(place, place->radii, plx, ply, legacy_fd, &d, g, &n);
             } else {
                 d = rounded_box_sdf(plx - cx, ply - cy, hx, hy, place->radii);
             }
@@ -1233,7 +1299,7 @@ int umber_ref_composite_rgba8(uint8_t *dst_rgba, int width, int height, const ui
     }
     composite_elevation_shadow(dst_rgba, width, height, mat, studio, place);
     composite_emission_glow(dst_rgba, width, height, mat, place);
-    bool legacy_over = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_OVER) != 0;
+    bool active_transmissive = needs_take && (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_OVER) == 0;
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
             float src[4], cov = 0.0f;
@@ -1243,10 +1309,11 @@ int umber_ref_composite_rgba8(uint8_t *dst_rgba, int width, int height, const ui
                 continue;
             }
             uint8_t *px = &dst_rgba[(size_t)(y * width + x) * 4];
-            if (legacy_over) {
-                blend_over_u8(px, src);
-            } else {
+            if (active_transmissive) {
                 blend_replace_u8(px, src, cov);
+            } else {
+                float over_src[4] = {src[0] * cov, src[1] * cov, src[2] * cov, src[3] * cov};
+                blend_over_u8(px, over_src);
             }
         }
     }

@@ -3,6 +3,7 @@
 #include "material_ref.h"
 
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -191,40 +192,176 @@ static void render_backdrop_rects(const corpus_scene *s, uint8_t *dst) {
     }
 }
 
+typedef uint8_t *(*fixture_read_fn)(void *ctx, const char *filename, size_t *out_len);
+
+static uint8_t *read_fixture_from_dir(void *ctx, const char *filename, size_t *out_len) {
+    const char *corpus_dir = (const char *)ctx;
+    char fpath[512];
+    snprintf(fpath, sizeof fpath, "%s/%s", corpus_dir, filename);
+    return read_file_all(fpath, out_len);
+}
+
+static bool is_lower_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+static int find_corpus_scene(const char *fname) {
+    for (int i = 0; i < CORPUS_SCENE_COUNT; i++) {
+        if (strcmp(CORPUS_SCENES[i].filename, fname) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool verify_corpus_manifest_ex(const char *mdata, size_t mlen, fixture_read_fn reader, void *ctx) {
+    if (mdata == NULL || mlen == 0 || reader == NULL) {
+        return false;
+    }
+    bool seen[CORPUS_SCENE_COUNT] = {false};
+    int seen_count = 0;
+    size_t pos = 0;
+    while (pos < mlen) {
+        const char *line = mdata + pos;
+        size_t line_len = 0;
+        while (pos + line_len < mlen && line[line_len] != '\n') {
+            if (line[line_len] == '\0' || line[line_len] == '\r') {
+                return false;
+            }
+            line_len++;
+        }
+        pos += line_len + (pos + line_len < mlen ? 1 : 0);
+        if (line_len < 67 || line[64] != ' ' || line[65] != ' ') {
+            return false;
+        }
+        for (size_t i = 0; i < 64; i++) {
+            if (!is_lower_hex(line[i])) {
+                return false;
+            }
+        }
+        size_t name_len = line_len - 66;
+        if (name_len == 0 || name_len >= 128) {
+            return false;
+        }
+        char fname[128];
+        memcpy(fname, line + 66, name_len);
+        fname[name_len] = '\0';
+        for (size_t i = 0; i < name_len; i++) {
+            if (fname[i] == ' ' || fname[i] == '\t' || fname[i] == '/') {
+                return false;
+            }
+        }
+        int idx = find_corpus_scene(fname);
+        if (idx < 0 || seen[idx]) {
+            return false;
+        }
+        seen[idx] = true;
+        seen_count++;
+        size_t flen = 0;
+        uint8_t *fdata = reader(ctx, fname, &flen);
+        if (fdata == NULL) {
+            return false;
+        }
+        char got_hex[65];
+        sha256_bytes(fdata, flen, got_hex);
+        free(fdata);
+        if (memcmp(got_hex, line, 64) != 0) {
+            return false;
+        }
+    }
+    if (seen_count != CORPUS_SCENE_COUNT) {
+        return false;
+    }
+    for (int i = 0; i < CORPUS_SCENE_COUNT; i++) {
+        if (!seen[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct corrupt_reader_ctx {
+    const char *corpus_dir;
+    const char *target_file;
+} corrupt_reader_ctx;
+
+static uint8_t *read_fixture_corrupt_one_byte(void *ctx, const char *filename, size_t *out_len) {
+    const corrupt_reader_ctx *c = (const corrupt_reader_ctx *)ctx;
+    uint8_t *buf = read_fixture_from_dir((void *)c->corpus_dir, filename, out_len);
+    if (buf != NULL && strcmp(filename, c->target_file) == 0 && *out_len > 0) {
+        buf[*out_len - 1] ^= 0x01u;
+    }
+    return buf;
+}
+
+static void test_manifest_negative_controls(const char *corpus_dir, const char *valid_manifest, size_t valid_len) {
+    /* 1. Duplicate entry replacing another scene (same line count) must fail. */
+    const char *first_nl = strchr(valid_manifest, '\n');
+    assert(first_nl != NULL);
+    size_t first_len = (size_t)(first_nl - valid_manifest) + 1;
+    const char *last_nl = valid_manifest + valid_len - 1;
+    assert(*last_nl == '\n');
+    const char *prev_nl = last_nl - 1;
+    while (prev_nl > valid_manifest && *prev_nl != '\n') {
+        prev_nl--;
+    }
+    assert(*prev_nl == '\n');
+    size_t prefix_len = (size_t)(prev_nl - valid_manifest) + 1;
+
+    char *dup = malloc(prefix_len + first_len + 1);
+    assert(dup != NULL);
+    memcpy(dup, valid_manifest, prefix_len);
+    memcpy(dup + prefix_len, valid_manifest, first_len);
+    dup[prefix_len + first_len] = '\0';
+    assert(!verify_corpus_manifest_ex(dup, prefix_len + first_len, read_fixture_from_dir, (void *)corpus_dir));
+    free(dup);
+
+    /* 2. Missing scene (drop last line) must fail. */
+    assert(!verify_corpus_manifest_ex(valid_manifest, prefix_len, read_fixture_from_dir, (void *)corpus_dir));
+
+    /* 3. Unknown / renamed filename must fail. */
+    char *renamed = malloc(valid_len + 16);
+    assert(renamed != NULL);
+    memcpy(renamed, valid_manifest, valid_len + 1);
+    char *pos_name = strstr(renamed, "09_turned_fallback.pam");
+    assert(pos_name != NULL);
+    memcpy(pos_name, "99_unknown_fixture.pam", 22);
+    assert(!verify_corpus_manifest_ex(renamed, valid_len, read_fixture_from_dir, (void *)corpus_dir));
+    free(renamed);
+
+    /* 4. Malformed hex (uppercase, non-hex, short digest, wrong separator, extra blank line) must fail. */
+    char *bad_hex = malloc(valid_len + 4);
+    assert(bad_hex != NULL);
+    memcpy(bad_hex, valid_manifest, valid_len + 1);
+    bad_hex[0] = 'A';
+    assert(!verify_corpus_manifest_ex(bad_hex, valid_len, read_fixture_from_dir, (void *)corpus_dir));
+    bad_hex[0] = 'g';
+    assert(!verify_corpus_manifest_ex(bad_hex, valid_len, read_fixture_from_dir, (void *)corpus_dir));
+    memcpy(bad_hex, valid_manifest, valid_len + 1);
+    bad_hex[65] = '\t';
+    assert(!verify_corpus_manifest_ex(bad_hex, valid_len, read_fixture_from_dir, (void *)corpus_dir));
+    memcpy(bad_hex, valid_manifest, valid_len + 1);
+    bad_hex[valid_len] = '\n';
+    bad_hex[valid_len + 1] = '\0';
+    assert(!verify_corpus_manifest_ex(bad_hex, valid_len + 1, read_fixture_from_dir, (void *)corpus_dir));
+    free(bad_hex);
+
+    /* 5. 1-byte PAM corruption must fail digest authentication. */
+    corrupt_reader_ctx cctx = {.corpus_dir = corpus_dir, .target_file = CORPUS_SCENES[0].filename};
+    assert(!verify_corpus_manifest_ex(valid_manifest, valid_len, read_fixture_corrupt_one_byte, &cctx));
+    printf("manifest_negative_controls OK\n");
+}
+
 static void test_manifest_and_corpus_parity(const char *corpus_dir) {
     char mpath[512];
     snprintf(mpath, sizeof mpath, "%s/MANIFEST.sha256", corpus_dir);
     size_t mlen = 0;
     uint8_t *mdata = read_file_all(mpath, &mlen);
     assert(mdata != NULL && mlen > 0);
-    int checked = 0;
-    char *line = (char *)mdata;
-    while (line != NULL && *line != '\0') {
-        char *nl = strchr(line, '\n');
-        if (nl != NULL) {
-            *nl = '\0';
-        }
-        char expected_hex[65] = "";
-        char fname[128] = "";
-        if (sscanf(line, "%64s  %127s", expected_hex, fname) == 2) {
-            char fpath[512];
-            snprintf(fpath, sizeof fpath, "%s/%s", corpus_dir, fname);
-            size_t flen = 0;
-            uint8_t *fdata = read_file_all(fpath, &flen);
-            assert(fdata != NULL);
-            char got_hex[65];
-            sha256_bytes(fdata, flen, got_hex);
-            free(fdata);
-            if (strcmp(got_hex, expected_hex) != 0) {
-                fprintf(stderr, "SHA-256 mismatch for %s: got %s expected %s\n", fname, got_hex, expected_hex);
-                assert(0);
-            }
-            checked++;
-        }
-        line = nl != NULL ? nl + 1 : NULL;
-    }
+    assert(verify_corpus_manifest_ex((const char *)mdata, mlen, read_fixture_from_dir, (void *)corpus_dir));
+    test_manifest_negative_controls(corpus_dir, (const char *)mdata, mlen);
     free(mdata);
-    assert(checked == CORPUS_SCENE_COUNT);
+    int checked = CORPUS_SCENE_COUNT;
 
     int worst_all = 0;
     for (int i = 0; i < CORPUS_SCENE_COUNT; i++) {
@@ -524,8 +661,8 @@ static void test_studio_grazing_and_jacobian(void) {
     umber_ref_eval_studio(&mat, &studio, &off_place, g_key, 16.0f, 13.0f, rgb_screen);
     mat.light_anchor = UMBER_REF_ANCHOR_ELEMENT;
     umber_ref_eval_studio(&mat, &studio, &off_place, g_key, 16.0f, 13.0f, rgb_elem);
-    float diff_anchor = fabsf(rgb_screen[0] - rgb_elem[0]) + fabsf(rgb_screen[1] - rgb_elem[1]) +
-                        fabsf(rgb_screen[2] - rgb_elem[2]);
+    float diff_anchor =
+        fabsf(rgb_screen[0] - rgb_elem[0]) + fabsf(rgb_screen[1] - rgb_elem[1]) + fabsf(rgb_screen[2] - rgb_elem[2]);
     assert(diff_anchor > 1e-2f);
 
     /* Dome Jacobian diagnostic: non-inverting vs inverted. */
@@ -711,6 +848,688 @@ static void test_copy_only_alpha_and_materials(void) {
     printf("copy_only_alpha_and_materials OK\n");
 }
 
+static void test_edge_gain_all_sides_and_short_tangency(void) {
+    /* 1. 32x20 box: both long (top/bottom) and short (left/right) straight sides taper smoothly. */
+    umber_ref_material mat = umber_ref_default_material();
+    mat.rim_band = 4.0f;
+    mat.rim_curve = 1.0f;
+    mat.edge_gain = 1.0f;
+    mat.refraction = -10.0f;
+    umber_ref_placement rect = {
+        .box = {8.0f, 8.0f, 32.0f, 20.0f},
+        .radii = {4.0f, 4.0f, 4.0f, 4.0f},
+        .opacity = 1.0f,
+        .viewport = {64.0f, 48.0f},
+    };
+    umber_ref_height_sample top_mid = umber_ref_eval_height(&mat, &rect, 24.0f, 8.5f);
+    umber_ref_height_sample bot_mid = umber_ref_eval_height(&mat, &rect, 24.0f, 27.5f);
+    umber_ref_height_sample left_mid = umber_ref_eval_height(&mat, &rect, 8.5f, 18.0f);
+    umber_ref_height_sample right_mid = umber_ref_eval_height(&mat, &rect, 39.5f, 18.0f);
+    assert(fabsf(top_mid.edge_taper - 0.55f) < 1e-4f);
+    assert(fabsf(bot_mid.edge_taper - 0.55f) < 1e-4f);
+    assert(fabsf(left_mid.edge_taper - 0.55f) < 1e-4f);
+    assert(fabsf(right_mid.edge_taper - 0.55f) < 1e-4f);
+    assert(fabsf(left_mid.disp_rim[0] - left_mid.grad_rim[0] * 0.55f) < 1e-5f);
+    assert(fabsf(right_mid.disp_rim[0] - right_mid.grad_rim[0] * 0.55f) < 1e-5f);
+
+    /* Tangency points reach edge_taper == 1.0 continuously on both long and short sides. */
+    umber_ref_height_sample top_tan = umber_ref_eval_height(&mat, &rect, 12.0f, 8.5f);
+    umber_ref_height_sample left_tan = umber_ref_eval_height(&mat, &rect, 8.5f, 12.0f);
+    assert(fabsf(top_tan.edge_taper - 1.0f) < 1e-4f);
+    assert(fabsf(left_tan.edge_taper - 1.0f) < 1e-4f);
+
+    /* 2. Sub-pixel straight segment (20.5x20, r=10): continuous sweep across x = 18.0 +/- 0.0001. */
+    mat.rim_band = 8.0f;
+    umber_ref_placement sub = {
+        .box = {8.0f, 8.0f, 20.5f, 20.0f},
+        .radii = {10.0f, 10.0f, 10.0f, 10.0f},
+        .opacity = 1.0f,
+        .viewport = {48.0f, 48.0f},
+    };
+    umber_ref_height_sample tl = umber_ref_eval_height(&mat, &sub, 18.0f - 0.0001f, 8.5f);
+    umber_ref_height_sample tr = umber_ref_eval_height(&mat, &sub, 18.0f + 0.0001f, 8.5f);
+    float tan_jump = hypotf(mat.refraction * (tl.grad_disp[0] - tr.grad_disp[0]),
+                            mat.refraction * (tl.grad_disp[1] - tr.grad_disp[1]));
+    assert(fabsf(tl.edge_taper - 1.0f) < 1e-4f);
+    assert(fabsf(tr.edge_taper - 1.0f) < 1e-4f);
+    assert(tan_jump < 0.01f);
+    umber_ref_height_sample sub_mid = umber_ref_eval_height(&mat, &sub, 18.25f, 8.5f);
+    assert(fabsf(sub_mid.edge_taper - 0.55f) < 1e-4f);
+    printf("edge_gain_all_sides_and_short_tangency OK (tan_jump=%.6f px)\n", tan_jump);
+}
+
+static void test_narrow_fold_silhouette_and_identity(void) {
+    /* Narrow fold probe: box={16,8,32,48}, fold=32, waist=15, span=0.1, zero optical power. */
+    const int W = 64, H = 64;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    uint8_t *dst = malloc(sz);
+    assert(dst != NULL);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        dst[4 * i + 0] = 212;
+        dst[4 * i + 1] = 212;
+        dst[4 * i + 2] = 212;
+        dst[4 * i + 3] = 255;
+    }
+    umber_ref_material mat = umber_ref_default_material();
+    mat.transmission = 1.0f;
+    mat.frost = 0.0f;
+    mat.refraction = 0.0f;
+    mat.rim_band = 0.0f;
+    mat.rim_scatter = 0.0f;
+    mat.ior = 1.0f;
+    mat.studio_gain = 0.0f;
+    mat.dither = 0.0f;
+    umber_ref_placement place = {
+        .box = {16.0f, 8.0f, 32.0f, 48.0f},
+        .radii = {8.0f, 8.0f, 8.0f, 8.0f},
+        .fold = 32.0f,
+        .waist = 15.0f,
+        .span = 0.1f,
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    umber_ref_take take = {0};
+    assert(umber_ref_take_filter(dst, W, H, &mat, &place, false, &take) == 1);
+    /* Every covered pixel must stay inside the true half-pixel silhouette AND strictly inside take.region. */
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            float px = (float)x + 0.5f;
+            float py = (float)y + 0.5f;
+            umber_ref_height_sample hs = umber_ref_eval_height(&mat, &place, px, py);
+            bool outside_half_px = px <= 15.5f || px >= 48.5f || py <= 7.5f || py >= 56.5f;
+            if (outside_half_px) {
+                assert(hs.coverage == 0.0f);
+            }
+            if (hs.coverage > 0.0f) {
+                assert(px >= (float)take.region[0] && px <= (float)(take.region[0] + take.region[2]));
+                assert(py >= (float)take.region[1] && py <= (float)(take.region[1] + take.region[3]));
+            }
+        }
+    }
+    /* Subpixel probes near y = fold +/- 0.05 and fold +/- 0.45 outside the box must also have zero coverage. */
+    float probe_ys[] = {31.55f, 31.95f, 32.0f, 32.05f, 32.45f};
+    for (size_t i = 0; i < sizeof probe_ys / sizeof *probe_ys; i++) {
+        umber_ref_height_sample out_l = umber_ref_eval_height(&mat, &place, 12.5f, probe_ys[i]);
+        umber_ref_height_sample out_r = umber_ref_eval_height(&mat, &place, 51.5f, probe_ys[i]);
+        assert(out_l.coverage == 0.0f && out_r.coverage == 0.0f);
+    }
+    umber_ref_take_free(&take);
+
+    /* Zero optical power must be exact identity (212 -> 212) across the entire canvas. */
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, NULL, &place, false) == 1);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        assert(dst[4 * i + 0] == 212 && dst[4 * i + 1] == 212 && dst[4 * i + 2] == 212 && dst[4 * i + 3] == 255);
+    }
+    free(dst);
+    printf("narrow_fold_silhouette_and_identity OK\n");
+}
+
+static void test_exact_srgb_surface_terms(void) {
+    const int W = 48, H = 48;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    umber_ref_studio studio = umber_ref_default_studio();
+    umber_ref_placement place = {
+        .box = {8.0f, 8.0f, 32.0f, 32.0f},
+        .radii = {6.0f, 6.0f, 6.0f, 6.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    /* 1. Opaque red + green emission in UMBER_REF_FROST_EXACT must evaluate to yellow, matching linear mode. */
+    umber_ref_material em_exact = umber_ref_default_material();
+    em_exact.frost_space = UMBER_REF_FROST_EXACT;
+    em_exact.transmission = 0.0f;
+    em_exact.base_colour[0] = 1.0f;
+    em_exact.base_colour[1] = 0.0f;
+    em_exact.base_colour[2] = 0.0f;
+    em_exact.base_colour[3] = 1.0f;
+    em_exact.emission[0] = 0.0f;
+    em_exact.emission[1] = 1.0f;
+    em_exact.emission[2] = 0.0f;
+    em_exact.emission[3] = 1.0f;
+    em_exact.studio_gain = 0.0f;
+    em_exact.ior = 1.0f;
+    em_exact.dither = 0.0f;
+    umber_ref_material em_lin = em_exact;
+    em_lin.frost_space = UMBER_REF_FROST_LINEAR;
+    float es[4], ls[4], ec = 0.0f, lc = 0.0f;
+    umber_ref_eval_pixel(&em_exact, &studio, &place, NULL, 24.5f, 24.5f, es, &ec);
+    umber_ref_eval_pixel(&em_lin, &studio, &place, NULL, 24.5f, 24.5f, ls, &lc);
+    assert(ec == 1.0f && es[0] > 0.99f && es[1] > 0.99f && es[2] < 0.01f && es[3] == 1.0f);
+    for (int c = 0; c < 4; c++) {
+        assert(fabsf(es[c] - ls[c]) < 1e-5f);
+    }
+
+    /* 2. Metallic gold in UMBER_REF_FROST_EXACT matches linear metallic shading. */
+    umber_ref_material metal_ex = umber_ref_default_material();
+    metal_ex.frost_space = UMBER_REF_FROST_EXACT;
+    metal_ex.base_colour[0] = 0.95f;
+    metal_ex.base_colour[1] = 0.72f;
+    metal_ex.base_colour[2] = 0.25f;
+    metal_ex.metallic = 1.0f;
+    metal_ex.roughness = 0.12f;
+    metal_ex.bulge = 0.35f;
+    metal_ex.dither = 0.0f;
+    umber_ref_material metal_lin = metal_ex;
+    metal_lin.frost_space = UMBER_REF_FROST_LINEAR;
+    umber_ref_eval_pixel(&metal_ex, &studio, &place, NULL, 24.5f, 24.5f, es, &ec);
+    umber_ref_eval_pixel(&metal_lin, &studio, &place, NULL, 24.5f, 24.5f, ls, &lc);
+    assert(ec == 1.0f && es[0] > es[2] + 0.1f);
+    for (int c = 0; c < 4; c++) {
+        assert(fabsf(es[c] - ls[c]) < 1e-5f);
+    }
+
+    /* 3. Beer-Lambert absorbing glass in UMBER_REF_FROST_EXACT. */
+    umber_ref_material abs_ex = umber_ref_default_material();
+    abs_ex.frost_space = UMBER_REF_FROST_EXACT;
+    abs_ex.transmission = 1.0f;
+    abs_ex.frost = 0.0f;
+    abs_ex.ior = 1.0f;
+    abs_ex.studio_gain = 0.0f;
+    abs_ex.bulge = 0.8f;
+    abs_ex.absorption[0] = 0.01f;
+    abs_ex.absorption[1] = 0.08f;
+    abs_ex.absorption[2] = 0.20f;
+    abs_ex.dither = 0.0f;
+    uint8_t *abs_dst = malloc(sz);
+    assert(abs_dst != NULL);
+    memset(abs_dst, 255, sz);
+    assert(umber_ref_composite_rgba8(abs_dst, W, H, NULL, &abs_ex, NULL, &place, false) == 1);
+    const uint8_t *ae = &abs_dst[(size_t)(24 * W + 9) * 4];
+    const uint8_t *am = &abs_dst[(size_t)(24 * W + 24) * 4];
+    assert(am[2] < ae[2] && am[0] > am[2] + 30);
+
+    /* 4. Transmissive glass + studio reflection in UMBER_REF_FROST_EXACT adds specular highlight over dark bg. */
+    umber_ref_material ts_ex = umber_ref_default_material();
+    ts_ex.frost_space = UMBER_REF_FROST_EXACT;
+    ts_ex.transmission = 1.0f;
+    ts_ex.frost = 2.0f;
+    ts_ex.ior = 1.5f;
+    ts_ex.bulge = 0.4f;
+    ts_ex.studio_gain = 1.0f;
+    ts_ex.dither = 0.0f;
+    uint8_t *lit_dst = calloc(sz, 1);
+    uint8_t *unlit_dst = calloc(sz, 1);
+    assert(lit_dst != NULL && unlit_dst != NULL);
+    for (int i = 0; i < W * H; i++) {
+        lit_dst[4 * i + 0] = unlit_dst[4 * i + 0] = 16;
+        lit_dst[4 * i + 1] = unlit_dst[4 * i + 1] = 18;
+        lit_dst[4 * i + 2] = unlit_dst[4 * i + 2] = 24;
+        lit_dst[4 * i + 3] = unlit_dst[4 * i + 3] = 255;
+    }
+    umber_ref_material ts_unlit = ts_ex;
+    ts_unlit.studio_gain = 0.0f;
+    assert(umber_ref_composite_rgba8(lit_dst, W, H, NULL, &ts_ex, &studio, &place, false) == 1);
+    assert(umber_ref_composite_rgba8(unlit_dst, W, H, NULL, &ts_unlit, &studio, &place, false) == 1);
+    int peak_gain = 0;
+    for (int y = 10; y < 38; y++) {
+        for (int x = 10; x < 38; x++) {
+            size_t idx = (size_t)(y * W + x) * 4;
+            int g = (int)lit_dst[idx] - (int)unlit_dst[idx];
+            if (g > peak_gain) {
+                peak_gain = g;
+            }
+        }
+    }
+    assert(peak_gain > 20);
+    free(abs_dst);
+    free(lit_dst);
+    free(unlit_dst);
+    printf("exact_srgb_surface_terms OK (studio_peak_gain=%d)\n", peak_gain);
+}
+
+static void test_partial_alpha_opaque_over(void) {
+    const int W = 32, H = 32;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    umber_ref_material mat = umber_ref_default_material();
+    mat.transmission = 0.0f;
+    mat.base_colour[0] = 1.0f;
+    mat.base_colour[1] = 0.0f;
+    mat.base_colour[2] = 0.0f;
+    mat.base_colour[3] = 0.5f;
+    mat.studio_gain = 0.0f;
+    mat.ior = 1.0f;
+    mat.dither = 0.0f;
+    umber_ref_placement place = {
+        .box = {6.0f, 6.0f, 20.0f, 20.0f},
+        .radii = {0.0f, 0.0f, 0.0f, 0.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    uint8_t *dst = malloc(sz);
+    assert(dst != NULL);
+
+    /* 1. Over opaque white: must stay A=255 with red/white OVER blend (255, 127, 127, 255). */
+    memset(dst, 255, sz);
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, NULL, &place, false) == 1);
+    const uint8_t *mid = &dst[(size_t)(16 * W + 16) * 4];
+    assert(mid[3] == 255 && mid[0] == 255 && abs((int)mid[1] - 127) <= 1 && abs((int)mid[2] - 127) <= 1);
+
+    /* 2. Over half-alpha white (128,128,128,128): premul OVER -> (192, 64, 64, 192). */
+    memset(dst, 128, sz);
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, NULL, &place, false) == 1);
+    mid = &dst[(size_t)(16 * W + 16) * 4];
+    assert(abs((int)mid[0] - 192) <= 1 && abs((int)mid[1] - 64) <= 1 && abs((int)mid[2] - 64) <= 1 &&
+           abs((int)mid[3] - 192) <= 1);
+
+    /* 3. Over clear (0,0,0,0): premul OVER -> (128, 0, 0, 128). */
+    memset(dst, 0, sz);
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, NULL, &place, false) == 1);
+    mid = &dst[(size_t)(16 * W + 16) * 4];
+    assert(abs((int)mid[0] - 128) <= 1 && mid[1] == 0 && mid[2] == 0 && abs((int)mid[3] - 128) <= 1);
+
+    /* 4. Exact-sRGB mode non-transmissive partial alpha over opaque white also uses OVER. */
+    mat.frost_space = UMBER_REF_FROST_EXACT;
+    memset(dst, 255, sz);
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, NULL, &place, false) == 1);
+    mid = &dst[(size_t)(16 * W + 16) * 4];
+    assert(mid[3] == 255 && mid[0] == 255 && abs((int)mid[1] - 127) <= 1 && abs((int)mid[2] - 127) <= 1);
+
+    free(dst);
+    printf("partial_alpha_opaque_over OK\n");
+}
+
+static void test_intrinsic_fallback_opaque_invariant(void) {
+    const int W = 48, H = 48;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    umber_ref_studio studio = umber_ref_default_studio();
+    umber_ref_placement place = {
+        .box = {8.0f, 8.0f, 32.0f, 32.0f},
+        .radii = {6.0f, 6.0f, 6.0f, 6.0f},
+        .opacity = 1.0f,
+        .force_fallback = true,
+        .viewport = {(float)W, (float)H},
+    };
+    umber_ref_frost_space spaces[2] = {UMBER_REF_FROST_LINEAR, UMBER_REF_FROST_EXACT};
+    for (int si = 0; si < 2; si++) {
+        umber_ref_material mat = umber_ref_default_material();
+        mat.frost_space = spaces[si];
+        mat.transmission = 1.0f;
+        mat.ior = 1.5f;
+        mat.bulge = 0.4f;
+        mat.elevation = 6.0f;
+        mat.absorption[0] = 0.0f;
+        mat.absorption[1] = 0.05f;
+        mat.absorption[2] = 0.12f;
+        mat.fallback_colour[0] = 0.85f;
+        mat.fallback_colour[1] = 0.85f;
+        mat.fallback_colour[2] = 0.85f;
+        mat.fallback_colour[3] = 0.0f; /* Zero alpha must be ignored and forced opaque. */
+        mat.rim_light_colour[0] = 1.0f;
+        mat.rim_light_colour[1] = 1.0f;
+        mat.rim_light_colour[2] = 1.0f;
+        mat.rim_light_colour[3] = 0.9f;
+        mat.rim_light_colour2[0] = 1.0f;
+        mat.rim_light_colour2[1] = 1.0f;
+        mat.rim_light_colour2[2] = 1.0f;
+        mat.rim_light_colour2[3] = 0.0f;
+        mat.rim_light_width = 2.0f;
+        mat.dither = 0.0f;
+
+        float src[4], cov = 0.0f;
+        umber_ref_eval_pixel(&mat, &studio, &place, NULL, 24.5f, 24.5f, src, &cov);
+        assert(cov == 1.0f && src[3] == 1.0f && src[0] > src[2] + 0.05f);
+
+        /* Over clear target: interior must be fully opaque, warm-absorbed, with studio, shadow, and rim. */
+        uint8_t *dst = calloc(sz, 1);
+        uint8_t *dst_no_studio = calloc(sz, 1);
+        uint8_t *dst_no_rim = calloc(sz, 1);
+        assert(dst != NULL && dst_no_studio != NULL && dst_no_rim != NULL);
+        assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, &studio, &place, false) == 1);
+        umber_ref_material mat_ns = mat;
+        mat_ns.studio_gain = 0.0f;
+        assert(umber_ref_composite_rgba8(dst_no_studio, W, H, NULL, &mat_ns, &studio, &place, false) == 1);
+        umber_ref_material mat_nr = mat;
+        mat_nr.rim_light_width = 0.0f;
+        assert(umber_ref_composite_rgba8(dst_no_rim, W, H, NULL, &mat_nr, &studio, &place, false) == 1);
+        const uint8_t *mid = &dst[(size_t)(24 * W + 24) * 4];
+        const uint8_t *mid_ns = &dst_no_studio[(size_t)(24 * W + 24) * 4];
+        assert(mid[3] == 255 && mid[0] > mid[2] + 10);
+        assert(mid[0] > mid_ns[0] || mid[2] > mid_ns[2]);
+        /* Elevation shadow adds alpha below the box (y=42, x=24). */
+        assert(dst[(size_t)(42 * W + 24) * 4 + 3] > 5);
+        /* Rim light brightens border pixel (x=9, y=16) relative to rim-disabled control. */
+        assert(dst[(size_t)(16 * W + 9) * 4 + 2] > dst_no_rim[(size_t)(16 * W + 9) * 4 + 2] + 5);
+        free(dst);
+        free(dst_no_studio);
+        free(dst_no_rim);
+    }
+    printf("intrinsic_fallback_opaque_invariant OK\n");
+}
+
+static void test_tiny_extents_finite(void) {
+    float extents[] = {1e-25f, FLT_MIN, sqrtf(FLT_MIN), 2.0f * FLT_MIN};
+    umber_ref_material mat = umber_ref_default_material();
+    mat.bulge = 0.8f;
+    mat.refraction = 6.0f;
+    mat.rim_band = 4.0f;
+    mat.edge_gain = 1.0f;
+    mat.dither = 0.0f;
+    umber_ref_studio studio = umber_ref_default_studio();
+    for (size_t i = 0; i < sizeof extents / sizeof *extents; i++) {
+        float s = extents[i];
+        for (int folded = 0; folded < 2; folded++) {
+            umber_ref_placement place = {
+                .box = {10.0f, 10.0f, s, s},
+                .radii = {0.0f, 0.0f, 0.0f, 0.0f},
+                .fold = 10.0f,
+                .waist = folded ? 0.25f * s : 0.0f,
+                .span = folded ? 0.5f * s : 0.0f,
+                .opacity = 1.0f,
+                .viewport = {32.0f, 32.0f},
+            };
+            float pts[3][2] = {{10.0f, 10.0f}, {10.0f + 0.25f * s, 10.0f}, {10.5f, 10.5f}};
+            for (int p = 0; p < 3; p++) {
+                umber_ref_height_sample hs = umber_ref_eval_height(&mat, &place, pts[p][0], pts[p][1]);
+                assert(isfinite(hs.sdf) && isfinite(hs.coverage) && isfinite(hs.s_rim) && isfinite(hs.h_rim));
+                assert(isfinite(hs.grad_rim[0]) && isfinite(hs.grad_rim[1]));
+                assert(isfinite(hs.disp_rim[0]) && isfinite(hs.disp_rim[1]));
+                assert(isfinite(hs.smear_dir[0]) && isfinite(hs.smear_dir[1]));
+                assert(isfinite(hs.h_dome) && isfinite(hs.grad_dome[0]) && isfinite(hs.grad_dome[1]));
+                assert(isfinite(hs.height) && isfinite(hs.grad_normal[0]) && isfinite(hs.grad_normal[1]));
+                assert(isfinite(hs.grad_disp[0]) && isfinite(hs.grad_disp[1]));
+                assert(isfinite(hs.edge_taper) && isfinite(hs.dome_jacobian));
+                float src[4], cov = 0.0f;
+                umber_ref_eval_pixel(&mat, &studio, &place, NULL, pts[p][0], pts[p][1], src, &cov);
+                assert(isfinite(cov) && isfinite(src[0]) && isfinite(src[1]) && isfinite(src[2]) && isfinite(src[3]));
+            }
+        }
+    }
+    printf("tiny_extents_finite OK\n");
+}
+
+static void test_softbox_onb_continuity(void) {
+    /* Softbox at {0.9, 0, 0.4358899} with auto-derived basis swept across x = 32 + 0.001 * i. */
+    umber_ref_studio studio = {0};
+    studio.count = 1;
+    studio.boxes[0] = (umber_ref_softbox){
+        .dir = {0.9f, 0.0f, 0.4358899f},
+        .right = {0.0f, 0.0f, 0.0f},
+        .half_angle_x = 0.45f,
+        .half_angle_y = 0.05f,
+        .radiance = {1.0f, 1.0f, 1.0f},
+    };
+    umber_ref_material mat = umber_ref_default_material();
+    mat.roughness = 0.0f;
+    mat.studio_gain = 1.0f;
+    mat.light_anchor = UMBER_REF_ANCHOR_SCREEN;
+    umber_ref_placement place = {
+        .box = {0.0f, 0.0f, 64.0f, 64.0f},
+        .opacity = 1.0f,
+        .viewport = {64.0f, 64.0f},
+    };
+    /* Gradient reflecting along the softbox's in-plane right axis (~0.2 rad from ldir in x-z plane). */
+    float g[2] = {-0.793f, 0.0f};
+    float prev = -1.0f;
+    float max_step = 0.0f;
+    for (int i = -20; i <= 20; i++) {
+        float x = 32.0f + 0.001f * (float)i;
+        float rgb[3];
+        umber_ref_eval_studio(&mat, &studio, &place, g, x, 32.0f, rgb);
+        assert(isfinite(rgb[0]) && rgb[0] > 0.5f);
+        if (prev >= 0.0f) {
+            float step = fabsf(rgb[0] - prev);
+            if (step > max_step) {
+                max_step = step;
+            }
+        }
+        prev = rgb[0];
+    }
+    assert(max_step < 0.01f);
+    printf("softbox_onb_continuity OK (max_step=%.6f)\n", max_step);
+}
+
+static void test_turned_rim_light_anchors(void) {
+    const int W = 64, H = 64;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    umber_ref_material mat = umber_ref_default_material();
+    mat.transmission = 0.0f;
+    mat.base_colour[0] = 0.0f;
+    mat.base_colour[1] = 0.0f;
+    mat.base_colour[2] = 0.0f;
+    mat.base_colour[3] = 1.0f;
+    mat.studio_gain = 0.0f;
+    mat.ior = 1.0f;
+    mat.dither = 0.0f;
+    mat.rim_light_width = 4.0f;
+    mat.rim_light_angle = 0.0f;
+    mat.rim_light_tail = 0.0f;
+    mat.rim_light_colour[0] = 1.0f;
+    mat.rim_light_colour[1] = 0.0f;
+    mat.rim_light_colour[2] = 0.0f;
+    mat.rim_light_colour[3] = 1.0f;
+    mat.rim_light_colour2[0] = 0.0f;
+    mat.rim_light_colour2[1] = 0.0f;
+    mat.rim_light_colour2[2] = 1.0f;
+    mat.rim_light_colour2[3] = 1.0f;
+
+    /* 1. turned=true, turn_angle=0 must be bit-identical to turned=false for both anchors. */
+    umber_ref_placement p_off = {
+        .box = {8.0f, 8.0f, 24.0f, 24.0f},
+        .radii = {4.0f, 4.0f, 4.0f, 4.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    umber_ref_placement p_zero = p_off;
+    p_zero.turned = true;
+    p_zero.turn_angle = 0.0f;
+    p_zero.turn_pivot[0] = 20.0f;
+    p_zero.turn_pivot[1] = 20.0f;
+
+    uint8_t *a = calloc(sz, 1);
+    uint8_t *b = calloc(sz, 1);
+    assert(a != NULL && b != NULL);
+    umber_ref_light_anchor anchors[2] = {UMBER_REF_ANCHOR_SCREEN, UMBER_REF_ANCHOR_ELEMENT};
+    for (int ai = 0; ai < 2; ai++) {
+        mat.light_anchor = anchors[ai];
+        memset(a, 0, sz);
+        memset(b, 0, sz);
+        assert(umber_ref_composite_rgba8(a, W, H, NULL, &mat, NULL, &p_off, false) == 1);
+        assert(umber_ref_composite_rgba8(b, W, H, NULL, &mat, NULL, &p_zero, false) == 1);
+        assert(memcmp(a, b, sz) == 0);
+    }
+
+    /* 2. Quarter-turn (90 deg CW): screen anchor stays fixed left->right; element anchor rotates top->bottom. */
+    umber_ref_placement p_qtr = {
+        .box = {4.0f, 4.0f, 56.0f, 56.0f},
+        .radii = {4.0f, 4.0f, 4.0f, 4.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+        .turned = true,
+        .turn_angle = 90.0f,
+        .turn_pivot = {32.0f, 32.0f},
+    };
+    mat.light_anchor = UMBER_REF_ANCHOR_SCREEN;
+    memset(a, 0, sz);
+    assert(umber_ref_composite_rgba8(a, W, H, NULL, &mat, NULL, &p_qtr, false) == 1);
+    const uint8_t *sc_left = &a[(size_t)(32 * W + 5) * 4];
+    const uint8_t *sc_right = &a[(size_t)(32 * W + 58) * 4];
+    const uint8_t *sc_top = &a[(size_t)(5 * W + 32) * 4];
+    assert(sc_left[0] > sc_left[2] + 100 && sc_right[2] > sc_right[0] + 150 && sc_top[2] > sc_top[0] + 150);
+
+    mat.light_anchor = UMBER_REF_ANCHOR_ELEMENT;
+    memset(b, 0, sz);
+    assert(umber_ref_composite_rgba8(b, W, H, NULL, &mat, NULL, &p_qtr, false) == 1);
+    const uint8_t *el_top = &b[(size_t)(5 * W + 32) * 4];
+    const uint8_t *el_bot = &b[(size_t)(58 * W + 32) * 4];
+    const uint8_t *el_left = &b[(size_t)(32 * W + 5) * 4];
+    assert(el_top[0] > el_top[2] + 150 && el_bot[2] > el_bot[0] + 150 && el_left[2] > el_left[0] + 150);
+
+    free(a);
+    free(b);
+    printf("turned_rim_light_anchors OK\n");
+}
+
+static void test_emission_glow_premul_and_fold(void) {
+    const int W = 64, H = 64;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    /* 1. Glow over clear (0,0,0,0) target must maintain premultiplied A >= max(R, G, B) everywhere. */
+    umber_ref_material mat = umber_ref_default_material();
+    mat.transmission = 0.0f;
+    mat.base_colour[0] = 0.0f;
+    mat.base_colour[1] = 0.0f;
+    mat.base_colour[2] = 0.0f;
+    mat.base_colour[3] = 0.0f;
+    mat.studio_gain = 0.0f;
+    mat.ior = 1.0f;
+    mat.emission[0] = 1.0f;
+    mat.emission[1] = 0.25f;
+    mat.emission[2] = 0.0f;
+    mat.emission[3] = 0.9f;
+    mat.emission_glow = 12.0f;
+    mat.dither = 0.0f;
+    umber_ref_placement place = {
+        .box = {16.0f, 16.0f, 32.0f, 32.0f},
+        .radii = {6.0f, 6.0f, 6.0f, 6.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    uint8_t *clear_dst = calloc(sz, 1);
+    assert(clear_dst != NULL);
+    assert(umber_ref_composite_rgba8(clear_dst, W, H, NULL, &mat, NULL, &place, false) == 1);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        const uint8_t *px = &clear_dst[4 * i];
+        assert(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+    }
+    const uint8_t *outer_glow = &clear_dst[(size_t)(32 * W + 12) * 4];
+    assert(outer_glow[0] > 30 && outer_glow[3] >= outer_glow[0]);
+    free(clear_dst);
+
+    /* 2. Folded silhouette glow: pinched-away notch (box={16,8,32,48}, waist=15, span=8) attenuates properly. */
+    umber_ref_material fmat = mat;
+    fmat.emission[0] = 0.0f;
+    fmat.emission[1] = 1.0f;
+    fmat.emission[2] = 0.0f;
+    fmat.emission[3] = 1.0f;
+    fmat.emission_glow = 8.0f;
+    umber_ref_placement fplace = {
+        .box = {16.0f, 8.0f, 32.0f, 48.0f},
+        .radii = {8.0f, 8.0f, 8.0f, 8.0f},
+        .fold = 32.0f,
+        .waist = 15.0f,
+        .span = 8.0f,
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    uint8_t *fdst = calloc(sz, 1);
+    assert(fdst != NULL);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        fdst[4 * i + 3] = 255;
+    }
+    assert(umber_ref_composite_rgba8(fdst, W, H, NULL, &fmat, NULL, &fplace, false) == 1);
+    uint8_t g_notch = fdst[(size_t)(32 * W + 18) * 4 + 1];
+    uint8_t g_neck = fdst[(size_t)(32 * W + 30) * 4 + 1];
+    uint8_t g_body = fdst[(size_t)(16 * W + 18) * 4 + 1];
+    assert(g_notch < 20 && g_neck > 80 && g_body > 200);
+
+    /* 3. Turned glow (40x12 bar turned 90 deg CW around centre): vertical tips glow, horizontal flanks dim. */
+    umber_ref_placement tplace = {
+        .box = {12.0f, 26.0f, 40.0f, 12.0f},
+        .radii = {4.0f, 4.0f, 4.0f, 4.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+        .turned = true,
+        .turn_angle = 90.0f,
+        .turn_pivot = {32.0f, 32.0f},
+    };
+    memset(fdst, 0, sz);
+    assert(umber_ref_composite_rgba8(fdst, W, H, NULL, &fmat, NULL, &tplace, false) == 1);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        assert(fdst[4 * i + 1] <= fdst[4 * i + 3]);
+    }
+    uint8_t g_top_tip = fdst[(size_t)(14 * W + 32) * 4 + 1];
+    uint8_t g_left_flank = fdst[(size_t)(32 * W + 14) * 4 + 1];
+    assert(g_top_tip > 200 && g_left_flank < 15);
+    free(fdst);
+    printf("emission_glow_premul_and_fold OK (notch=%u, neck=%u, body=%u)\n", g_notch, g_neck, g_body);
+}
+
+static void fill_linear_ramp_bg(uint8_t *rgba, int w, int h) {
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            uint8_t *px = &rgba[(size_t)(y * w + x) * 4];
+            px[0] = (uint8_t)(x * 3 <= 255 ? x * 3 : 255);
+            px[1] = (uint8_t)(y * 3 <= 255 ? y * 3 : 255);
+            px[2] = 64;
+            px[3] = 255;
+        }
+    }
+}
+
+static void test_dome_optical_transport(void) {
+    const int W = 80, H = 80;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    uint8_t *dst = malloc(sz);
+    assert(dst != NULL);
+    umber_ref_material mat = umber_ref_default_material();
+    mat.transmission = 1.0f;
+    mat.frost = 0.0f;
+    mat.rim_band = 0.0f;
+    mat.rim_scatter = 0.0f;
+    mat.bulge = 0.5f;
+    mat.refraction = 8.0f;
+    mat.ior = 1.0f;
+    mat.studio_gain = 0.0f;
+    mat.dither = 0.0f;
+
+    /* 1. Unfolded dome optical transport. */
+    fill_linear_ramp_bg(dst, W, H);
+    umber_ref_placement p_unfold = {
+        .box = {16.0f, 16.0f, 48.0f, 48.0f},
+        .radii = {12.0f, 12.0f, 12.0f, 12.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, NULL, &p_unfold, false) == 1);
+    umber_ref_height_sample hu = umber_ref_eval_height(&mat, &p_unfold, 52.5f, 40.5f);
+    assert(hu.grad_dome[0] < -0.5f);
+    float qx_u = 52.5f + mat.refraction * hu.grad_dome[0];
+    int exp_r_u = (int)lroundf((qx_u - 0.5f) * 3.0f);
+    const uint8_t *pu = &dst[(size_t)(40 * W + 52) * 4];
+    assert(abs((int)pu[0] - exp_r_u) <= 2 && abs((int)pu[0] - 52 * 3) >= 15);
+
+    /* 2. Folded dome optical transport along spine (only fold term drives grad_dome[1]). */
+    fill_linear_ramp_bg(dst, W, H);
+    umber_ref_placement p_fold = {
+        .box = {16.0f, 8.0f, 32.0f, 64.0f},
+        .radii = {16.0f, 16.0f, 16.0f, 16.0f},
+        .fold = 40.0f,
+        .waist = 8.0f,
+        .span = 12.0f,
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, NULL, &p_fold, false) == 1);
+    umber_ref_height_sample hf = umber_ref_eval_height(&mat, &p_fold, 32.5f, 45.5f);
+    assert(fabsf(hf.grad_dome[1]) > 0.3f);
+    float qy_f = 45.5f + mat.refraction * hf.grad_dome[1];
+    int exp_g_f = (int)lroundf((qy_f - 0.5f) * 3.0f);
+    const uint8_t *pf = &dst[(size_t)(45 * W + 32) * 4];
+    assert(abs((int)pf[1] - exp_g_f) <= 2 && abs((int)pf[1] - 45 * 3) >= 10);
+
+    /* 3. 90-degree turned dome: local Y gradient rotates into screen X displacement. */
+    fill_linear_ramp_bg(dst, W, H);
+    umber_ref_placement p_turn = {
+        .box = {16.0f, 24.0f, 48.0f, 32.0f},
+        .radii = {16.0f, 16.0f, 16.0f, 16.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+        .turned = true,
+        .turn_angle = 90.0f,
+        .turn_pivot = {40.0f, 40.0f},
+    };
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &mat, NULL, &p_turn, false) == 1);
+    umber_ref_height_sample ht = umber_ref_eval_height(&mat, &p_turn, 48.5f, 40.5f);
+    assert(fabsf(ht.grad_dome[0]) < 1e-5f && ht.grad_dome[1] > 0.5f);
+    float qx_t = 48.5f - mat.refraction * ht.grad_dome[1];
+    int exp_r_t = (int)lroundf((qx_t - 0.5f) * 3.0f);
+    const uint8_t *pt = &dst[(size_t)(40 * W + 48) * 4];
+    assert(abs((int)pt[0] - exp_r_t) <= 2 && abs((int)pt[0] - 48 * 3) >= 12);
+    assert(abs((int)pt[1] - 40 * 3) <= 2);
+
+    free(dst);
+    printf("dome_optical_transport OK\n");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s CORPUS_DIR\n", argv[0]);
@@ -719,9 +1538,19 @@ int main(int argc, char **argv) {
     test_manifest_and_corpus_parity(argv[1]);
     test_folded_dome_c1();
     test_unequal_corners_edge_gain();
+    test_edge_gain_all_sides_and_short_tangency();
+    test_narrow_fold_silhouette_and_identity();
     test_wide_band_and_sharp_corners();
     test_studio_grazing_and_jacobian();
+    test_softbox_onb_continuity();
     test_copy_only_alpha_and_materials();
+    test_exact_srgb_surface_terms();
+    test_partial_alpha_opaque_over();
+    test_intrinsic_fallback_opaque_invariant();
+    test_tiny_extents_finite();
+    test_turned_rim_light_anchors();
+    test_emission_glow_premul_and_fold();
+    test_dome_optical_transport();
     printf("test_material_ref OK\n");
     return 0;
 }

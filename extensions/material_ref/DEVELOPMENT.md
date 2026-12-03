@@ -47,9 +47,11 @@ local frame (unturning around `turn_pivot` when `turned` is set):
   height is `h_rim(s_rim) = band_eff * [(1 - c)(1 - k^3)/3 + c(1 - k^4)/4]` for `s_rim >= 0`
   (holding unit slope chamfer `h_rim = s_rim` where `s_rim < 0` on sharp corners).
 - **Analytic gradients and whole-side edge gain:** unfolded shapes use analytic `rounded_box`
-  gradients; folded shapes retain normalized implicit finite differences. `edge_gain` tapers rim
-  displacement smoothly over each whole straight side between its corner tangencies weighted by
-  the side normal, leaving specular normals untapered.
+  gradients, and folded shapes use the analytic implicit gradient of `d_box + waist * b(t)` with
+  positive exterior normalized distance clamped to at least `d_box` (`LEGACY_FD_GRAD` selects
+  legacy finite differences). `edge_gain` tapers rim displacement smoothly over all four straight
+  sides between their corner tangency intervals weighted by the squared side normal, leaving
+  specular normals untapered.
 - **Folded squared-distance dome:** with `u0 = dist(p, spine)^2 / rho0^2` measured to the box's
   long-axis centre segment and fold profile `b(t) = (1 - t^2)^2` for `|t| < 1`,
   `u = u0 + alpha * b(t)` and `h_dome = bulge * rho0 * max(1 - u, 0)^2`. The gradient is C1
@@ -74,11 +76,13 @@ local frame (unturning around `turn_pivot` when `turned` is set):
 - **Lowering order (`umber_ref_composite_rgba8`):** captures the backdrop before shadow emission,
   composites elevation shadow, additive emission glow, material surface, and positional rim light
   (matching `UMBER_BORDER_SPECULAR` stops, angle, width, and tail).
-- **Alpha preservation and fallback:** transmissive and opaque materials composite with
-  coverage-weighted destination-alpha preservation (`out = c * S_premul + (1 - c) * D_premul`),
-  matching standard premultiplied OVER on opaque targets while preserving destination alpha on
-  transparent and punched targets. Setting `force_fallback` substitutes `fallback_colour` for
-  transmission while retaining shadow, absorption, specular, and rim light.
+- **Alpha preservation and fallback:** active transmissive panes (`transmission > 0` without
+  fallback or `LEGACY_OVER`) composite with coverage-weighted destination-alpha preservation
+  (`out = c * S_premul + (1 - c) * D_premul`), matching standard premultiplied OVER on opaque
+  targets while preserving destination alpha on transparent and punched targets. Non-transmissive
+  surfaces (including partial-alpha `base_colour`) and opaque fallbacks composite with standard
+  premultiplied OVER. Setting `force_fallback` substitutes opaque `fallback_colour` (forcing
+  alpha to `1`) for transmission while retaining shadow, absorption, specular, and rim light.
 - **Compatibility flags (`umber_ref_compat_flags`):** individual legacy flags isolate wide-band
   unclamped rim, raw corner radii, per-quadrant edge taper, finite-difference unfolded gradients,
   and opaque-alpha OVER compositing; `UMBER_REF_COMPAT_LEGACY_940F6864` enables all five for

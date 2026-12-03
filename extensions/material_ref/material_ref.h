@@ -34,7 +34,7 @@ typedef enum umber_ref_compat_flags {
     UMBER_REF_COMPAT_LEGACY_BAND = 1u << 0, /* allow rim_band > inradius without clamping */
     UMBER_REF_COMPAT_LEGACY_CORNERS = 1u << 1, /* use raw corner radii for rim depth */
     UMBER_REF_COMPAT_LEGACY_TAPER = 1u << 2, /* use per-quadrant straight-edge taper */
-    UMBER_REF_COMPAT_LEGACY_FD_GRAD = 1u << 3, /* use finite-difference rim gradients when unfolded */
+    UMBER_REF_COMPAT_LEGACY_FD_GRAD = 1u << 3, /* use finite-difference gradients for rim and fold */
     UMBER_REF_COMPAT_LEGACY_OVER = 1u << 4, /* use opaque-alpha OVER compositing on lenses */
     UMBER_REF_COMPAT_LEGACY_940F6864 = 0x1Fu, /* exact 940f6864 Liquid Glass parity */
 } umber_ref_compat_flags;
@@ -92,7 +92,7 @@ typedef struct umber_ref_material {
     float studio_gain;
     float elevation; /* virtual height in px for shadows and baseline absorption thickness */
     float bulge; /* size-independent dome slope parameter */
-    float fallback_colour[4];
+    float fallback_colour[4]; /* straight sRGB fallback RGB; alpha ignored (forced opaque) */
     uint32_t compat_flags; /* umber_ref_compat_flags bitmask */
     float dither; /* 1 enables screen-pixel dithering; 0 disables it */
 } umber_ref_material;
@@ -181,7 +181,7 @@ void umber_ref_eval_studio(const umber_ref_material *mat, const umber_ref_studio
                            const umber_ref_placement *place, const float grad[2], float px, float py, float out_rgb[3]);
 
 /* Evaluates one material surface pixel at centre (PX, PY) into premultiplied sRGB RGBA OUT_SRC
- * and coverage weight OUT_COVER (both in [0, 1]). TAKE may be NULL when non-transmissive. */
+ * (before coverage weighting) and coverage weight OUT_COVER (both in [0, 1]). */
 void umber_ref_eval_pixel(const umber_ref_material *mat, const umber_ref_studio *studio,
                           const umber_ref_placement *place, const umber_ref_take *take, float px, float py,
                           float out_src[4], float *out_cover);
