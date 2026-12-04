@@ -201,8 +201,12 @@ breaks, the region around the lens is averaged down by a tent to a texel every `
 largest power of two up to 16 that keeps the blur at least three texels deep), blurred by a
 separable Gaussian across and along, and the pass resumes. The lens composites as an instance like
 any other: its rim bends and scatters what it shows, its blur is drawn more saturated, the tint
-lies over it, and the result is dithered to the 8-bit target. Its region reaches past the lens by a closed-form conservative margin covering its full refraction
-and scatter reach (`ceil(|reach| + scatter)` when `band > 0`), plus the blur's own taps. Setting `umber_lens.rim_curve` in
+lies over it, and the result is dithered to the 8-bit target. Its region reaches past the lens by
+as far as its rim may read there, and by the blur's own taps. The rim reads outward by its reach where
+that is positive; read inward, at a depth `d` inside the edge, it reads `-reach k^2 + scatter k`
+further in, `k = 1 - d / band`, which passes the lens's far side only where the lens is thinner than
+that and `d` together. Each lens's region takes its own such reach; a lens drawn in at a fold, whose
+outline is no box, takes the whole of its reach and scatter. Setting `umber_lens.rim_curve` in
 `(0, 1]` shapes the rim into a curved-edge optical meniscus tapered along straight sides: let
 `local = p - centre` and `inner = max(half_size - min(r_corner, min(half_size.x, half_size.y)), 0)`
 using the quadrant's corner radius `r_corner`; along the longer straight edge (`inner.x >= inner.y`
@@ -283,9 +287,11 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   (`rim_curve`), continuous whole-side `edge_gain` taper across all four sides between optical
   corner tangency points, inward `rim_scatter`, and the C¹ squared-distance spine dome (`bulge`,
   folded cleanly with `waist`/`span`), displacing samples by `q = p + refraction * (disp_rim + grad_dome)`.
-  Non-inverting everyday magnification satisfies `4 * refraction * bulge / rho0 < 1` (positive
-  centre transverse Jacobian `1 - 4 * refraction * bulge / rho0 > 0`); stronger curvature inverts
-  the interior image deliberately. Colour transport and grading currently execute in encoded sRGB
+  For an unfolded dome, non-inverting everyday magnification at the centre satisfies
+  `4 * refraction * bulge / rho0 < 1` (positive centre transverse Jacobian
+  `1 - 4 * refraction * bulge / rho0 > 0`); stronger curvature inverts the interior image
+  deliberately, while folded geometry adds the pinch derivative and rim displacement also alters
+  the sample mapping. Colour transport and grading currently execute in encoded sRGB
   (`vivid` saturation, clamp, `tint` lerp, and screen-pixel dithering) regardless of `frost_space`
   or `UMBER_MATERIAL_FLAG_EXACT`. `UMBER_LENS` lowers onto a legacy-compatibility exact-mode
   transmissive GPU material row preserving `UMBER_STAT_LENS`, legacy Liquid Glass rim/fold
@@ -326,12 +332,15 @@ and studio bytes and is included in `bytes_uploaded` and `umber_record_json`.
 
 Core planning and command intake use `transmission` to select the opaque or glass pipeline, `frost`,
 `refraction`, `rim_band`, `rim_scatter`, `bulge`, and fold parameters to size backdrop takes, and
-placement `backdrop` and `fallbacks` to schedule backdrop capture and fallback spans. The opaque and
-glass shaders actively evaluate `base_colour`, `fallback_colour`, `refraction`, `rim_band`,
-`rim_curve`, `edge_gain`, `rim_scatter`, `bulge`, `vivid`, `tint`, and placement `fold`, `waist`,
-`span`, `opacity`, and `tint` override; placement rim-light overrides and the remaining material and
-`umber_studio` fields are validated and packed into the GPU buffers with the units and ranges below
-without active shader terms yet.
+placement `backdrop` and `fallbacks` to schedule backdrop capture and fallback spans. The opaque
+material shader evaluates shape coverage (including placement `fold`, `waist`, and `span`) and its
+selected colour (`base_colour`, or `fallback_colour` when a transmissive placement falls back with
+`placement.fallbacks == 0`) with placement `opacity` and dithering. The transmissive glass shader
+evaluates shape coverage (including `fold`, `waist`, and `span`), rim displacement (`refraction`,
+`rim_band`, `rim_curve`, `edge_gain`), rim scatter (`rim_scatter`), dome curvature (`bulge`),
+colour grade (`vivid`, `tint`, and placement `tint` override), placement `opacity`, and dithering;
+placement rim-light overrides and the remaining material and `umber_studio` fields are validated
+and packed into the GPU buffers with the units and ranges below without active shader terms yet.
 
 | Group | API field | Scope / default | Contract and units |
 | --- | --- | --- | --- |
@@ -355,7 +364,7 @@ without active shader terms yet.
 | Highlight | `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_width`, `rim_light_angle`, `rim_light_tail` | Material (+ placement override); width `0`, angle `60` deg | Directional rim highlight colours in `[0, 1]`, non-negative width in px, signed angle in clockwise degrees (0 right, 90 down), and `tail` in `[0, 1]` (packed contract; not shaded yet). |
 | Highlight | `studio_gain` | Material; `1` | Non-negative studio light scale factor (packed contract; not shaded yet). |
 | Depth | `elevation` | Material; `0` px | Non-negative virtual height in pixels (packed contract; not shaded yet). |
-| Depth | `bulge` | Material; `0` | Signed finite C¹ squared-distance dome curvature parameter across the interior spine (folded cleanly with `waist`/`span`); non-inverting everyday magnification satisfies `4 * refraction * bulge / rho0 < 1`. |
+| Depth | `bulge` | Material; `0` | Signed finite C¹ squared-distance dome curvature parameter across the interior spine (folded cleanly with `waist`/`span`, evaluated by the glass shader); for an unfolded dome, non-inverting everyday magnification at the centre satisfies `4 * refraction * bulge / rho0 < 1` (folded geometry adds the pinch derivative and rim displacement also alters the sample mapping). |
 | Fallback | `fallback_colour[4]` | Material; `(0.9, 0.9, 0.92, 1)` | Opaque straight sRGB RGB in `[0, 1]` rendered when a transmissive placement falls back with `placement.fallbacks == 0`. |
 | Placement | `fold`, `waist`, `span` | Placement only; `0` | Horizontal pinch around row `fold` with depth `waist` and half-span `span` in pixels; active only when all three are finite with `waist > 0` and `span > 0`. |
 | Placement | `backdrop`, `opacity`, `fallbacks`, `flags` | Placement only; `opacity = 1` | Command-stream backdrop capture point, opacity clamped to `[0, 1]` (non-finite -> `0`), optional scoped fallback command count, and override bitmask. |
