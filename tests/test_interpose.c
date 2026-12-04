@@ -390,7 +390,22 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
     return r;
 }
 
+static bool track_elevation_resources;
+static unsigned elevation_float_images, elevation_blits;
+
+VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst,
+                                          VkImageLayout dst_layout, uint32_t count, const VkImageBlit *regions,
+                                          VkFilter filter) {
+    if (track_elevation_resources) {
+        elevation_blits++;
+    }
+    REAL(vkCmdBlitImage)(cmd, src, src_layout, dst, dst_layout, count, regions, filter);
+}
+
 VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAllocationCallbacks *a, VkImage *image) {
+    if (track_elevation_resources && info->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        elevation_float_images++;
+    }
     if ((track_create_image_width != 0 && info->extent.width == track_create_image_width) ||
         (track_create_image_height != 0 && info->extent.height == track_create_image_height)) {
         tracked_image_creates++;
@@ -6945,8 +6960,8 @@ static void test_material_glow_prepare_and_replay(void) {
         mat.emission[3] = 1.0f;
         mat.emission_glow = 8.0f;
         umber_material_placement pl = umber_default_placement(0);
-        umber_command cmd = {.kind = UMBER_MATERIAL, .element = 1, .x = 16, .y = 16, .w = 32, .h = 32,
-                             .radii = {8, 8, 8, 8}, .ref = 0};
+        umber_command cmd = {
+            .kind = UMBER_MATERIAL, .element = 1, .x = 16, .y = 16, .w = 32, .h = 32, .radii = {8, 8, 8, 8}, .ref = 0};
         umber_frame fr = {.commands = &cmd,
                           .count = 1,
                           .clear = 0xff000000u,
@@ -6983,6 +6998,71 @@ static void test_material_glow_prepare_and_replay(void) {
         umber_close(g);
         umber_backend_close(b);
     }
+}
+
+static void test_elevated_opaque_replay(void) {
+    enum { W = 96, H = 64 };
+    uint8_t before[W * H * 4], after[W * H * 4];
+    umber_studio st = umber_default_studio();
+    st.shadow_dir[0] = 1.0f;
+    st.shadow_dir[1] = 0.0f;
+    st.shadow_blur_scale = 0.5f;
+    st.shadow_alpha = 0.625f;
+    umber_material m = umber_default_material();
+    m.studio_gain = 0.0f;
+    m.elevation = 12.0f;
+    umber_material_placement p = umber_default_placement(0);
+    const umber_command cmds[] = {
+        {.kind = UMBER_MATERIAL, .x = 8, .y = 20, .w = 24, .h = 24, .radii = {4, 4, 4, 4}},
+        {.kind = UMBER_MATERIAL, .x = 48, .y = 20, .w = 24, .h = 24, .radii = {4, 7, 4, 4}},
+    };
+    const umber_frame fr = {.commands = cmds,
+                            .count = 2,
+                            .clear = UINT32_MAX,
+                            .materials = &m,
+                            .material_count = 1,
+                            .placements = &p,
+                            .placement_count = 1,
+                            .studio = &st};
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    for (int paged = 0; paged < 2; paged++) {
+        hide_bindless = paged != 0;
+        elevation_float_images = elevation_blits = 0;
+        track_elevation_resources = true;
+        char why[512] = "";
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g && t);
+        umber_faults(g, UMBER_FAULT_UNDITHERED);
+        umber_recording(g, UMBER_RECORD_KINDS | UMBER_RECORD_PASSES);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, before, sizeof before));
+        assert(rec->kind_instances[UMBER_STAT_SHADOW] == 1 && rec->kind_instances[UMBER_STAT_MATERIAL] == 3);
+        assert(rec->pass_breaks == 0);
+        assert(before[(32 * W + 38) * 4] < 128 && before[(32 * W + 78) * 4] < 128);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, NULL));
+        hide_bindless = !hide_bindless;
+        lose_fence = true;
+        assert(umber_target_read(t, after, sizeof after) && !lose_fence);
+        assert(strstr(umber_vulkan_describe(b), paged ? "textures=bindless" : "textures=paged") != NULL);
+        assert(memcmp(after, before, sizeof before) == 0);
+        assert(elevation_float_images == 0 && elevation_blits == 0);
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        track_elevation_resources = false;
+        hide_bindless = false;
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+    free(rec);
 }
 
 static void test_clear_take_without_blur_pipeline(void) {
@@ -7162,6 +7242,7 @@ int main(int argc, char **argv) {
     test_material_storage_range_limit();
     test_material_storage_range_recovery();
     test_material_glow_prepare_and_replay();
+    test_elevated_opaque_replay();
     test_clear_take_without_blur_pipeline();
     printf("test_interpose OK\n");
     return 0;

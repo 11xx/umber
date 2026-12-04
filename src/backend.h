@@ -49,6 +49,7 @@ enum {
     UMBER_INST_FORCE_FALLBACK = 8,
     UMBER_INST_GLASS = 16,
     UMBER_INST_GLOW = 64,
+    UMBER_INST_SHADOW = 128,
 };
 
 /* Packed GPU material row (12 float4/uint4 rows = 192 bytes; matches GpuMaterial in shapes.slang). */

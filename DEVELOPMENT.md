@@ -454,8 +454,17 @@ Fresnel studio softbox and ambient lighting (`metallic`, `studio_gain`, `roughne
 (`rim_light_*` and placement rim-light overrides), placement `opacity`, and dithering; the
 transmissive glass shader additionally evaluates rim displacement (`refraction`, `edge_gain`), rim
 scatter (`rim_scatter`), and colour grading (`vivid`, `tint`, and placement `tint` override). The
-`umber_studio` elevation shadow fields (`shadow_dir`, `shadow_blur_scale`, `shadow_alpha`) remain
-validated and packed into the GPU studio buffer without active elevation shadow emission yet.
+`umber_studio` elevation shadow fields (`shadow_dir`, `shadow_blur_scale`, `shadow_alpha`) control
+a premultiplied black shadow for positive elevation. The direction times elevation offsets the
+shadow in screen space, and the blur diameter is at least one pixel. Placement opacity multiplies
+the studio shadow alpha.
+
+A material emits its shadow after its backdrop take and before its glow and surface. Subsequent
+takes can see the shadow. Intrinsic fallback emits the shadow, while a scoped fallback span
+supplies its own drawing. The shadow quad is clipped independently of the surface. Simple
+unturned, uniform-radius outlines with precise shifted origins reuse the rounded-box shadow
+pipeline. Other outlines use the opaque material pipeline to evaluate the shifted silhouette.
+Both paths blend over the target and are excluded from opaque occlusion.
 
 | Group | API field | Scope / default | Contract and units |
 | --- | --- | --- | --- |
@@ -479,7 +488,7 @@ validated and packed into the GPU studio buffer without active elevation shadow 
 | Highlight | `light_anchor` | Material; `UMBER_ANCHOR_SCREEN` | Light anchor enum (`UMBER_ANCHOR_SCREEN` anchors studio parallax and rim light to the viewport; `UMBER_ANCHOR_ELEMENT` or `UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT` anchors both to the element box). |
 | Highlight | `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_width`, `rim_light_angle`, `rim_light_tail` | Material (+ placement override); width `0`, angle `60` deg | Directional specular rim highlight colours in `[0, 1]`, non-negative width in px, signed angle in clockwise degrees (0 right, 90 down), and `tail` in `[0, 1]`, composited `OVER` the shaded surface. |
 | Highlight | `studio_gain` | Material; `1` | Non-negative studio light and diffuse-environment scale factor (`0` disables studio lighting). |
-| Depth | `elevation` | Material; `0` px | Non-negative virtual height in pixels added to positive heightfield thickness for Beer-Lambert optical absorption (studio elevation shadows are packed without active emission yet). |
+| Depth | `elevation` | Material; `0` px | Non-negative virtual height in pixels added to positive heightfield thickness for Beer-Lambert optical absorption and used to scale the studio shadow offset and blur. |
 | Depth | `bulge` | Material; `0` | Signed finite C¹ squared-distance dome curvature parameter across the interior spine (folded cleanly with `waist`/`span`, driving both glass refraction and studio surface normals); for an unfolded dome, non-inverting everyday magnification at the centre satisfies `4 * refraction * bulge / rho0 < 1` (folded geometry adds the pinch derivative and rim displacement also alters the sample mapping). |
 | Fallback | `fallback_colour[4]` | Material; `(0.9, 0.9, 0.92, 1)` | Opaque straight sRGB RGB in `[0, 1]` rendered when a transmissive placement falls back with `placement.fallbacks == 0`. |
 | Placement | `fold`, `waist`, `span` | Placement only; `0` | Horizontal pinch around row `fold` with depth `waist` and half-span `span` in pixels; active only when all three are finite with `waist > 0` and `span > 0`. |

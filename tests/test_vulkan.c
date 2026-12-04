@@ -5221,11 +5221,7 @@ static void test_material_studio_lighting(void) {
                 }
                 assert(diff <= 1);
                 umber_command ucmds[3] = {
-                    {.kind = UMBER_FILL,
-                     .element = 1,
-                     .w = (float)W,
-                     .h = (float)H,
-                     .colour = RGBA(36, 48, 64, 255)},
+                    {.kind = UMBER_FILL, .element = 1, .w = (float)W, .h = (float)H, .colour = RGBA(36, 48, 64, 255)},
                     cmds[1],
                     cmds[2],
                 };
@@ -5425,14 +5421,14 @@ static void test_material_studio_lighting(void) {
 
         umber_studio rig4 = rig0;
         rig4.light_count = 4;
-        rig4.lights[0] = (umber_material_light){
-            {-0.45f, -0.35f, 0.80f}, {1.0f, 0.0f, 0.0f}, 0.32f, 0.22f, {1.5f, 0.8f, 0.6f}};
-        rig4.lights[1] = (umber_material_light){
-            {0.50f, -0.30f, 0.78f}, {0.0f, 1.0f, 0.0f}, 0.26f, 0.24f, {0.6f, 1.4f, 0.9f}};
-        rig4.lights[2] = (umber_material_light){
-            {-0.30f, 0.55f, 0.72f}, {0.0f, 0.0f, 0.0f}, 0.28f, 0.18f, {0.7f, 0.9f, 1.6f}};
-        rig4.lights[3] = (umber_material_light){
-            {0.35f, 0.45f, 0.76f}, {-0.6f, 0.8f, 0.0f}, 0.20f, 0.30f, {1.2f, 1.1f, 0.5f}};
+        rig4.lights[0] =
+            (umber_material_light){{-0.45f, -0.35f, 0.80f}, {1.0f, 0.0f, 0.0f}, 0.32f, 0.22f, {1.5f, 0.8f, 0.6f}};
+        rig4.lights[1] =
+            (umber_material_light){{0.50f, -0.30f, 0.78f}, {0.0f, 1.0f, 0.0f}, 0.26f, 0.24f, {0.6f, 1.4f, 0.9f}};
+        rig4.lights[2] =
+            (umber_material_light){{-0.30f, 0.55f, 0.72f}, {0.0f, 0.0f, 0.0f}, 0.28f, 0.18f, {0.7f, 0.9f, 1.6f}};
+        rig4.lights[3] =
+            (umber_material_light){{0.35f, 0.45f, 0.76f}, {-0.6f, 0.8f, 0.0f}, 0.20f, 0.30f, {1.2f, 1.1f, 0.5f}};
         const umber_studio *rigs[2] = {&rig0, &rig4};
         for (int rc = 0; rc < 2; rc++) {
             sfr.studio = rigs[rc];
@@ -5861,14 +5857,7 @@ static void test_material_grazing_and_rim_light(void) {
             bg_cmds[0],
             bg_cmds[1],
             bg_cmds[2],
-            {.kind = UMBER_MATERIAL,
-             .element = 20,
-             .x = 6,
-             .y = 6,
-             .w = 34,
-             .h = 34,
-             .radii = {8, 8, 8, 8},
-             .ref = 0},
+            {.kind = UMBER_MATERIAL, .element = 20, .x = 6, .y = 6, .w = 34, .h = 34, .radii = {8, 8, 8, 8}, .ref = 0},
             {.kind = UMBER_MATERIAL,
              .element = 21,
              .x = 54,
@@ -5960,7 +5949,8 @@ static void test_material_grazing_and_rim_light(void) {
         rpls[1].rim_light_colour2[3] = 0.40f;
         umber_target_capture(t);
         assert(umber_draw(g, t, &rfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
-        assert(rec->pass_breaks == 0 && rec->material_bytes == 2 * sizeof(umber_gpu_material) + sizeof(umber_gpu_studio));
+        assert(rec->pass_breaks == 0 &&
+               rec->material_bytes == 2 * sizeof(umber_gpu_material) + sizeof(umber_gpu_studio));
         {
             umber_ref_material rm = to_ref_material(&rbase, true);
             umber_ref_studio rs = to_ref_studio(&st);
@@ -6114,9 +6104,9 @@ static void test_material_corner_bevel_invariants(void) {
     assert(rec && bg && gpu_a && gpu_b && ref_px && raw_bg);
 
     static const uint32_t colors[N] = {
-        RGBA(255, 0, 0, 255),    RGBA(0, 0, 255, 255),    RGBA(4, 12, 220, 255),   RGBA(0, 210, 0, 255),
+        RGBA(255, 0, 0, 255),     RGBA(0, 0, 255, 255),    RGBA(4, 12, 220, 255),    RGBA(0, 210, 0, 255),
         RGBA(250, 255, 100, 255), RGBA(239, 50, 150, 255), RGBA(250, 210, 128, 255), RGBA(30, 75, 120, 255),
-        RGBA(175, 29, 34, 255),  RGBA(150, 200, 30, 255),
+        RGBA(175, 29, 34, 255),   RGBA(150, 200, 30, 255),
     };
     static const int edges[N + 1] = {0, 14, 25, 36, 45, 50, 61, 74, 89, 104, H};
     umber_command cmds[N + 1];
@@ -6557,11 +6547,22 @@ static void test_material_metallic_and_absorption(void) {
                 umber_material_placement pl = umber_default_placement(0);
                 umber_command cmds[2] = {
                     bg_cmd,
-                    {.kind = UMBER_MATERIAL, .element = 10, .x = 12, .y = 12, .w = 72, .h = 72,
-                     .radii = {14, 14, 14, 14}, .ref = 0},
+                    {.kind = UMBER_MATERIAL,
+                     .element = 10,
+                     .x = 12,
+                     .y = 12,
+                     .w = 72,
+                     .h = 72,
+                     .radii = {14, 14, 14, 14},
+                     .ref = 0},
                 };
-                umber_frame fr = {.commands = cmds, .count = 2, .materials = &m, .material_count = 1,
-                                  .placements = &pl, .placement_count = 1, .studio = &st};
+                umber_frame fr = {.commands = cmds,
+                                  .count = 2,
+                                  .materials = &m,
+                                  .material_count = 1,
+                                  .placements = &pl,
+                                  .placement_count = 1,
+                                  .studio = &st};
                 umber_faults(g, 0);
                 umber_target_capture(t);
                 assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
@@ -6610,11 +6611,22 @@ static void test_material_metallic_and_absorption(void) {
             pl.backdrop = 1;
             umber_command cmds[2] = {
                 bg_cmd,
-                {.kind = UMBER_MATERIAL, .element = 20, .x = 12, .y = 12, .w = 72, .h = 72,
-                 .radii = {14, 14, 14, 14}, .ref = 0},
+                {.kind = UMBER_MATERIAL,
+                 .element = 20,
+                 .x = 12,
+                 .y = 12,
+                 .w = 72,
+                 .h = 72,
+                 .radii = {14, 14, 14, 14},
+                 .ref = 0},
             };
-            umber_frame fr = {.commands = cmds, .count = 2, .materials = &m, .material_count = 1,
-                              .placements = &pl, .placement_count = 1, .studio = &st};
+            umber_frame fr = {.commands = cmds,
+                              .count = 2,
+                              .materials = &m,
+                              .material_count = 1,
+                              .placements = &pl,
+                              .placement_count = 1,
+                              .studio = &st};
             umber_glass_mode(g, is_fb ? UMBER_GLASS_FALLBACK : UMBER_GLASS_FULL);
             umber_faults(g, 0);
             umber_target_capture(t);
@@ -6686,12 +6698,17 @@ static void test_material_emission_and_glow(void) {
         rmat.emission[3] = 1.0f;
         rmat.emission_glow = 8.0f;
         umber_material_placement rpl = umber_default_placement(0);
-        umber_command rcmd = {.kind = UMBER_MATERIAL, .element = 1, .x = 16, .y = 16, .w = 32, .h = 32,
-                              .radii = {8, 8, 8, 8}, .ref = 0};
+        umber_command rcmd = {
+            .kind = UMBER_MATERIAL, .element = 1, .x = 16, .y = 16, .w = 32, .h = 32, .radii = {8, 8, 8, 8}, .ref = 0};
         for (int clear_mode = 0; clear_mode < 2; clear_mode++) {
             uint32_t clear_c = clear_mode == 0 ? RGBA(0, 0, 0, 255) : RGBA(0, 0, 0, 0);
-            umber_frame fr = {.commands = &rcmd, .count = 1, .clear = clear_c, .materials = &rmat,
-                              .material_count = 1, .placements = &rpl, .placement_count = 1};
+            umber_frame fr = {.commands = &rcmd,
+                              .count = 1,
+                              .clear = clear_c,
+                              .materials = &rmat,
+                              .material_count = 1,
+                              .placements = &rpl,
+                              .placement_count = 1};
             umber_target_capture(t);
             assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
             assert_no_lens_passes(rec, true);
@@ -6723,9 +6740,15 @@ static void test_material_emission_and_glow(void) {
         int32_t halo_clip[4] = {49, 16, 15, 32};
         umber_command ccmd = rcmd;
         ccmd.clip = 1;
-        umber_frame cfr = {.commands = &ccmd, .count = 1, .clips = halo_clip, .clip_count = 1,
-                           .clear = RGBA(0, 0, 0, 255), .materials = &rmat, .material_count = 1,
-                           .placements = &rpl, .placement_count = 1};
+        umber_frame cfr = {.commands = &ccmd,
+                           .count = 1,
+                           .clips = halo_clip,
+                           .clip_count = 1,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = &rmat,
+                           .material_count = 1,
+                           .placements = &rpl,
+                           .placement_count = 1};
         umber_target_capture(t);
         assert(umber_draw(g, t, &cfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
         assert_no_lens_passes(rec, true);
@@ -6747,14 +6770,18 @@ static void test_material_emission_and_glow(void) {
         gpl.backdrop = 1;
         umber_command gcmds[2] = {
             {.kind = UMBER_FILL, .element = 1, .x = 8, .y = 8, .w = 48, .h = 6, .colour = RGBA(0, 0, 220, 255)},
-            {.kind = UMBER_MATERIAL, .element = 2, .x = 16, .y = 16, .w = 32, .h = 32,
-             .radii = {8, 8, 8, 8}, .ref = 0},
+            {.kind = UMBER_MATERIAL, .element = 2, .x = 16, .y = 16, .w = 32, .h = 32, .radii = {8, 8, 8, 8}, .ref = 0},
         };
         umber_frame bg_gfr = {.commands = &gcmds[0], .count = 1, .clear = RGBA(0, 0, 0, 255)};
         umber_target_capture(t);
         assert(umber_draw(g, t, &bg_gfr, rec) && umber_finish(g, rec) && umber_target_read(t, base_px, bytes));
-        umber_frame gfr = {.commands = gcmds, .count = 2, .clear = RGBA(0, 0, 0, 255), .materials = &gmat,
-                           .material_count = 1, .placements = &gpl, .placement_count = 1};
+        umber_frame gfr = {.commands = gcmds,
+                           .count = 2,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = &gmat,
+                           .material_count = 1,
+                           .placements = &gpl,
+                           .placement_count = 1};
         umber_glass_mode(g, UMBER_GLASS_FULL);
         umber_target_capture(t);
         assert(umber_draw(g, t, &gfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
@@ -6778,10 +6805,15 @@ static void test_material_emission_and_glow(void) {
         fpl.fold = 32.0f;
         fpl.waist = 15.0f;
         fpl.span = 8.0f;
-        umber_command fcmd = {.kind = UMBER_MATERIAL, .element = 3, .x = 16, .y = 8, .w = 32, .h = 48,
-                              .radii = {8, 8, 8, 8}, .ref = 0};
-        umber_frame ffr = {.commands = &fcmd, .count = 1, .clear = RGBA(0, 0, 0, 255), .materials = &fmat,
-                           .material_count = 1, .placements = &fpl, .placement_count = 1};
+        umber_command fcmd = {
+            .kind = UMBER_MATERIAL, .element = 3, .x = 16, .y = 8, .w = 32, .h = 48, .radii = {8, 8, 8, 8}, .ref = 0};
+        umber_frame ffr = {.commands = &fcmd,
+                           .count = 1,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = &fmat,
+                           .material_count = 1,
+                           .placements = &fpl,
+                           .placement_count = 1};
         umber_target_capture(t);
         assert(umber_draw(g, t, &ffr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
         assert_no_lens_passes(rec, true);
@@ -6803,11 +6835,15 @@ static void test_material_emission_and_glow(void) {
         umber_material_placement tpl = umber_default_placement(0);
         umber_command tcmds[2] = {
             {.kind = UMBER_TURN, .element = 4, .x = 12, .y = 26, .w = 40, .h = 12, .ref = 1, .p = {90.0f}},
-            {.kind = UMBER_MATERIAL, .element = 4, .x = 12, .y = 26, .w = 40, .h = 12,
-             .radii = {4, 4, 4, 4}, .ref = 0},
+            {.kind = UMBER_MATERIAL, .element = 4, .x = 12, .y = 26, .w = 40, .h = 12, .radii = {4, 4, 4, 4}, .ref = 0},
         };
-        umber_frame tfr = {.commands = tcmds, .count = 2, .clear = RGBA(0, 0, 0, 0), .materials = &fmat,
-                           .material_count = 1, .placements = &tpl, .placement_count = 1};
+        umber_frame tfr = {.commands = tcmds,
+                           .count = 2,
+                           .clear = RGBA(0, 0, 0, 0),
+                           .materials = &fmat,
+                           .material_count = 1,
+                           .placements = &tpl,
+                           .placement_count = 1};
         umber_target_capture(t);
         assert(umber_draw(g, t, &tfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
         assert_no_lens_passes(rec, true);
@@ -6832,8 +6868,13 @@ static void test_material_emission_and_glow(void) {
         umber_material bmat = rmat;
         bmat.emission[3] = 3.0f;
         bmat.emission_glow = 6.0f;
-        umber_frame bfr = {.commands = &rcmd, .count = 1, .clear = RGBA(0, 0, 0, 255), .materials = &bmat,
-                           .material_count = 1, .placements = &rpl, .placement_count = 1};
+        umber_frame bfr = {.commands = &rcmd,
+                           .count = 1,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = &bmat,
+                           .material_count = 1,
+                           .placements = &rpl,
+                           .placement_count = 1};
         umber_target_capture(t);
         assert(umber_draw(g, t, &bfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
         memset(ref_px, 0, bytes);
@@ -6862,16 +6903,26 @@ static void test_material_emission_and_glow(void) {
             {.kind = UMBER_FILL, .element = 6, .x = 16, .y = 16, .w = 32, .h = 32, .colour = RGBA(0, 0, 180, 255)},
         };
         umber_glass_mode(g, UMBER_GLASS_FALLBACK);
-        umber_frame fbfr0 = {.commands = &fbcmds[0], .count = 1, .clear = RGBA(0, 0, 0, 255), .materials = &fbmat,
-                             .material_count = 1, .placements = &fbpl[0], .placement_count = 1};
+        umber_frame fbfr0 = {.commands = &fbcmds[0],
+                             .count = 1,
+                             .clear = RGBA(0, 0, 0, 255),
+                             .materials = &fbmat,
+                             .material_count = 1,
+                             .placements = &fbpl[0],
+                             .placement_count = 1};
         umber_target_capture(t);
         assert(umber_draw(g, t, &fbfr0, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
         assert_no_lens_passes(rec, false);
         assert(abs((int)px(gpu_px, W, 49, 32)[0] - 160) <= 1);
 
         fbcmds[0].ref = 1;
-        umber_frame fbfr1 = {.commands = fbcmds, .count = 2, .clear = RGBA(0, 0, 0, 255), .materials = &fbmat,
-                             .material_count = 1, .placements = fbpl, .placement_count = 2};
+        umber_frame fbfr1 = {.commands = fbcmds,
+                             .count = 2,
+                             .clear = RGBA(0, 0, 0, 255),
+                             .materials = &fbmat,
+                             .material_count = 1,
+                             .placements = fbpl,
+                             .placement_count = 2};
         umber_target_capture(t);
         assert(umber_draw(g, t, &fbfr1, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
         assert_no_lens_passes(rec, false);
@@ -6929,10 +6980,16 @@ static void test_material_dither_and_direct_swapchain(void) {
     m.emission[3] = 0.35f;
     m.emission_glow = 6.0f;
     umber_material_placement pl = umber_default_placement(0);
-    umber_command cmd = {.kind = UMBER_MATERIAL, .element = 1, .x = 8, .y = 8, .w = 240, .h = 48,
-                         .radii = {8, 8, 8, 8}, .ref = 0};
-    umber_frame fr = {.commands = &cmd, .count = 1, .clear = RGBA(0, 0, 0, 255), .materials = &m,
-                      .material_count = 1, .placements = &pl, .placement_count = 1, .studio = &st};
+    umber_command cmd = {
+        .kind = UMBER_MATERIAL, .element = 1, .x = 8, .y = 8, .w = 240, .h = 48, .radii = {8, 8, 8, 8}, .ref = 0};
+    umber_frame fr = {.commands = &cmd,
+                      .count = 1,
+                      .clear = RGBA(0, 0, 0, 255),
+                      .materials = &m,
+                      .material_count = 1,
+                      .placements = &pl,
+                      .placement_count = 1,
+                      .studio = &st};
 
     /* Warm up buffers and capture baseline memory; opaque metallic + glow must allocate zero RGBA16F scratch. */
     umber_faults(g, 0);
@@ -6998,8 +7055,13 @@ static void assert_zero_width_fallback_span(umber *g, umber_target *t, umber_rec
         {.kind = UMBER_MATERIAL, .element = 1, .x = 24, .y = 24, .w = 0, .h = 12},
         {.kind = UMBER_FILL, .element = 2, .x = 18, .y = 18, .w = 24, .h = 24, .colour = RGBA(255, 0, 255, 255)},
     };
-    umber_frame fr = {.commands = cmds, .count = 2, .clear = RGBA(0, 0, 0, 255), .materials = &m, .material_count = 1,
-                      .placements = &pl, .placement_count = 1};
+    umber_frame fr = {.commands = cmds,
+                      .count = 2,
+                      .clear = RGBA(0, 0, 0, 255),
+                      .materials = &m,
+                      .material_count = 1,
+                      .placements = &pl,
+                      .placement_count = 1};
     for (int v = 0; v < 3; v++) {
         m.transmission = v > 0 ? 1.0f : 0.0f;
         umber_glass_mode(g, v == 2 ? UMBER_GLASS_FALLBACK : UMBER_GLASS_FULL);
@@ -7033,10 +7095,16 @@ static void assert_extreme_glow_and_absorption(umber *g, umber_target *t, umber_
     gm.studio_gain = 0.0f;
     const float xs[2] = {-9999990.0f, -10000080.0f};
     for (int k = 0; k < 2; k++) {
-        umber_command gc = {.kind = UMBER_MATERIAL, .element = 10, .x = xs[k], .y = 16, .w = 32, .h = 48,
-                            .radii = {7, 15, 10, 3}};
-        umber_frame gfr = {.commands = &gc, .count = 1, .clear = 0, .materials = &gm, .material_count = 1,
-                           .placements = &pl, .placement_count = 1, .studio = &st};
+        umber_command gc = {
+            .kind = UMBER_MATERIAL, .element = 10, .x = xs[k], .y = 16, .w = 32, .h = 48, .radii = {7, 15, 10, 3}};
+        umber_frame gfr = {.commands = &gc,
+                           .count = 1,
+                           .clear = 0,
+                           .materials = &gm,
+                           .material_count = 1,
+                           .placements = &pl,
+                           .placement_count = 1,
+                           .studio = &st};
         umber_target_capture(t);
         assert(umber_draw(g, t, &gfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
         memset(ref_px, 0, bytes);
@@ -7056,8 +7124,14 @@ static void assert_extreme_glow_and_absorption(umber *g, umber_target *t, umber_
     dm.bulge = FLT_MAX;
     dm.absorption[0] = 0.15f;
     umber_command small = {.kind = UMBER_MATERIAL, .element = 11, .x = 31.5f, .y = 39.5f, .w = 2, .h = 2};
-    umber_frame dfr = {.commands = &small, .count = 1, .clear = UINT32_MAX, .materials = &dm, .material_count = 1,
-                       .placements = &pl, .placement_count = 1, .studio = &st};
+    umber_frame dfr = {.commands = &small,
+                       .count = 1,
+                       .clear = UINT32_MAX,
+                       .materials = &dm,
+                       .material_count = 1,
+                       .placements = &pl,
+                       .placement_count = 1,
+                       .studio = &st};
     umber_target_capture(t);
     assert(umber_draw(g, t, &dfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
     memcpy(ref_px, white_px, bytes);
@@ -7084,8 +7158,14 @@ static void assert_extreme_glow_and_absorption(umber *g, umber_target *t, umber_
     bm.absorption[1] = FLT_MAX;
     bm.absorption[2] = 0.05f;
     umber_command box = {.kind = UMBER_MATERIAL, .element = 12, .x = 16, .y = 16, .w = 32, .h = 48};
-    umber_frame bfr = {.commands = &box, .count = 1, .clear = UINT32_MAX, .materials = &bm, .material_count = 1,
-                       .placements = &pl, .placement_count = 1, .studio = &st};
+    umber_frame bfr = {.commands = &box,
+                       .count = 1,
+                       .clear = UINT32_MAX,
+                       .materials = &bm,
+                       .material_count = 1,
+                       .placements = &pl,
+                       .placement_count = 1,
+                       .studio = &st};
     umber_target_capture(t);
     assert(umber_draw(g, t, &bfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
     memcpy(ref_px, white_px, bytes);
@@ -7136,6 +7216,236 @@ static void test_material_surface_edge_regressions(void) {
     printf("mat_surface_edges[%s] OK\n", prof);
 }
 
+enum { SHADOW_W = 64, SHADOW_H = 64, SHADOW_BYTES = SHADOW_W * SHADOW_H * 4 };
+
+static void read_shadow_frame(umber *g, umber_target *t, const umber_frame *fr, umber_record *rec, uint8_t *gpu) {
+    umber_target_capture(t);
+    assert(umber_draw(g, t, fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu, SHADOW_BYTES));
+}
+
+static void ref_shadow_layer(uint8_t *dst, const uint8_t *take, const umber_frame *fr, size_t k, bool fallback,
+                             bool turned) {
+    const umber_command *c = &fr->commands[k];
+    const umber_material_placement *p = &fr->placements[c->ref];
+    umber_ref_material m = to_ref_material(&fr->materials[p->material], false);
+    umber_ref_studio studio = to_ref_studio(fr->studio);
+    umber_ref_placement rp = to_ref_placement(c, p, SHADOW_W, SHADOW_H, fallback);
+    if (turned) {
+        rp.turned = true;
+        rp.turn_angle = fr->commands[k - 1].p[0];
+        rp.turn_pivot[0] = c->x + 0.5f * c->w;
+        rp.turn_pivot[1] = c->y + 0.5f * c->h;
+    }
+    assert(umber_ref_composite_rgba8(dst, SHADOW_W, SHADOW_H, take, &m, &studio, &rp, false) == 1);
+}
+
+static void assert_shadow_parity(umber *g, umber_target *t, umber_record *rec) {
+    umber_studio st = umber_default_studio();
+    st.shadow_dir[0] = 1.5f;
+    st.shadow_dir[1] = 0.625f;
+    st.shadow_blur_scale = 0.75f;
+    st.shadow_alpha = 0.75f;
+    umber_material mats[2] = {umber_default_material(), umber_default_material()};
+    mats[0].studio_gain = 0.0f;
+    mats[0].elevation = 8.0f;
+    mats[0].refraction = 12.0f;
+    mats[0].bulge = 0.4f;
+    mats[0].rim_band = 7.0f;
+    mats[0].edge_gain = 4.0f;
+    mats[1] = mats[0];
+    mats[1].transmission = 1.0f;
+    mats[1].elevation = 0.0f;
+    umber_material_placement pls[2] = {umber_default_placement(0), umber_default_placement(1)};
+    pls[0].backdrop = 2;
+    pls[1].backdrop = 3;
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .w = SHADOW_W, .h = SHADOW_H, .colour = UINT32_MAX},
+        {.kind = UMBER_TURN, .x = 12, .y = 13, .w = 24, .h = 32, .ref = 1},
+        {.kind = UMBER_MATERIAL, .x = 12, .y = 13, .w = 24, .h = 32, .radii = {5.5f, 5.5f, 5.5f, 5.5f}},
+        {.kind = UMBER_MATERIAL, .x = 33, .y = 17, .w = 25, .h = 31, .radii = {4, 4, 4, 4}, .ref = 1},
+    };
+    umber_frame fr = {.commands = cmds,
+                      .count = 3,
+                      .materials = mats,
+                      .material_count = 2,
+                      .placements = pls,
+                      .placement_count = 2,
+                      .studio = &st};
+    uint8_t white[SHADOW_BYTES], gpu[SHADOW_BYTES], ref[SHADOW_BYTES], first[SHADOW_BYTES], wrong[SHADOW_BYTES];
+    memset(white, 255, sizeof white);
+    for (int glass = 0; glass <= 1; glass++) {
+        mats[0].transmission = (float)glass;
+        for (int shape = 0; shape < (glass ? 3 : 4); shape++) {
+            cmds[1].p[0] = shape == 3 ? 90.0f : 0.0f;
+            cmds[1].ref = shape == 3 ? 1u : 0u;
+            cmds[2].radii[1] = shape == 1 ? 10.0f : 5.5f;
+            pls[0].fold = 28.0f;
+            pls[0].span = 9.0f;
+            pls[0].waist = shape == 2 ? 7.0f : 0.0f;
+            pls[0].opacity = shape == 2 ? 0.625f : 1.0f;
+            read_shadow_frame(g, t, &fr, rec, gpu);
+            memcpy(ref, white, sizeof ref);
+            ref_shadow_layer(ref, white, &fr, 2, false, shape == 3);
+            int diff = max_rgba_diff(ref, gpu, sizeof ref);
+            if (diff > 1) {
+                fprintf(stderr, "Shadow parity glass=%d shape=%d diff=%d\n", glass, shape, diff);
+            }
+            assert(diff <= 1);
+            assert(rec->kind_instances[UMBER_STAT_SHADOW] == (shape == 0 ? 1u : 0u));
+            assert(rec->kind_instances[UMBER_STAT_MATERIAL] == (shape == 0 ? 1u : 2u));
+            if (glass && shape == 0) {
+                memcpy(first, ref, sizeof first);
+                umber_material saved = mats[0];
+                mats[0].transmission = 0.0f;
+                mats[0].base_colour[3] = 0.0f;
+                memcpy(wrong, white, sizeof wrong);
+                ref_shadow_layer(wrong, NULL, &fr, 2, false, false);
+                mats[0] = saved;
+                memcpy(ref, white, sizeof ref);
+                ref_shadow_layer(ref, wrong, &fr, 2, false, false);
+                assert(max_rgba_diff(first, ref, sizeof ref) > 8);
+                memcpy(ref, first, sizeof ref);
+                fr.count = 4;
+                read_shadow_frame(g, t, &fr, rec, gpu);
+                assert(rec->lenses == 2);
+                ref_shadow_layer(ref, first, &fr, 3, false, false);
+                assert(max_rgba_diff(gpu, ref, sizeof ref) <= 1);
+                ref_shadow_layer(first, white, &fr, 3, false, false);
+                assert(max_rgba_diff(ref, first, sizeof ref) > 8);
+                fr.count = 3;
+            }
+        }
+    }
+}
+
+static void assert_shadow_edges(umber *g, umber_target *t, umber_record *rec) {
+    umber_material m = umber_default_material();
+    m.studio_gain = 0.0f;
+    m.elevation = 8.0f;
+    umber_material_placement pl = umber_default_placement(0);
+    umber_studio st = umber_default_studio();
+    st.shadow_dir[0] = -2.0f;
+    st.shadow_dir[1] = 0.0f;
+    st.shadow_alpha = 0.5f;
+    const int32_t clip[] = {0, 0, SHADOW_W, SHADOW_H};
+    umber_command cmds[] = {
+        {.kind = UMBER_MATERIAL, .clip = 1, .x = 66, .y = 16, .w = 24, .h = 32, .radii = {3, 3, 3, 3}},
+        {.kind = UMBER_FILL, .x = 12, .y = 12, .w = 25, .h = 26, .colour = UINT32_MAX},
+    };
+    umber_frame fr = {.commands = cmds,
+                      .count = 1,
+                      .clear = UINT32_MAX,
+                      .materials = &m,
+                      .material_count = 1,
+                      .placements = &pl,
+                      .placement_count = 1,
+                      .studio = &st};
+    fr.clips = clip;
+    fr.clip_count = 1;
+    uint8_t gpu[SHADOW_BYTES], ref[SHADOW_BYTES];
+    read_shadow_frame(g, t, &fr, rec, gpu);
+    memset(ref, 255, sizeof ref);
+    ref_shadow_layer(ref, NULL, &fr, 0, false, false);
+    assert(max_rgba_diff(gpu, ref, sizeof ref) <= 1);
+    assert(rec->kind_instances[UMBER_STAT_SHADOW] == 1 && rec->material_bytes == 0);
+    assert(px(gpu, SHADOW_W, 58, 32)[0] < 160);
+
+    cmds[0].x = 12;
+    m.transmission = 1.0f;
+    umber_glass_mode(g, UMBER_GLASS_FALLBACK);
+    read_shadow_frame(g, t, &fr, rec, gpu);
+    memset(ref, 255, sizeof ref);
+    ref_shadow_layer(ref, NULL, &fr, 0, true, false);
+    assert(max_rgba_diff(gpu, ref, sizeof ref) <= 1);
+    pl.fallbacks = 1;
+    fr.count = 2;
+    read_shadow_frame(g, t, &fr, rec, gpu);
+    assert(rec->kind_instances[UMBER_STAT_SHADOW] == 0 && rec->kind_instances[UMBER_STAT_MATERIAL] == 0);
+    for (size_t j = 0; j < sizeof gpu; j++) {
+        assert(gpu[j] == 255);
+    }
+
+    m.transmission = 0.0f;
+    m.elevation = FLT_MAX;
+    pl.fallbacks = 0;
+    fr.count = 1;
+    cmds[0].radii[1] = 6.0f;
+    for (int mode = 0; mode < 4; mode++) {
+        st.shadow_dir[0] = mode == 3 ? 2.0f : 0.45f;
+        st.shadow_dir[1] = 0.55f;
+        st.shadow_blur_scale = mode == 2 ? 2.0f : 0.8f;
+        pl.fold = 30.0f;
+        pl.span = 9.0f;
+        pl.waist = mode == 1 ? 6.0f : 0.0f;
+        read_shadow_frame(g, t, &fr, rec, gpu);
+        memset(ref, 255, sizeof ref);
+        ref_shadow_layer(ref, NULL, &fr, 0, false, false);
+        assert(max_rgba_diff(gpu, ref, sizeof ref) <= 1);
+        assert(rec->kind_instances[UMBER_STAT_MATERIAL] == (mode == 3 ? 1u : 2u));
+    }
+}
+
+static void assert_shadow_over_fill(umber *g, umber_target *t, umber_record *rec) {
+    umber_studio st = umber_default_studio();
+    st.shadow_dir[0] = 1.5f;
+    st.shadow_dir[1] = 0.0f;
+    st.shadow_alpha = 0.5f;
+    st.shadow_blur_scale = 0.75f;
+    umber_material m = umber_default_material();
+    m.studio_gain = 0.0f;
+    m.elevation = 12.0f;
+    umber_material_placement p = umber_default_placement(0);
+    const umber_command cmds[] = {
+        {.kind = UMBER_FILL, .x = 4, .y = 4, .w = 56, .h = 56, .colour = RGBA(80, 160, 240, 255)},
+        {.kind = UMBER_MATERIAL, .x = 12, .y = 14, .w = 24, .h = 32, .radii = {2, 6, 8, 3}},
+        {.kind = UMBER_FILL, .x = 48, .y = 15, .w = 6, .h = 36, .colour = UINT32_MAX},
+    };
+    umber_frame fr = {.commands = cmds,
+                      .count = 1,
+                      .clear = UINT32_MAX,
+                      .materials = &m,
+                      .material_count = 1,
+                      .placements = &p,
+                      .placement_count = 1,
+                      .studio = &st};
+    uint8_t gpu[SHADOW_BYTES], ref[SHADOW_BYTES];
+    read_shadow_frame(g, t, &fr, rec, ref);
+    fr.count = 3;
+    ref_shadow_layer(ref, NULL, &fr, 1, false, false);
+    for (int y = 15; y < 51; y++) {
+        memset(&ref[(y * SHADOW_W + 48) * 4], 255, 6 * 4);
+    }
+    read_shadow_frame(g, t, &fr, rec, gpu);
+    assert(max_rgba_diff(gpu, ref, sizeof ref) <= 1);
+    const uint8_t *shadow = px(gpu, SHADOW_W, 42, 30);
+    assert(shadow[0] > 30 && shadow[0] < 60 && shadow[3] == 255);
+}
+
+static void test_material_elevation_shadows(void) {
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    char why[256] = "";
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, SHADOW_W, SHADOW_H, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g && t && rec);
+    umber_recording(g, UMBER_RECORD_KINDS | UMBER_RECORD_LENSES);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    assert_shadow_parity(g, t, rec);
+    assert_shadow_edges(g, t, rec);
+    assert_shadow_over_fill(g, t, rec);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -7171,6 +7481,7 @@ int main(int argc, char **argv) {
     test_material_emission_and_glow();
     test_material_dither_and_direct_swapchain();
     test_material_surface_edge_regressions();
+    test_material_elevation_shadows();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
@@ -7209,6 +7520,7 @@ int main(int argc, char **argv) {
     test_material_emission_and_glow();
     test_material_dither_and_direct_swapchain();
     test_material_surface_edge_regressions();
+    test_material_elevation_shadows();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();

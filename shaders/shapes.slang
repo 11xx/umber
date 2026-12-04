@@ -466,6 +466,19 @@ float4 fragment_main(Out input) : SV_Target {
 }
 #endif
 
+static const uint INST_SHADOW = 128;
+
+float safe_hypot(float2 v) {
+    float m = max(abs(v.x), abs(v.y));
+    return m > 0.0 ? m * length(v / m) : 0.0;
+}
+
+float rounded_box_safe(float2 local, float2 half_size, float4 radii) {
+    float r = local.x < 0.0 ? (local.y < 0.0 ? radii.x : radii.w) : (local.y < 0.0 ? radii.y : radii.z);
+    float2 q = abs(local) - half_size + r;
+    return safe_hypot(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
 // Analytic signed distance and outward unit gradient of a rounded box.
 void rounded_box_grad(float2 local, float2 half_size, float4 radii, out float out_d, out float2 out_g) {
     float rho0 = max(min(half_size.x, half_size.y), 0.0);
@@ -474,9 +487,17 @@ void rounded_box_grad(float2 local, float2 half_size, float4 radii, out float ou
     float2 s = float2(local.x < 0.0 ? -1.0 : 1.0, local.y < 0.0 ? -1.0 : 1.0);
     float2 q = abs(local) - half_size + r;
     if (q.x > 0.0 && q.y > 0.0) {
-        float len = length(q);
-        out_d = len - r;
-        out_g = len > 1e-7 ? s * (q / len) : s * 0.70710678;
+        float m = max(q.x, q.y);
+        if (m > 1e18) {
+            float2 unit_scale = q / m;
+            float len = length(unit_scale);
+            out_d = m * len - r;
+            out_g = s * (unit_scale / len);
+        } else {
+            float len = length(q);
+            out_d = len - r;
+            out_g = len > 1e-7 ? s * (q / len) : s * 0.70710678;
+        }
     } else if (q.x > q.y) {
         out_d = q.x - r;
         out_g = float2(s.x, 0.0);
@@ -1064,6 +1085,8 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
         } else if (exterior_mode == 1) {
             float d_ext = folded_exterior_dist_aa(p, centre, half_size, radii, fold_info);
             out_d = d_ext < 1e8 ? d_ext : 1.0;
+        } else if (d_box >= 1e8) {
+            out_d = max(d_norm, d_box);
         } else {
             float d_ext = folded_exterior_dist_glow(p, centre, half_size, radii, fold_info);
             out_d = d_ext < 1e8 ? d_ext : max(d_norm, d_box);
@@ -1654,11 +1677,53 @@ float4 eval_rim_light(GpuMaterial m, Instance i, Out input, float2 p, float2 cen
     return float4(col.rgb * rim_a, rim_a);
 }
 
+float4 eval_material_shadow(GpuMaterial m, Instance i, Out input) {
+    float elev = m.depth_rim.x;
+    float sa_base = clamp(studio.lights[0].radiance.w * clamp(i.c0.w, 0.0, 1.0), 0.0, 1.0);
+    float2 offset = float2(studio.ambient_zenith.w, studio.ambient_horizon.w) * elev;
+    if (!(abs(offset.x) <= 3.402823466e38 && abs(offset.y) <= 3.402823466e38)) {
+        return float4(0.0);
+    }
+    float blur = max(studio.ambient_nadir.w * elev, 1.0);
+    float denom = blur * 0.5 * 1.41421356;
+    float cov = 0.5;
+    if (denom <= 3.402823466e38) {
+        float2 p = input.position.xy - offset;
+        if ((i.meta.w & TURNED) != 0) {
+            float4 t = i.p2;
+            float2 v = p - t.zw;
+            p = t.zw + float2(t.x * v.x + t.y * v.y, t.x * v.y - t.y * v.x);
+        }
+        float2 half_size = 0.5 * i.box.zw;
+        float2 centre = i.box.xy + half_size;
+        float2 local = p - centre;
+        if (!(abs(local.x) <= 3.402823466e38 && abs(local.y) <= 3.402823466e38)) {
+            return float4(0.0);
+        }
+        float4 r_true = clamp(i.radii, float4(0.0), float4(min(half_size.x, half_size.y)));
+        float d;
+        if (i.c0.y > 0.0 && i.c0.z > 0.0) {
+            float2 dummy_u;
+            float dummy_h;
+            bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
+            folded_outline_grad(local, centre, p, half_size, r_true, i.c0, 2, fold_empty, d, dummy_u, dummy_h);
+        } else {
+            d = rounded_box_safe(local, half_size, r_true);
+        }
+        cov = clamp(0.5 - 0.5 * erf_of(d / denom), 0.0, 1.0);
+    }
+    float a = sa_base * cov;
+    return a > 1e-5 ? float4(0.0, 0.0, 0.0, a) : float4(0.0);
+}
+
 // Dedicated opaque/fallback material entry point (zero backdrop bindings).
 [shader("fragment")]
 float4 material_opaque_main(Out input) : SV_Target {
     Instance i = instances[input.index];
     GpuMaterial m = materials[i.meta.w >> 8];
+    if ((i.meta.w & INST_SHADOW) != 0) {
+        return eval_material_shadow(m, i, input);
+    }
     float2 p = shape_pos(i, input);
     float2 centre = i.box.xy + 0.5 * i.box.zw;
     float2 half_size = 0.5 * i.box.zw;

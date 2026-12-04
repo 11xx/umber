@@ -28,7 +28,7 @@ enum {
 };
 
 _Static_assert((UMBER_INST_FOLD_EMPTY & (UMBER_COLOUR_GLYPH | UMBER_TURNED | UMBER_INST_FORCE_FALLBACK |
-                                         UMBER_INST_GLASS | UMBER_INST_GLOW)) == 0 &&
+                                         UMBER_INST_GLASS | UMBER_INST_GLOW | UMBER_INST_SHADOW)) == 0 &&
                    UMBER_INST_FOLD_EMPTY < (1u << 8),
                "UMBER_INST_FOLD_EMPTY must occupy an unused low flag bit in meta[3]");
 
@@ -702,31 +702,23 @@ static void turned_bounds_f64(const turn *t, double x0, double y0, double x1, do
     }
 }
 
-static bool clip_bounds_f64(const umber_command *c, const float clip[4], const turn *turned, double grow,
-                            float out[4]) {
-    if (!isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || !(c->w > 0.0f && c->h > 0.0f) ||
-        !isfinite(grow)) {
+static bool clip_bounds_f64_shifted(const umber_command *c, const float clip[4], const turn *turned, double ox,
+                                    double oy, double grow, float out[4]) {
+    if (!isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || !(c->w > 0.0f && c->h > 0.0f)) {
         return false;
     }
-    double x0 = (double)c->x - grow;
-    double y0 = (double)c->y - grow;
-    double x1 = (double)c->x + (double)c->w + grow;
-    double y1 = (double)c->y + (double)c->h + grow;
-    if (turned != NULL) {
-        double b[4];
-        turned_bounds_f64(turned, x0, y0, x1, y1, b);
-        x0 = b[0];
-        y0 = b[1];
-        x1 = b[2];
-        y1 = b[3];
+    double cx0 = clip[0], cy0 = clip[1], cx1 = clip[2], cy1 = clip[3];
+    if (isfinite(grow)) {
+        double bounds[4] = {(double)c->x - grow, (double)c->y - grow, (double)c->x + c->w + grow,
+                            (double)c->y + c->h + grow};
+        if (turned != NULL) {
+            turned_bounds_f64(turned, bounds[0], bounds[1], bounds[2], bounds[3], bounds);
+        }
+        cx0 = fmax(bounds[0] + ox, cx0);
+        cy0 = fmax(bounds[1] + oy, cy0);
+        cx1 = fmin(bounds[2] + ox, cx1);
+        cy1 = fmin(bounds[3] + oy, cy1);
     }
-    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) {
-        return false;
-    }
-    double cx0 = fmax(x0, (double)clip[0]);
-    double cy0 = fmax(y0, (double)clip[1]);
-    double cx1 = fmin(x1, (double)clip[2]);
-    double cy1 = fmin(y1, (double)clip[3]);
     if (!(cx1 > cx0 && cy1 > cy0)) {
         return false;
     }
@@ -737,6 +729,11 @@ static bool clip_bounds_f64(const umber_command *c, const float clip[4], const t
         out[3] = (float)ceil(cy1);
     }
     return true;
+}
+
+static bool clip_bounds_f64(const umber_command *c, const float clip[4], const turn *turned, double grow,
+                            float out[4]) {
+    return isfinite(grow) && clip_bounds_f64_shifted(c, clip, turned, 0.0, 0.0, grow, out);
 }
 
 static bool shape_visible_in_clip_grown(const umber_command *c, const float clip[4], const turn *turned, double grow) {
@@ -1640,9 +1637,10 @@ static bool folded_shape_empty_f64(const umber_command *c, float fold_f, float w
 }
 
 static intake_status emit_material_instance(umber *g, const umber_command *c, const float clip[4], umber_record *r,
-                                            bool own, const turn *turned, double grow, uint32_t mat_idx, uint32_t meta1,
-                                            uint32_t flags, bool folded, const umber_material_placement *p,
-                                            float opacity, const int32_t *take_region) {
+                                            bool own, const turn *turned, const float q[4], uint32_t mat_idx,
+                                            uint32_t meta1, uint32_t flags, bool folded,
+                                            const umber_material_placement *p, float opacity,
+                                            const int32_t *take_region) {
     umber_instance *i = instance(g);
     if (i == NULL) {
         return starved(g, "instances");
@@ -1676,8 +1674,7 @@ static intake_status emit_material_instance(umber *g, const umber_command *c, co
         i->p2[3] = turned->cy;
         i->meta[3] |= UMBER_TURNED;
     }
-    float q[4];
-    if (!clip_bounds_f64(c, clip, turned, grow, q) || !place(i, q[0], q[1], q[2], q[3])) {
+    if (!place(i, q[0], q[1], q[2], q[3])) {
         g->instance_count--;
         return INTAKE_DONE;
     }
@@ -1703,6 +1700,91 @@ static double material_glow_radius(const umber_material *m, float opacity) {
     return glow_grow(glow_r, peak_eff);
 }
 
+typedef struct material_shadow {
+    double ox, oy, blur, alpha;
+    float quad[4];
+} material_shadow;
+
+static umber_studio shadow_studio(const umber_frame *frame) {
+    umber_studio st = frame->studio != NULL ? *frame->studio : umber_default_studio();
+    st.shadow_dir[0] = san_finite(st.shadow_dir[0], 0.0f);
+    st.shadow_dir[1] = san_finite(st.shadow_dir[1], 0.0f);
+    st.shadow_blur_scale = san_nonneg(st.shadow_blur_scale);
+    st.shadow_alpha = san_clamp(st.shadow_alpha, 0.0f, 1.0f, 0.0f);
+    return st;
+}
+
+static bool material_shadow_bounds(const umber_frame *frame, const umber_material *m, const umber_command *c,
+                                   const float clip[4], const turn *turned, float opacity, material_shadow *s) {
+    double elev = san_nonneg(m->elevation);
+    if (!(elev > 0.0)) {
+        return false;
+    }
+    umber_studio st = shadow_studio(frame);
+    s->ox = st.shadow_dir[0] * elev;
+    s->oy = st.shadow_dir[1] * elev;
+    s->blur = fmax(st.shadow_blur_scale * elev, 1.0);
+    s->alpha = san_clamp(st.shadow_alpha * opacity, 0.0f, 1.0f, 0.0f);
+    if (!(s->alpha > 0.0) || !isfinite((float)s->ox) || !isfinite((float)s->oy)) {
+        return false;
+    }
+    double grow = isfinite((float)s->blur) ? glow_grow((float)s->blur, s->alpha) : INFINITY;
+    return clip_bounds_f64_shifted(c, clip, turned, s->ox, s->oy, grow, s->quad);
+}
+
+static bool shadow_shift_precise(float origin, double offset) {
+    double sum = origin + offset;
+    return fabsf(origin) <= 16384.0f && fabs(offset) <= 16384.0 && fabs((float)sum - sum) <= 1e-4 &&
+           fabs((origin + (float)offset) - sum) <= 1e-4;
+}
+
+static bool use_legacy_shadow(const umber_command *c, const material_shadow *s, float *radius) {
+    float rho0 = 0.5f * fminf(c->w, c->h);
+    *radius = fminf(fmaxf(c->radii[0], 0.0f), rho0);
+    for (int k = 1; k < 4; k++) {
+        if (fminf(fmaxf(c->radii[k], 0.0f), rho0) != *radius) {
+            return false;
+        }
+    }
+    return s->blur <= 16384.0 && shadow_shift_precise(c->x, s->ox) && shadow_shift_precise(c->y, s->oy);
+}
+
+static intake_status emit_legacy_shadow(umber *g, const umber_command *c, const float clip[4], umber_record *r,
+                                        bool own, const material_shadow *s, float radius) {
+    umber_instance *i = instance(g);
+    if (i == NULL) {
+        return starved(g, "instances");
+    }
+    g->inst_kinds[g->instance_count - 1] = UMBER_STAT_SHADOW;
+    memcpy(i->clip, clip, sizeof i->clip);
+    i->box[0] = c->x + (float)s->ox;
+    i->box[1] = c->y + (float)s->oy;
+    i->box[2] = c->w;
+    i->box[3] = c->h;
+    i->c0[3] = (float)s->alpha;
+    i->p0[0] = (float)s->blur;
+    i->p0[1] = radius;
+    i->meta[0] = UMBER_I_SHADOW;
+    i->meta[2] = c->element;
+    const float *q = s->quad;
+    if (!place(i, q[0], q[1], q[2], q[3])) {
+        g->instance_count--;
+    } else if (!own) {
+        r->instances++;
+    }
+    return INTAKE_DONE;
+}
+
+static bool resolve_placement_material(umber *g, const umber_frame *frame, const umber_material_placement *p,
+                                       const umber_material *m, uint32_t *mat_idx) {
+    if ((p->flags & (UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE)) != 0) {
+        umber_gpu_material derived;
+        pack_material(m, p, &derived);
+        return append_gpu_material(g, &derived, frame->studio, mat_idx);
+    }
+    return resolve_base_material(g, frame, p->material, mat_idx);
+}
+
 static intake_status take_in_material(umber *g, uint32_t k, const umber_command *c, const float clip[4],
                                       umber_record *r, const umber_frame *frame, const planned *lenses, uint32_t *skip,
                                       bool own, const turn *turned) {
@@ -1719,8 +1801,9 @@ static intake_status take_in_material(umber *g, uint32_t k, const umber_command 
     const turn *eff_turn = transmissive ? NULL : turned;
     bool has_area = c->w > 0.0f && c->h > 0.0f;
     double g_grow = has_area ? material_glow_radius(m, opacity) : 0.0;
-    bool visible = has_area && shape_visible_in_clip(c, clip, eff_turn);
-    bool glow_visible = has_area && g_grow > 0.0 && shape_visible_in_clip_grown(c, clip, eff_turn, g_grow);
+    float surface_q[4], glow_q[4];
+    bool visible = has_area && clip_bounds_f64(c, clip, eff_turn, 1.0, surface_q);
+    bool glow_visible = has_area && g_grow > 0.0 && clip_bounds_f64(c, clip, eff_turn, g_grow, glow_q);
     bool copy_only = transmissive && ((g->faults & UMBER_FAULT_UNBLURRED) != 0 || !(san_nonneg(m->frost) > 0.0f));
     bool has_take = false;
     bool force_fallback = false;
@@ -1749,24 +1832,35 @@ static intake_status take_in_material(umber *g, uint32_t k, const umber_command 
             force_fallback = true;
         }
     }
-    if (!has_area || (!visible && !glow_visible)) {
+    material_shadow shadow;
+    bool shadow_visible = has_area && material_shadow_bounds(frame, m, c, clip, eff_turn, opacity, &shadow);
+    if (!has_area || (!visible && !glow_visible && !shadow_visible)) {
         return INTAKE_DONE;
     }
-    uint32_t mat_idx = 0;
-    if ((p->flags & (UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE)) != 0) {
-        umber_gpu_material derived;
-        pack_material(m, p, &derived);
-        if (!append_gpu_material(g, &derived, frame->studio, &mat_idx)) {
-            return INTAKE_FAILED;
+    bool folded = placement_folded(p);
+    float radius;
+    if (shadow_visible && !folded && eff_turn == NULL && use_legacy_shadow(c, &shadow, &radius)) {
+        intake_status status = emit_legacy_shadow(g, c, clip, r, own, &shadow, radius);
+        if (status != INTAKE_DONE || (!visible && !glow_visible)) {
+            return status;
         }
-    } else if (!resolve_base_material(g, frame, p->material, &mat_idx)) {
+        shadow_visible = false;
+    }
+    uint32_t mat_idx = 0;
+    if (!resolve_placement_material(g, frame, p, m, &mat_idx)) {
         return INTAKE_FAILED;
     }
-    bool folded = placement_folded(p);
     bool fold_empty = folded && folded_shape_empty_f64(c, p->fold, p->waist, p->span);
     uint32_t empty_flag = fold_empty ? UMBER_INST_FOLD_EMPTY : 0u;
+    if (shadow_visible) {
+        intake_status status = emit_material_instance(g, c, clip, r, own, eff_turn, shadow.quad, mat_idx, 0u,
+                                                      UMBER_INST_SHADOW | empty_flag, folded, p, opacity, NULL);
+        if (status != INTAKE_DONE) {
+            return status;
+        }
+    }
     if (glow_visible) {
-        intake_status gs = emit_material_instance(g, c, clip, r, own, eff_turn, g_grow, mat_idx, 0u,
+        intake_status gs = emit_material_instance(g, c, clip, r, own, eff_turn, glow_q, mat_idx, 0u,
                                                   UMBER_INST_GLOW | empty_flag, folded, p, opacity, NULL);
         if (gs != INTAKE_DONE) {
             return gs;
@@ -1778,8 +1872,8 @@ static intake_status take_in_material(umber *g, uint32_t k, const umber_command 
     uint32_t sflags =
         (has_take ? UMBER_INST_GLASS : 0u) | (force_fallback ? UMBER_INST_FORCE_FALLBACK : 0u) | empty_flag;
     const int32_t *region = has_take ? lenses->takes[l].region : NULL;
-    return emit_material_instance(g, c, clip, r, own, eff_turn, 1.0, mat_idx, has_take ? l : 0u, sflags, folded, p,
-                                  opacity, region);
+    return emit_material_instance(g, c, clip, r, own, eff_turn, surface_q, mat_idx, has_take ? l : 0u, sflags, folded,
+                                  p, opacity, region);
 }
 
 static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
@@ -2309,7 +2403,7 @@ static bool extract_occluder(const umber *g, const umber_instance *in, uint8_t k
         }
         break;
     case UMBER_I_MATERIAL: {
-        if ((in->meta[3] & UMBER_INST_GLOW) != 0 || in->c0[3] < 1.0f || in->c0[1] > 0.0f) {
+        if ((in->meta[3] & (UMBER_INST_GLOW | UMBER_INST_SHADOW)) != 0 || in->c0[3] < 1.0f || in->c0[1] > 0.0f) {
             return false;
         }
         bool is_glass = (in->meta[3] & UMBER_INST_GLASS) != 0;
@@ -2521,12 +2615,13 @@ static float best_inscribed_hole(const occ_box *o, const float q[4], float split
 
 static void punch_quad_by_occs(const umber_instance *in, const occ_box *occs, uint32_t occ_count, float pieces[4][4],
                                uint32_t *piece_count) {
-    bool is_glow = in->meta[0] == UMBER_I_MATERIAL && (in->meta[3] & UMBER_INST_GLOW) != 0;
-    float split_cost = (in->meta[0] == UMBER_I_SHADOW || is_glow) ? 1024.0f : 4096.0f;
+    bool has_halo = in->meta[0] == UMBER_I_SHADOW ||
+                    (in->meta[0] == UMBER_I_MATERIAL && (in->meta[3] & (UMBER_INST_GLOW | UMBER_INST_SHADOW)) != 0);
+    float split_cost = has_halo ? 1024.0f : 4096.0f;
     float eff[4];
     memcpy(eff, in->quad, sizeof eff);
-    if (in->meta[0] != UMBER_I_SHADOW && !is_glow && !(in->meta[0] == UMBER_I_MATERIAL && in->c0[1] > 0.0f) &&
-        (in->meta[3] & UMBER_TURNED) == 0 && finite_safe_box(in)) {
+    if (!has_halo && !(in->meta[0] == UMBER_I_MATERIAL && in->c0[1] > 0.0f) && (in->meta[3] & UMBER_TURNED) == 0 &&
+        finite_safe_box(in)) {
         eff[0] = fmaxf(eff[0], floorf(in->box[0]));
         eff[1] = fmaxf(eff[1], floorf(in->box[1]));
         eff[2] = fminf(eff[2], ceilf(in->box[0] + in->box[2]));
