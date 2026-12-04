@@ -4021,8 +4021,8 @@ static void test_material_ablation_rewrite_and_turns(void) {
     umber_autopsy_free(&ireps[0]);
     umber_autopsy_free(&ireps[1]);
 
-    /* 8. UMBER_TURN interaction: opaque material turns under UMBER_TURN; transmissive material is unturned and
-     * dropping transmissive material drops its fallback UMBER_TURN without resurrecting fallback angle. */
+    /* 8. Opaque and transmissive materials follow the enclosing turn. Dropping a transmissive
+     * material discards its fallback turn and preserves the enclosing turn on the trailing fill. */
     umber_command turn_mat_cmds[7] = {
         {.kind = UMBER_TURN, .element = 1, .x = 20, .y = 20, .w = 40, .h = 40, .p = {25.0f}, .ref = 1},
         {.kind = UMBER_MATERIAL, .element = 2, .x = 20, .y = 20, .w = 40, .h = 40, .ref = 0},
@@ -4059,7 +4059,7 @@ static void test_material_ablation_rewrite_and_turns(void) {
         .filter = {.without_elements = &drop99, .without_element_count = 1},
     };
     assert(umber_autopsy_run(g, t, &tmcap, &topts, &rep, why, sizeof why) == 1);
-    assert(m->saw_material_turned && m->saw_material_unturned && m->saw_material_glass);
+    assert(m->saw_material_turned && !m->saw_material_unturned && m->saw_material_glass);
     assert(m->saw_fill_turned && fabsf(m->last_fill_sin - sinf(30.0f * 3.14159265f / 180.0f)) < 1e-4f);
     umber_autopsy_free(&rep);
 
@@ -4308,7 +4308,7 @@ static void test_material_filter_scope_and_rim_cardinality(void) {
     assert(nrf.full.lenses == 0 && nrf.full.lens_fallbacks == 2);
     umber_autopsy_free(&nrf);
 
-    /* 4. Enclosing UMBER_TURN keeps rotating trailing fill when transmissive material gets sentinel. */
+    /* 4. An empty fallback span preserves the enclosing turn on the glass and trailing fill. */
     umber_command tf_cmds[4] = {
         {.kind = UMBER_TURN, .element = 1, .x = 40, .y = 40, .w = 40, .h = 40, .p = {30.0f}, .ref = 3},
         {.kind = UMBER_MATERIAL, .element = 10, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
@@ -4331,7 +4331,7 @@ static void test_material_filter_scope_and_rim_cardinality(void) {
     umber_autopsy_report tr = {0};
     assert(umber_autopsy_run(g, t, &tf_cap, &tf_opts, &tr, why, sizeof why) == 1);
     assert(tr.full.kind_instances[UMBER_STAT_MATERIAL] == 1 && tr.full.kind_instances[UMBER_STAT_FILL] == 1);
-    assert(m->saw_material_glass && m->saw_material_unturned && m->saw_fill_turned);
+    assert(m->saw_material_glass && m->saw_material_turned && !m->saw_material_unturned && m->saw_fill_turned);
     assert(fabsf(m->last_fill_sin - sinf(30.0f * 3.14159265f / 180.0f)) < 1e-4f);
     umber_autopsy_free(&tr);
 
