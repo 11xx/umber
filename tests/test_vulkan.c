@@ -6989,6 +6989,153 @@ static void test_material_dither_and_direct_swapchain(void) {
     printf("mat_dither_direct[%s] dithered_pixels=%d OK\n", prof, changed);
 }
 
+static void assert_zero_width_fallback_span(umber *g, umber_target *t, umber_record *rec, uint8_t *gpu_px, size_t bytes,
+                                            int w) {
+    umber_material m = umber_default_material();
+    umber_material_placement pl = umber_default_placement(0);
+    pl.fallbacks = 1;
+    umber_command cmds[2] = {
+        {.kind = UMBER_MATERIAL, .element = 1, .x = 24, .y = 24, .w = 0, .h = 12},
+        {.kind = UMBER_FILL, .element = 2, .x = 18, .y = 18, .w = 24, .h = 24, .colour = RGBA(255, 0, 255, 255)},
+    };
+    umber_frame fr = {.commands = cmds, .count = 2, .clear = RGBA(0, 0, 0, 255), .materials = &m, .material_count = 1,
+                      .placements = &pl, .placement_count = 1};
+    for (int v = 0; v < 3; v++) {
+        m.transmission = v > 0 ? 1.0f : 0.0f;
+        umber_glass_mode(g, v == 2 ? UMBER_GLASS_FALLBACK : UMBER_GLASS_FULL);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+        const uint8_t *s = px(gpu_px, w, 20, 20);
+        if (v < 2) {
+            assert(s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 255);
+            assert(rec->kind_instances[UMBER_STAT_FILL] == 0 && rec->kind_instances[UMBER_STAT_MATERIAL] == 0);
+        } else {
+            assert(s[0] == 255 && s[1] == 0 && s[2] == 255 && s[3] == 255);
+            assert(rec->kind_instances[UMBER_STAT_FILL] == 1 && rec->kind_instances[UMBER_STAT_MATERIAL] == 0);
+        }
+        assert(rec->lenses == 0);
+    }
+    umber_glass_mode(g, UMBER_GLASS_FULL);
+}
+
+static void assert_extreme_glow_and_absorption(umber *g, umber_target *t, umber_record *rec, uint8_t *gpu_px,
+                                               uint8_t *ref_px, uint8_t *white_px, size_t bytes, int w, int h) {
+    umber_studio st = umber_default_studio();
+    st.shadow_alpha = 0.0f;
+    umber_material_placement pl = umber_default_placement(0);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+    /* Wide distant glow without quad-extent clipping. */
+    umber_material gm = umber_default_material();
+    gm.emission[0] = 1.0f;
+    gm.emission[3] = 20.0f;
+    gm.emission_glow = 8000000.0f;
+    gm.studio_gain = 0.0f;
+    const float xs[2] = {-9999990.0f, -10000080.0f};
+    for (int k = 0; k < 2; k++) {
+        umber_command gc = {.kind = UMBER_MATERIAL, .element = 10, .x = xs[k], .y = 16, .w = 32, .h = 48,
+                            .radii = {7, 15, 10, 3}};
+        umber_frame gfr = {.commands = &gc, .count = 1, .clear = 0, .materials = &gm, .material_count = 1,
+                           .placements = &pl, .placement_count = 1, .studio = &st};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &gfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+        memset(ref_px, 0, bytes);
+        umber_ref_material rm = to_ref_material(&gm, false);
+        umber_ref_placement rp = to_ref_placement(&gc, &pl, w, h, false);
+        assert(umber_ref_composite_rgba8(ref_px, w, h, ref_px, &rm, &((umber_ref_studio){0}), &rp, false) == 1);
+        assert(max_rgba_diff(ref_px, gpu_px, bytes) <= 1);
+        const uint8_t *edge = px(gpu_px, w, 42, 0);
+        assert(abs((int)edge[0] - 99) <= 1 && edge[1] == 0 && edge[2] == 0 && abs((int)edge[3] - 99) <= 1);
+    }
+
+    /* Finite FLT_MAX dome peak and overflow-safe zero-absorption channels. */
+    umber_material dm = umber_default_material();
+    dm.transmission = 1.0f;
+    dm.frost_space = UMBER_FROST_EXACT;
+    dm.studio_gain = 0.0f;
+    dm.bulge = FLT_MAX;
+    dm.absorption[0] = 0.15f;
+    umber_command small = {.kind = UMBER_MATERIAL, .element = 11, .x = 31.5f, .y = 39.5f, .w = 2, .h = 2};
+    umber_frame dfr = {.commands = &small, .count = 1, .clear = UINT32_MAX, .materials = &dm, .material_count = 1,
+                       .placements = &pl, .placement_count = 1, .studio = &st};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &dfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+    memcpy(ref_px, white_px, bytes);
+    umber_ref_material drm = to_ref_material(&dm, false);
+    umber_ref_placement drp = to_ref_placement(&small, &pl, w, h, false);
+    assert(umber_ref_composite_rgba8(ref_px, w, h, white_px, &drm, &((umber_ref_studio){0}), &drp, false) == 1);
+    assert(max_rgba_diff(ref_px, gpu_px, bytes) <= 1);
+    const uint8_t *pk = px(gpu_px, w, 32, 40);
+    assert(pk[0] == 0 && pk[1] == 255 && pk[2] == 255 && pk[3] == 255);
+
+    dm.elevation = FLT_MAX;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &dfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+    pk = px(gpu_px, w, 32, 40);
+    assert(pk[0] == 0 && pk[1] == 255 && pk[2] == 255 && pk[3] == 255);
+
+    /* Unclamped finite Beer-Lambert thickness (bulge 1e35, absorption 1e-32). */
+    umber_material bm = umber_default_material();
+    bm.transmission = 1.0f;
+    bm.frost_space = UMBER_FROST_LINEAR;
+    bm.studio_gain = 0.0f;
+    bm.bulge = 1e35f;
+    bm.absorption[0] = 1e-32f;
+    bm.absorption[1] = FLT_MAX;
+    bm.absorption[2] = 0.05f;
+    umber_command box = {.kind = UMBER_MATERIAL, .element = 12, .x = 16, .y = 16, .w = 32, .h = 48};
+    umber_frame bfr = {.commands = &box, .count = 1, .clear = UINT32_MAX, .materials = &bm, .material_count = 1,
+                       .placements = &pl, .placement_count = 1, .studio = &st};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &bfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+    memcpy(ref_px, white_px, bytes);
+    umber_ref_material brm = to_ref_material(&bm, false);
+    umber_ref_placement brp = to_ref_placement(&box, &pl, w, h, false);
+    assert(umber_ref_composite_rgba8(ref_px, w, h, white_px, &brm, &((umber_ref_studio){0}), &brp, false) == 1);
+    assert(max_rgba_diff(ref_px, gpu_px, bytes) <= 1);
+    const uint8_t *in = px(gpu_px, w, 29, 16);
+    assert(in[0] == 0 && in[1] == 0 && in[2] == 0 && in[3] == 255);
+}
+
+static void test_material_surface_edge_regressions(void) {
+    enum { W = 96, H = 96 };
+    const size_t bytes = (size_t)W * H * 4;
+    uint8_t *gpu_px = malloc(bytes);
+    uint8_t *ref_px = malloc(bytes);
+    uint8_t *white_px = malloc(bytes);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(gpu_px && ref_px && white_px && rec);
+    memset(white_px, 255, bytes);
+    const char *prof = test_profile == NOTE_10 ? "note10" : "vk13";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    for (int hide_dual = 0; hide_dual < 2; hide_dual++) {
+        test_hide_dual_src_blend = hide_dual != 0;
+        char why[256] = "";
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_recording(g, UMBER_RECORD_LENSES | UMBER_RECORD_KINDS);
+        assert_zero_width_fallback_span(g, t, rec, gpu_px, bytes, W);
+        assert_extreme_glow_and_absorption(g, t, rec, gpu_px, ref_px, white_px, bytes, W, H);
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+    test_hide_dual_src_blend = false;
+    free(gpu_px);
+    free(ref_px);
+    free(white_px);
+    free(rec);
+    printf("mat_surface_edges[%s] OK\n", prof);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -7023,6 +7170,7 @@ int main(int argc, char **argv) {
     test_material_metallic_and_absorption();
     test_material_emission_and_glow();
     test_material_dither_and_direct_swapchain();
+    test_material_surface_edge_regressions();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
@@ -7060,6 +7208,7 @@ int main(int argc, char **argv) {
     test_material_metallic_and_absorption();
     test_material_emission_and_glow();
     test_material_dither_and_direct_swapchain();
+    test_material_surface_edge_regressions();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();

@@ -366,12 +366,17 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
     and exact frost modes) and intrinsic `fallback_colour` fallbacks attenuate transmitted linear
     radiance per channel by `exp(-absorption * thick)`, where
     `thick = max(elevation, 0) + max(h_rim + h_dome, 0)` sums virtual elevation with the analytic
-    bevel and dome heightfield thickness (`0` absorption bypasses the thickness exponential cleanly).
+    bevel and dome heightfield thickness. Attenuation covers the entire finite float32 thickness
+    range (`elevation + max(h_rim + h_dome, 0) <= FLT_MAX`) within `<= 1` LSB of
+    `umber_ref_composite_rgba8`, and explicitly short-circuits zero-absorption channels
+    (`absorption[c] <= 0`) to `1.0` so overflowing thickness sums
+    (`elevation + max(h_rim + h_dome, 0) > FLT_MAX`) never trigger IEEE `0 * Inf = NaN`.
   - **Self-emission and analytic outer glow (`emission`, `emission_glow`):** `emission[0..2]`
     (straight sRGB) scaled by linear strength `emission[3]` adds directly in linear surface light.
     When `emission_glow > 0`, `emission[3] > 0`, and `emission[0..2]` is non-black, the core emits
     an analytic outer glow instance (`UMBER_PIPE_MATERIAL_GLOW`, zero backdrop bindings, expanded
-    by an `erf`-tightened radius capped at `ceil(3 * emission_glow) + 1`) immediately before the
+    in IEEE double precision until the Gaussian tail falls below `0.35 / 255` and clipped to the
+    active clip/viewport before quad placement) immediately before the
     material surface (and after any backdrop take, so glass never refracts its own glow; suppressed
     when a transmissive placement falls back to caller-authored `placement.fallbacks > 0` commands).
     The glow shader evaluates the exact rounded-box or folded exterior distance, Gaussian coverage

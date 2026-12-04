@@ -1237,7 +1237,7 @@ float eval_dome_height(float bulge, float2 local, float py, float2 half_size, fl
         return 0.0;
     }
     float h = (bulge * dm) * (rho0 * dm);
-    return abs(h) < 3.4e38 ? h : 0.0;
+    return abs(h) <= 3.402823466e38 ? h : 0.0;
 }
 
 static const uint MAT_FLAG_EXACT = 1;
@@ -1569,16 +1569,24 @@ float3 studio_diffuse_env(float studio_gain) {
     return out_rgb * studio_gain;
 }
 
+float eval_absorption_channel(float a, float elev, float h_pos) {
+    if (!(a > 0.0)) {
+        return 1.0;
+    }
+    float prod = a * elev + a * h_pos;
+    return prod < 88.0 ? exp(-prod) : 0.0;
+}
+
 // Per-channel Beer-Lambert optical attenuation across elevation and positive heightfield thickness.
 float3 eval_absorption_atten(GpuMaterial m, float h_rim, float h_dome) {
     float3 ab = max(m.absorption_glow.xyz, float3(0.0));
     if (ab.r <= 0.0 && ab.g <= 0.0 && ab.b <= 0.0) {
         return float3(1.0);
     }
-    float thick = min(max(m.depth_rim.x, 0.0) + max(h_rim + h_dome, 0.0), 1e30);
-    return float3(ab.r > 0.0 ? exp(-ab.r * thick) : 1.0,
-                  ab.g > 0.0 ? exp(-ab.g * thick) : 1.0,
-                  ab.b > 0.0 ? exp(-ab.b * thick) : 1.0);
+    float elev = max(m.depth_rim.x, 0.0);
+    float h_pos = max(h_rim + h_dome, 0.0);
+    return float3(eval_absorption_channel(ab.r, elev, h_pos), eval_absorption_channel(ab.g, elev, h_pos),
+                  eval_absorption_channel(ab.b, elev, h_pos));
 }
 
 // Unified dielectric/metallic Fresnel, studio reflection, and self-emission shading in linear light.
