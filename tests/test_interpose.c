@@ -6688,10 +6688,53 @@ static void test_material_storage_range_recovery(void) {
     assert(memcmp(original, replayed, sizeof original) == 0);
     umber_vulkan_validation(b, &errors, &warnings);
     assert(errors == 0 && warnings == 0);
-    free(rec);
     umber_target_close(t);
     umber_close(g);
     umber_backend_close(b);
+
+    /* 3. Sole undersized replacement fails only the oversized draw/capture and stays usable for smaller draws. */
+    static const list tight_only = {
+        "tight-only",
+        false,
+        1,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, true, "tight"}},
+    };
+    for (int read_mode = 0; read_mode < 2; read_mode++) {
+        active_list = &initial;
+        b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        g = umber_open(b, NULL, 0, why, sizeof why);
+        t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &f, rec) == 1);
+        if (!read_mode) {
+            umber_target_capture(t);
+        }
+        active_list = &tight_only;
+        lose_fence = true;
+        int ok = read_mode ? umber_target_read(t, replayed, sizeof replayed) : umber_draw(g, t, &f, rec);
+        assert(ok == 0 && !lose_fence && !umber_backend_lost(b));
+        assert(strstr(umber_vulkan_describe(b), "device=tight ") != NULL);
+        if (read_mode) {
+            int cw = 0, ch = 0;
+            assert(umber_target_captured(t, &cw, &ch) == 0);
+        } else {
+            assert(strstr(umber_error(g), "maxStorageBufferRange") != NULL);
+        }
+        umber_frame small = f;
+        small.count = 1;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &small, rec) == 1 && umber_finish(g, rec) == 1 &&
+               umber_target_read(t, replayed, sizeof replayed) == 1);
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_forget_record(g, rec);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+    free(rec);
     track_material_desc_writes = false;
     storage_range_limit_name = NULL;
     storage_range_limit_for_name = 0;

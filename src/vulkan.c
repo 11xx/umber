@@ -2075,7 +2075,8 @@ static void load_cache(vk *v, const VkPhysicalDeviceProperties *props);
 static int make_on_thread(void *data);
 static bool pipelines_ready(vk *v);
 static bool frame_pipelines(vk *v, const umber_plan *plan);
-static bool surviving_pipelines(vk *v, const umber_plan *plan);
+static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_undersized_materials,
+                                bool *saw_undersized_materials);
 
 static uint32_t offered(vk *v, VkPhysicalDevice physical, const char *const *names, uint32_t count) {
     uint32_t n = 0;
@@ -3536,6 +3537,8 @@ typedef struct recovery_plan {
     bool dirty_core;
     bool replan_failed;
     bool cpu_fallback;
+    bool allow_undersized_materials;
+    bool saw_undersized_materials;
 } recovery_plan;
 
 static bool plan_images_fit(vk *v, const umber_plan *plan) {
@@ -3563,6 +3566,20 @@ static bool plan_materials_fit(vk *v, const umber_plan *plan) {
     return false;
 }
 
+static bool check_recovery_materials(vk *v, const umber_plan *plan, bool allow_undersized, bool *saw_undersized) {
+    if (plan_materials_fit(v, plan)) {
+        return true;
+    }
+    if (saw_undersized != NULL) {
+        *saw_undersized = true;
+    }
+    if (allow_undersized) {
+        v->error[0] = '\0';
+        return true;
+    }
+    return false;
+}
+
 static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
     if (rp == NULL || rp->orig == NULL) {
         return true;
@@ -3572,7 +3589,9 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
     /* Once replan has touched core scratch buffers, rp->orig's op/instance pointers are stale. */
     if (!rp->dirty_core && !plan_needs_rebuild(v, plan)) {
         rp->rebuilt_valid = false;
-        return plan_images_fit(v, plan) && plan_materials_fit(v, plan) && frame_pipelines(v, plan);
+        return plan_images_fit(v, plan) &&
+               check_recovery_materials(v, plan, rp->allow_undersized_materials, &rp->saw_undersized_materials) &&
+               frame_pipelines(v, plan);
     }
     if (!plan->replay && plan->replan != NULL) {
         rp->dirty_core = true;
@@ -3587,14 +3606,15 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
             rp->replan_failed = true;
             return false;
         }
-        if (!plan_images_fit(v, &rp->rebuilt) || !plan_materials_fit(v, &rp->rebuilt) ||
+        if (!plan_images_fit(v, &rp->rebuilt) ||
+            !check_recovery_materials(v, &rp->rebuilt, rp->allow_undersized_materials, &rp->saw_undersized_materials) ||
             !frame_pipelines(v, &rp->rebuilt)) {
             return false;
         }
         rp->rebuilt_valid = true;
         return true;
     }
-    return surviving_pipelines(v, plan);
+    return surviving_pipelines(v, plan, rp->allow_undersized_materials, &rp->saw_undersized_materials);
 }
 
 static bool prepare_device_teardown(vk *v) {
@@ -3768,6 +3788,23 @@ static bool recover_candidates(vk *v, enum pick_mode mode, recovery_plan *rp) {
     return opened;
 }
 
+static bool recover_pass(vk *v, enum pick_mode mode, bool was_cpu, const char *why, recovery_plan *rp) {
+    if (rp != NULL) {
+        rp->cpu_fallback = false;
+    }
+    bool opened = recover_candidates(v, mode, rp);
+    if (!opened && !v->abandoned_device && v->cpu_retry && !v->cpu) {
+        if (rp != NULL) {
+            rp->cpu_fallback = !was_cpu;
+        }
+        opened = recover_candidates(v, PICK_CPU_ONLY, rp);
+        if (opened && !was_cpu) {
+            on_the_cpu(v, why);
+        }
+    }
+    return opened;
+}
+
 static bool recover(vk *v, recovery_plan *rp) {
     if (v->unrecoverable || v->abandoned_device) {
         return false;
@@ -3788,17 +3825,13 @@ static bool recover(vk *v, recovery_plan *rp) {
     bool was_cpu = v->device_is_cpu;
     enum pick_mode mode = v->cpu ? PICK_CPU_ONLY : (was_cpu ? PICK_ANY : PICK_GPU_ONLY);
     if (rp != NULL) {
-        rp->cpu_fallback = false;
+        rp->allow_undersized_materials = false;
+        rp->saw_undersized_materials = false;
     }
-    bool opened = recover_candidates(v, mode, rp);
-    if (!opened && !v->abandoned_device && v->cpu_retry && !v->cpu) {
-        if (rp != NULL) {
-            rp->cpu_fallback = !was_cpu;
-        }
-        opened = recover_candidates(v, PICK_CPU_ONLY, rp);
-        if (opened && !was_cpu) {
-            on_the_cpu(v, why);
-        }
+    bool opened = recover_pass(v, mode, was_cpu, why, rp);
+    if (!opened && !v->abandoned_device && rp != NULL && rp->saw_undersized_materials) {
+        rp->allow_undersized_materials = true;
+        opened = recover_pass(v, mode, was_cpu, why, rp);
     }
     if (!opened) {
         char again[sizeof v->error];
@@ -5262,12 +5295,14 @@ static bool plan_has_surviving_lens_instance(const umber_plan *plan, uint64_t fi
     return false;
 }
 
-static bool surviving_pipelines(vk *v, const umber_plan *plan) {
+static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_undersized_materials,
+                                bool *saw_undersized_materials) {
     if (plan->replay && ((v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
                          !takes_fit_lenses(v, plan->ops, plan->op_count))) {
         return true;
     }
-    if (!plan_images_fit(v, plan) || !plan_materials_fit(v, plan)) {
+    if (!plan_images_fit(v, plan) ||
+        !check_recovery_materials(v, plan, allow_undersized_materials, saw_undersized_materials)) {
         return false;
     }
     bool need_lens = false, need_punch = false, need_lit_border = false;
@@ -6861,6 +6896,10 @@ static bool redraw(vk *v, target *t) {
     }
     if (t->surface == VK_NULL_HANDLE && (t->w != t->kept.w || t->h != t->kept.h)) {
         return lose_capture(v, t, "the target's size changed");
+    }
+    umber_plan check_plan = kept_plan_of(t);
+    if (!plan_materials_fit(v, &check_plan)) {
+        return lose_capture(v, t, "its material table exceeds the recovered device's maxStorageBufferRange");
     }
     umber_record *rec = calloc(1, sizeof *rec);
     if (rec == NULL) {

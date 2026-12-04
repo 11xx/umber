@@ -3147,6 +3147,53 @@ static void test_material_eligibility_and_compaction(void) {
     assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_UNSEEN);
     assert(memcmp(px(buf, W, 20, 20), (uint8_t[]){10, 20, 30, 255}, 4) == 0);
 
+    /* 1b. Clipped glass in disabled or no-backdrops mode still runs caller fallback (material and legacy lens). */
+    umber_lens clip_lens = {.opacity = 0.5f, .fallbacks = 1, .tint = {1.0f, 0.0f, 0.0f, 1.0f}};
+    fb_fr.lenses = &clip_lens;
+    fb_fr.lens_count = 1;
+    for (int legacy = 0; legacy < 2; legacy++) {
+        fb_cmds[0].kind = legacy ? UMBER_LENS : UMBER_MATERIAL;
+        umber_glass_mode(g, UMBER_GLASS_FALLBACK);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fb_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+        assert(rec->lenses == 0 && rec->lens_fallbacks == 1 && rec->lens_rows[0].outcome == UMBER_LENS_DISABLED);
+        assert(memcmp(px(buf, W, 20, 20), (uint8_t[]){0, 0, 255, 255}, 4) == 0);
+        umber_glass_mode(g, UMBER_GLASS_FULL);
+        b->no_lenses = true;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fb_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+        assert(rec->lenses == 0 && rec->lens_fallbacks == 1 && rec->lens_rows[0].outcome == UMBER_LENS_NO_BACKDROPS);
+        assert(memcmp(px(buf, W, 20, 20), (uint8_t[]){0, 0, 255, 255}, 4) == 0);
+        b->no_lenses = false;
+    }
+    fb_cmds[0].kind = UMBER_MATERIAL;
+
+    /* 1c. Partially occluded folded opaque material preserves AA coverage in the padded strip on its uncovered edge. */
+    umber_material fold_mat = umber_default_material();
+    umber_material_placement fold_pl = umber_default_placement(0);
+    fold_pl.fold = 17.0f;
+    fold_pl.waist = 10.0f;
+    fold_pl.span = 1.6f;
+    umber_command fold_cmds[2] = {
+        {.kind = UMBER_MATERIAL, .x = 8.0f, .y = 4.0f, .w = 16.0f, .h = 24.0f, .ref = 0},
+        {.kind = UMBER_FILL, .x = 6.0f, .y = 2.0f, .w = 7.0f, .h = 28.0f, .colour = RGBA(255, 0, 0, 255)},
+    };
+    umber_frame fold_fr = {.commands = fold_cmds,
+                           .count = 1,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = &fold_mat,
+                           .material_count = 1,
+                           .placements = &fold_pl,
+                           .placement_count = 1};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fold_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    uint8_t fold_alone = px(buf, W, 24, 15)[0];
+    assert(fold_alone > 0);
+    fold_fr.count = 2;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fold_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(px(buf, W, 24, 15)[0] == fold_alone);
+
     /* 2. Mixed clipped + visible distinct opaque materials upload only the surviving row. */
     umber_material omats[8];
     umber_material_placement opls[8];

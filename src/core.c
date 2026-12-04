@@ -1301,13 +1301,17 @@ static uint32_t find_planned_take(const planned *lenses, uint32_t k) {
     return lenses != NULL ? l : 0;
 }
 
+static bool glass_unavailable(const umber *g) {
+    return g->glass == UMBER_GLASS_FALLBACK || (g->backend != NULL && g->backend->no_lenses);
+}
+
 static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
                                const umber_frame *frame, const planned *lenses, uint32_t *skip, bool *failed) {
     const umber_lens *lens = lens_of(frame, c);
     if (lens == NULL || !isfinite(lens->opacity) || lens->opacity <= 0.0f) {
         return false;
     }
-    if (!shape_visible_in_clip(c, clip, NULL)) {
+    if (!glass_unavailable(g) && !shape_visible_in_clip(c, clip, NULL)) {
         uint32_t end = span_end(k, frame->count, lens->fallbacks);
         if (end > *skip) {
             *skip = end;
@@ -1373,7 +1377,16 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
         return false;
     }
     bool transmissive = material_transmissive(m);
-    if (!shape_visible_in_clip(c, clip, transmissive ? NULL : turned)) {
+    bool visible = shape_visible_in_clip(c, clip, transmissive ? NULL : turned);
+    if (!transmissive) {
+        uint32_t end = span_end(k, frame->count, p->fallbacks);
+        if (end > *skip) {
+            *skip = end;
+        }
+        if (!visible) {
+            return false;
+        }
+    } else if (!glass_unavailable(g) && !visible) {
         uint32_t end = span_end(k, frame->count, p->fallbacks);
         if (end > *skip) {
             *skip = end;
@@ -1383,14 +1396,17 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
     uint32_t l = transmissive ? find_planned_take(lenses, k) : 0;
     bool has_take = transmissive && lenses != NULL && l < lenses->count;
     bool force_fallback = false;
-    if (!transmissive || has_take) {
+    if (has_take) {
         uint32_t end = span_end(k, frame->count, p->fallbacks);
         if (end > *skip) {
             *skip = end;
         }
-    } else if (p->fallbacks > 0) {
+    } else if (transmissive && p->fallbacks > 0) {
         return false;
-    } else {
+    } else if (transmissive) {
+        if (!visible) {
+            return false;
+        }
         force_fallback = true;
     }
     uint32_t mat_idx = 0;
@@ -1653,15 +1669,15 @@ static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command 
         lens_row(r, k, c, UMBER_LENS_UNSEEN, NULL);
         return TAKE_NONE;
     }
-    if (!shape_visible_in_clip(c, clip, NULL)) {
-        lens_row(r, k, c, UMBER_LENS_UNSEEN, NULL);
-        return TAKE_UNSEEN_SKIP;
-    }
     if (g->glass == UMBER_GLASS_FALLBACK || no_lenses) {
         uint32_t outcome = g->glass == UMBER_GLASS_FALLBACK ? UMBER_LENS_DISABLED : UMBER_LENS_NO_BACKDROPS;
         lens_row(r, k, c, outcome, NULL);
         r->lens_fallbacks++;
         return TAKE_NONE;
+    }
+    if (!shape_visible_in_clip(c, clip, NULL)) {
+        lens_row(r, k, c, UMBER_LENS_UNSEEN, NULL);
+        return TAKE_UNSEEN_SKIP;
     }
     umber_take t = {.lens = lenses->count, .element = c->element};
     uint64_t cost = plan_lens(c, lens, g->faults, g->glass, max_w, max_h, &t);
@@ -2156,7 +2172,8 @@ static void punch_quad_by_occs(const umber_instance *in, const occ_box *occs, ui
     float split_cost = in->meta[0] == UMBER_I_SHADOW ? 1024.0f : 4096.0f;
     float eff[4];
     memcpy(eff, in->quad, sizeof eff);
-    if (in->meta[0] != UMBER_I_SHADOW && (in->meta[3] & UMBER_TURNED) == 0 && finite_safe_box(in)) {
+    if (in->meta[0] != UMBER_I_SHADOW && !(in->meta[0] == UMBER_I_MATERIAL && in->c0[1] > 0.0f) &&
+        (in->meta[3] & UMBER_TURNED) == 0 && finite_safe_box(in)) {
         eff[0] = fmaxf(eff[0], floorf(in->box[0]));
         eff[1] = fmaxf(eff[1], floorf(in->box[1]));
         eff[2] = fminf(eff[2], ceilf(in->box[0] + in->box[2]));

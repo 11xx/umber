@@ -313,11 +313,13 @@ and studio bytes and is included in `bytes_uploaded` and `umber_record_json`.
 
 ### Material property reference
 
-The current opaque and glass shaders actively evaluate `base_colour`, `fallback_colour`,
-`transmission`, `frost`, `refraction`, `rim_band`, `rim_curve`, `rim_scatter`, `vivid`, `tint`, and
-placement `fold`, `waist`, `span`, `backdrop`, `opacity`, `fallbacks`, and `tint` override;
-placement rim-light overrides and the remaining material and `umber_studio` fields are validated and
-packed into the GPU buffers with the units and ranges below without active shader terms yet.
+Core planning and command intake use `transmission` to select the opaque or glass pipeline, `frost`
+to configure backdrop blur takes, and placement `backdrop` and `fallbacks` to schedule backdrop
+capture and fallback spans. The opaque and glass shaders actively evaluate `base_colour`,
+`fallback_colour`, `refraction`, `rim_band`, `rim_curve`, `rim_scatter`, `vivid`, `tint`, and
+placement `fold`, `waist`, `span`, `opacity`, and `tint` override; placement rim-light overrides and
+the remaining material and `umber_studio` fields are validated and packed into the GPU buffers with
+the units and ranges below without active shader terms yet.
 
 | Group | API field | Scope / default | Contract and units |
 | --- | --- | --- | --- |
