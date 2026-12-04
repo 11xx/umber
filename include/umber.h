@@ -308,7 +308,7 @@ typedef enum umber_glass {
     UMBER_GLASS_FALLBACK, /* render fallbacks without sampling the backdrop */
 } umber_glass;
 
-/* Returns default opaque white dielectric material (linear light, IOR 1.5, roughness 0.15). */
+/* Returns default opaque white dielectric material (UMBER_FROST_LINEAR, IOR 1.5, roughness 0.15). */
 umber_material umber_default_material(void);
 /* Returns default two-softbox studio rig and shadow geometry parameters. */
 umber_studio umber_default_studio(void);

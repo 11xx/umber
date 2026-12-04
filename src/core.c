@@ -137,6 +137,8 @@ struct umber {
     mat_map_entry *mat_map;
     uint32_t mat_map_cap;
     uint32_t mat_map_count;
+    uint32_t *mat_compact;
+    uint32_t mat_compact_capacity;
     umber_gpu_studio studio;
     bool has_materials;
     bool images[UMBER_IMAGES + 1];
@@ -311,6 +313,7 @@ void umber_close(umber *g) {
     free(g->placed);
     free(g->materials);
     free(g->mat_map);
+    free(g->mat_compact);
     overflow_free(&g->overflow[0]);
     overflow_free(&g->overflow[1]);
     overflow_free(&g->overflow_staging);
@@ -590,11 +593,14 @@ static umber_element_cost *cost_of(umber_record *r, overflow_set *ov, uint32_t e
 
 /* Sets I's quad to [x0, x1] x [y0, y1] intersected with I->clip; false if empty. */
 static bool place(umber_instance *i, float x0, float y0, float x1, float y1) {
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) {
+        return false;
+    }
     x0 = fmaxf(x0, i->clip[0]);
     y0 = fmaxf(y0, i->clip[1]);
     x1 = fminf(x1, i->clip[2]);
     y1 = fminf(y1, i->clip[3]);
-    if (x1 <= x0 || y1 <= y0) {
+    if (!(x1 > x0 && y1 > y0)) {
         return false;
     }
     i->quad[0] = floorf(x0);
@@ -666,6 +672,32 @@ static void turned_bounds(const turn *t, float x0, float y0, float x1, float y1,
         out[2] = fmaxf(out[2], x);
         out[3] = fmaxf(out[3], y);
     }
+}
+
+static bool shape_visible_in_clip(const umber_command *c, const float clip[4], const turn *turned) {
+    if (!isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || !(c->w > 0.0f && c->h > 0.0f)) {
+        return false;
+    }
+    float x0 = c->x - 1.0f;
+    float y0 = c->y - 1.0f;
+    float x1 = c->x + c->w + 1.0f;
+    float y1 = c->y + c->h + 1.0f;
+    if (turned != NULL) {
+        float b[4];
+        turned_bounds(turned, x0, y0, x1, y1, b);
+        x0 = b[0];
+        y0 = b[1];
+        x1 = b[2];
+        y1 = b[3];
+    }
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) {
+        return false;
+    }
+    float cx0 = fmaxf(x0, clip[0]);
+    float cy0 = fmaxf(y0, clip[1]);
+    float cx1 = fminf(x1, clip[2]);
+    float cy1 = fminf(y1, clip[3]);
+    return cx1 > cx0 && cy1 > cy0;
 }
 
 static umber_stat_kind stat_kind_of(uint16_t kind) {
@@ -1070,17 +1102,60 @@ static bool validate_frame_materials(umber *g, const umber_frame *frame) {
     return true;
 }
 
-static void prune_unused_materials(umber *g) {
+static bool compact_used_materials(umber *g) {
     if (!g->has_materials) {
-        return;
+        return true;
     }
+    if (g->material_count == 0) {
+        g->has_materials = false;
+        return true;
+    }
+    if (g->material_count > g->mat_compact_capacity) {
+        uint32_t *grown = realloc(g->mat_compact, (size_t)g->material_count * sizeof *grown);
+        if (grown == NULL) {
+            return false;
+        }
+        g->mat_compact = grown;
+        g->mat_compact_capacity = g->material_count;
+    }
+    memset(g->mat_compact, 0, (size_t)g->material_count * sizeof *g->mat_compact);
     for (uint32_t i = 0; i < g->instance_count; i++) {
-        if (g->instances[i].meta[0] == UMBER_I_MATERIAL) {
-            return;
+        const umber_instance *in = &g->instances[i];
+        if (in->meta[0] == UMBER_I_MATERIAL) {
+            uint32_t idx = in->meta[3] >> 8;
+            if (idx < g->material_count) {
+                g->mat_compact[idx] = 1u;
+            }
         }
     }
-    g->material_count = 0;
-    g->has_materials = false;
+    uint32_t kept = 0;
+    for (uint32_t old_idx = 0; old_idx < g->material_count; old_idx++) {
+        if (g->mat_compact[old_idx] == 0) {
+            continue;
+        }
+        g->mat_compact[old_idx] = kept;
+        if (kept != old_idx) {
+            g->materials[kept] = g->materials[old_idx];
+        }
+        kept++;
+    }
+    if (kept == 0) {
+        g->material_count = 0;
+        g->has_materials = false;
+        return true;
+    }
+    for (uint32_t i = 0; i < g->instance_count; i++) {
+        umber_instance *in = &g->instances[i];
+        if (in->meta[0] == UMBER_I_MATERIAL) {
+            uint32_t old_idx = in->meta[3] >> 8;
+            if (old_idx < g->material_count) {
+                in->meta[3] = (in->meta[3] & 0xFFu) | (g->mat_compact[old_idx] << 8);
+            }
+        }
+    }
+    g->material_count = kept;
+    g->has_materials = true;
+    return true;
 }
 
 static intake_status starved(umber *g, const char *what) {
@@ -1226,20 +1301,27 @@ static uint32_t find_planned_take(const planned *lenses, uint32_t k) {
     return lenses != NULL ? l : 0;
 }
 
-static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c,
+static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
                                const umber_frame *frame, const planned *lenses, uint32_t *skip, bool *failed) {
+    const umber_lens *lens = lens_of(frame, c);
+    if (lens == NULL || !isfinite(lens->opacity) || lens->opacity <= 0.0f) {
+        return false;
+    }
+    if (!shape_visible_in_clip(c, clip, NULL)) {
+        uint32_t end = span_end(k, frame->count, lens->fallbacks);
+        if (end > *skip) {
+            *skip = end;
+        }
+        return false;
+    }
     uint32_t l = find_planned_take(lenses, k);
     if (lenses == NULL || l == lenses->count) {
         return false;
     }
     const umber_take *t = &lenses->takes[l];
-    const umber_lens *lens = lens_of(frame, c);
     uint32_t end = span_end(k, frame->count, lens->fallbacks);
     if (end > *skip) {
         *skip = end;
-    }
-    if (!(c->w > 0 && c->h > 0)) {
-        return false;
     }
     bool rim = lens->band > 0;
     bool folded = lens->waist > 0 && lens->span > 0;
@@ -1249,7 +1331,7 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     row.surface[1] = 0.15f;
     row.surface[2] = 1.0f;
     row.surface[3] = 1.5f;
-    row.optics[0] = lens->deviation;
+    row.optics[0] = san_nonneg(lens->deviation);
     row.optics[1] = rim ? -lens->reach : 0.0f;
     row.optics[2] = rim ? lens->band : 0.0f;
     row.optics[3] = curve;
@@ -1278,8 +1360,9 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     return true;
 }
 
-static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c,
-                                   const umber_frame *frame, const planned *lenses, uint32_t *skip, bool *failed) {
+static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
+                                   const umber_frame *frame, const planned *lenses, uint32_t *skip, const turn *turned,
+                                   bool *failed) {
     const umber_material_placement *p = placement_of(frame, c);
     const umber_material *m = material_of(frame, p);
     if (p == NULL || m == NULL) {
@@ -1290,6 +1373,13 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
         return false;
     }
     bool transmissive = material_transmissive(m);
+    if (!shape_visible_in_clip(c, clip, transmissive ? NULL : turned)) {
+        uint32_t end = span_end(k, frame->count, p->fallbacks);
+        if (end > *skip) {
+            *skip = end;
+        }
+        return false;
+    }
     uint32_t l = transmissive ? find_planned_take(lenses, k) : 0;
     bool has_take = transmissive && lenses != NULL && l < lenses->count;
     bool force_fallback = false;
@@ -1302,9 +1392,6 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
         return false;
     } else {
         force_fallback = true;
-    }
-    if (!(c->w > 0 && c->h > 0)) {
-        return false;
     }
     uint32_t mat_idx = 0;
     if ((p->flags & (UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE)) != 0) {
@@ -1338,9 +1425,9 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
     return true;
 }
 
-static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c,
-                                const umber_frame *frame, const planned *lenses, uint32_t *skip, float *grow,
-                                bool *failed) {
+static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
+                                const umber_frame *frame, const planned *lenses, uint32_t *skip, const turn *turned,
+                                float *grow, bool *failed) {
     bool keep = c->w > 0 && c->h > 0;
     switch (c->kind) {
     case UMBER_FILL:
@@ -1408,9 +1495,9 @@ static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const u
         i->p1[3] = 1.0f;
         return keep && umber_has_image(g, c->ref);
     case UMBER_LENS:
-        return fill_lens_instance(g, i, k, c, frame, lenses, skip, failed) && keep;
+        return fill_lens_instance(g, i, k, c, clip, frame, lenses, skip, failed) && keep;
     case UMBER_MATERIAL:
-        return fill_material_instance(g, i, k, c, frame, lenses, skip, failed) && keep;
+        return fill_material_instance(g, i, k, c, clip, frame, lenses, skip, turned, failed) && keep;
     default:
         return false;
     }
@@ -1428,25 +1515,25 @@ static bool build_shape_instance(umber *g, umber_instance *i, uint32_t k, const 
     straight(c->colour, i->c0);
     i->meta[2] = c->element;
     float grow = 1.0f;
-    bool keep = fill_shape_instance(g, i, k, c, frame, lenses, skip, &grow, failed);
-    float x0 = c->x;
-    float y0 = c->y;
-    float x1 = c->x + c->w;
-    float y1 = c->y + c->h;
+    bool keep = fill_shape_instance(g, i, k, c, clip, frame, lenses, skip, turned, &grow, failed);
+    float x0 = c->x - grow;
+    float y0 = c->y - grow;
+    float x1 = c->x + c->w + grow;
+    float y1 = c->y + c->h + grow;
     if (keep && turned != NULL) {
         float b[4];
-        turned_bounds(turned, x0 - grow, y0 - grow, x1 + grow, y1 + grow, b);
-        x0 = b[0] + grow;
-        y0 = b[1] + grow;
-        x1 = b[2] - grow;
-        y1 = b[3] - grow;
+        turned_bounds(turned, x0, y0, x1, y1, b);
+        x0 = b[0];
+        y0 = b[1];
+        x1 = b[2];
+        y1 = b[3];
         i->p2[0] = turned->cosine;
         i->p2[1] = turned->sine;
         i->p2[2] = turned->cx;
         i->p2[3] = turned->cy;
         i->meta[3] |= UMBER_TURNED;
     }
-    return keep && place(i, x0 - grow, y0 - grow, x1 + grow, y1 + grow);
+    return keep && place(i, x0, y0, x1, y1);
 }
 
 static intake_status take_in(umber *g, uint32_t k, const umber_command *c, const float clip[4], umber_record *r,
@@ -1551,20 +1638,30 @@ static bool is_foldable_fill(const umber_command *c, const float clip[4], const 
 
 static intake_status overlay_made(umber *g, const umber_overlay_view *view);
 
-static bool plan_one_take(umber *g, uint32_t k, const umber_command *c, const umber_lens *lens, umber_record *r,
-                          planned *lenses, uint64_t *bytes) {
+typedef enum {
+    TAKE_NONE = 0,
+    TAKE_PLANNED,
+    TAKE_UNSEEN_SKIP,
+} take_plan_result;
+
+static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command *c, const float clip[4],
+                                      const umber_lens *lens, umber_record *r, planned *lenses, uint64_t *bytes) {
     bool no_lenses = g->backend != NULL && g->backend->no_lenses;
     uint32_t max_w = g->backend != NULL ? g->backend->max_render_width : 0;
     uint32_t max_h = g->backend != NULL ? g->backend->max_render_height : 0;
     if (!isfinite(lens->opacity) || lens->opacity <= 0.0f) {
         lens_row(r, k, c, UMBER_LENS_UNSEEN, NULL);
-        return false;
+        return TAKE_NONE;
+    }
+    if (!shape_visible_in_clip(c, clip, NULL)) {
+        lens_row(r, k, c, UMBER_LENS_UNSEEN, NULL);
+        return TAKE_UNSEEN_SKIP;
     }
     if (g->glass == UMBER_GLASS_FALLBACK || no_lenses) {
         uint32_t outcome = g->glass == UMBER_GLASS_FALLBACK ? UMBER_LENS_DISABLED : UMBER_LENS_NO_BACKDROPS;
         lens_row(r, k, c, outcome, NULL);
         r->lens_fallbacks++;
-        return false;
+        return TAKE_NONE;
     }
     umber_take t = {.lens = lenses->count, .element = c->element};
     uint64_t cost = plan_lens(c, lens, g->faults, g->glass, max_w, max_h, &t);
@@ -1575,13 +1672,13 @@ static bool plan_one_take(umber *g, uint32_t k, const umber_command *c, const um
     lens_row(r, k, c, outcome, &t);
     if (outcome != UMBER_LENS_GLASS) {
         r->lens_fallbacks++;
-        return false;
+        return TAKE_NONE;
     }
     *bytes += cost;
     lenses->at[lenses->count] = k;
     lenses->backdrop[lenses->count] = lens->backdrop;
     lenses->takes[lenses->count++] = t;
-    return true;
+    return TAKE_PLANNED;
 }
 
 static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *r, planned *lenses) {
@@ -1598,7 +1695,9 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
                 lens_row(r, k, c, UMBER_LENS_UNNAMED, NULL);
                 continue;
             }
-            if (plan_one_take(g, k, c, lens, r, lenses, &bytes)) {
+            float clip[4];
+            clip_of(frame->clips, frame->clip_count, c->clip, clip);
+            if (plan_one_take(g, k, c, clip, lens, r, lenses, &bytes) != TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, lens->fallbacks);
                 if (end > skip) {
                     skip = end;
@@ -1621,8 +1720,10 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
                 }
                 continue;
             }
+            float clip[4];
+            clip_of(frame->clips, frame->clip_count, c->clip, clip);
             umber_lens view = material_lens_view(m, p, opacity);
-            if (plan_one_take(g, k, c, &view, r, lenses, &bytes)) {
+            if (plan_one_take(g, k, c, clip, &view, r, lenses, &bytes) != TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, p->fallbacks);
                 if (end > skip) {
                     skip = end;
@@ -2414,7 +2515,8 @@ static bool optimize_stretch(umber *g, bool split, const clear_fold *cf, uint32_
         const umber_instance *in = &g->instances[idx];
         uint8_t kind = g->inst_kinds[idx];
         bool can_punch =
-            (in->meta[0] == UMBER_I_SHADOW || in->meta[0] == UMBER_I_FILL || in->meta[0] == UMBER_I_GRADIENT) &&
+            (in->meta[0] == UMBER_I_SHADOW || in->meta[0] == UMBER_I_FILL || in->meta[0] == UMBER_I_GRADIENT ||
+             (in->meta[0] == UMBER_I_MATERIAL && (in->meta[3] & UMBER_INST_GLASS) == 0)) &&
             kind != UMBER_STAT_PUNCH && in->c0[3] > 0.0f && !(cf->defer && idx == 0);
         if (can_punch && occ_count > 0 && quads_overlap(in->quad, occ_bbox)) {
             float pieces[4][4];
@@ -2669,7 +2771,9 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     if (!optimize_own_instances(g, split, cf)) {
         return starved(g, "instances");
     }
-    prune_unused_materials(g);
+    if (!compact_used_materials(g)) {
+        return starved(g, "materials");
+    }
     tally_own_record(g, r, cf, tw, th);
     if (own_instances_out != NULL) {
         *own_instances_out = g->instance_count;

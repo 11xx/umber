@@ -77,6 +77,8 @@ static uint32_t last_pool_sampled_images;
 static bool hide_bindless;
 static VkDeviceSize fake_max_buffer_size;
 static uint32_t fake_max_storage_range;
+static const char *storage_range_limit_name;
+static uint32_t storage_range_limit_for_name;
 static bool track_material_desc_writes;
 static uint32_t material_desc_writes;
 static VkDeviceSize last_material_desc_range;
@@ -236,6 +238,10 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
     }
     if (fake_timestamp_wrap) {
         p->limits.timestampPeriod = 10.0f;
+    }
+    if (l != NULL && storage_range_limit_for_name != 0 && storage_range_limit_name != NULL && l->name != NULL &&
+        strcmp(l->name, storage_range_limit_name) == 0) {
+        p->limits.maxStorageBufferRange = storage_range_limit_for_name;
     }
     if (fake_max_storage_range != 0) {
         p->limits.maxStorageBufferRange = fake_max_storage_range;
@@ -6563,6 +6569,7 @@ static void test_material_storage_range_limit(void) {
     assert(bmats != NULL && bpls != NULL && bcmds != NULL);
     for (uint32_t i = 0; i < BIG; i++) {
         bmats[i] = umber_default_material();
+        bmats[i].base_colour[3] = 0.5f;
         bpls[i] = umber_default_placement(i);
         bcmds[i] = (umber_command){.kind = UMBER_MATERIAL, .element = i + 1, .x = 0, .y = 0, .w = 4, .h = 4, .ref = i};
     }
@@ -6596,6 +6603,99 @@ static void test_material_storage_range_limit(void) {
     fake_max_storage_range = 0;
     track_material_desc_writes = false;
     free(rec);
+}
+
+static void test_material_storage_range_recovery(void) {
+    static const list initial = {
+        "initial",
+        false,
+        1,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, false, "initial"}}};
+    static const list both = {
+        "two-candidates",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, true, "tight"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 16384, false, "roomy"}}};
+    umber_material m[6];
+    umber_material_placement p[6];
+    umber_command c[6];
+    memset(c, 0, sizeof c);
+    for (uint32_t i = 0; i < 6; i++) {
+        m[i] = umber_default_material();
+        m[i].base_colour[0] = (float)(i + 1) / 6.0f;
+        m[i].base_colour[1] = 0.25f;
+        m[i].base_colour[2] = 1.0f - (float)i / 6.0f;
+        p[i] = umber_default_placement(i);
+        c[i] = (umber_command){.kind = UMBER_MATERIAL, .x = (float)(i * 4), .y = 0, .w = 4, .h = 4, .ref = i};
+    }
+    umber_frame f = {.commands = c,
+                     .count = 6,
+                     .clear = 0xff000000u,
+                     .materials = m,
+                     .material_count = 6,
+                     .placements = p,
+                     .placement_count = 6};
+
+    /* 1. Active draw recovery skips tight (1024 B) discrete candidate and selects roomy integrated candidate. */
+    active_list = &initial;
+    storage_range_limit_name = "tight";
+    storage_range_limit_for_name = 1024u;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    material_desc_writes = 0;
+    last_material_desc_range = 0;
+    track_material_desc_writes = true;
+    assert(umber_draw(g, t, &f, rec) == 1);
+    assert(material_desc_writes == 1 && last_material_desc_range == 65536u);
+    active_list = &both;
+    lose_fence = true;
+    assert(umber_draw(g, t, &f, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(!lose_fence && rec->recovered_devices == 1);
+    assert(strstr(umber_vulkan_describe(b), "device=roomy ") != NULL);
+    assert(material_desc_writes == 2 && last_material_desc_range == 65536u);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+
+    /* 2. Kept-frame replay recovery also skips tight (1024 B) and preserves pixels on roomy. */
+    active_list = &initial;
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    g = umber_open(b, NULL, 0, why, sizeof why);
+    t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    uint8_t original[32 * 32 * 4] = {0};
+    uint8_t replayed[32 * 32 * 4] = {0};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &f, rec) == 1 && umber_finish(g, rec) == 1 &&
+           umber_target_read(t, original, sizeof original) == 1);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &f, rec) == 1);
+    active_list = &both;
+    lose_fence = true;
+    assert(umber_target_read(t, replayed, sizeof replayed) == 1);
+    assert(!lose_fence && strstr(umber_vulkan_describe(b), "device=roomy ") != NULL);
+    assert(memcmp(original, replayed, sizeof original) == 0);
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    track_material_desc_writes = false;
+    storage_range_limit_name = NULL;
+    storage_range_limit_for_name = 0;
+    active_list = NULL;
 }
 
 int main(int argc, char **argv) {
@@ -6659,6 +6759,7 @@ int main(int argc, char **argv) {
     test_recovery_replan_sampled_image_changes();
     test_material_recovery_and_replay();
     test_material_storage_range_limit();
+    test_material_storage_range_recovery();
     printf("test_interpose OK\n");
     return 0;
 }

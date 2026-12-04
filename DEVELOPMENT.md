@@ -315,8 +315,9 @@ and studio bytes and is included in `bytes_uploaded` and `umber_record_json`.
 
 The current opaque and glass shaders actively evaluate `base_colour`, `fallback_colour`,
 `transmission`, `frost`, `refraction`, `rim_band`, `rim_curve`, `rim_scatter`, `vivid`, `tint`, and
-all placement fields; the remaining material and `umber_studio` fields are validated and packed into
-the GPU buffers with the units and ranges below without active shader terms yet.
+placement `fold`, `waist`, `span`, `backdrop`, `opacity`, `fallbacks`, and `tint` override;
+placement rim-light overrides and the remaining material and `umber_studio` fields are validated and
+packed into the GPU buffers with the units and ranges below without active shader terms yet.
 
 | Group | API field | Scope / default | Contract and units |
 | --- | --- | --- | --- |
@@ -327,7 +328,7 @@ the GPU buffers with the units and ranges below without active shader terms yet.
 | Optics | `transmission` | Material; `0` (`0..1`) | Clamped to `[0, 1]`; `<= 0` selects the opaque pipeline and skips backdrop capture, `> 0` plans a glass backdrop take. |
 | Optics | `frost` | Material; `0` px | Non-negative Gaussian blur standard deviation in pixels for the captured backdrop take (`0` still runs through the take pipeline with minimum kernel sigma). |
 | Optics | `frost_space` | Material; `UMBER_FROST_LINEAR` | Frost-space contract enum (`UMBER_FROST_LINEAR` or `UMBER_FROST_EXACT`, also flagged via `UMBER_MATERIAL_FLAG_EXACT`); the glass shader currently evaluates encoded-sRGB Liquid Glass transport and grade order for both values. |
-| Optics | `refraction` | Material; `0` px/slope | Signed finite backdrop sample displacement per unit height slope: negative pulls outside content inward (Liquid Glass rim pull); positive magnifies inward. |
+| Optics | `refraction` | Material; `0` px/slope | Signed finite backdrop sample displacement per unit height slope ("Bends inside / outside"): negative pulls outside content inward (Liquid Glass rim pull); positive magnifies inward. |
 | Optics | `ior` | Material; `1.5` | Positive finite index of refraction; defaults to `1.5` on invalid input (packed contract; not shaded yet). |
 | Optics | `absorption[4]` | Material; `0` | Non-negative RGB optical density per pixel (packed contract; not shaded yet). |
 | Rim & Grade | `rim_band` | Material; `0` px | Non-negative width of the perimeter bevel inward from the outline. |

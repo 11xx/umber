@@ -3550,6 +3550,19 @@ static bool plan_images_fit(vk *v, const umber_plan *plan) {
     return true;
 }
 
+static bool plan_materials_fit(vk *v, const umber_plan *plan) {
+    if (!plan->has_materials || v->max_storage_range == 0) {
+        return true;
+    }
+    VkDeviceSize rows = plan->material_count > 0 ? (VkDeviceSize)plan->material_count : 1u;
+    if (rows <= v->max_storage_range / sizeof(umber_gpu_material)) {
+        return true;
+    }
+    snprintf(v->error, sizeof v->error, "the frame's materials (%llu bytes) exceed maxStorageBufferRange (%llu bytes)",
+             (unsigned long long)(rows * sizeof(umber_gpu_material)), (unsigned long long)v->max_storage_range);
+    return false;
+}
+
 static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
     if (rp == NULL || rp->orig == NULL) {
         return true;
@@ -3559,7 +3572,7 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
     /* Once replan has touched core scratch buffers, rp->orig's op/instance pointers are stale. */
     if (!rp->dirty_core && !plan_needs_rebuild(v, plan)) {
         rp->rebuilt_valid = false;
-        return plan_images_fit(v, plan) && frame_pipelines(v, plan);
+        return plan_images_fit(v, plan) && plan_materials_fit(v, plan) && frame_pipelines(v, plan);
     }
     if (!plan->replay && plan->replan != NULL) {
         rp->dirty_core = true;
@@ -3574,7 +3587,8 @@ static bool warm_recovered_frame(vk *v, recovery_plan *rp) {
             rp->replan_failed = true;
             return false;
         }
-        if (!plan_images_fit(v, &rp->rebuilt) || !frame_pipelines(v, &rp->rebuilt)) {
+        if (!plan_images_fit(v, &rp->rebuilt) || !plan_materials_fit(v, &rp->rebuilt) ||
+            !frame_pipelines(v, &rp->rebuilt)) {
             return false;
         }
         rp->rebuilt_valid = true;
@@ -5253,7 +5267,7 @@ static bool surviving_pipelines(vk *v, const umber_plan *plan) {
                          !takes_fit_lenses(v, plan->ops, plan->op_count))) {
         return true;
     }
-    if (!plan_images_fit(v, plan)) {
+    if (!plan_images_fit(v, plan) || !plan_materials_fit(v, plan)) {
         return false;
     }
     bool need_lens = false, need_punch = false, need_lit_border = false;
@@ -6804,6 +6818,37 @@ static bool rebuild_kept_ops(vk *v, kept_frame *k) {
     return true;
 }
 
+static umber_plan kept_plan_of(const target *t) {
+    umber_plan plan = {
+        .frame = t->kept.frame,
+        .split_pipelines = t->kept.split_pipelines,
+        .replay = true,
+        .replay_presented = t->kept.presented,
+        .fold_first_fill = t->kept.fold_first_fill,
+        .replay_w = t->kept.w,
+        .replay_h = t->kept.h,
+        .replay_swap_format = (uint32_t)t->kept.swap_format,
+        .instances = t->kept.instances,
+        .instance_count = t->kept.instance_count,
+        .ops = t->kept.ops,
+        .op_count = t->kept.op_count,
+        .materials = t->kept.materials,
+        .material_count = t->kept.material_count,
+        .studio = t->kept.studio,
+        .has_materials = t->kept.has_materials,
+    };
+    memcpy(plan.clear, t->kept.clear, sizeof plan.clear);
+    memcpy(plan.folded_clear, t->kept.folded_clear, sizeof plan.folded_clear);
+    memcpy(plan.fold_cover, t->kept.fold_cover, sizeof plan.fold_cover);
+    return plan;
+}
+
+static bool kept_can_replay(vk *v, target *t) {
+    return t->captured && t->kept.instances != NULL && replaced_since_kept(v, t) == 0 &&
+           (!t->kept.draws_glyphs || t->kept.atlas_generation == umber_atlas_generation(&v->base)) &&
+           (t->surface != VK_NULL_HANDLE || (t->w == t->kept.w && t->h == t->kept.h));
+}
+
 static bool redraw(vk *v, target *t) {
     uint32_t replaced = replaced_since_kept(v, t);
     if (replaced != 0) {
@@ -6827,30 +6872,10 @@ static bool redraw(vk *v, target *t) {
             free(rec);
             return false;
         }
-        umber_plan plan = {
-            .frame = t->kept.frame,
-            .split_pipelines = t->kept.split_pipelines,
-            .replay = true,
-            .replay_presented = t->kept.presented,
-            .fold_first_fill = t->kept.fold_first_fill,
-            .replay_w = t->kept.w,
-            .replay_h = t->kept.h,
-            .replay_swap_format = (uint32_t)t->kept.swap_format,
-            .instances = t->kept.instances,
-            .instance_count = t->kept.instance_count,
-            .ops = t->kept.ops,
-            .op_count = t->kept.op_count,
-            .materials = t->kept.materials,
-            .material_count = t->kept.material_count,
-            .studio = t->kept.studio,
-            .has_materials = t->kept.has_materials,
-        };
+        umber_plan plan = kept_plan_of(t);
         if (t->kept.draws_glyphs) {
             plan.atlas = umber_atlas_pixels(&v->base, plan.atlas_dirty);
         }
-        memcpy(plan.clear, t->kept.clear, sizeof plan.clear);
-        memcpy(plan.folded_clear, t->kept.folded_clear, sizeof plan.folded_clear);
-        memcpy(plan.fold_cover, t->kept.fold_cover, sizeof plan.fold_cover);
         bool capture = t->capture;
         bool capture_presented = t->capture_presented;
         t->capture = !t->kept.presented;
@@ -6879,8 +6904,18 @@ static bool redraw(vk *v, target *t) {
 
 static bool kept_ready(vk *v, target *t, bool wait) {
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (broken(v) && !recover(v, NULL)) {
-            return false;
+        if (broken(v)) {
+            umber_plan kept_plan;
+            recovery_plan rp = {0};
+            recovery_plan *use = NULL;
+            if (kept_can_replay(v, t)) {
+                kept_plan = kept_plan_of(t);
+                rp.orig = &kept_plan;
+                use = &rp;
+            }
+            if (!recover(v, use)) {
+                return false;
+            }
         }
         if (t->redraw && !redraw(v, t)) {
             return false;
