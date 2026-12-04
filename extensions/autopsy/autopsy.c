@@ -2944,48 +2944,239 @@ static bool build_duplicate_sentinel_frame(const filtered_frame *ff, filtered_fr
     return true;
 }
 
-static bool probe_sentinel_counts(umber *g, umber_target *target, const filtered_frame *ff, uint32_t frame_idx,
-                                  uint32_t base_count, const uint32_t base_ids[UMBER_MAX_ELEMENTS],
-                                  const uint32_t base_cmds[UMBER_MAX_ELEMENTS], umber_record *rec,
-                                  uint32_t sent_sub[UMBER_MAX_ELEMENTS], char *why, size_t why_size) {
-    memset(sent_sub, 0, UMBER_MAX_ELEMENTS * sizeof *sent_sub);
-    if (ff->sentinel_count == 0 || ff->sentinels == NULL || base_count == 0) {
+typedef struct probe_elem_snap {
+    uint32_t element;
+    uint32_t commands;
+    uint32_t instances;
+    uint32_t glyphs;
+    uint64_t pixels;
+    uint64_t gpu_ns;
+} probe_elem_snap;
+
+typedef struct probe_frame_snap {
+    uint32_t lenses;
+    uint32_t fallbacks;
+    uint32_t instances;
+    uint32_t elem_count;
+    bool overflow;
+    double main_ns;
+    double frame_px;
+    probe_elem_snap elems[UMBER_MAX_ELEMENTS];
+    uint32_t sent_sub[UMBER_MAX_ELEMENTS];
+    uint32_t *overflow_ids;
+    uint32_t overflow_count;
+} probe_frame_snap;
+
+static uint32_t sentinel_count_for_element(const filtered_frame *ff, uint32_t eid) {
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < ff->frame.count; k++) {
+        if (ff->sentinels[k] != 0 && ff->frame.commands[k].element == eid) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static bool probe_draw_checked(umber *g, umber_target *target, const umber_frame *fr, umber_record *rec,
+                               const char *label, uint32_t frame_idx, char *why, size_t why_size) {
+    if (!umber_draw(g, target, fr, rec) || !umber_finish(g, rec)) {
+        set_why(why, why_size, "%s %u: %s", label, frame_idx, umber_error(g));
+        return false;
+    }
+    if ((rec->flags & UMBER_RECORD_SKIPPED) != 0 || (rec->instances > 0 && rec->draws == 0)) {
+        set_why(why, why_size, "%s %u draw was skipped by the backend", label, frame_idx);
+        return false;
+    }
+    return true;
+}
+
+static bool probe_capture_snapshot(const umber *g, const umber_record *rec, probe_frame_snap *snap, char *why,
+                                   size_t why_size) {
+    snap->lenses = rec->lenses;
+    snap->fallbacks = rec->lens_fallbacks;
+    snap->instances = rec->instances;
+    snap->elem_count = rec->element_count;
+    snap->overflow = (rec->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0;
+    snap->overflow_ids = NULL;
+    snap->overflow_count = 0;
+    probe_frame_main_and_px(rec, &snap->main_ns, &snap->frame_px);
+    for (uint32_t e = 0; e < snap->elem_count; e++) {
+        const umber_element_cost *ec = &rec->elements[e];
+        snap->elems[e] = (probe_elem_snap){
+            .element = ec->element,
+            .commands = ec->commands,
+            .instances = ec->instances,
+            .glyphs = ec->glyphs,
+            .pixels = ec->pixels,
+            .gpu_ns = ec->gpu_ns,
+        };
+        snap->sent_sub[e] = 0;
+    }
+    if (!snap->overflow) {
         return true;
     }
+    const uint32_t *ids = NULL;
+    uint32_t n = 0;
+    if (!umber_overflow_elements(g, rec, &ids, &n)) {
+        set_why(why, why_size, "incomplete overflow element tracking for frame %llu", (unsigned long long)rec->frame);
+        return false;
+    }
+    if (n > 0) {
+        snap->overflow_ids = malloc((size_t)n * sizeof *snap->overflow_ids);
+        if (snap->overflow_ids == NULL) {
+            set_why(why, why_size, "out of memory collecting overflow elements");
+            return false;
+        }
+        memcpy(snap->overflow_ids, ids, (size_t)n * sizeof *snap->overflow_ids);
+        snap->overflow_count = n;
+    }
+    return true;
+}
+
+static bool probe_match_dup(const filtered_frame *ff, const umber_record *rec, probe_frame_snap *snap) {
+    bool dup_overflow = (rec->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0;
+    if (rec->lenses != snap->lenses || rec->lens_fallbacks != snap->fallbacks || rec->instances != snap->instances ||
+        rec->element_count != snap->elem_count || dup_overflow != snap->overflow) {
+        return false;
+    }
+    for (uint32_t e = 0; e < snap->elem_count; e++) {
+        const probe_elem_snap *base = &snap->elems[e];
+        const umber_element_cost *dup = &rec->elements[e];
+        if (dup->element != base->element || dup->commands < base->commands) {
+            return false;
+        }
+        uint32_t delta = dup->commands - base->commands;
+        if (delta > sentinel_count_for_element(ff, base->element)) {
+            return false;
+        }
+        snap->sent_sub[e] = delta;
+    }
+    return true;
+}
+
+static bool probe_commit_snapshot(const probe_frame_snap *snap, elem_probe **arr, uint32_t *count, uint32_t *cap,
+                                  bool *truncated_out, char *why, size_t why_size) {
+    for (uint32_t e = 0; e < snap->elem_count; e++) {
+        const probe_elem_snap *ec = &snap->elems[e];
+        if (ec->element == 0) {
+            continue;
+        }
+        elem_probe *ep = probe_find_or_add(arr, count, cap, ec->element);
+        if (ep == NULL) {
+            set_why(why, why_size, "out of memory collecting elements");
+            return false;
+        }
+        uint32_t cmds = ec->commands > snap->sent_sub[e] ? ec->commands - snap->sent_sub[e] : 0u;
+        ep->measured = true;
+        u128_add(&ep->commands_sum, cmds);
+        u128_add(&ep->instances_sum, ec->instances);
+        u128_add(&ep->glyphs_sum, ec->glyphs);
+        u128_add(&ep->pixels_sum, ec->pixels);
+        u128_add(&ep->owned_gpu_sum, ec->gpu_ns);
+        ep->score_sum += (double)ec->gpu_ns;
+        if (snap->frame_px > 0.0) {
+            ep->score_sum += snap->main_ns * ((double)ec->pixels / snap->frame_px);
+        }
+    }
+    if (snap->overflow) {
+        *truncated_out = true;
+        for (uint32_t i = 0; i < snap->overflow_count; i++) {
+            if (snap->overflow_ids[i] == 0) {
+                continue;
+            }
+            elem_probe *ep = probe_find_or_add(arr, count, cap, snap->overflow_ids[i]);
+            if (ep == NULL) {
+                set_why(why, why_size, "out of memory collecting overflow elements");
+                return false;
+            }
+            ep->incomplete = true;
+        }
+    }
+    return true;
+}
+
+static bool probe_plain_frame(umber *g, umber_target *target, const filtered_frame *ff, uint32_t frame_idx,
+                              umber_record *rec, elem_probe **arr, uint32_t *count, uint32_t *cap, bool *truncated_out,
+                              char *why, size_t why_size) {
+    if (!probe_draw_checked(g, target, &ff->frame, rec, "probe frame", frame_idx, why, why_size)) {
+        return false;
+    }
+    double frame_main_ns = 0.0, frame_px = 0.0;
+    probe_frame_main_and_px(rec, &frame_main_ns, &frame_px);
+    for (uint32_t e = 0; e < rec->element_count; e++) {
+        const umber_element_cost *ec = &rec->elements[e];
+        if (ec->element == 0) {
+            continue;
+        }
+        elem_probe *ep = probe_find_or_add(arr, count, cap, ec->element);
+        if (ep == NULL) {
+            set_why(why, why_size, "out of memory collecting elements");
+            return false;
+        }
+        ep->measured = true;
+        u128_add(&ep->commands_sum, ec->commands);
+        u128_add(&ep->instances_sum, ec->instances);
+        u128_add(&ep->glyphs_sum, ec->glyphs);
+        u128_add(&ep->pixels_sum, ec->pixels);
+        u128_add(&ep->owned_gpu_sum, ec->gpu_ns);
+        ep->score_sum += (double)ec->gpu_ns;
+        if (frame_px > 0.0) {
+            ep->score_sum += frame_main_ns * ((double)ec->pixels / frame_px);
+        }
+    }
+    if ((rec->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0) {
+        *truncated_out = true;
+        if (!probe_overflow_elements(g, rec, arr, count, cap, why, why_size)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool probe_sentinel_frame(umber *g, umber_target *target, const filtered_frame *ff, uint32_t frame_idx,
+                                 umber_record *rec, elem_probe **arr, uint32_t *count, uint32_t *cap,
+                                 bool *truncated_out, char *why, size_t why_size) {
     filtered_frame dup;
     if (!build_duplicate_sentinel_frame(ff, &dup)) {
         set_why(why, why_size, "out of memory probing sentinels on frame %u", frame_idx);
         return false;
     }
-    if (!umber_draw(g, target, &dup.frame, rec) || !umber_finish(g, rec)) {
-        filtered_frame_free(&dup);
-        set_why(why, why_size, "probe sentinel frame %u: %s", frame_idx, umber_error(g));
-        return false;
+    probe_frame_snap snap;
+    memset(&snap, 0, sizeof snap);
+    bool consistent = false;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (!probe_draw_checked(g, target, &ff->frame, rec, "probe frame", frame_idx, why, why_size) ||
+            !probe_capture_snapshot(g, rec, &snap, why, why_size)) {
+            free(snap.overflow_ids);
+            filtered_frame_free(&dup);
+            return false;
+        }
+        if (snap.elem_count == 0) {
+            consistent = true;
+            break;
+        }
+        if (!probe_draw_checked(g, target, &dup.frame, rec, "probe sentinel frame", frame_idx, why, why_size)) {
+            free(snap.overflow_ids);
+            filtered_frame_free(&dup);
+            return false;
+        }
+        if (probe_match_dup(ff, rec, &snap)) {
+            consistent = true;
+            break;
+        }
+        free(snap.overflow_ids);
+        snap.overflow_ids = NULL;
+        snap.overflow_count = 0;
     }
     filtered_frame_free(&dup);
-    if ((rec->flags & UMBER_RECORD_SKIPPED) != 0 || (rec->instances > 0 && rec->draws == 0)) {
-        set_why(why, why_size, "probe sentinel frame %u draw was skipped by the backend", frame_idx);
+    if (!consistent) {
+        free(snap.overflow_ids);
+        set_why(why, why_size, "probe sentinel frame %u changed plan between draws", frame_idx);
         return false;
     }
-    for (uint32_t e = 0; e < base_count; e++) {
-        uint32_t eid = base_ids[e];
-        if (eid == 0) {
-            continue;
-        }
-        uint32_t rec_cmds = base_cmds[e];
-        if (e < rec->element_count && rec->elements[e].element == eid) {
-            rec_cmds = rec->elements[e].commands;
-        } else {
-            for (uint32_t j = 0; j < rec->element_count; j++) {
-                if (rec->elements[j].element == eid) {
-                    rec_cmds = rec->elements[j].commands;
-                    break;
-                }
-            }
-        }
-        sent_sub[e] = rec_cmds > base_cmds[e] ? rec_cmds - base_cmds[e] : 0u;
-    }
-    return true;
+    bool ok = probe_commit_snapshot(&snap, arr, count, cap, truncated_out, why, why_size);
+    free(snap.overflow_ids);
+    return ok;
 }
 
 static void finalize_elem_probes(elem_probe *arr, uint32_t count, uint32_t frame_count) {
@@ -3020,65 +3211,12 @@ static bool probe_elements(umber *g, umber_target *target, const filtered_seq *f
     *truncated_out = false;
     for (uint32_t f = 0; f < full_seq->count; f++) {
         const filtered_frame *ff = &full_seq->frames[f];
-        if (!umber_draw(g, target, &ff->frame, rec) || !umber_finish(g, rec)) {
-            free(arr);
-            set_why(why, why_size, "probe frame %u: %s", f, umber_error(g));
-            return false;
-        }
-        if ((rec->flags & UMBER_RECORD_SKIPPED) != 0 || (rec->instances > 0 && rec->draws == 0)) {
-            free(arr);
-            set_why(why, why_size, "probe frame %u draw was skipped by the backend", f);
-            return false;
-        }
-        double frame_main_ns = 0.0, frame_px = 0.0;
-        probe_frame_main_and_px(rec, &frame_main_ns, &frame_px);
-        uint32_t base_count = rec->element_count;
-        uint32_t base_ids[UMBER_MAX_ELEMENTS];
-        uint32_t base_cmds[UMBER_MAX_ELEMENTS];
-        uint32_t base_slot[UMBER_MAX_ELEMENTS];
-        for (uint32_t e = 0; e < base_count; e++) {
-            const umber_element_cost *ec = &rec->elements[e];
-            base_ids[e] = ec->element;
-            base_cmds[e] = ec->commands;
-            base_slot[e] = UINT32_MAX;
-            if (ec->element == 0) {
-                continue;
-            }
-            elem_probe *ep = probe_find_or_add(&arr, &count, &cap, ec->element);
-            if (ep == NULL) {
-                free(arr);
-                set_why(why, why_size, "out of memory collecting elements");
-                return false;
-            }
-            base_slot[e] = (uint32_t)(ep - arr);
-            ep->measured = true;
-            u128_add(&ep->instances_sum, ec->instances);
-            u128_add(&ep->glyphs_sum, ec->glyphs);
-            u128_add(&ep->pixels_sum, ec->pixels);
-            u128_add(&ep->owned_gpu_sum, ec->gpu_ns);
-            ep->score_sum += (double)ec->gpu_ns;
-            if (frame_px > 0.0) {
-                ep->score_sum += frame_main_ns * ((double)ec->pixels / frame_px);
-            }
-        }
-        if ((rec->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0) {
-            *truncated_out = true;
-            if (!probe_overflow_elements(g, rec, &arr, &count, &cap, why, why_size)) {
-                free(arr);
-                return false;
-            }
-        }
-        uint32_t sent_sub[UMBER_MAX_ELEMENTS];
-        if (!probe_sentinel_counts(g, target, ff, f, base_count, base_ids, base_cmds, rec, sent_sub, why, why_size)) {
+        bool ok = (ff->sentinel_count > 0 && ff->sentinels != NULL)
+                      ? probe_sentinel_frame(g, target, ff, f, rec, &arr, &count, &cap, truncated_out, why, why_size)
+                      : probe_plain_frame(g, target, ff, f, rec, &arr, &count, &cap, truncated_out, why, why_size);
+        if (!ok) {
             free(arr);
             return false;
-        }
-        for (uint32_t e = 0; e < base_count; e++) {
-            if (base_slot[e] == UINT32_MAX) {
-                continue;
-            }
-            uint32_t cmds = base_cmds[e] > sent_sub[e] ? base_cmds[e] - sent_sub[e] : 0u;
-            u128_add(&arr[base_slot[e]].commands_sum, cmds);
         }
     }
     finalize_elem_probes(arr, count, full_seq->count);

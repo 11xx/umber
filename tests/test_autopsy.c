@@ -1148,6 +1148,10 @@ typedef struct mock_backend {
     bool saw_material_unturned;
     bool saw_material_glass;
     uint64_t mock_material_bytes;
+    uint32_t replan_on_cmd_count;
+    bool replan_once;
+    bool replan_flap;
+    uint32_t replan_triggers;
     char error[128];
 } mock_backend;
 
@@ -4575,6 +4579,145 @@ static void test_material_sentinel_lens_row_overflow(void) {
     puts("test_material_sentinel_lens_row_overflow OK");
 }
 
+static int replan_probe_mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan, umber_record *rec) {
+    mock_backend *m = (mock_backend *)b;
+    if (m->replan_once && rec->commands == m->replan_on_cmd_count && m->replan_triggers == 0) {
+        m->replan_triggers++;
+        b->no_lenses = true;
+        return UMBER_FRAME_REPLAN;
+    }
+    int res = mock_frame(b, t, plan, rec);
+    if (m->replan_flap && res == UMBER_FRAME_DRAWN && (m->watch_target == NULL || t == m->watch_target)) {
+        m->replan_triggers++;
+        b->no_lenses = !b->no_lenses;
+    }
+    return res;
+}
+
+static void test_material_sentinel_probe_replan_and_overflow(void) {
+    char why[256] = "";
+    umber_backend_ops ops = MOCK_OPS;
+    ops.frame = replan_probe_mock_frame;
+    umber_material mat = umber_default_material();
+    mat.transmission = 0.8f;
+    umber_material_placement pl = umber_default_placement(0);
+    pl.fallbacks = 1;
+    uint32_t drop = 900;
+    umber_command cmds[3] = {
+        {.kind = UMBER_MATERIAL, .element = 201, .x = 5, .y = 5, .w = 8, .h = 8, .ref = 0},
+        {.kind = UMBER_FILL, .element = 900, .x = 5, .y = 5, .w = 8, .h = 8, .colour = RGBA(50, 120, 30, 255)},
+        {.kind = UMBER_FILL, .element = 202, .x = 5, .y = 5, .w = 8, .h = 8, .colour = RGBA(50, 120, 30, 255)},
+    };
+    umber_frame fr = {
+        .commands = cmds,
+        .count = 3,
+        .materials = &mat,
+        .material_count = 1,
+        .placements = &pl,
+        .placement_count = 1,
+    };
+    umber_capture cap = {.width = 64, .height = 64, .frames = &fr, .frame_count = 1};
+    umber_autopsy_options opts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .glass = UMBER_GLASS_FULL,
+        .no_primitives = true,
+        .all_elements = true,
+        .filter = {.without_elements = &drop, .without_element_count = 1},
+    };
+
+    /* 1. One-time UMBER_FRAME_REPLAN switching no_lenses between base and dup retries cleanly. */
+    mock_backend *m = calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->base.ops = &ops;
+    m->gpu_timed = true;
+    m->replan_once = true;
+    m->replan_on_cmd_count = 4;
+    umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&m->base, 64, 64, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_autopsy_report r = {0};
+    assert(umber_autopsy_run(g, t, &cap, &opts, &r, why, sizeof why) == 1);
+    assert(m->replan_triggers == 1 && m->base.no_lenses);
+    assert(!r.elements_truncated && r.full.commands == 2);
+    assert_element_row(&r, 201, 1);
+    assert_element_row(&r, 202, 1);
+    umber_autopsy_free(&r);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&m->base);
+
+    /* 2. Persistently flapping backend rejects cleanly with zeroed report and no leaks. */
+    m = calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->base.ops = &ops;
+    m->gpu_timed = true;
+    m->replan_flap = true;
+    g = umber_open(&m->base, NULL, 0, why, sizeof why);
+    t = umber_offscreen_target(&m->base, 64, 64, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    m->watch_target = t;
+    memset(&r, 0, sizeof r);
+    why[0] = '\0';
+    assert(umber_autopsy_run(g, t, &cap, &opts, &r, why, sizeof why) == 0);
+    assert(m->replan_triggers == 6);
+    assert(strstr(why, "probe sentinel frame 0") != NULL);
+    assert(strstr(why, "changed plan between draws") != NULL);
+    assert(r.elements == NULL && r.primitives == NULL && r.element_count == 0 && r.primitive_count == 0 &&
+           r.full.commands == 0);
+    umber_autopsy_free(&r);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&m->base);
+
+    /* 3. Overflow IDs remain captured and exclude tag 513 when the recovered frame overflows. */
+    umber_command ov_cmds[UMBER_MAX_ELEMENTS + 2];
+    ov_cmds[0] = (umber_command){.kind = UMBER_MATERIAL, .element = 1, .x = 5, .y = 5, .w = 8, .h = 8, .ref = 0};
+    ov_cmds[1] = (umber_command){
+        .kind = UMBER_FILL, .element = 900, .x = 5, .y = 5, .w = 8, .h = 8, .colour = RGBA(50, 120, 30, 255)};
+    for (uint32_t i = 2; i < UMBER_MAX_ELEMENTS + 2; i++) {
+        ov_cmds[i] = (umber_command){
+            .kind = UMBER_FILL, .element = i, .x = 5, .y = 5, .w = 8, .h = 8, .colour = RGBA(50, 120, 30, 255)};
+    }
+    umber_frame ov_frames[2] = {
+        {.commands = ov_cmds,
+         .count = UMBER_MAX_ELEMENTS + 2,
+         .materials = &mat,
+         .material_count = 1,
+         .placements = &pl,
+         .placement_count = 1},
+        {.commands = &ov_cmds[UMBER_MAX_ELEMENTS + 1], .count = 1},
+    };
+    umber_capture ov_cap = {.width = 64, .height = 64, .frames = ov_frames, .frame_count = 2};
+    umber_autopsy_options ov_opts = opts;
+    ov_opts.all_elements = false;
+    ov_opts.top_elements = UMBER_MAX_ELEMENTS;
+    m = calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->base.ops = &ops;
+    m->gpu_timed = true;
+    m->replan_once = true;
+    m->replan_on_cmd_count = UMBER_MAX_ELEMENTS + 3;
+    g = umber_open(&m->base, NULL, 0, why, sizeof why);
+    t = umber_offscreen_target(&m->base, 64, 64, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    m->watch_target = t;
+    memset(&r, 0, sizeof r);
+    assert(umber_autopsy_run(g, t, &ov_cap, &ov_opts, &r, why, sizeof why) == 1);
+    assert(m->replan_triggers == 1 && m->base.no_lenses);
+    assert(r.elements_truncated && r.element_count == UMBER_MAX_ELEMENTS);
+    assert_element_row(&r, 1, 1);
+    for (uint32_t i = 0; i < r.element_count; i++) {
+        assert(r.elements[i].element != UMBER_MAX_ELEMENTS + 1);
+    }
+    umber_autopsy_free(&r);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&m->base);
+    puts("test_material_sentinel_probe_replan_and_overflow OK");
+}
+
 static char *replace_all_substr(const char *src, const char *needle, const char *repl) {
     size_t nlen = strlen(needle), rlen = strlen(repl), slen = strlen(src);
     size_t count = 0;
@@ -4897,6 +5040,7 @@ int main(int argc, char **argv) {
     test_material_filter_scope_and_rim_cardinality();
     test_material_sentinel_element_limit();
     test_material_sentinel_lens_row_overflow();
+    test_material_sentinel_probe_replan_and_overflow();
     test_material_bytes_json_and_vulkan(argv[1]);
     puts("test_autopsy OK");
     return 0;
