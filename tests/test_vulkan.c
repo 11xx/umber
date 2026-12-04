@@ -7501,6 +7501,84 @@ static int test_turned_optics(void) {
     return failures + (errors != 0 || warnings != 0);
 }
 
+static void test_turned_glass_reference(void) {
+    char why[256] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, SHADOW_W, SHADOW_H, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g && t && rec);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_LENSES);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_material m = umber_default_material();
+    m.studio_gain = 0.0f;
+    m.transmission = 1.0f;
+    m.frost_space = UMBER_FROST_EXACT;
+    m.refraction = -8.0f;
+    m.rim_band = 5.0f;
+    m.bulge = 0.14f;
+    umber_material_placement pl = umber_default_placement(0);
+    pl.backdrop = 2;
+    pl.opacity = 0.625f;
+    const umber_command cmds[] = {
+        {.kind = UMBER_FILL, .y = 55, .w = 64, .h = 9, .colour = RGBA(240, 20, 10, 255)},
+        {.kind = UMBER_PUNCH, .x = 24, .y = 51, .w = 3, .h = 3, .colour = UINT32_MAX},
+        {.kind = UMBER_TURN, .x = 30, .y = 30, .ref = 1, .p = {90.0f}},
+        {.kind = UMBER_MATERIAL, .element = 17, .x = 34, .y = 30, .w = 20, .h = 10, .radii = {1, 2, 3, 0}},
+    };
+    umber_frame fr = {.commands = cmds, .count = 2, .clear = RGBA(8, 12, 16, 255), .materials = &m,
+                      .material_count = 1, .placements = &pl, .placement_count = 1};
+    uint8_t take[SHADOW_BYTES], expected[SHADOW_BYTES], gpu[SHADOW_BYTES];
+    read_shadow_frame(g, t, &fr, rec, take);
+    fr.count = 4;
+    for (int folded = 0; folded < 2; folded++) {
+        pl.fold = 35.0f;
+        pl.span = 4.0f;
+        pl.waist = folded ? 1.0f : 0.0f;
+        umber_ref_material rm = to_ref_material(&m, false);
+        umber_ref_studio rs = to_ref_studio(NULL);
+        umber_ref_placement rp = to_ref_placement(&cmds[3], &pl, SHADOW_W, SHADOW_H, false);
+        rp.turned = true;
+        rp.turn_angle = 90.0f;
+        rp.turn_pivot[0] = rp.turn_pivot[1] = 30.0f;
+        memcpy(expected, take, sizeof expected);
+        assert(umber_ref_composite_rgba8(expected, SHADOW_W, SHADOW_H, take, &rm, &rs, &rp, false));
+        assert(umber_prepare(g, &fr));
+        read_shadow_frame(g, t, &fr, rec, gpu);
+        int delta = max_rgba_diff(gpu, expected, sizeof gpu);
+        fprintf(stderr, "turned glass reference folded=%d max_delta=%d\n", folded, delta);
+        assert(delta <= 1);
+        const float *box = NULL;
+        for (uint32_t i = 0; i < rec->element_count; i++) {
+            if (rec->elements[i].element == 17) {
+                box = rec->elements[i].box;
+            }
+        }
+        assert(box != NULL);
+        assert(fabsf(box[0] - 20.0f) < 0.01f && fabsf(box[1] - 34.0f) < 0.01f);
+        assert(fabsf(box[2] - 10.0f) < 0.01f && fabsf(box[3] - 20.0f) < 0.01f);
+    }
+    m.frost = 7.0f;
+    assert(umber_prepare(g, &fr));
+    read_shadow_frame(g, t, &fr, rec, gpu);
+    assert(rec->lenses == 1);
+    const int32_t *region = rec->lens_rows[0].region;
+    for (int i = 0; i < 4; i++) {
+        assert(region[i] % 2 == 0);
+    }
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -7539,6 +7617,7 @@ int main(int argc, char **argv) {
     test_material_elevation_shadows();
     test_hide_dual_src_blend = test_profile == NOTE_10;
     assert(test_turned_optics() == 0);
+    test_turned_glass_reference();
     test_hide_dual_src_blend = false;
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
@@ -7581,6 +7660,7 @@ int main(int argc, char **argv) {
     test_material_elevation_shadows();
     test_hide_dual_src_blend = test_profile == NOTE_10;
     assert(test_turned_optics() == 0);
+    test_turned_glass_reference();
     test_hide_dual_src_blend = false;
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
