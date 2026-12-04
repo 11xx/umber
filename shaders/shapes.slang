@@ -744,6 +744,54 @@ float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 
     return best;
 }
 
+// True if any row in [cy - hy, cy + hy] has non-empty folded horizontal extent.
+bool folded_any_row_feasible(float2 centre, float2 half_size, float4 radii, float4 fold_info) {
+    float y_lo = centre.y - half_size.y;
+    float y_hi = centre.y + half_size.y;
+    float min_h = min(half_size.x, half_size.y);
+    float4 r = clamp(radii, float4(0.0), float4(min_h));
+    float t_peak = folded_peak_t(fold_info.z, fold_info.y);
+    float t_width = 1.0;
+    if (fold_info.y > half_size.x && half_size.x >= 0.0) {
+        float inner = 1.0 - sqrt(half_size.x / fold_info.y);
+        t_width = inner > 0.0 ? sqrt(inner) : 0.0;
+    }
+    float sh_y = half_size.y > half_size.x ? half_size.y - half_size.x : 0.0;
+    float crit[18];
+    crit[0] = y_lo;
+    crit[1] = y_hi;
+    crit[2] = centre.y;
+    crit[3] = centre.y - sh_y;
+    crit[4] = centre.y + sh_y;
+    crit[5] = centre.y - (half_size.y - r.x);
+    crit[6] = centre.y - (half_size.y - r.y);
+    crit[7] = centre.y + (half_size.y - r.z);
+    crit[8] = centre.y + (half_size.y - r.w);
+    crit[9] = fold_info.x;
+    crit[10] = fold_info.x - fold_info.z;
+    crit[11] = fold_info.x + fold_info.z;
+    crit[12] = fold_info.x - fold_info.z * 0.57735027;
+    crit[13] = fold_info.x + fold_info.z * 0.57735027;
+    crit[14] = fold_info.x - fold_info.z * t_peak;
+    crit[15] = fold_info.x + fold_info.z * t_peak;
+    crit[16] = fold_info.x - fold_info.z * t_width;
+    crit[17] = fold_info.x + fold_info.z * t_width;
+    for (int k = 0; k < 18; k++) {
+        float y = crit[k];
+        if (y >= y_lo && y <= y_hi &&
+            folded_row_dist(centre.x, y, y, centre, half_size, radii, fold_info) < 1e8) {
+            return true;
+        }
+    }
+    for (int k = 0; k <= 16; k++) {
+        float y = y_lo + (y_hi - y_lo) * (float(k) / 16.0);
+        if (folded_row_dist(centre.x, y, y, centre, half_size, radii, fold_info) < 1e8) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Analytic folded outline distance and outward unit gradient.
 void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size, float4 radii, float4 fold_info,
                          bool exact_exterior, out float out_d, out float2 out_unit, out float out_has_grad) {
@@ -793,7 +841,11 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
             out_d = max(d_norm, d_box);
         } else {
             float d_ext = folded_exterior_dist_aa(p, centre, half_size, radii, fold_info);
-            out_d = d_ext < 1e8 ? d_ext : max(d_norm, d_box);
+            if (d_ext < 1e8) {
+                out_d = d_ext;
+            } else {
+                out_d = folded_any_row_feasible(centre, half_size, radii, fold_info) ? 1.0 : max(d_norm, d_box);
+            }
         }
     } else {
         out_d = d_norm;
@@ -830,13 +882,8 @@ float continuous_edge_taper(float2 local, float2 half_size, float4 r, float2 n_u
 }
 
 // C^1 squared-distance dome displacement (refraction * grad_dome) for unfolded and folded shapes.
-float2 eval_dome_disp(float refraction, float bulge, float2 local, float py, float2 half_size, float rho0,
-                      float4 fold_info) {
-    if (refraction == 0.0 || bulge == 0.0 || !(rho0 > 0.0)) {
-        return float2(0.0);
-    }
-    float rb = refraction * bulge;
-    if (rb == 0.0) {
+float2 eval_dome_disp(float rb, float2 local, float py, float2 half_size, float rho0, float4 fold_info) {
+    if (rb == 0.0 || !(rho0 > 0.0)) {
         return float2(0.0);
     }
     float2 d = local;
@@ -1041,7 +1088,7 @@ float4 material_glass_main(Out input) : SV_Target {
         if (m.optics.y != 0.0 || m.grade.y > 0.0) {
             eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, disp_rim, smear);
         }
-        float2 disp_dome = eval_dome_disp(m.optics.y, m.depth_rim.y, local, p.y, half_size, rho0, i.c0);
+        float2 disp_dome = eval_dome_disp(asfloat(m.meta.z), local, p.y, half_size, rho0, i.c0);
         q = p + m.optics.y * disp_rim + disp_dome;
     }
 #ifdef UMBER_VK_PAGED

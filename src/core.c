@@ -3,6 +3,7 @@
 #include "backend.h"
 #include "text.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -1023,6 +1024,9 @@ static void pack_material(const umber_material *m, const umber_material_placemen
     }
     dst->meta[0] = flags;
     dst->meta[1] = 0u;
+    double dome_rb = (double)dst->optics[1] * (double)dst->depth_rim[1];
+    float rb_f = (isfinite(dome_rb) && fabs(dome_rb) <= (double)FLT_MAX && dome_rb != 0.0) ? (float)dome_rb : 0.0f;
+    memcpy(&dst->meta[2], &rb_f, sizeof rb_f);
 }
 
 static bool append_gpu_material(umber *g, const umber_gpu_material *row, const umber_studio *studio,
@@ -1463,7 +1467,7 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
         (mat_idx << 8) | (has_take ? UMBER_INST_GLASS : 0u) | (force_fallback ? UMBER_INST_FORCE_FALLBACK : 0u);
     i->c0[0] = folded ? p->fold : 0.0f;
     i->c0[1] = folded ? p->waist : 0.0f;
-    i->c0[2] = folded ? p->span : 1.0f;
+    i->c0[2] = folded ? fmaxf(p->span, 1e-35f) : 1.0f;
     i->c0[3] = opacity;
     i->p0[0] = (g->faults & UMBER_FAULT_UNDITHERED) ? 0.0f : 1.0f;
     if (has_take) {

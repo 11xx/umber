@@ -3771,7 +3771,7 @@ static void test_material_geometry_and_bulge(void) {
     assert(umber_draw(g, st, &tiny_fr, rec) && umber_finish(g, rec) && umber_target_read(st, sbuf, 64 * 64 * 4));
     assert(abs((int)px(sbuf, 64, 32, 16)[0] - 204) <= 1 && abs((int)px(sbuf, 64, 32, 16)[2] - 153) <= 1);
 
-    /* Folded exterior AA parity (shallow, steep, narrow, subnormal span, fractional edge + occlusion). */
+    /* Folded exterior AA parity (shallow, steep, narrow, distant closure, empty, subnormal span, occlusion). */
     enum { RW = 64, RH = 64, RBYTES = RW * RH * 4 };
     uint8_t *rbg = malloc(RBYTES);
     uint8_t *ract = malloc(RBYTES);
@@ -3792,13 +3792,23 @@ static void test_material_geometry_and_bulge(void) {
 
     static const struct {
         float x, fold, waist, span;
+        float radii[4];
         bool check_occlusion;
+        int check_x, check_y;
+        uint8_t expect_opaque;
     } fold_cases[] = {
-        {8.0f, 16.0f, 3.0f, 16.0f, false},  {8.0f, 17.0f, 10.0f, 1.6f, false}, {8.0f, 16.5f, 5.0f, 0.1f, false},
-        {8.0f, 16.5f, 5.0f, 2e-38f, false}, {8.25f, 16.0f, 5.0f, 2.0f, true},
+        {8.0f, 16.0f, 3.0f, 16.0f, {0}, false, -1, -1, 0},
+        {8.0f, 17.0f, 10.0f, 1.6f, {0}, false, -1, -1, 0},
+        {8.0f, 16.5f, 5.0f, 0.1f, {0}, false, -1, -1, 0},
+        {8.0f, 16.5f, 5.0f, 2e-38f, {0}, false, -1, -1, 0},
+        {8.25f, 16.0f, 5.0f, 2.0f, {0}, true, -1, -1, 0},
+        {8.0f, 16.25f, 1000.0f, 4.0f, {0}, false, 15, 19, 0},
+        {8.25f, 16.5f, FLT_MAX, FLT_MAX, {3, 5, 1, 4}, false, 15, 19, 0},
+        {8.25f, 16.5f, 5.0f, FLT_TRUE_MIN, {3, 5, 1, 4}, false, 9, 16, 128},
     };
     for (size_t i = 0; i < sizeof fold_cases / sizeof *fold_cases; i++) {
         umber_command fshape = {.kind = UMBER_MATERIAL, .x = fold_cases[i].x, .y = 4, .w = 16, .h = 24, .element = 2};
+        memcpy(fshape.radii, fold_cases[i].radii, sizeof fshape.radii);
         umber_material_placement fpl = umber_default_placement(0);
         fpl.fold = fold_cases[i].fold;
         fpl.waist = fold_cases[i].waist;
@@ -3811,6 +3821,7 @@ static void test_material_geometry_and_bulge(void) {
             .span = fpl.span,
             .viewport = {RW, RH},
         };
+        memcpy(rp.radii, fold_cases[i].radii, sizeof rp.radii);
         umber_material opq = umber_default_material();
         umber_ref_material rm = umber_ref_default_material();
         rm.frost_space = UMBER_REF_FROST_EXACT;
@@ -3830,6 +3841,10 @@ static void test_material_geometry_and_bulge(void) {
         umber_target_capture(st);
         assert(umber_draw(g, st, &ofr, rec) && umber_finish(g, rec) && umber_target_read(st, ract, RBYTES));
         uint64_t unocc_px = rec->kind_pixels[UMBER_STAT_MATERIAL];
+        if (fold_cases[i].check_x >= 0) {
+            assert(px(ract, RW, fold_cases[i].check_x, fold_cases[i].check_y)[0] == fold_cases[i].expect_opaque);
+            assert(px(ract, RW, fold_cases[i].check_x, fold_cases[i].check_y)[3] == fold_cases[i].expect_opaque);
+        }
         for (int y = 0; y < RH; y++) {
             for (int x = 0; x < RW; x++) {
                 umber_ref_height_sample hs = umber_ref_eval_height(&rm, &rp, (float)x + 0.5f, (float)y + 0.5f);
@@ -3965,6 +3980,90 @@ static void test_material_geometry_and_bulge(void) {
         }
         assert(emax <= 1);
     }
+
+    /* Subnormal refraction/bulge dome products survive float32 FTZ, and subnormal span still bounds take margin. */
+    uint8_t *rzero = malloc(RBYTES);
+    assert(rzero != NULL);
+    umber_command scmds[2] = {
+        {.kind = UMBER_IMAGE, .w = RW, .h = RH, .colour = UINT32_MAX, .ref = 1, .element = 1},
+        {.kind = UMBER_MATERIAL, .x = 8.25f, .y = 4.0f, .w = 16.0f, .h = 24.0f, .radii = {3, 5, 1, 4}, .element = 2},
+    };
+    umber_material_placement spl = umber_default_placement(0);
+    spl.backdrop = 1;
+    umber_material sm = umber_default_material();
+    sm.transmission = 1.0f;
+    sm.frost = 0.5f;
+    sm.bulge = 1.0f;
+    sm.refraction = (float)((double)2e38f * (double)(FLT_MIN * 0.125f));
+    umber_frame sfr = {
+        .commands = scmds, .count = 2, .materials = &sm, .material_count = 1, .placements = &spl, .placement_count = 1};
+    umber_target_capture(st);
+    assert(umber_draw(g, st, &sfr, rec) && umber_finish(g, rec) && umber_target_read(st, rocc, RBYTES));
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+
+    sm.bulge = 0.0f;
+    sm.refraction = FLT_MIN * 0.125f;
+    umber_target_capture(st);
+    assert(umber_draw(g, st, &sfr, rec) && umber_finish(g, rec) && umber_target_read(st, rzero, RBYTES));
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+
+    static const float subnormal_pairs[][2] = {
+        {2e38f, FLT_MIN * 0.125f},
+        {-2e38f, -FLT_MIN * 0.125f},
+        {FLT_MIN * 0.125f, 2e38f},
+    };
+    for (size_t i = 0; i < sizeof subnormal_pairs / sizeof *subnormal_pairs; i++) {
+        sm.bulge = subnormal_pairs[i][0];
+        sm.refraction = subnormal_pairs[i][1];
+        umber_target_capture(st);
+        assert(umber_draw(g, st, &sfr, rec) && umber_finish(g, rec) && umber_target_read(st, ract, RBYTES));
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+        assert(memcmp(ract, rocc, RBYTES) == 0);
+        int zmax = 0;
+        for (int k = 0; k < RBYTES; k++) {
+            int d = abs((int)ract[k] - (int)rzero[k]);
+            if (d > zmax) {
+                zmax = d;
+            }
+        }
+        assert(zmax >= 40);
+        umber_ref_placement rp = {
+            .box = {8.25f, 4.0f, 16.0f, 24.0f},
+            .radii = {3.0f, 5.0f, 1.0f, 4.0f},
+            .opacity = 1.0f,
+            .viewport = {RW, RH},
+        };
+        umber_ref_material rm = umber_ref_default_material();
+        rm.frost_space = UMBER_REF_FROST_EXACT;
+        rm.compat_flags = UMBER_REF_COMPAT_LEGACY_OVER;
+        rm.transmission = 1.0f;
+        rm.frost = sm.frost;
+        rm.refraction = sm.refraction;
+        rm.bulge = sm.bulge;
+        rm.ior = 1.0f;
+        rm.studio_gain = 0.0f;
+        rm.dither = 0.0f;
+        memcpy(rexp, rbg, RBYTES);
+        assert(umber_ref_composite_rgba8(rexp, RW, RH, NULL, &rm, NULL, &rp, false) == 1);
+        int rmax = 0;
+        for (int k = 0; k < RBYTES; k++) {
+            int d = abs((int)ract[k] - (int)rexp[k]);
+            if (d > rmax) {
+                rmax = d;
+            }
+        }
+        assert(rmax <= 1);
+    }
+
+    sm.bulge = 1.0f;
+    sm.refraction = 1.0f;
+    spl.fold = 16.5f;
+    spl.waist = 1.0f;
+    spl.span = FLT_TRUE_MIN;
+    umber_target_capture(st);
+    assert(umber_draw(g, st, &sfr, rec) && umber_finish(g, rec) && umber_target_read(st, ract, RBYTES));
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+    free(rzero);
 
     /* Legacy inward-reach UMBER_LENS preserves outward-aware sizing (1608x1608) instead of PAST_BUDGET. */
     umber_lens inward_lens = {
