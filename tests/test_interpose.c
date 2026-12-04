@@ -6734,6 +6734,91 @@ static void test_material_storage_range_recovery(void) {
         umber_close(g);
         umber_backend_close(b);
     }
+
+    /* 4. Kept glass capture skips ranked GPU failing both backdrop extent and material range, replaying on roomy. */
+    static const list glass_both = {
+        "glass-tight-and-roomy",
+        false,
+        2,
+        {{false, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 64, true, "tight"},
+         {true, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, VK_API_VERSION_1_3, 16384, false, "roomy"}},
+    };
+    umber_material gm[6];
+    umber_command gc[6];
+    for (uint32_t i = 0; i < 6; i++) {
+        gm[i] = m[i];
+        gm[i].transmission = 1.0f;
+        gc[i] =
+            (umber_command){.kind = UMBER_MATERIAL, .x = (float)(i * 4), .y = 0, .w = 200.0f, .h = 200.0f, .ref = i};
+    }
+    umber_frame gf = {.commands = gc,
+                      .count = 6,
+                      .clear = 0xff342412u,
+                      .materials = gm,
+                      .material_count = 6,
+                      .placements = p,
+                      .placement_count = 6};
+    active_list = &initial;
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    g = umber_open(b, NULL, 0, why, sizeof why);
+    t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &gf, rec) == 1 && umber_finish(g, rec) == 1 &&
+           umber_target_read(t, original, sizeof original) == 1);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &gf, rec) == 1);
+    active_list = &glass_both;
+    lose_fence = true;
+    assert(umber_target_read(t, replayed, sizeof replayed) == 1);
+    assert(!lose_fence && strstr(umber_vulkan_describe(b), "device=roomy ") != NULL);
+    assert(memcmp(original, replayed, sizeof original) == 0);
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+
+    /* 5. Second loss during capture replay onto sole tight replacement invalidates capture on first failed read. */
+    static const list roomy_only = {
+        "roomy-only",
+        false,
+        1,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, false, "roomy"}},
+    };
+    active_list = &initial;
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    g = umber_open(b, NULL, 0, why, sizeof why);
+    t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    umber_target *other = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(g != NULL && t != NULL && other != NULL);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &f, rec) == 1);
+    active_list = &roomy_only;
+    lose_fence = true;
+    umber_frame small_other = f;
+    small_other.count = 1;
+    assert(umber_draw(g, other, &small_other, rec) == 1 && !lose_fence);
+    int cw = 0, ch = 0;
+    assert(umber_target_captured(t, &cw, &ch) == 1);
+    active_list = &tight_only;
+    lose_fence = true;
+    assert(umber_target_read(t, replayed, sizeof replayed) == 0 && !lose_fence && !umber_backend_lost(b));
+    assert(strstr(umber_vulkan_describe(b), "device=tight ") != NULL);
+    assert(umber_target_captured(t, &cw, &ch) == 0);
+    umber_target_capture(other);
+    assert(umber_draw(g, other, &small_other, rec) == 1 && umber_finish(g, rec) == 1 &&
+           umber_target_read(other, replayed, sizeof replayed) == 1);
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    umber_target_close(other);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+
     free(rec);
     track_material_desc_writes = false;
     storage_range_limit_name = NULL;

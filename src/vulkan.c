@@ -5297,12 +5297,14 @@ static bool plan_has_surviving_lens_instance(const umber_plan *plan, uint64_t fi
 
 static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_undersized_materials,
                                 bool *saw_undersized_materials) {
+    if (!check_recovery_materials(v, plan, allow_undersized_materials, saw_undersized_materials)) {
+        return false;
+    }
     if (plan->replay && ((v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
                          !takes_fit_lenses(v, plan->ops, plan->op_count))) {
         return true;
     }
-    if (!plan_images_fit(v, plan) ||
-        !check_recovery_materials(v, plan, allow_undersized_materials, saw_undersized_materials)) {
+    if (!plan_images_fit(v, plan)) {
         return false;
     }
     bool need_lens = false, need_punch = false, need_lit_border = false;
@@ -6937,6 +6939,12 @@ static bool redraw(vk *v, target *t) {
                                  ? "its lens backdrops are unavailable"
                                  : "the recovered device requires a new frame plan";
         return lose_capture(v, t, reason);
+    }
+    if (drawn == 0 && !broken(v)) {
+        umber_plan after_plan = kept_plan_of(t);
+        if (!plan_materials_fit(v, &after_plan)) {
+            return lose_capture(v, t, "its material table exceeds the recovered device's maxStorageBufferRange");
+        }
     }
     return umber_frame_submitted(drawn);
 }
