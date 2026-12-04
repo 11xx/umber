@@ -310,13 +310,15 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   devices that support `dualSrcBlend` (`glass_blend=dual`) and a portable per-instance
   `PUNCH + ADD` pair in painter's order on Vulkan devices without `dualSrcBlend`
   (`glass_blend=punch_add`) and unconditionally on WebGPU. Against the float32 L1 scalar reference,
-  transport precision per pane is bounded by `<= 1` LSB/channel for `UMBER_FROST_EXACT` across all
-  `vivid` values and for `UMBER_FROST_LINEAR` across `vivid` in `[-1.0, 0.5]` (covering Liquid Glass
-  saturation in `[0.0, 1.5]`); under `UMBER_FROST_LINEAR` with extreme saturation gains
-  (`vivid > 0.5` or `vivid < -1.0`), 10-bit `RGBA16F` half-ULP rounding (`2^-12`) amplified by
-  Rec.709 channel cancellation into the `12.92x` sRGB dark toe is bounded by
-  `<= 1 + ceil(1.5 * g)` LSB/channel per pane (`g = vivid` for `vivid > 0.5`, `g = -1.0 - vivid`
-  for `vivid < -1.0`). Because the `<= 1` LSB parity contract applies per pane, `N` stacked
+  transport precision per pane is bounded by `<= 1` LSB/channel for `UMBER_FROST_EXACT` across
+  `vivid` in `[-1.0, 1.0]` (covering Liquid Glass saturation in `[0.0, 2.0]`) and for
+  `UMBER_FROST_LINEAR` across `vivid` in `[-1.0, 0.5]` (covering Liquid Glass saturation in
+  `[0.0, 1.5]`). Outside those intervals, 10-bit `RGBA16F` half-ULP rounding (`2^-12` per pass)
+  amplified by Rec.709 channel cancellation is bounded per pane by `<= 1 + ceil(0.4 * g)`
+  LSB/channel in `UMBER_FROST_EXACT` (across up to three `RGBA16F` passes: `g = vivid` for
+  `vivid > 1.0`, `g = -1.0 - vivid` for `vivid < -1.0`) and `<= 1 + ceil(1.5 * g)` LSB/channel in
+  `UMBER_FROST_LINEAR` (where channel cancellation lands in the `12.92x` sRGB dark toe:
+  `g = vivid` for `vivid > 0.5`, `g = -1.0 - vivid` for `vivid < -1.0`). Because the `<= 1` LSB parity contract applies per pane, `N` stacked
   partially translucent `RGBA8` composites may accumulate up to `N` LSB against sequential
   floating-point L1 composition, while Vulkan `glass_blend=dual` and `glass_blend=punch_add` agree
   within `<= 1` LSB per pane. Universal interleaved-gradient

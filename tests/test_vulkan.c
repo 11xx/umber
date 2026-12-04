@@ -4750,9 +4750,14 @@ static void test_material_vivid_precision(void) {
         float vivid;
         float frost;
         int linear_tol;
+        int exact_tol;
     } cases[] = {
-        {30, 30, 19, 0.5f, 0.0f, 1},    {20, 37, 20, 0.5f, 0.0f, 1},     {190, 217, 190, 4.0f, 0.0f, 7},
-        {219, 219, 197, 4.0f, 0.0f, 7}, {231, 248, 231, 8.0f, 0.0f, 13}, {231, 248, 231, 8.0f, 8.0f, 13},
+        {30, 30, 19, 0.5f, 0.0f, 1, 1},          {20, 37, 20, 0.5f, 0.0f, 1, 1},
+        {239, 241, 239, 1.0f, 8.0f, 3, 1},       {190, 217, 190, 4.0f, 0.0f, 7, 3},
+        {219, 219, 197, 4.0f, 0.0f, 7, 3},       {231, 248, 231, 8.0f, 0.0f, 13, 5},
+        {231, 248, 231, 8.0f, 8.0f, 13, 5},      {239, 241, 239, 16.0f, 8.0f, 25, 8},
+        {239, 241, 239, 32.0f, 8.0f, 49, 14},    {239, 241, 239, 128.0f, 8.0f, 193, 53},
+        {241, 239, 241, -128.0f, 8.0f, 192, 52},
     };
 
     for (int hide_dual = 0; hide_dual < 2; hide_dual++) {
@@ -4806,7 +4811,7 @@ static void test_material_vivid_precision(void) {
                 umber_ref_placement rp = {.box = {4, 4, 40, 40}, .opacity = 1.0f, .viewport = {W, H}};
                 memcpy(ref_px, base_px, bytes);
                 assert(umber_ref_composite_rgba8(ref_px, W, H, NULL, &rm, NULL, &rp, false) == 1);
-                int tol = exact ? 1 : cases[ci].linear_tol;
+                int tol = exact ? cases[ci].exact_tol : cases[ci].linear_tol;
                 int d = max_rgba_diff(ref_px, gpu_px, bytes);
                 assert(d <= tol);
             }
@@ -4819,7 +4824,7 @@ static void test_material_vivid_precision(void) {
         umber_backend_close(b);
     }
     test_hide_dual_src_blend = false;
-    printf("mat_vivid_precision[%s] vivid=0.5/4/8 linear+exact bounds OK\n", prof);
+    printf("mat_vivid_precision[%s] vivid=0.5/4/8/16/32/128 linear+exact bounds OK\n", prof);
     free(rec);
     free(ref_px);
     free(gpu_px);
