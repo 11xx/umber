@@ -5042,6 +5042,7 @@ static umber_ref_material to_ref_material(const umber_material *m, bool dither) 
     rm.elevation = m->elevation;
     rm.bulge = m->bulge;
     memcpy(rm.fallback_colour, m->fallback_colour, sizeof rm.fallback_colour);
+    rm.mitred_corners = (m->flags & UMBER_MATERIAL_FLAG_MITRED_CORNERS) != 0;
     rm.dither = dither ? 1.0f : 0.0f;
     return rm;
 }
@@ -6088,6 +6089,191 @@ static void test_material_grazing_and_rim_light(void) {
     free(base_px);
 }
 
+static void test_material_corner_bevel(void) {
+    enum { W = 96, H = 96 };
+    const size_t bytes = (size_t)W * H * 4;
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES | UMBER_RECORD_KINDS);
+    umber_record *rec = calloc(1, sizeof *rec);
+    uint8_t *base_px = malloc(bytes);
+    uint8_t *gpu_smooth = malloc(bytes);
+    uint8_t *gpu_mitred = malloc(bytes);
+    uint8_t *ref_px = malloc(bytes);
+    assert(rec && base_px && gpu_smooth && gpu_mitred && ref_px);
+
+    static const corpus_rect bg[] = {
+        {0, 0, 48, 48, RGBA(224, 68, 52, 255), false},    {48, 0, 48, 48, RGBA(44, 174, 118, 255), false},
+        {0, 48, 48, 48, RGBA(52, 112, 232, 255), false},  {48, 48, 48, 48, RGBA(242, 202, 54, 255), false},
+        {0, 38, 96, 8, RGBA(246, 246, 250, 255), false},  {42, 0, 12, 96, RGBA(26, 22, 44, 255), false},
+        {20, 16, 10, 64, RGBA(250, 140, 40, 255), false}, {66, 16, 10, 64, RGBA(180, 60, 220, 255), false},
+    };
+    const uint32_t bg_n = (uint32_t)(sizeof bg / sizeof *bg);
+    const uint32_t clear = RGBA(20, 24, 34, 255);
+    render_rects_cpu(W, H, clear, bg, (int)bg_n, base_px);
+
+    umber_studio st = umber_default_studio();
+    umber_ref_studio rst = to_ref_studio(&st);
+
+    struct {
+        const char *name;
+        float box[4];
+        float radii[4];
+        float rim_band;
+        float rim_curve;
+        float edge_gain;
+        float rim_scatter;
+        float fold;
+        float waist;
+        float span;
+        bool tight;
+    } cases[] = {
+        {"sharp_r0", {20, 24, 56, 48}, {0, 0, 0, 0}, 14.0f, 0.4f, 0.8f, 6.0f, 0, 0, 0, true},
+        {"mid_r6", {20, 24, 56, 48}, {6, 6, 6, 6}, 14.0f, 0.5f, 0.7f, 4.0f, 0, 0, 0, true},
+        {"unequal_0_16_16_6", {16, 20, 64, 56}, {0, 16, 16, 6}, 14.0f, 0.6f, 0.8f, 4.0f, 0, 0, 0, true},
+        {"folded_r4", {24, 12, 48, 72}, {4, 4, 4, 4}, 12.0f, 0.3f, 0.5f, 4.0f, 24.0f, 6.0f, 16.0f, true},
+        {"wide_r_ge_band", {16, 20, 64, 56}, {14, 16, 18, 20}, 14.0f, 0.6f, 0.8f, 6.0f, 0, 0, 0, false},
+    };
+
+    const char *prof = test_profile == NOTE_10 ? "note10" : "vk13";
+    int worst_diff = 0;
+    for (size_t ci = 0; ci < sizeof cases / sizeof *cases; ci++) {
+        for (int shade = 0; shade < 3; shade++) {
+            int32_t region_smooth_w = 0, region_mitred_w = 0;
+            for (int mode = 0; mode < 2; mode++) {
+                umber_material m = umber_default_material();
+                m.rim_band = cases[ci].rim_band;
+                m.rim_curve = cases[ci].rim_curve;
+                m.edge_gain = cases[ci].edge_gain;
+                m.rim_scatter = cases[ci].rim_scatter;
+                if (mode == 1) {
+                    m.flags |= UMBER_MATERIAL_FLAG_MITRED_CORNERS;
+                }
+                if (shade == 0) {
+                    m.transmission = 1.0f;
+                    m.frost = 0.5f;
+                    m.refraction = -14.0f;
+                    m.ior = 1.0f;
+                    m.studio_gain = 0.0f;
+                    m.tint[0] = m.tint[1] = m.tint[2] = 1.0f;
+                    m.tint[3] = 0.10f;
+                } else if (shade == 1) {
+                    m.transmission = 1.0f;
+                    m.frost = 0.5f;
+                    m.refraction = -14.0f;
+                    m.ior = 1.5f;
+                    m.roughness = 0.2f;
+                    m.studio_gain = 1.0f;
+                    m.tint[0] = 0.94f;
+                    m.tint[1] = 0.97f;
+                    m.tint[2] = 1.0f;
+                    m.tint[3] = 0.12f;
+                } else {
+                    m.transmission = 0.0f;
+                    m.base_colour[0] = 0.28f;
+                    m.base_colour[1] = 0.36f;
+                    m.base_colour[2] = 0.48f;
+                    m.base_colour[3] = 1.0f;
+                    m.ior = 1.5f;
+                    m.roughness = 0.18f;
+                    m.studio_gain = 1.2f;
+                }
+                umber_material_placement pl = umber_default_placement(0);
+                pl.backdrop = bg_n;
+                pl.fold = cases[ci].fold;
+                pl.waist = cases[ci].waist;
+                pl.span = cases[ci].span;
+                umber_command cmds[16];
+                uint32_t n = 0;
+                for (uint32_t k = 0; k < bg_n; k++) {
+                    cmds[n++] = (umber_command){
+                        .kind = UMBER_FILL,
+                        .element = k + 1,
+                        .x = (float)bg[k].x,
+                        .y = (float)bg[k].y,
+                        .w = (float)bg[k].w,
+                        .h = (float)bg[k].h,
+                        .colour = bg[k].colour,
+                    };
+                }
+                umber_command mc = {
+                    .kind = UMBER_MATERIAL,
+                    .element = 100,
+                    .x = cases[ci].box[0],
+                    .y = cases[ci].box[1],
+                    .w = cases[ci].box[2],
+                    .h = cases[ci].box[3],
+                    .ref = 0,
+                };
+                memcpy(mc.radii, cases[ci].radii, sizeof mc.radii);
+                cmds[n++] = mc;
+                umber_frame fr = {
+                    .commands = cmds,
+                    .count = n,
+                    .clear = clear,
+                    .materials = &m,
+                    .material_count = 1,
+                    .placements = &pl,
+                    .placement_count = 1,
+                    .studio = &st,
+                };
+                uint8_t *dst_gpu = mode == 0 ? gpu_smooth : gpu_mitred;
+                umber_target_capture(t);
+                assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, dst_gpu, bytes));
+                if (shade < 2) {
+                    assert(rec->lenses == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+                    if (mode == 0) {
+                        region_smooth_w = rec->lens_rows[0].region[2];
+                    } else {
+                        region_mitred_w = rec->lens_rows[0].region[2];
+                    }
+                }
+                umber_ref_material rm = to_ref_material(&m, true);
+                umber_ref_placement rp = to_ref_placement(&mc, &pl, W, H, false);
+                memcpy(ref_px, base_px, bytes);
+                assert(umber_ref_composite_rgba8(ref_px, W, H, base_px, &rm, &rst, &rp, false) == 1);
+                int diff = max_rgba_diff(ref_px, dst_gpu, bytes);
+                if (diff > worst_diff) {
+                    worst_diff = diff;
+                }
+                assert(diff <= 1);
+            }
+            int mode_diff = max_rgba_diff(gpu_smooth, gpu_mitred, bytes);
+            if (!cases[ci].tight) {
+                assert(mode_diff == 0);
+                if (shade < 2) {
+                    assert(region_smooth_w == region_mitred_w);
+                }
+            } else {
+                if (ci == 0) {
+                    assert(mode_diff > 5);
+                }
+                if (shade < 2) {
+                    assert(region_smooth_w > region_mitred_w);
+                }
+            }
+        }
+    }
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    printf("mat_corner_bevel[%s] worst_ref_diff=%d wide_exact_diff=0 OK\n", prof, worst_diff);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    free(ref_px);
+    free(gpu_mitred);
+    free(gpu_smooth);
+    free(base_px);
+    free(rec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -6118,6 +6304,7 @@ int main(int argc, char **argv) {
     test_material_stacked_translucent();
     test_material_studio_lighting();
     test_material_grazing_and_rim_light();
+    test_material_corner_bevel();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
@@ -6151,6 +6338,7 @@ int main(int argc, char **argv) {
     test_material_stacked_translucent();
     test_material_studio_lighting();
     test_material_grazing_and_rim_light();
+    test_material_corner_bevel();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();

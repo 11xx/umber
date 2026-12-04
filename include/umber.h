@@ -70,6 +70,7 @@ typedef enum umber_material_flags {
     UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT = 1u << 1, /* box-anchored lighting (also via UMBER_ANCHOR_ELEMENT) */
     UMBER_MATERIAL_FLAG_TINT_OVERRIDE = 1u << 2, /* placement.tint overrides material.tint */
     UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE = 1u << 3, /* placement rim light overrides material */
+    UMBER_MATERIAL_FLAG_MITRED_CORNERS = 1u << 4, /* mitred 45-degree cut-glass corner bevel when r_i < rim_band */
 } umber_material_flags;
 
 /* Rectangular studio softbox evaluated by angular extent on the reflection sphere. */

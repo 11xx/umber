@@ -93,6 +93,7 @@ typedef struct umber_ref_material {
     float elevation; /* virtual height in px for shadows and baseline absorption thickness */
     float bulge; /* size-independent dome slope parameter */
     float fallback_colour[4]; /* straight sRGB fallback RGB; alpha ignored (forced opaque) */
+    bool mitred_corners; /* mitred 45-degree cut-glass corner bevel when r_i < rim_band */
     uint32_t compat_flags; /* umber_ref_compat_flags bitmask */
     float dither; /* 1 enables screen-pixel dithering; 0 disables it */
 } umber_ref_material;

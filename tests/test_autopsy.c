@@ -3513,7 +3513,7 @@ static void test_v3_capture_roundtrip_and_negative(const char *font_path, const 
         .elevation = 8.0f,
         .bulge = 0.35f,
         .fallback_colour = {0.2f, 0.25f, 0.35f, 1.0f},
-        .flags = UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT,
+        .flags = UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT | UMBER_MATERIAL_FLAG_MITRED_CORNERS,
     };
     mats[1] = (umber_material){
         .base_colour = {0.95f, 0.98f, 1.0f, 0.15f},
@@ -3681,6 +3681,32 @@ static void test_v3_capture_roundtrip_and_negative(const char *font_path, const 
     assert(studio_eq_exact(loaded.frames[0].studio, &studio));
     assert(loaded.frames[1].material_count == 0 && loaded.frames[1].placement_count == 0 &&
            loaded.frames[1].studio == NULL);
+
+    /* Replay loaded v3 capture and verify UMBER_MATERIAL_FLAG_MITRED_CORNERS survives into packed GPU rows. */
+    mock_backend *rb = calloc(1, sizeof *rb);
+    assert(rb != NULL);
+    rb->base.ops = &MOCK_OPS;
+    rb->gpu_timed = true;
+    rb->capture_materials = true;
+    umber *rg = umber_open(&rb->base, loaded.faces, (int)loaded.face_count, why, sizeof why);
+    umber_target *rt = umber_offscreen_target(&rb->base, loaded.width, loaded.height, why, sizeof why);
+    assert(rg != NULL && rt != NULL);
+    for (uint32_t ii = 0; ii < loaded.image_count; ii++) {
+        assert(umber_image(rg, loaded.images[ii].ref, loaded.images[ii].width, loaded.images[ii].height,
+                           loaded.images[ii].rgba) == 1);
+    }
+    umber_autopsy_options ropts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_primitives = true, .no_elements = true};
+    umber_autopsy_report rrep = {0};
+    assert(umber_autopsy_run(rg, rt, &loaded, &ropts, &rrep, why, sizeof why) == 1);
+    umber_record rrec = {0};
+    assert(umber_draw(rg, rt, &loaded.frames[0], &rrec) == 1 && umber_finish(rg, &rrec) == 1);
+    assert(rb->captured_mat_count >= 2);
+    assert((rb->captured_mats[0].meta[0] & UMBER_MATERIAL_FLAG_MITRED_CORNERS) != 0);
+    assert((rb->captured_mats[1].meta[0] & UMBER_MATERIAL_FLAG_MITRED_CORNERS) == 0);
+    umber_target_close(rt);
+    umber_close(rg);
+    umber_backend_close(&rb->base);
     umber_capture_free(&loaded);
 
     /* Negative v3 metadata mutations (checksum-valid). */
@@ -3823,6 +3849,11 @@ static void test_v3_capture_roundtrip_and_negative(const char *font_path, const 
     nan_mat.bulge = NAN;
     bad_mfr = mfr;
     bad_mfr.materials = &nan_mat;
+    assert(umber_capture_write(bad_path, &bad_mcap, why, sizeof why) == 0);
+    umber_material bad_flag_mat = m0;
+    bad_flag_mat.flags = 1u << 5;
+    bad_mfr = mfr;
+    bad_mfr.materials = &bad_flag_mat;
     assert(umber_capture_write(bad_path, &bad_mcap, why, sizeof why) == 0);
     umber_studio bad_st = studio;
     bad_st.light_count = UMBER_MAX_STUDIO_LIGHTS + 1;

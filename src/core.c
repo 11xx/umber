@@ -811,14 +811,26 @@ static float legacy_rim_reads(const umber_lens *lens, float thick) {
 }
 
 /* Closed-form conservative backdrop sample margin covering rim, scatter, and unfolded/folded dome. */
-static float take_margin(float w, float h, float refraction, float rim_band, float rim_scatter, float bulge,
-                         float waist, float span) {
+static float take_margin(float w, float h, const float radii[4], float refraction, float rim_band, float rim_scatter,
+                         float bulge, float waist, float span, bool mitred) {
     if (!(w > 0.0f && h > 0.0f)) {
         return 0.0f;
     }
     double rho0 = 0.5 * fmin((double)w, (double)h);
+    double band_eff = fmin(fmax((double)rim_band, 0.0), rho0);
+    bool has_tight_corner = false;
+    if (band_eff > 0.0 && !mitred) {
+        for (int k = 0; k < 4; k++) {
+            double rk = isfinite(radii[k]) ? fmin(fmax((double)radii[k], 0.0), rho0) : 0.0;
+            if (rk < band_eff) {
+                has_tight_corner = true;
+                break;
+            }
+        }
+    }
+    double rim_scale = has_tight_corner ? 1.45 : 1.0;
     double abs_ref = fabs((double)refraction);
-    double rim_disp = rim_band > 0.0f ? abs_ref + fmax((double)rim_scatter, 0.0) : 0.0;
+    double rim_disp = rim_band > 0.0f ? rim_scale * (abs_ref + fmax((double)rim_scatter, 0.0)) : 0.0;
     double dome_disp = 0.0;
     if (abs_ref > 0.0 && bulge != 0.0f && rho0 > 0.0) {
         double prod = (double)refraction * (double)bulge;
@@ -849,8 +861,8 @@ static bool take_is_copy_only(const umber_lens *lens, bool legacy_sizing, uint32
 }
 
 static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, float bulge, bool legacy_sizing,
-                          bool linear_light, uint32_t faults, umber_glass glass, uint32_t max_w, uint32_t max_h,
-                          umber_take *t) {
+                          bool linear_light, bool mitred, uint32_t faults, umber_glass glass, uint32_t max_w,
+                          uint32_t max_h, umber_take *t) {
     double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0.0 : lens->deviation;
     if (!isfinite(deviation) || deviation < 0.0) {
         deviation = 0.0;
@@ -878,8 +890,8 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, float 
         t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2.0f : 3.5f) * t->sigma);
     }
     float rim_m = legacy_sizing ? legacy_rim_reads(lens, fminf(c->w, c->h))
-                                : take_margin(c->w, c->h, -lens->reach, lens->band, lens->scatter, bulge, lens->waist,
-                                              lens->span);
+                                : take_margin(c->w, c->h, c->radii, -lens->reach, lens->band, lens->scatter, bulge,
+                                              lens->waist, lens->span, mitred);
     float margin = rim_m + (t->radius + 2.0f) * (float)f;
     if (!isfinite(margin) || !isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || c->w < 0.0f ||
         c->h < 0.0f) {
@@ -1052,7 +1064,8 @@ static void pack_material(const umber_material *m, const umber_material_placemen
     dst->depth_rim[1] = san_finite(m->bulge, 0.0f);
     dst->depth_rim[2] = san_nonneg(m->rim_light_width);
     dst->depth_rim[3] = san_finite(rim_ov ? p->rim_light_angle : m->rim_light_angle, 0.0f);
-    uint32_t flags = m->flags & (UMBER_MATERIAL_FLAG_EXACT | UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT);
+    uint32_t flags = m->flags & (UMBER_MATERIAL_FLAG_EXACT | UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT |
+                                 UMBER_MATERIAL_FLAG_MITRED_CORNERS);
     if (m->frost_space == UMBER_FROST_EXACT) {
         flags |= UMBER_MATERIAL_FLAG_EXACT;
     }
@@ -1849,7 +1862,7 @@ typedef enum {
 
 static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command *c, const float clip[4],
                                       const umber_lens *lens, float bulge, bool legacy_sizing, bool linear_light,
-                                      umber_record *r, planned *lenses, uint64_t *bytes) {
+                                      bool mitred, umber_record *r, planned *lenses, uint64_t *bytes) {
     bool copy_only = take_is_copy_only(lens, legacy_sizing, g->faults);
     bool no_glass = g->backend != NULL && (g->backend->no_lenses || (!copy_only && g->backend->no_blur));
     uint32_t max_w = g->backend != NULL ? g->backend->max_render_width : 0;
@@ -1869,7 +1882,8 @@ static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command 
         return TAKE_UNSEEN_SKIP;
     }
     umber_take t = {.lens = lenses->count, .element = c->element};
-    uint64_t cost = plan_lens(c, lens, bulge, legacy_sizing, linear_light, g->faults, g->glass, max_w, max_h, &t);
+    uint64_t cost =
+        plan_lens(c, lens, bulge, legacy_sizing, linear_light, mitred, g->faults, g->glass, max_w, max_h, &t);
     uint32_t outcome = lenses->count == UMBER_MAX_LENSES                   ? UMBER_LENS_TOO_MANY
                        : cost > LENS_BUDGET || *bytes > LENS_BUDGET - cost ? UMBER_LENS_PAST_BUDGET
                        : lens->backdrop > k                                ? UMBER_LENS_BACKDROP_AFTER
@@ -1902,7 +1916,7 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             }
             float clip[4];
             clip_of(frame->clips, frame->clip_count, c->clip, clip);
-            if (plan_one_take(g, k, c, clip, lens, 0.0f, true, false, r, lenses, &bytes) != TAKE_NONE) {
+            if (plan_one_take(g, k, c, clip, lens, 0.0f, true, false, false, r, lenses, &bytes) != TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, lens->fallbacks);
                 if (end > skip) {
                     skip = end;
@@ -1930,7 +1944,9 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             umber_lens view = material_lens_view(m, p, opacity);
             float bulge = san_finite(m->bulge, 0.0f);
             bool linear_light = m->frost_space != UMBER_FROST_EXACT && (m->flags & UMBER_MATERIAL_FLAG_EXACT) == 0;
-            if (plan_one_take(g, k, c, clip, &view, bulge, false, linear_light, r, lenses, &bytes) != TAKE_NONE) {
+            bool mitred = (m->flags & UMBER_MATERIAL_FLAG_MITRED_CORNERS) != 0;
+            if (plan_one_take(g, k, c, clip, &view, bulge, false, linear_light, mitred, r, lenses, &bytes) !=
+                TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, p->fallbacks);
                 if (end > skip) {
                     skip = end;

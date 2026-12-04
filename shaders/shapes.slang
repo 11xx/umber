@@ -1151,7 +1151,122 @@ float2 eval_dome_normal(float bulge, float2 local, float py, float2 half_size, f
     return abd >= 1e30 ? -2.0 * (bd * v) : (-2.0 * bd) * v;
 }
 
-// Corrected rim normal gradient, displacement gradient, and inward scatter on the raised optical outline.
+static const uint MAT_FLAG_EXACT = 1;
+static const uint MAT_FLAG_ANCHOR_ELEMENT = 2;
+static const uint MAT_FLAG_MITRED_CORNERS = 16;
+
+float rim_w_prof(float k, float c) {
+    return lerp(k * k, k * k * k, c);
+}
+
+float rim_scat_prof(float k, float c) {
+    return lerp(k, k * k, 0.5 * c);
+}
+
+// Smooth blended-wall corner bevel for tight corners (r_q < band_eff, !mitred).
+void eval_material_rim_smooth(GpuMaterial m, float2 local, float2 centre, float2 p, float2 half_size, float band_eff,
+                              float r_q, float4 r_opt, float4 fold_info, out float2 grad_rim, out float2 disp_rim,
+                              out float2 smear) {
+    float u = clamp(r_q / band_eff, 0.0, 1.0);
+    float c = clamp(m.optics.w, 0.0, 1.0);
+    float sgn_x = local.x < 0.0 ? -1.0 : 1.0;
+    float sgn_y = local.y < 0.0 ? -1.0 : 1.0;
+    float s_y = half_size.y - abs(local.y);
+    float k_y = clamp(1.0 - s_y / band_eff, 0.0, 1.0);
+    float w_y = rim_w_prof(k_y, c);
+    bool folded = fold_info.y > 0.0 && fold_info.z > 0.0;
+    float k_x = 0.0;
+    float2 u_x = float2(sgn_x, 0.0);
+    if (!folded) {
+        float s_x = half_size.x - abs(local.x);
+        k_x = clamp(1.0 - s_x / band_eff, 0.0, 1.0);
+    } else {
+        float w_fold = 0.0;
+        float dw_dy = 0.0;
+        bool huge_gy = false;
+        float huge_sign = 0.0;
+        if (dd_fold_safe(p.y, fold_info)) {
+            float2 w_dd;
+            float2 w1_dd;
+            float2 omt2_dd;
+            float abs_t;
+            float sgn;
+            if (dd_fold_eval(p.y, fold_info, w_dd, w1_dd, omt2_dd, abs_t, sgn)) {
+                w_fold = w_dd.x;
+                if (abs_t > 0.0 && w1_dd.x > 0.0) {
+                    float q = (w1_dd.x / fold_info.z) * (4.0 * abs_t);
+                    if (!(q < 1e18)) {
+                        huge_gy = true;
+                        huge_sign = -sgn;
+                    } else {
+                        dw_dy = (-sgn) * q;
+                    }
+                }
+            }
+        } else {
+            float df = p.y - fold_info.x;
+            if (abs(df) < fold_info.z) {
+                float t = df / fold_info.z;
+                float omt2 = 1.0 - t * t;
+                float w1 = fold_info.y * omt2;
+                w_fold = w1 * omt2;
+                if (t != 0.0 && w1 > 0.0) {
+                    float q = (w1 / fold_info.z) * (4.0 * abs(t));
+                    if (!(q < 1e18)) {
+                        huge_gy = true;
+                        huge_sign = t > 0.0 ? -1.0 : 1.0;
+                    } else {
+                        dw_dy = (t > 0.0 ? -1.0 : 1.0) * q;
+                    }
+                }
+            }
+        }
+        if (huge_gy) {
+            u_x = float2(0.0, huge_sign);
+            k_x = 1.0;
+        } else {
+            float2 gn_x = float2(sgn_x, dw_dy);
+            float n_x = length(gn_x);
+            u_x = gn_x / n_x;
+            float s_x_fold = (half_size.x - w_fold - abs(local.x)) / n_x;
+            k_x = clamp(1.0 - s_x_fold / band_eff, 0.0, 1.0);
+        }
+    }
+    float w_x = rim_w_prof(k_x, c);
+    float2 grad_add = -w_x * u_x + float2(0.0, -w_y * sgn_y);
+    float2 scat_add = -u_x * rim_scat_prof(k_x, c) + float2(0.0, -sgn_y * rim_scat_prof(k_y, c));
+    grad_rim = grad_add;
+    float2 scat_vec = scat_add;
+    if (u > 0.0) {
+        float d_rim;
+        float2 n_unit;
+        float has_grad;
+        if (folded) {
+            folded_outline_grad(local, centre, p, half_size, r_opt, fold_info, false, false, d_rim, n_unit, has_grad);
+        } else {
+            float2 g_rim;
+            rounded_box_grad(local, half_size, r_opt, d_rim, g_rim);
+            float n_rim = length(g_rim);
+            n_unit = n_rim > 1e-7 ? g_rim / n_rim : float2(0.0);
+            has_grad = n_rim > 1e-7 ? 1.0 : 0.0;
+        }
+        float k_cap = 1.41421356 - 0.41421356 * u;
+        float k_c = clamp(1.0 - (-d_rim) / band_eff, 0.0, k_cap);
+        float w_c = rim_w_prof(k_c, c);
+        float2 grad_circ = has_grad > 0.0 ? -w_c * n_unit : float2(0.0);
+        float2 scat_circ = has_grad > 0.0 ? -n_unit * rim_scat_prof(k_c, c) : float2(0.0);
+        grad_rim = lerp(grad_add, grad_circ, u);
+        scat_vec = lerp(scat_add, scat_circ, u);
+    }
+    float g_len = length(grad_rim);
+    float2 n_eff = g_len > 1e-7 ? -grad_rim / g_len : float2(0.0);
+    float gain = clamp(m.grade.x, 0.0, 1.0);
+    float taper = gain > 0.0 ? continuous_edge_taper(local, half_size, r_opt, n_eff, gain) : 1.0;
+    disp_rim = grad_rim * taper;
+    smear = m.grade.y * taper * scat_vec;
+}
+
+// Corrected rim normal gradient, displacement gradient, and inward scatter on the optical outline.
 void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, float2 half_size, float rho0,
                        float4 r_true, float4 fold_info, out float2 grad_rim, out float2 disp_rim, out float2 smear) {
     grad_rim = float2(0.0);
@@ -1161,7 +1276,15 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
     if (band_eff <= 1e-18) {
         return;
     }
-    float4 r_opt = min(max(r_true, float4(band_eff)), float4(rho0));
+    bool mitred = (m.meta.x & MAT_FLAG_MITRED_CORNERS) != 0;
+    float r_q = clamp(local.x < 0.0 ? (local.y < 0.0 ? r_true.x : r_true.w) : (local.y < 0.0 ? r_true.y : r_true.z),
+                      0.0, rho0);
+    float4 r_opt = mitred ? r_true : min(max(r_true, float4(band_eff)), float4(rho0));
+    if (!mitred && r_q < band_eff) {
+        eval_material_rim_smooth(m, local, centre, p, half_size, band_eff, r_q, r_opt, fold_info, grad_rim, disp_rim,
+                                 smear);
+        return;
+    }
     float d_rim;
     float2 n_unit;
     float has_grad;
@@ -1191,9 +1314,6 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
     float scatter_k = lerp(k, k * k, 0.5 * c) * taper;
     smear = -n_unit * m.grade.y * scatter_k;
 }
-
-static const uint MAT_FLAG_EXACT = 1;
-static const uint MAT_FLAG_ANCHOR_ELEMENT = 2;
 
 float mat_srgb_to_linear_ch(float c) {
     float x = clamp(c, 0.0, 1.0);

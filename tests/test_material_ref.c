@@ -601,16 +601,183 @@ static void test_wide_band_and_sharp_corners(void) {
     umber_ref_height_sample sf1 = umber_ref_eval_height(&fixed, &p_sharp, 18.0f - 0.6f, 16.0f + 0.6f);
     umber_ref_height_sample sf2 = umber_ref_eval_height(&fixed, &p_sharp, 18.0f + 0.6f, 16.0f - 0.6f);
     float crease_fixed = hypotf(sf1.grad_normal[0] - sf2.grad_normal[0], sf1.grad_normal[1] - sf2.grad_normal[1]);
-    assert(crease_fixed < 0.15f);
+    assert(crease_fixed < 0.20f);
+    umber_ref_height_sample sf_lo = umber_ref_eval_height(&fixed, &p_sharp, 18.0f - 0.05f, 16.0f + 0.05f);
+    umber_ref_height_sample sf_hi = umber_ref_eval_height(&fixed, &p_sharp, 18.0f + 0.05f, 16.0f - 0.05f);
+    float crease_tight =
+        hypotf(sf_lo.grad_normal[0] - sf_hi.grad_normal[0], sf_lo.grad_normal[1] - sf_hi.grad_normal[1]);
+    assert(crease_tight < 0.02f);
 
-    /* Sharp outer tip has s_rim < 0, holds unit slope chamfer, and clamps optical thickness >= 0. */
+    /* Smooth default at sharp outer tip blends both walls (slope in (1, sqrt(2)]) and clamps optical thickness >= 0. */
     umber_ref_height_sample tip = umber_ref_eval_height(&fixed, &p_sharp, 14.5f, 12.5f);
-    assert(tip.s_rim < 0.0f);
     float tip_slope = hypotf(tip.grad_normal[0], tip.grad_normal[1]);
-    assert(fabsf(tip_slope - 1.0f) < 1e-4f);
-    assert(fmaxf(tip.height, 0.0f) == 0.0f);
-    printf("wide_band_and_sharp_corners OK (tear %.2f->%.4f, crease %.2f->%.4f)\n", legacy_tear, fixed_tear,
-           crease_legacy, crease_fixed);
+    assert(tip_slope > 1.0f && tip_slope <= 1.4143f);
+    assert(tip.h_rim < 0.0f && fmaxf(tip.height, 0.0f) == 0.0f);
+
+    /* Mitred opt-in restores crisp 45-degree diagonal facet while keeping wide-band clamp (Fix A). */
+    umber_ref_material mitred = fixed;
+    mitred.mitred_corners = true;
+    umber_ref_height_sample ma = umber_ref_eval_height(&mitred, &p_wide, 40.0f, 31.95f);
+    umber_ref_height_sample mb = umber_ref_eval_height(&mitred, &p_wide, 40.0f, 32.05f);
+    assert(fabsf(mitred.refraction * (ma.grad_disp[1] - mb.grad_disp[1])) < 0.05f);
+    umber_ref_height_sample sm1 = umber_ref_eval_height(&mitred, &p_sharp, 18.0f - 0.6f, 16.0f + 0.6f);
+    umber_ref_height_sample sm2 = umber_ref_eval_height(&mitred, &p_sharp, 18.0f + 0.6f, 16.0f - 0.6f);
+    float crease_mitred = hypotf(sm1.grad_normal[0] - sm2.grad_normal[0], sm1.grad_normal[1] - sm2.grad_normal[1]);
+    assert(crease_mitred > 0.5f);
+    umber_ref_height_sample mtip = umber_ref_eval_height(&mitred, &p_sharp, 14.5f, 12.5f);
+    assert(mtip.s_rim > 0.0f && hypotf(mtip.grad_normal[0], mtip.grad_normal[1]) <= 1.0f);
+    printf("wide_band_and_sharp_corners OK (tear %.2f->%.4f, crease %.2f->%.4f, mitred %.2f)\n", legacy_tear,
+           fixed_tear, crease_legacy, crease_fixed, crease_mitred);
+}
+
+static void test_corner_bevel_modes(void) {
+    /* 1. Smooth default vs mitred opt-in across r = 0, 6, 11 (band = 14) and continuity into r = 14. */
+    umber_ref_material smooth = umber_ref_default_material();
+    smooth.transmission = 1.0f;
+    smooth.frost = 0.5f;
+    smooth.refraction = -14.0f;
+    smooth.rim_band = 14.0f;
+    smooth.rim_curve = 0.5f;
+    smooth.edge_gain = 0.8f;
+    smooth.rim_scatter = 6.0f;
+    smooth.studio_gain = 1.0f;
+    smooth.dither = 0.0f;
+    umber_ref_material mitred = smooth;
+    mitred.mitred_corners = true;
+
+    const float tight_radii[3] = {0.0f, 6.0f, 11.0f};
+    for (int i = 0; i < 3; i++) {
+        float r = tight_radii[i];
+        umber_ref_placement pl = {
+            .box = {14.0f, 12.0f, 52.0f, 40.0f},
+            .radii = {r, r, r, r},
+            .opacity = 1.0f,
+            .viewport = {80.0f, 64.0f},
+        };
+        float diag_x = 14.0f + 5.0f;
+        float diag_y = 12.0f + 5.0f;
+        umber_ref_height_sample sa = umber_ref_eval_height(&smooth, &pl, diag_x - 0.25f, diag_y + 0.25f);
+        umber_ref_height_sample sb = umber_ref_eval_height(&smooth, &pl, diag_x + 0.25f, diag_y - 0.25f);
+        float smooth_step = hypotf(sa.grad_rim[0] - sb.grad_rim[0], sa.grad_rim[1] - sb.grad_rim[1]);
+        assert(isfinite(smooth_step) && smooth_step < 0.08f);
+        umber_ref_height_sample ma = umber_ref_eval_height(&mitred, &pl, diag_x - 0.25f, diag_y + 0.25f);
+        umber_ref_height_sample mb = umber_ref_eval_height(&mitred, &pl, diag_x + 0.25f, diag_y - 0.25f);
+        float mitre_step = hypotf(ma.grad_rim[0] - mb.grad_rim[0], ma.grad_rim[1] - mb.grad_rim[1]);
+        float mode_diff = hypotf(sa.grad_rim[0] - ma.grad_rim[0], sa.grad_rim[1] - ma.grad_rim[1]);
+        assert(mode_diff > 0.01f);
+        if (r == 0.0f) {
+            assert(mitre_step > 0.25f);
+        }
+    }
+
+    /* Continuity as r approaches band_eff from below (13.999 -> 14.0 -> 14.001). */
+    umber_ref_placement p_lo = {
+        .box = {14.0f, 12.0f, 52.0f, 40.0f},
+        .radii = {13.999f, 13.999f, 13.999f, 13.999f},
+        .opacity = 1.0f,
+        .viewport = {80.0f, 64.0f},
+    };
+    umber_ref_placement p_at = p_lo;
+    p_at.radii[0] = p_at.radii[1] = p_at.radii[2] = p_at.radii[3] = 14.0f;
+    umber_ref_height_sample h_lo = umber_ref_eval_height(&smooth, &p_lo, 19.5f, 17.5f);
+    umber_ref_height_sample h_at = umber_ref_eval_height(&smooth, &p_at, 19.5f, 17.5f);
+    assert(fabsf(h_lo.h_rim - h_at.h_rim) < 1e-2f);
+    assert(hypotf(h_lo.grad_rim[0] - h_at.grad_rim[0], h_lo.grad_rim[1] - h_at.grad_rim[1]) < 1e-3f);
+    assert(hypotf(h_lo.disp_rim[0] - h_at.disp_rim[0], h_lo.disp_rim[1] - h_at.disp_rim[1]) < 1e-3f);
+    assert(hypotf(h_lo.smear_dir[0] - h_at.smear_dir[0], h_lo.smear_dir[1] - h_at.smear_dir[1]) < 1e-2f);
+
+    /* 2. Unequal corners {0, 16, 16, 6} with edge_gain > 0: continuous across lx = 0 and ly = 0 in both modes. */
+    umber_ref_placement p_uneq = {
+        .box = {10.0f, 10.0f, 60.0f, 44.0f},
+        .radii = {0.0f, 16.0f, 16.0f, 6.0f},
+        .opacity = 1.0f,
+        .viewport = {80.0f, 64.0f},
+    };
+    const umber_ref_material *modes[2] = {&smooth, &mitred};
+    for (int m = 0; m < 2; m++) {
+        float cx = 40.0f, cy = 32.0f;
+        /* Top and bottom midlines (lx = 0). */
+        float y_edges[2] = {12.5f, 51.5f};
+        for (int e = 0; e < 2; e++) {
+            umber_ref_height_sample hl = umber_ref_eval_height(modes[m], &p_uneq, cx - 0.005f, y_edges[e]);
+            umber_ref_height_sample hr = umber_ref_eval_height(modes[m], &p_uneq, cx + 0.005f, y_edges[e]);
+            assert(fabsf(hl.h_rim - hr.h_rim) < 1e-3f);
+            assert(fabsf(hl.edge_taper - hr.edge_taper) < 1e-3f);
+            assert(hypotf(hl.grad_rim[0] - hr.grad_rim[0], hl.grad_rim[1] - hr.grad_rim[1]) < 1e-3f);
+            assert(hypotf(hl.disp_rim[0] - hr.disp_rim[0], hl.disp_rim[1] - hr.disp_rim[1]) < 1e-3f);
+            assert(hypotf(hl.smear_dir[0] - hr.smear_dir[0], hl.smear_dir[1] - hr.smear_dir[1]) < 1e-2f);
+        }
+        /* Left and right midlines (ly = 0). */
+        float x_edges[2] = {12.5f, 67.5f};
+        for (int e = 0; e < 2; e++) {
+            umber_ref_height_sample ht = umber_ref_eval_height(modes[m], &p_uneq, x_edges[e], cy - 0.005f);
+            umber_ref_height_sample hb = umber_ref_eval_height(modes[m], &p_uneq, x_edges[e], cy + 0.005f);
+            assert(fabsf(ht.h_rim - hb.h_rim) < 1e-3f);
+            assert(fabsf(ht.edge_taper - hb.edge_taper) < 1e-3f);
+            assert(hypotf(ht.grad_rim[0] - hb.grad_rim[0], ht.grad_rim[1] - hb.grad_rim[1]) < 1e-3f);
+            assert(hypotf(ht.disp_rim[0] - hb.disp_rim[0], ht.disp_rim[1] - hb.disp_rim[1]) < 1e-3f);
+            assert(hypotf(ht.smear_dir[0] - hb.smear_dir[0], ht.smear_dir[1] - hb.smear_dir[1]) < 1e-2f);
+        }
+    }
+
+    /* 3. Folded tight corner (waist > 0, r < band): finite, smooth, and matches unfolded outside fold span. */
+    umber_ref_placement p_fold = {
+        .box = {16.0f, 8.0f, 48.0f, 64.0f},
+        .radii = {4.0f, 4.0f, 4.0f, 4.0f},
+        .fold = 22.0f,
+        .waist = 6.0f,
+        .span = 16.0f,
+        .opacity = 1.0f,
+        .viewport = {80.0f, 80.0f},
+    };
+    umber_ref_placement p_unfold = p_fold;
+    p_unfold.waist = 0.0f;
+    umber_ref_height_sample f_in = umber_ref_eval_height(&smooth, &p_fold, 21.5f, 13.5f);
+    umber_ref_height_sample f_out = umber_ref_eval_height(&smooth, &p_fold, 21.5f, 66.5f);
+    umber_ref_height_sample u_out = umber_ref_eval_height(&smooth, &p_unfold, 21.5f, 66.5f);
+    assert(isfinite(f_in.h_rim) && isfinite(f_in.grad_rim[0]) && isfinite(f_in.grad_rim[1]));
+    assert(isfinite(f_in.disp_rim[0]) && isfinite(f_in.disp_rim[1]) && isfinite(f_in.smear_dir[0]));
+    assert(fabsf(f_out.grad_rim[0] - u_out.grad_rim[0]) < 1e-6f &&
+           fabsf(f_out.grad_rim[1] - u_out.grad_rim[1]) < 1e-6f);
+
+    /* 4. Byte-identical output when every corner satisfies r_i >= band_eff. */
+    const int W = 80, H = 64;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    uint8_t *img_smooth = malloc(sz);
+    uint8_t *img_mitred = malloc(sz);
+    assert(img_smooth != NULL && img_mitred != NULL);
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            uint8_t *p0 = &img_smooth[(size_t)(y * W + x) * 4];
+            p0[0] = (uint8_t)((x * 3) & 255);
+            p0[1] = (uint8_t)((y * 4) & 255);
+            p0[2] = (uint8_t)(((x + y) * 2) & 255);
+            p0[3] = 255;
+        }
+    }
+    memcpy(img_mitred, img_smooth, sz);
+    umber_ref_placement p_wide_r = {
+        .box = {10.0f, 10.0f, 60.0f, 44.0f},
+        .radii = {14.0f, 16.0f, 18.0f, 20.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    umber_ref_studio studio = umber_ref_default_studio();
+    assert(umber_ref_composite_rgba8(img_smooth, W, H, NULL, &smooth, &studio, &p_wide_r, false) == 1);
+    assert(umber_ref_composite_rgba8(img_mitred, W, H, NULL, &mitred, &studio, &p_wide_r, false) == 1);
+    assert(memcmp(img_smooth, img_mitred, sz) == 0);
+    free(img_smooth);
+    free(img_mitred);
+
+    /* 5. Take margin: unchanged when r_i >= band_eff or mitred; 1.45-scaled when smooth with any r_i < band_eff. */
+    float m_wide_smooth = umber_ref_take_margin(&smooth, &p_wide_r);
+    float m_wide_mitred = umber_ref_take_margin(&mitred, &p_wide_r);
+    assert(m_wide_smooth == 20.0f && m_wide_mitred == 20.0f);
+    float m_tight_mitred = umber_ref_take_margin(&mitred, &p_uneq);
+    float m_tight_smooth = umber_ref_take_margin(&smooth, &p_uneq);
+    assert(m_tight_mitred == 20.0f && m_tight_smooth == 29.0f);
+    printf("corner_bevel_modes OK (margin wide=%.0f mitred=%.0f smooth_tight=%.0f)\n", m_wide_smooth, m_tight_mitred,
+           m_tight_smooth);
 }
 
 static void test_studio_grazing_and_jacobian(void) {
@@ -1887,6 +2054,7 @@ int main(int argc, char **argv) {
     test_edge_gain_all_sides_and_short_tangency();
     test_narrow_fold_silhouette_and_identity();
     test_wide_band_and_sharp_corners();
+    test_corner_bevel_modes();
     test_studio_grazing_and_jacobian();
     test_softbox_onb_continuity();
     test_copy_only_alpha_and_materials();
