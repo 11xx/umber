@@ -466,6 +466,165 @@ float4 fragment_main(Out input) : SV_Target {
 }
 #endif
 
+// Analytic signed distance and outward unit gradient of a rounded box.
+void rounded_box_grad(float2 local, float2 half_size, float4 radii, out float out_d, out float2 out_g) {
+    float rho0 = max(min(half_size.x, half_size.y), 0.0);
+    float r = local.x < 0.0 ? (local.y < 0.0 ? radii.x : radii.w) : (local.y < 0.0 ? radii.y : radii.z);
+    r = clamp(r, 0.0, rho0);
+    float2 s = float2(local.x < 0.0 ? -1.0 : 1.0, local.y < 0.0 ? -1.0 : 1.0);
+    float2 q = abs(local) - half_size + r;
+    if (q.x > 0.0 && q.y > 0.0) {
+        float len = length(q);
+        out_d = len - r;
+        out_g = len > 1e-7 ? s * (q / len) : s * 0.70710678;
+    } else if (q.x > q.y) {
+        out_d = q.x - r;
+        out_g = float2(s.x, 0.0);
+    } else if (q.y > q.x) {
+        out_d = q.y - r;
+        out_g = float2(0.0, s.y);
+    } else {
+        out_d = q.x - r;
+        out_g = s * 0.70710678;
+    }
+}
+
+// Analytic folded outline distance and outward unit gradient.
+void folded_outline_grad(float2 local, float py, float2 half_size, float4 radii, float4 fold_info,
+                         out float out_d, out float2 out_unit, out float out_has_grad) {
+    float d_box;
+    float2 g;
+    rounded_box_grad(local, half_size, radii, d_box, g);
+    float d_fold = d_box;
+    bool has_fold = fold_info.y > 0.0 && fold_info.z > 0.0;
+    float dg_y = 0.0;
+    if (has_fold) {
+        float t = (py - fold_info.x) / fold_info.z;
+        if (abs(t) < 1.0) {
+            float omt2 = 1.0 - t * t;
+            d_fold += fold_info.y * omt2 * omt2;
+            dg_y = -4.0 * fold_info.y * t * omt2 / fold_info.z;
+            g.y += dg_y;
+        }
+    }
+    float d_norm = 0.0;
+    out_unit = float2(0.0);
+    out_has_grad = 0.0;
+    if (abs(dg_y) > 1e18) {
+        out_unit = float2(0.0, dg_y > 0.0 ? 1.0 : -1.0);
+        out_has_grad = 1.0;
+    } else {
+        float n = length(g);
+        d_norm = d_fold / max(n, 1.0);
+        if (n > 1e-7) {
+            out_unit = g / n;
+            out_has_grad = 1.0;
+        }
+    }
+    out_d = (has_fold && d_fold > 0.0) ? max(d_norm, d_box) : d_norm;
+}
+
+float smoothstep01(float x) {
+    float t = clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+float side_edge_pos(float coord, float lo, float hi) {
+    float half_span = 0.5 * (hi - lo);
+    if (!(half_span > 0.0) || coord <= lo || coord >= hi) {
+        return 0.0;
+    }
+    float mid = 0.5 * (lo + hi);
+    return clamp(1.0 - abs(coord - mid) / half_span, 0.0, 1.0);
+}
+
+// Continuous whole-side edge gain taper across all four sides between optical corner tangencies.
+float continuous_edge_taper(float2 local, float2 half_size, float4 r, float2 n_unit, float gain) {
+    float u_top = side_edge_pos(local.x, -half_size.x + r.x, half_size.x - r.y);
+    float u_bot = side_edge_pos(local.x, -half_size.x + r.w, half_size.x - r.z);
+    float u_left = side_edge_pos(local.y, -half_size.y + r.x, half_size.y - r.w);
+    float u_right = side_edge_pos(local.y, -half_size.y + r.y, half_size.y - r.z);
+    float w_top = max(-n_unit.y, 0.0);
+    float w_bot = max(n_unit.y, 0.0);
+    float w_left = max(-n_unit.x, 0.0);
+    float w_right = max(n_unit.x, 0.0);
+    float weight_pos = (w_top * w_top) * smoothstep01(u_top) + (w_bot * w_bot) * smoothstep01(u_bot) +
+                       (w_left * w_left) * smoothstep01(u_left) + (w_right * w_right) * smoothstep01(u_right);
+    return 1.0 - 0.45 * gain * clamp(weight_pos, 0.0, 1.0);
+}
+
+// C^1 squared-distance dome gradient (unfolded spine and folded waist).
+float2 eval_dome_grad(float bulge, float2 local, float py, float2 half_size, float rho0, float4 fold_info) {
+    if (bulge == 0.0 || !(rho0 > 0.0)) {
+        return float2(0.0);
+    }
+    float2 d = local;
+    if (half_size.x >= half_size.y) {
+        float half_spine = half_size.x - half_size.y;
+        d.x -= clamp(d.x, -half_spine, half_spine);
+    } else {
+        float half_spine = half_size.y - half_size.x;
+        d.y -= clamp(d.y, -half_spine, half_spine);
+    }
+    float2 n = d / rho0;
+    float u = dot(n, n);
+    float2 du_r0 = 2.0 * n;
+    if (fold_info.y > 0.0 && fold_info.z > 0.0) {
+        float wr = clamp(fold_info.y / rho0, 0.0, 1.0);
+        float alpha = wr * (2.0 - wr);
+        float t = (py - fold_info.x) / fold_info.z;
+        if (abs(t) < 1.0) {
+            float omt2 = 1.0 - t * t;
+            u += alpha * omt2 * omt2;
+            du_r0.y += alpha * (-4.0 * t * omt2) * (rho0 / fold_info.z);
+        }
+    }
+    float dm = max(1.0 - u, 0.0);
+    if (dm <= 0.0) {
+        return float2(0.0);
+    }
+    return (-2.0 * bulge * dm) * du_r0;
+}
+
+// Corrected rim displacement gradient and inward scatter vector on the raised optical outline.
+void eval_material_rim(GpuMaterial m, float2 local, float py, float2 half_size, float rho0, float4 r_true,
+                       float4 fold_info, out float2 disp_rim, out float2 smear) {
+    disp_rim = float2(0.0);
+    smear = float2(0.0);
+    float band_eff = min(max(m.optics.z, 0.0), rho0);
+    if (band_eff <= 1e-18) {
+        return;
+    }
+    float4 r_opt = min(max(r_true, float4(band_eff)), float4(rho0));
+    float d_rim;
+    float2 n_unit;
+    float has_grad;
+    if (fold_info.y > 0.0 && fold_info.z > 0.0) {
+        folded_outline_grad(local, py, half_size, r_opt, fold_info, d_rim, n_unit, has_grad);
+    } else {
+        float2 g_rim;
+        rounded_box_grad(local, half_size, r_opt, d_rim, g_rim);
+        float n_rim = length(g_rim);
+        n_unit = n_rim > 1e-7 ? g_rim / n_rim : float2(0.0);
+        has_grad = n_rim > 1e-7 ? 1.0 : 0.0;
+    }
+    float s_rim = -d_rim;
+    if (s_rim >= band_eff || has_grad <= 0.0) {
+        return;
+    }
+    float k = clamp(1.0 - s_rim / band_eff, 0.0, 1.0);
+    if (k <= 0.0) {
+        return;
+    }
+    float c = clamp(m.optics.w, 0.0, 1.0);
+    float w = lerp(k * k, k * k * k, c);
+    float gain = clamp(m.grade.x, 0.0, 1.0);
+    float taper = gain > 0.0 ? continuous_edge_taper(local, half_size, r_opt, n_unit, gain) : 1.0;
+    disp_rim = (-w * taper) * n_unit;
+    float scatter_k = lerp(k, k * k, 0.5 * c) * taper;
+    smear = -n_unit * m.grade.y * scatter_k;
+}
+
 // Dedicated opaque/fallback material entry point (zero backdrop bindings).
 [shader("fragment")]
 float4 material_opaque_main(Out input) : SV_Target {
@@ -474,17 +633,29 @@ float4 material_opaque_main(Out input) : SV_Target {
     float2 p = shape_pos(i, input);
     float2 centre = i.box.xy + 0.5 * i.box.zw;
     float2 half_size = 0.5 * i.box.zw;
+    float rho0 = min(half_size.x, half_size.y);
+    if (!(rho0 > 0.0)) {
+        return float4(0.0);
+    }
+    float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
     float cover;
-    if (i.c0.y > 0.0) {
-        float d = lens_outline(i, p);
-        float2 g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
-                          lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
-        float n = length(g);
-        d = n > 0.0 ? d / n : d;
+    if (i.c0.y > 0.0 && i.c0.z > 0.0) {
+        float d;
+        if (m.meta.y != 0) {
+            d = lens_outline(i, p);
+            float2 g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
+                              lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
+            float n = length(g);
+            d = n > 0.0 ? d / n : d;
+        } else {
+            float2 dummy_u;
+            float dummy_h;
+            folded_outline_grad(p - centre, p.y, half_size, r_true, i.c0, d, dummy_u, dummy_h);
+        }
         cover = clamp(0.5 - d, 0.0, 1.0);
     } else {
         float thick = min(i.box.z, i.box.w);
-        float s = -rounded_box(p - centre, half_size, i.radii);
+        float s = -rounded_box(p - centre, half_size, r_true);
         cover = clamp(span_over(min(s, thick * 0.5), 0.0, thick), 0.0, 1.0);
     }
     float4 col = (i.meta.w & INST_FORCE_FALLBACK) != 0 ? float4(m.fallback_tail.rgb, 1.0) : m.base_colour;
@@ -495,65 +666,91 @@ float4 material_opaque_main(Out input) : SV_Target {
     return float4(rgb * a, a);
 }
 
-// Dedicated transmissive material entry point (exact Liquid Glass refraction/grade parity).
+// Dedicated transmissive material entry point (legacy compat or corrected rim/dome geometry).
 [shader("fragment")]
 float4 material_glass_main(Out input) : SV_Target {
     Instance i = instances[input.index];
     GpuMaterial m = materials[i.meta.w >> 8];
     float2 p = input.position.xy;
     float4 region = i.p1;
-    float reach = -m.optics.y, band = m.optics.z, opacity = i.c0.w;
+    float opacity = i.c0.w;
     float dither = studio.meta.x == 0xffffffffu ? 0.0 : i.p0.x;
-    float vivid = m.grade.z, scatter = m.grade.y, rim_curve = m.optics.w;
+    float vivid = m.grade.z;
     float2 centre = i.box.xy + 0.5 * i.box.zw;
     float2 half_size = 0.5 * i.box.zw;
-    float d;
-    float2 g = float2(0.0);
-    float n = 0.0;
-    bool rim_active = band > 0.0 && (reach != 0.0 || scatter != 0.0);
-    if (i.c0.y > 0.0) {
-        d = lens_outline(i, p);
-        g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
-                   lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
-        n = length(g);
-        d = n > 0.0 ? d / n : d;
-    } else {
-        d = rounded_box(p - centre, half_size, i.radii);
-        if (rim_active && -d < band) {
-            g = float2(rounded_box(p + float2(0.5, 0.0) - centre, half_size, i.radii) - rounded_box(p - float2(0.5, 0.0) - centre, half_size, i.radii),
-                       rounded_box(p + float2(0.0, 0.5) - centre, half_size, i.radii) - rounded_box(p - float2(0.0, 0.5) - centre, half_size, i.radii));
-            n = length(g);
-        }
+    float rho0 = min(half_size.x, half_size.y);
+    if (!(rho0 > 0.0)) {
+        return float4(0.0);
     }
+    float d;
     float2 q = p;
     float2 smear = float2(0.0);
-    if (rim_active && -d < band) {
-        float k = clamp(1.0 - (-d) / band, 0.0, 1.0);
-        if (n > 0.0 && k > 0.0) {
-            if (rim_curve > 0.0) {
-                float2 local = p - centre;
-                float r_corner = local.x < 0.0 ? (local.y < 0.0 ? i.radii.x : i.radii.w)
-                                               : (local.y < 0.0 ? i.radii.y : i.radii.z);
-                r_corner = min(r_corner, min(half_size.x, half_size.y));
-                float2 inner = max(half_size - r_corner, float2(0.0));
-                float edge_pos = 0.0;
-                if (inner.x >= inner.y) {
-                    if (inner.x > 0.0 && abs(local.x) < inner.x) {
-                        edge_pos = clamp(1.0 - abs(local.x) / max(inner.x, 1.0), 0.0, 1.0);
-                    }
-                } else if (inner.y > 0.0 && abs(local.y) < inner.y) {
-                    edge_pos = clamp(1.0 - abs(local.y) / max(inner.y, 1.0), 0.0, 1.0);
-                }
-                float taper = 1.0 - 0.45 * rim_curve * (edge_pos * edge_pos * (3.0 - 2.0 * edge_pos));
-                float bend_k = lerp(k * k, k * k * k, rim_curve) * taper;
-                float scatter_k = lerp(k, k * k, 0.5 * rim_curve) * taper;
-                q = p + g / n * reach * bend_k;
-                smear = -g / n * scatter * scatter_k;
-            } else {
-                q = p + g / n * reach * k * k;
-                smear = -g / n * scatter * k;
+    if (m.meta.y != 0) {
+        float reach = -m.optics.y, band = m.optics.z, scatter = m.grade.y, rim_curve = m.optics.w;
+        float2 g = float2(0.0);
+        float n = 0.0;
+        bool rim_active = band > 0.0 && (reach != 0.0 || scatter != 0.0);
+        if (i.c0.y > 0.0) {
+            d = lens_outline(i, p);
+            g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
+                       lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
+            n = length(g);
+            d = n > 0.0 ? d / n : d;
+        } else {
+            d = rounded_box(p - centre, half_size, i.radii);
+            if (rim_active && -d < band) {
+                g = float2(rounded_box(p + float2(0.5, 0.0) - centre, half_size, i.radii) - rounded_box(p - float2(0.5, 0.0) - centre, half_size, i.radii),
+                           rounded_box(p + float2(0.0, 0.5) - centre, half_size, i.radii) - rounded_box(p - float2(0.0, 0.5) - centre, half_size, i.radii));
+                n = length(g);
             }
         }
+        if (rim_active && -d < band) {
+            float k = clamp(1.0 - (-d) / band, 0.0, 1.0);
+            if (n > 0.0 && k > 0.0) {
+                if (rim_curve > 0.0) {
+                    float2 local = p - centre;
+                    float r_corner = local.x < 0.0 ? (local.y < 0.0 ? i.radii.x : i.radii.w)
+                                                   : (local.y < 0.0 ? i.radii.y : i.radii.z);
+                    r_corner = min(r_corner, rho0);
+                    float2 inner = max(half_size - r_corner, float2(0.0));
+                    float edge_pos = 0.0;
+                    if (inner.x >= inner.y) {
+                        if (inner.x > 0.0 && abs(local.x) < inner.x) {
+                            edge_pos = clamp(1.0 - abs(local.x) / max(inner.x, 1.0), 0.0, 1.0);
+                        }
+                    } else if (inner.y > 0.0 && abs(local.y) < inner.y) {
+                        edge_pos = clamp(1.0 - abs(local.y) / max(inner.y, 1.0), 0.0, 1.0);
+                    }
+                    float taper = 1.0 - 0.45 * rim_curve * (edge_pos * edge_pos * (3.0 - 2.0 * edge_pos));
+                    float bend_k = lerp(k * k, k * k * k, rim_curve) * taper;
+                    float scatter_k = lerp(k, k * k, 0.5 * rim_curve) * taper;
+                    q = p + g / n * reach * bend_k;
+                    smear = -g / n * scatter * scatter_k;
+                } else {
+                    q = p + g / n * reach * k * k;
+                    smear = -g / n * scatter * k;
+                }
+            }
+        }
+    } else {
+        float2 local = p - centre;
+        float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
+        if (i.c0.y > 0.0 && i.c0.z > 0.0) {
+            float2 dummy_u;
+            float dummy_h;
+            folded_outline_grad(local, p.y, half_size, r_true, i.c0, d, dummy_u, dummy_h);
+        } else {
+            d = rounded_box(local, half_size, r_true);
+        }
+        float2 disp_rim = float2(0.0);
+        if (m.optics.y != 0.0 || m.grade.y > 0.0) {
+            eval_material_rim(m, local, p.y, half_size, rho0, r_true, i.c0, disp_rim, smear);
+        }
+        float2 grad_dome = float2(0.0);
+        if (m.optics.y != 0.0 && m.depth_rim.y != 0.0) {
+            grad_dome = eval_dome_grad(m.depth_rim.y, local, p.y, half_size, rho0, i.c0);
+        }
+        q = p + m.optics.y * (disp_rim + grad_dome);
     }
 #ifdef UMBER_VK_PAGED
     float3 c = page_0.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0).rgb;

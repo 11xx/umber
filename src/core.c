@@ -783,26 +783,31 @@ typedef struct clear_fold {
     uint64_t other_ec_pixels;
 } clear_fold;
 
-/* Maximum distance past a lens box its rim may sample; folded lenses can read full reach + scatter. */
-static float rim_reads(const umber_lens *lens, float thick) {
-    if (lens->band <= 0) {
-        return 0;
+static const float DOME_SLOPE_K = 1.53960071783900203869f; /* 8 / (3 * sqrt(3)) */
+
+/* Closed-form conservative backdrop sample margin covering rim, scatter, and unfolded/folded dome. */
+static float take_margin(float w, float h, float refraction, float rim_band, float rim_scatter, float bulge,
+                         float waist, float span) {
+    if (!(w > 0.0f && h > 0.0f)) {
+        return 0.0f;
     }
-    if (lens->waist > 0 && lens->span > 0) {
-        return fabsf(lens->reach) + lens->scatter;
+    float rho0 = 0.5f * fminf(w, h);
+    float rim_disp = rim_band > 0.0f ? fabsf(refraction) + fmaxf(rim_scatter, 0.0f) : 0.0f;
+    float dome_slope = 0.0f;
+    if (bulge != 0.0f && rho0 > 0.0f) {
+        float ab = fabsf(bulge);
+        dome_slope = DOME_SLOPE_K * ab;
+        if (waist > 0.0f && span > 0.0f) {
+            float wr = fminf(fmaxf(waist / rho0, 0.0f), 1.0f);
+            float alpha = wr * (2.0f - wr);
+            dome_slope += 2.0f * rho0 * alpha * (2.0f * DOME_SLOPE_K) * ab / span;
+        }
     }
-    float most = fmaxf(lens->reach, 0);
-    float deepest = fminf(lens->band, thick / 2);
-    for (int i = 0; i <= 64; i++) {
-        float d = deepest * (float)i / 64.0f;
-        float k = 1.0f - d / lens->band;
-        most = fmaxf(most, -lens->reach * k * k + lens->scatter * k + d - thick);
-    }
-    return ceilf(most);
+    return ceilf(rim_disp + fabsf(refraction) * dome_slope);
 }
 
-static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32_t faults, umber_glass glass,
-                          uint32_t max_w, uint32_t max_h, umber_take *t) {
+static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, float bulge, uint32_t faults,
+                          umber_glass glass, uint32_t max_w, uint32_t max_h, umber_take *t) {
     double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0.0 : lens->deviation;
     if (!isfinite(deviation) || deviation < 0.0) {
         deviation = 0.0;
@@ -820,7 +825,8 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32
     t->factor = f;
     t->sigma = (float)sqrt(fmax(left, 0.25));
     t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2.0f : 3.5f) * t->sigma);
-    float margin = rim_reads(lens, fminf(c->w, c->h)) + (t->radius + 2) * (float)f;
+    float rim_m = take_margin(c->w, c->h, -lens->reach, lens->band, lens->scatter, bulge, lens->waist, lens->span);
+    float margin = rim_m + (t->radius + 2) * (float)f;
     if (!isfinite(margin) || !isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || c->w < 0.0f ||
         c->h < 0.0f) {
         return UINT64_MAX;
@@ -987,7 +993,7 @@ static void pack_material(const umber_material *m, const umber_material_placemen
         flags |= UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT;
     }
     dst->meta[0] = flags;
-    dst->meta[1] = (flags & UMBER_MATERIAL_FLAG_EXACT) != 0 ? COMPAT_LEGACY_940F6864 : 0u;
+    dst->meta[1] = 0u;
 }
 
 static bool append_gpu_material(umber *g, const umber_gpu_material *row, const umber_studio *studio,
@@ -1661,7 +1667,8 @@ typedef enum {
 } take_plan_result;
 
 static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command *c, const float clip[4],
-                                      const umber_lens *lens, umber_record *r, planned *lenses, uint64_t *bytes) {
+                                      const umber_lens *lens, float bulge, umber_record *r, planned *lenses,
+                                      uint64_t *bytes) {
     bool no_lenses = g->backend != NULL && g->backend->no_lenses;
     uint32_t max_w = g->backend != NULL ? g->backend->max_render_width : 0;
     uint32_t max_h = g->backend != NULL ? g->backend->max_render_height : 0;
@@ -1680,7 +1687,7 @@ static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command 
         return TAKE_UNSEEN_SKIP;
     }
     umber_take t = {.lens = lenses->count, .element = c->element};
-    uint64_t cost = plan_lens(c, lens, g->faults, g->glass, max_w, max_h, &t);
+    uint64_t cost = plan_lens(c, lens, bulge, g->faults, g->glass, max_w, max_h, &t);
     uint32_t outcome = lenses->count == UMBER_MAX_LENSES                   ? UMBER_LENS_TOO_MANY
                        : cost > LENS_BUDGET || *bytes > LENS_BUDGET - cost ? UMBER_LENS_PAST_BUDGET
                        : lens->backdrop > k                                ? UMBER_LENS_BACKDROP_AFTER
@@ -1713,7 +1720,7 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             }
             float clip[4];
             clip_of(frame->clips, frame->clip_count, c->clip, clip);
-            if (plan_one_take(g, k, c, clip, lens, r, lenses, &bytes) != TAKE_NONE) {
+            if (plan_one_take(g, k, c, clip, lens, 0.0f, r, lenses, &bytes) != TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, lens->fallbacks);
                 if (end > skip) {
                     skip = end;
@@ -1739,7 +1746,8 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             float clip[4];
             clip_of(frame->clips, frame->clip_count, c->clip, clip);
             umber_lens view = material_lens_view(m, p, opacity);
-            if (plan_one_take(g, k, c, clip, &view, r, lenses, &bytes) != TAKE_NONE) {
+            float bulge = san_finite(m->bulge, 0.0f);
+            if (plan_one_take(g, k, c, clip, &view, bulge, r, lenses, &bytes) != TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, p->fallbacks);
                 if (end > skip) {
                     skip = end;

@@ -4,6 +4,7 @@
 #include "backend.h"
 #include "corpus/corpus_scenes.h"
 #include "inspector.h"
+#include "material_ref.h"
 #include "shaders.h"
 #include "umber.h"
 #include "umber_vulkan.h"
@@ -1560,7 +1561,7 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     assert(umber_image(g, 1, W, H, noise) == 1);
 
     const float devs[2] = {2.1f, 5.5f};
-    const uint64_t dev_golden[2] = {UINT64_C(0xd2840486074c7da3), UINT64_C(0x3d7df027c846bace)};
+    const uint64_t dev_golden[2] = {UINT64_C(0x1347af3c07092b7c), UINT64_C(0xfbfc1dd77902ce90)};
     static uint8_t refs[2][193 * 127 * 4];
     for (int d = 0; d < 2; d++) {
         umber_lens lens = {.deviation = devs[d],
@@ -1588,7 +1589,7 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     /* Fractional asymmetric lenses with rim_curve == 0 match the exact baseline rim-bend rounding order. */
     const float asym_reach[2] = {-12.38f, -17.73f};
     const float asym_band[2] = {59.125f, 31.625f};
-    const uint64_t asym_golden[2] = {UINT64_C(0x979493bac949a059), UINT64_C(0x33fb9fc9dbde1733)};
+    const uint64_t asym_golden[2] = {UINT64_C(0x2032d7b18a63d397), UINT64_C(0x4556f283d6f069c5)};
     static uint8_t asym_refs[2][193 * 127 * 4];
     for (int c = 0; c < 2; c++) {
         umber_lens asym = {.deviation = 0.5f,
@@ -2544,6 +2545,77 @@ static void render_corpus_scene(umber *g, umber_target *t, const corpus_scene *s
     assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, out, bytes));
 }
 
+static void unpack_rgba_f4(uint32_t c, float out[4]) {
+    out[0] = (float)(c & 0xffu) / 255.0f;
+    out[1] = (float)((c >> 8) & 0xffu) / 255.0f;
+    out[2] = (float)((c >> 16) & 0xffu) / 255.0f;
+    out[3] = (float)((c >> 24) & 0xffu) / 255.0f;
+}
+
+static uint8_t quant_u8_ref(float v) {
+    float x = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    float q = x * 255.0f + 0.5f;
+    return q >= 255.0f ? 255u : (uint8_t)q;
+}
+
+static void render_rects_cpu(int w, int h, uint32_t clear, const corpus_rect *rects, int rect_count, uint8_t *dst) {
+    float clr[4];
+    unpack_rgba_f4(clear, clr);
+    uint8_t clear_p[4] = {
+        quant_u8_ref(clr[0] * clr[3]),
+        quant_u8_ref(clr[1] * clr[3]),
+        quant_u8_ref(clr[2] * clr[3]),
+        quant_u8_ref(clr[3]),
+    };
+    for (int i = 0; i < w * h; i++) {
+        memcpy(&dst[4 * i], clear_p, 4);
+    }
+    for (int k = 0; k < rect_count; k++) {
+        const corpus_rect *r = &rects[k];
+        float c[4];
+        unpack_rgba_f4(r->colour, c);
+        int x0 = r->x < 0 ? 0 : r->x;
+        int y0 = r->y < 0 ? 0 : r->y;
+        int x1 = r->x + r->w > w ? w : r->x + r->w;
+        int y1 = r->y + r->h > h ? h : r->y + r->h;
+        for (int y = y0; y < y1; y++) {
+            for (int x = x0; x < x1; x++) {
+                uint8_t *p = &dst[(size_t)(y * w + x) * 4];
+                if (r->punch) {
+                    memset(p, 0, 4);
+                } else {
+                    float a = c[3];
+                    float inv = 1.0f - a;
+                    for (int ch = 0; ch < 3; ch++) {
+                        p[ch] = quant_u8_ref(c[ch] * a + ((float)p[ch] / 255.0f) * inv);
+                    }
+                    p[3] = quant_u8_ref(a + ((float)p[3] / 255.0f) * inv);
+                }
+            }
+        }
+    }
+}
+
+static void render_corpus_ref_corrected(const corpus_scene *s, uint8_t *out) {
+    render_rects_cpu(s->width, s->height, s->clear, s->bg, s->bg_count, out);
+    umber_ref_material mat;
+    umber_ref_placement place;
+    umber_ref_liquid_glass_preset(&s->lens, s->box, s->radii, (float)s->width, (float)s->height, false, &mat, &place);
+    mat.frost_space = UMBER_REF_FROST_EXACT;
+    mat.compat_flags = UMBER_REF_COMPAT_LEGACY_OVER;
+    mat.ior = 1.0f;
+    mat.studio_gain = 0.0f;
+    mat.light_anchor = UMBER_REF_ANCHOR_ELEMENT;
+    if (s->border.enabled) {
+        unpack_rgba_f4(s->border.colour, mat.rim_light_colour);
+        unpack_rgba_f4(s->border.colour2, mat.rim_light_colour2);
+        mat.rim_light_width = s->border.width;
+        mat.rim_light_angle = s->border.angle;
+        mat.rim_light_tail = s->border.tail;
+    }
+    assert(umber_ref_composite_rgba8(out, s->width, s->height, NULL, &mat, NULL, &place, false) == 1);
+}
+
 static void test_material_corpus_parity(const char *font_path) {
     char why[512] = "";
     umber_vulkan_options opts = {
@@ -2552,6 +2624,7 @@ static void test_material_corpus_parity(const char *font_path) {
     assert(b != NULL);
     umber *g = umber_open(b, NULL, 0, why, sizeof why);
     assert(g != NULL);
+    const char *prof = test_profile == NATIVE ? "vk13" : "note10";
     for (int i = 0; i < CORPUS_SCENE_COUNT; i++) {
         const corpus_scene *s = &CORPUS_SCENES[i];
         int fw = 0, fh = 0;
@@ -2560,19 +2633,34 @@ static void test_material_corpus_parity(const char *font_path) {
         size_t bytes = (size_t)fw * (size_t)fh * 4;
         uint8_t *lens_px = calloc(bytes, 1);
         uint8_t *mat_px = calloc(bytes, 1);
-        assert(lens_px != NULL && mat_px != NULL);
+        uint8_t *ref_px = calloc(bytes, 1);
+        assert(lens_px != NULL && mat_px != NULL && ref_px != NULL);
         umber_target *t = umber_offscreen_target(b, fw, fh, why, sizeof why);
         assert(t != NULL);
         render_corpus_scene(g, t, s, false, lens_px);
         render_corpus_scene(g, t, s, true, mat_px);
         int dl = max_rgba_diff(oracle, lens_px, bytes);
         int dm = max_rgba_diff(oracle, mat_px, bytes);
-        int dlm = max_rgba_diff(lens_px, mat_px, bytes);
-        assert(dl <= 1 && dm <= 1 && dlm == 0);
+        assert(dl <= 1);
+        bool fixed_scene = strcmp(s->name, "wide_band_tear") == 0 || strcmp(s->name, "sharp_corners") == 0 ||
+                           strcmp(s->name, "unequal_corners") == 0 || strcmp(s->name, "meniscus_curve") == 0;
+        int dref = 0;
+        if (!s->turn_fb.enabled) {
+            render_corpus_ref_corrected(s, ref_px);
+            dref = max_rgba_diff(ref_px, mat_px, bytes);
+            assert(dref <= 1);
+        }
+        if (fixed_scene) {
+            assert(dm > 10);
+        } else {
+            assert(dm <= 1);
+        }
+        printf("corpus[%s] %-18s lens_vs_940=%d mat_vs_940=%d mat_vs_ref=%d\n", prof, s->name, dl, dm, dref);
         umber_target_close(t);
         free(oracle);
         free(lens_px);
         free(mat_px);
+        free(ref_px);
     }
     uint32_t errors = 0, warnings = 0;
     umber_vulkan_validation(b, &errors, &warnings);
@@ -3020,7 +3108,9 @@ static void test_material_planner_and_sanitization(void) {
     dirty_m.refraction = NAN;
     dirty_m.rim_band = -6.0f;
     dirty_m.rim_curve = INFINITY;
+    dirty_m.edge_gain = INFINITY;
     dirty_m.rim_scatter = -2.0f;
+    dirty_m.bulge = NAN;
     dirty_m.vivid = NAN;
     umber_material_placement dirty_p = clean_p;
     dirty_p.fold = 28.0f;
@@ -3168,7 +3258,8 @@ static void test_material_eligibility_and_compaction(void) {
     }
     fb_cmds[0].kind = UMBER_MATERIAL;
 
-    /* 1c. Partially occluded folded opaque material preserves AA coverage in the padded strip on its uncovered edge. */
+    /* 1c. Partially occluded folded opaque material stays inside its box and preserves boundary AA;
+     * legacy folded UMBER_LENS preserves AA in the padded strip under partial occlusion. */
     umber_material fold_mat = umber_default_material();
     umber_material_placement fold_pl = umber_default_placement(0);
     fold_pl.fold = 17.0f;
@@ -3187,12 +3278,34 @@ static void test_material_eligibility_and_compaction(void) {
                            .placement_count = 1};
     umber_target_capture(t);
     assert(umber_draw(g, t, &fold_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
-    uint8_t fold_alone = px(buf, W, 24, 15)[0];
+    assert(px(buf, W, 24, 15)[0] == 0);
+    uint8_t fold_alone = px(buf, W, 23, 15)[0];
     assert(fold_alone > 0);
     fold_fr.count = 2;
     umber_target_capture(t);
     assert(umber_draw(g, t, &fold_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
-    assert(px(buf, W, 24, 15)[0] == fold_alone);
+    assert(px(buf, W, 24, 15)[0] == 0);
+    assert(px(buf, W, 23, 15)[0] == fold_alone);
+
+    umber_lens fold_lens = {.opacity = 1.0f,
+                            .fold = 17.0f,
+                            .waist = 10.0f,
+                            .span = 1.6f,
+                            .tint = {1.0f, 1.0f, 1.0f, 1.0f}};
+    umber_command flens_cmds[2] = {
+        {.kind = UMBER_LENS, .x = 8.0f, .y = 4.0f, .w = 16.0f, .h = 24.0f, .ref = 0},
+        fold_cmds[1],
+    };
+    umber_frame flens_fr = {
+        .commands = flens_cmds, .count = 1, .lenses = &fold_lens, .lens_count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &flens_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    uint8_t flens_alone = px(buf, W, 24, 15)[0];
+    assert(flens_alone > 0);
+    flens_fr.count = 2;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &flens_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(px(buf, W, 24, 15)[0] == flens_alone);
 
     /* 2. Mixed clipped + visible distinct opaque materials upload only the surviving row. */
     umber_material omats[8];
@@ -3316,6 +3429,365 @@ static void test_material_eligibility_and_compaction(void) {
     umber_backend_close(b);
 }
 
+typedef struct mat_geom_case {
+    const char *name;
+    int width, height;
+    float box[4];
+    float radii[4];
+    float frost;
+    float refraction;
+    float rim_band;
+    float rim_curve;
+    float edge_gain;
+    float rim_scatter;
+    float bulge;
+    float vivid;
+    float tint[4];
+    float fold, waist, span;
+} mat_geom_case;
+
+static int run_mat_geom_case(umber *g, umber_backend *b, const mat_geom_case *tc, uint32_t bg_count,
+                             const corpus_rect *bg, uint32_t clear, umber_record *rec) {
+    char why[256] = "";
+    size_t bytes = (size_t)tc->width * (size_t)tc->height * 4;
+    uint8_t *gpu_px = calloc(bytes, 1);
+    uint8_t *ref_px = calloc(bytes, 1);
+    assert(gpu_px != NULL && ref_px != NULL);
+    umber_target *t = umber_offscreen_target(b, tc->width, tc->height, why, sizeof why);
+    assert(t != NULL);
+
+    umber_command cmds[32];
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < bg_count; k++) {
+        cmds[n++] = (umber_command){
+            .kind = bg[k].punch ? UMBER_PUNCH : UMBER_FILL,
+            .element = k + 1,
+            .x = (float)bg[k].x,
+            .y = (float)bg[k].y,
+            .w = (float)bg[k].w,
+            .h = (float)bg[k].h,
+            .colour = bg[k].colour,
+        };
+    }
+    umber_material mat = umber_default_material();
+    mat.transmission = 1.0f;
+    mat.frost = tc->frost;
+    mat.frost_space = UMBER_FROST_LINEAR;
+    mat.refraction = tc->refraction;
+    mat.rim_band = tc->rim_band;
+    mat.rim_curve = tc->rim_curve;
+    mat.edge_gain = tc->edge_gain;
+    mat.rim_scatter = tc->rim_scatter;
+    mat.bulge = tc->bulge;
+    mat.vivid = tc->vivid;
+    memcpy(mat.tint, tc->tint, sizeof mat.tint);
+    mat.studio_gain = 0.0f;
+    umber_material_placement pl = umber_default_placement(0);
+    pl.backdrop = n;
+    pl.fold = tc->fold;
+    pl.waist = tc->waist;
+    pl.span = tc->span;
+    umber_command mc = {
+        .kind = UMBER_MATERIAL,
+        .element = 100,
+        .x = tc->box[0],
+        .y = tc->box[1],
+        .w = tc->box[2],
+        .h = tc->box[3],
+        .ref = 0,
+    };
+    memcpy(mc.radii, tc->radii, sizeof mc.radii);
+    cmds[n++] = mc;
+    umber_frame fr = {
+        .commands = cmds,
+        .count = n,
+        .clear = clear,
+        .materials = &mat,
+        .material_count = 1,
+        .placements = &pl,
+        .placement_count = 1,
+    };
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+    assert(rec->lenses == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+
+    render_rects_cpu(tc->width, tc->height, clear, bg, (int)bg_count, ref_px);
+    umber_ref_material rmat = umber_ref_default_material();
+    rmat.transmission = 1.0f;
+    rmat.frost = tc->frost;
+    rmat.frost_space = UMBER_REF_FROST_EXACT;
+    rmat.compat_flags = UMBER_REF_COMPAT_LEGACY_OVER;
+    rmat.refraction = tc->refraction;
+    rmat.ior = 1.0f;
+    rmat.rim_band = tc->rim_band;
+    rmat.rim_curve = tc->rim_curve;
+    rmat.edge_gain = tc->edge_gain;
+    rmat.rim_scatter = tc->rim_scatter;
+    rmat.bulge = tc->bulge;
+    rmat.vivid = tc->vivid;
+    memcpy(rmat.tint, tc->tint, sizeof rmat.tint);
+    rmat.studio_gain = 0.0f;
+    umber_ref_placement rpl = {
+        .box = {tc->box[0], tc->box[1], tc->box[2], tc->box[3]},
+        .radii = {tc->radii[0], tc->radii[1], tc->radii[2], tc->radii[3]},
+        .fold = tc->fold,
+        .waist = tc->waist,
+        .span = tc->span,
+        .opacity = 1.0f,
+        .viewport = {(float)tc->width, (float)tc->height},
+    };
+    assert(umber_ref_composite_rgba8(ref_px, tc->width, tc->height, NULL, &rmat, NULL, &rpl, false) == 1);
+    int diff = max_rgba_diff(ref_px, gpu_px, bytes);
+    umber_target_close(t);
+    free(gpu_px);
+    free(ref_px);
+    return diff;
+}
+
+static void test_material_geometry_and_bulge(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    assert(g != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES | UMBER_RECORD_KINDS);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    static const corpus_rect bg[] = {
+        {0, 0, 48, 48, RGBA(224, 68, 52, 255), false},
+        {48, 0, 48, 48, RGBA(44, 174, 118, 255), false},
+        {0, 48, 48, 48, RGBA(52, 112, 232, 255), false},
+        {48, 48, 48, 48, RGBA(242, 202, 54, 255), false},
+        {0, 38, 96, 8, RGBA(246, 246, 250, 255), false},
+        {42, 0, 12, 96, RGBA(26, 22, 44, 255), false},
+        {20, 16, 10, 64, RGBA(250, 140, 40, 255), false},
+        {66, 16, 10, 64, RGBA(180, 60, 220, 255), false},
+    };
+    const uint32_t bg_n = (uint32_t)(sizeof bg / sizeof *bg);
+    const uint32_t clear = RGBA(20, 24, 34, 255);
+
+    static const mat_geom_case cases[] = {
+        {.name = "pill_bulge_convex",
+         .width = 96,
+         .height = 96,
+         .box = {20, 32, 56, 32},
+         .radii = {16, 16, 16, 16},
+         .frost = 1.0f,
+         .refraction = 8.0f,
+         .rim_band = 8.0f,
+         .rim_curve = 0.5f,
+         .edge_gain = 0.7f,
+         .rim_scatter = 4.0f,
+         .bulge = 0.4f,
+         .vivid = 0.25f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.10f}},
+        {.name = "square_bulge_minify",
+         .width = 96,
+         .height = 96,
+         .box = {26, 26, 44, 44},
+         .radii = {10, 10, 10, 10},
+         .frost = 1.0f,
+         .refraction = 10.0f,
+         .rim_band = 10.0f,
+         .rim_curve = 0.25f,
+         .edge_gain = 0.5f,
+         .rim_scatter = 0.0f,
+         .bulge = -0.45f,
+         .vivid = 0.1f,
+         .tint = {0.95f, 0.98f, 1.0f, 0.08f}},
+        {.name = "wide_bar_bulge_zero",
+         .width = 96,
+         .height = 96,
+         .box = {10, 36, 76, 24},
+         .radii = {12, 12, 12, 12},
+         .frost = 1.25f,
+         .refraction = 6.0f,
+         .rim_band = 10.0f,
+         .rim_curve = 0.8f,
+         .edge_gain = 0.8f,
+         .rim_scatter = 6.0f,
+         .bulge = 0.0f,
+         .vivid = 0.3f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.12f}},
+        {.name = "tall_panel_inverted",
+         .width = 96,
+         .height = 96,
+         .box = {34, 12, 28, 72},
+         .radii = {8, 8, 8, 8},
+         .frost = 1.0f,
+         .refraction = 14.0f,
+         .rim_band = 6.0f,
+         .rim_curve = 0.0f,
+         .edge_gain = 0.0f,
+         .rim_scatter = 0.0f,
+         .bulge = 0.55f,
+         .vivid = 0.0f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.06f}},
+        {.name = "neg_refract_pos_bulge",
+         .width = 96,
+         .height = 96,
+         .box = {12, 30, 72, 36},
+         .radii = {14, 14, 14, 14},
+         .frost = 1.5f,
+         .refraction = -10.0f,
+         .rim_band = 12.0f,
+         .rim_curve = 0.6f,
+         .edge_gain = 0.9f,
+         .rim_scatter = 8.0f,
+         .bulge = 0.4f,
+         .vivid = 0.2f,
+         .tint = {0.9f, 0.95f, 1.0f, 0.14f}},
+        {.name = "folded_dome_half_waist",
+         .width = 96,
+         .height = 96,
+         .box = {32, 12, 32, 72},
+         .radii = {16, 16, 16, 16},
+         .frost = 1.0f,
+         .refraction = 6.0f,
+         .rim_band = 8.0f,
+         .rim_curve = 0.5f,
+         .edge_gain = 0.6f,
+         .rim_scatter = 4.0f,
+         .bulge = 0.5f,
+         .vivid = 0.15f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.08f},
+         .fold = 48.0f,
+         .waist = 8.0f,
+         .span = 16.0f},
+        {.name = "folded_dome_near_closed",
+         .width = 96,
+         .height = 96,
+         .box = {32, 12, 32, 72},
+         .radii = {16, 16, 16, 16},
+         .frost = 1.0f,
+         .refraction = 6.0f,
+         .rim_band = 8.0f,
+         .rim_curve = 0.4f,
+         .edge_gain = 0.5f,
+         .rim_scatter = 4.0f,
+         .bulge = 0.5f,
+         .vivid = 0.1f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.08f},
+         .fold = 48.0f,
+         .waist = 14.4f,
+         .span = 16.0f},
+        {.name = "wide_band_rail_rod",
+         .width = 96,
+         .height = 96,
+         .box = {46, 16, 4, 64},
+         .radii = {2, 2, 2, 2},
+         .frost = 0.5f,
+         .refraction = -12.0f,
+         .rim_band = 14.0f,
+         .rim_curve = 0.0f,
+         .edge_gain = 0.0f,
+         .rim_scatter = 6.0f,
+         .bulge = 0.0f,
+         .vivid = 0.2f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.10f}},
+        {.name = "sharp_corners_chamfer",
+         .width = 96,
+         .height = 96,
+         .box = {24, 30, 48, 36},
+         .radii = {0, 0, 0, 0},
+         .frost = 0.5f,
+         .refraction = -16.0f,
+         .rim_band = 14.0f,
+         .rim_curve = 0.5f,
+         .edge_gain = 0.8f,
+         .rim_scatter = 4.0f,
+         .bulge = 0.0f,
+         .vivid = 0.2f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.10f}},
+        {.name = "unequal_corners_edge_gain",
+         .width = 96,
+         .height = 96,
+         .box = {32, 32, 32, 32},
+         .radii = {0, 12, 12, 0},
+         .frost = 0.5f,
+         .refraction = -12.0f,
+         .rim_band = 10.0f,
+         .rim_curve = 1.0f,
+         .edge_gain = 1.0f,
+         .rim_scatter = 0.0f,
+         .bulge = 0.0f,
+         .vivid = 0.0f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.06f}},
+    };
+    const char *prof = test_profile == NATIVE ? "vk13" : "note10";
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        int diff = run_mat_geom_case(g, b, &cases[i], bg_n, bg, clear, rec);
+        printf("mat_geom[%s] %-24s max_diff=%d region=[%d,%d,%d,%d]\n", prof, cases[i].name, diff,
+               rec->lens_rows[0].region[0], rec->lens_rows[0].region[1], rec->lens_rows[0].region[2],
+               rec->lens_rows[0].region[3]);
+        assert(diff <= 1);
+    }
+
+    /* Closed-form take margin enlargement for folded bulge + extreme tiny span PAST_BUDGET safety. */
+    mat_geom_case flat_fold = cases[5];
+    flat_fold.bulge = 0.0f;
+    assert(run_mat_geom_case(g, b, &flat_fold, bg_n, bg, clear, rec) <= 1);
+    int32_t flat_w = rec->lens_rows[0].region[2];
+    int32_t flat_h = rec->lens_rows[0].region[3];
+    assert(run_mat_geom_case(g, b, &cases[5], bg_n, bg, clear, rec) <= 1);
+    assert(rec->lens_rows[0].region[2] > flat_w && rec->lens_rows[0].region[3] > flat_h);
+
+    umber_target *st = umber_offscreen_target(b, 64, 64, why, sizeof why);
+    assert(st != NULL);
+    uint8_t *sbuf = calloc(64 * 64 * 4, 1);
+    assert(sbuf != NULL);
+    umber_material tiny_m = umber_default_material();
+    tiny_m.transmission = 1.0f;
+    tiny_m.frost = 1.0f;
+    tiny_m.refraction = 8.0f;
+    tiny_m.bulge = 1.0f;
+    tiny_m.fallback_colour[0] = 0.2f;
+    tiny_m.fallback_colour[1] = 0.8f;
+    tiny_m.fallback_colour[2] = 0.4f;
+    umber_material_placement tiny_p = umber_default_placement(0);
+    tiny_p.backdrop = 0;
+    tiny_p.fold = 32.0f;
+    tiny_p.waist = 8.0f;
+    tiny_p.span = 1e-6f;
+    umber_command tiny_cmd = {.kind = UMBER_MATERIAL, .element = 1, .x = 16, .y = 8, .w = 32, .h = 48, .ref = 0};
+    umber_frame tiny_fr = {.commands = &tiny_cmd,
+                           .count = 1,
+                           .clear = RGBA(10, 10, 10, 255),
+                           .materials = &tiny_m,
+                           .material_count = 1,
+                           .placements = &tiny_p,
+                           .placement_count = 1};
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_target_capture(st);
+    assert(umber_draw(g, st, &tiny_fr, rec) && umber_finish(g, rec) && umber_target_read(st, sbuf, 64 * 64 * 4));
+    assert(rec->lenses == 0 && rec->lens_fallbacks == 1 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+    assert(abs((int)px(sbuf, 64, 32, 32)[0] - 51) <= 1 && abs((int)px(sbuf, 64, 32, 32)[1] - 204) <= 1 &&
+           abs((int)px(sbuf, 64, 32, 32)[2] - 102) <= 1);
+
+    /* Opaque folded material with extreme tiny span (1e-20) renders without NaN or validation errors. */
+    tiny_m.transmission = 0.0f;
+    tiny_m.base_colour[0] = 0.8f;
+    tiny_m.base_colour[1] = 0.2f;
+    tiny_m.base_colour[2] = 0.6f;
+    tiny_p.span = 1e-20f;
+    umber_target_capture(st);
+    assert(umber_draw(g, st, &tiny_fr, rec) && umber_finish(g, rec) && umber_target_read(st, sbuf, 64 * 64 * 4));
+    assert(abs((int)px(sbuf, 64, 32, 16)[0] - 204) <= 1 && abs((int)px(sbuf, 64, 32, 16)[2] - 153) <= 1);
+    umber_faults(g, 0);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(sbuf);
+    free(rec);
+    umber_target_close(st);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -3339,6 +3811,7 @@ int main(int argc, char **argv) {
     test_overdraw_and_shadow_punchout();
     test_neg_bearing_text_lens_coalescing(argv[1]);
     test_material_corpus_parity(argv[1]);
+    test_material_geometry_and_bulge();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
@@ -3365,6 +3838,7 @@ int main(int argc, char **argv) {
     test_overdraw_and_shadow_punchout();
     test_neg_bearing_text_lens_coalescing(argv[1]);
     test_material_corpus_parity(argv[1]);
+    test_material_geometry_and_bulge();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
