@@ -191,29 +191,123 @@ static double folded_row_dist(double px, double py, double y, double cx, double 
     return hypot(dx, y - py);
 }
 
-static double folded_exterior_dist(double px, double py, double cx, double cy, double hx, double hy,
-                                   const float radii[4], double fold, double waist, double span) {
-    double lo = py - 0.5;
-    double hi = py + 0.5;
-    double ys[44];
-    int n = 0;
-    for (int i = 0; i <= 32; i++) {
-        ys[n++] = lo + (double)i / 32.0;
+static double folded_peak_t(double span, double waist) {
+    double target = span / (4.0 * waist);
+    const double t_mid = 0.5773502691896258;
+    const double g_max = 0.3849001794597505;
+    if (!(target > 0.0 && target < g_max)) {
+        return 1.0;
     }
+    double lo = t_mid;
+    double hi = 1.0;
+    for (int i = 0; i < 48; i++) {
+        double mid = 0.5 * (lo + hi);
+        double g = mid * (1.0 - mid * mid);
+        if (g > target) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
+static double folded_refine_bracket(double a, double b, double fa, double fb, double px, double py, double cx,
+                                    double cy, double hx, double hy, const float radii[4], double fold, double waist,
+                                    double span) {
+    if (b - a <= 1e-12) {
+        return fmin(fa, fb);
+    }
+    const double inv_phi = 0.6180339887498949;
+    double c = b - inv_phi * (b - a);
+    double d = a + inv_phi * (b - a);
+    double fc = folded_row_dist(px, py, c, cx, cy, hx, hy, radii, fold, waist, span);
+    double fd = folded_row_dist(px, py, d, cx, cy, hx, hy, radii, fold, waist, span);
+    double best = fmin(fmin(fa, fb), fmin(fc, fd));
+    for (int it = 0; it < 36; it++) {
+        bool go_left = fc < fd || (fc >= 1e8 && fd >= 1e8 && fa < fb);
+        if (go_left) {
+            b = d;
+            fb = fd;
+            d = c;
+            fd = fc;
+            c = b - inv_phi * (b - a);
+            fc = folded_row_dist(px, py, c, cx, cy, hx, hy, radii, fold, waist, span);
+            if (fc < best) {
+                best = fc;
+            }
+        } else {
+            a = c;
+            fa = fc;
+            c = d;
+            fc = fd;
+            d = a + inv_phi * (b - a);
+            fd = folded_row_dist(px, py, d, cx, cy, hx, hy, radii, fold, waist, span);
+            if (fd < best) {
+                best = fd;
+            }
+        }
+    }
+    return best;
+}
+
+static int folded_collect_crit(double py, double cy, double hx, double hy, const float radii[4], double fold,
+                               double waist, double span, double out[15]) {
     double min_h = fmin(hx, hy);
-    double crit[9] = {
+    double t_peak = folded_peak_t(span, waist);
+    double raw[15] = {
+        py,
+        cy,
+        cy - hy,
+        cy + hy,
         fold,
         fold - span,
         fold + span,
-        cy - hy,
-        cy + hy,
+        fold - span * t_peak,
+        fold + span * t_peak,
+        fold - span * 0.5773502691896258,
+        fold + span * 0.5773502691896258,
         cy - (hy - fmin(fmax((double)radii[0], 0.0), min_h)),
         cy - (hy - fmin(fmax((double)radii[1], 0.0), min_h)),
         cy + (hy - fmin(fmax((double)radii[2], 0.0), min_h)),
         cy + (hy - fmin(fmax((double)radii[3], 0.0), min_h)),
     };
-    for (int i = 0; i < 9; i++) {
-        if (isfinite(crit[i]) && crit[i] >= lo && crit[i] <= hi) {
+    int n = 0;
+    for (int i = 0; i < 15; i++) {
+        if (isfinite(raw[i]) && raw[i] >= cy - hy && raw[i] <= cy + hy) {
+            out[n++] = raw[i];
+        }
+    }
+    return n;
+}
+
+static double folded_exterior_dist(double px, double py, double cx, double cy, double hx, double hy,
+                                   const float radii[4], double fold, double waist, double span) {
+    double crit[15];
+    int cn = folded_collect_crit(py, cy, hx, hy, radii, fold, waist, span, crit);
+    double best = 1e9;
+    for (int i = 0; i < cn; i++) {
+        double d = folded_row_dist(px, py, crit[i], cx, cy, hx, hy, radii, fold, waist, span);
+        if (d < best) {
+            best = d;
+        }
+    }
+    double lo = best < 1e8 ? fmax(cy - hy, py - best) : cy - hy;
+    double hi = best < 1e8 ? fmin(cy + hy, py + best) : cy + hy;
+    double ys[64];
+    int n = 0;
+    for (int i = 0; i <= 24; i++) {
+        ys[n++] = lo + (hi - lo) * ((double)i / 24.0);
+    }
+    double dlo = fmax(lo, py - 0.5);
+    double dhi = fmin(hi, py + 0.5);
+    if (dhi > dlo) {
+        for (int i = 0; i <= 8; i++) {
+            ys[n++] = dlo + (dhi - dlo) * ((double)i / 8.0);
+        }
+    }
+    for (int i = 0; i < cn; i++) {
+        if (crit[i] >= lo && crit[i] <= hi && n < 64) {
             ys[n++] = crit[i];
         }
     }
@@ -226,44 +320,30 @@ static double folded_exterior_dist(double px, double py, double cx, double cy, d
         }
         ys[j + 1] = key;
     }
-    double best = 1e9;
-    int best_idx = 0;
+    int uniq = 0;
     for (int i = 0; i < n; i++) {
-        double d = folded_row_dist(px, py, ys[i], cx, cy, hx, hy, radii, fold, waist, span);
-        if (d < best) {
-            best = d;
-            best_idx = i;
+        if (uniq == 0 || ys[i] > ys[uniq - 1]) {
+            ys[uniq++] = ys[i];
         }
     }
-    int left_i = best_idx > 0 ? best_idx - 1 : 0;
-    int right_i = best_idx + 1 < n ? best_idx + 1 : n - 1;
-    for (int seg = left_i; seg < right_i; seg++) {
-        double a = ys[seg];
-        double b = ys[seg + 1];
-        if (b - a <= 1e-12) {
+    double ds[64];
+    best = 1e9;
+    for (int i = 0; i < uniq; i++) {
+        ds[i] = folded_row_dist(px, py, ys[i], cx, cy, hx, hy, radii, fold, waist, span);
+        if (ds[i] < best) {
+            best = ds[i];
+        }
+    }
+    for (int i = 0; i < uniq - 1; i++) {
+        if (ds[i] >= 1e8 && ds[i + 1] >= 1e8) {
             continue;
         }
-        const double inv_phi = 0.6180339887498949;
-        double c = b - inv_phi * (b - a);
-        double d = a + inv_phi * (b - a);
-        double fc = folded_row_dist(px, py, c, cx, cy, hx, hy, radii, fold, waist, span);
-        double fd = folded_row_dist(px, py, d, cx, cy, hx, hy, radii, fold, waist, span);
-        for (int it = 0; it < 20; it++) {
-            if (fc < fd) {
-                b = d;
-                d = c;
-                fd = fc;
-                c = b - inv_phi * (b - a);
-                fc = folded_row_dist(px, py, c, cx, cy, hx, hy, radii, fold, waist, span);
-            } else {
-                a = c;
-                c = d;
-                fc = fd;
-                d = a + inv_phi * (b - a);
-                fd = folded_row_dist(px, py, d, cx, cy, hx, hy, radii, fold, waist, span);
-            }
+        bool near_min = ds[i] <= best + 1.0 || ds[i + 1] <= best + 1.0;
+        if (!near_min) {
+            continue;
         }
-        double fm = fmin(fc, fd);
+        double fm =
+            folded_refine_bracket(ys[i], ys[i + 1], ds[i], ds[i + 1], px, py, cx, cy, hx, hy, radii, fold, waist, span);
         if (fm < best) {
             best = fm;
         }
@@ -294,7 +374,6 @@ static void folded_outline_eval(const umber_ref_placement *place, const float ra
     double gx = (double)g[0];
     double gy = (double)g[1];
     double d_fold = (double)d_box;
-    double d_lower = (double)d_box;
     bool has_fold = place->waist > 0.0f && place->span > 0.0f;
     if (has_fold) {
         double dt = ((double)py - (double)place->fold) / (double)place->span;
@@ -302,13 +381,6 @@ static void folded_outline_eval(const umber_ref_placement *place, const float ra
             double omt2 = 1.0 - dt * dt;
             d_fold += (double)place->waist * omt2 * omt2;
             gy += -4.0 * (double)place->waist * dt * omt2 / (double)place->span;
-        }
-        double t_lo = ((double)py - 0.5 - (double)place->fold) / (double)place->span;
-        double t_hi = ((double)py + 0.5 - (double)place->fold) / (double)place->span;
-        double t_max = fmax(fabs(t_lo), fabs(t_hi));
-        if (t_max < 1.0) {
-            double omt2_min = 1.0 - t_max * t_max;
-            d_lower += (double)place->waist * omt2_min * omt2_min;
         }
     }
     double ugx = 0.0;
@@ -327,13 +399,13 @@ static void folded_outline_eval(const umber_ref_placement *place, const float ra
             out_norm = 1.0f;
         }
     }
-    double d_out = d_fold > 0.0 ? fmax(d_norm, d_lower) : d_norm;
-    if (has_fold && d_fold > 0.0 && d_box < 0.5f && d_lower < 0.5) {
+    double d_out = d_norm;
+    if (has_fold && d_fold > 0.0) {
         double d_ext = folded_exterior_dist((double)px, (double)py, (double)cx, (double)cy, (double)hx, (double)hy,
                                             radii, (double)place->fold, (double)place->waist, (double)place->span);
-        d_out = d_ext < 0.5 ? d_ext : fmax(d_out, 0.5);
+        d_out = d_ext < 1e8 ? d_ext : fmax(d_norm, (double)d_box);
     }
-    *out_d = isfinite(d_out) ? (float)d_out : (float)d_lower;
+    *out_d = isfinite(d_out) ? (float)d_out : d_box;
     out_g[0] = (float)ugx;
     out_g[1] = (float)ugy;
     *out_n = out_norm;

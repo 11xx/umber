@@ -998,6 +998,44 @@ static void test_narrow_fold_silhouette_and_identity(void) {
     const uint8_t *disk_px = &dst[(size_t)(32 * W + 48) * 4];
     assert(disk_px[0] == 0 && disk_px[1] == 0 && disk_px[2] == 0 && disk_px[3] == 0);
 
+    /* Narrow asymmetric-radius feasible island witness (within 0.3665 px of (32.5, 32.5)). */
+    umber_ref_placement narrow_island = {
+        .box = {16.5f, 32.129f, 32.0f, 48.0f},
+        .radii = {0.0f, 8.0f, 3.0f, 7.0f},
+        .fold = 33.125f,
+        .waist = 15.0f,
+        .span = 1.0f,
+        .opacity = 1.0f,
+        .viewport = {64.0f, 96.0f},
+    };
+    umber_ref_height_sample ni_hs = umber_ref_eval_height(&opaque_fold, &narrow_island, 32.5f, 32.5f);
+    assert(isfinite(ni_hs.sdf) && ni_hs.sdf <= 0.3666f && ni_hs.coverage > 0.13f);
+
+    /* Continuity across 0.5 px distance threshold for folded glow (no 0.5 -> 15 jump). */
+    umber_ref_material gmat = opaque_fold;
+    gmat.base_colour[3] = 0.0f;
+    gmat.emission[0] = 1.0f;
+    gmat.emission[3] = 1.0f;
+    gmat.emission_glow = 2.0f;
+    umber_ref_placement gp = {
+        .box = {16.5f, 8.0f, 32.0f, 48.0f},
+        .fold = 32.5f,
+        .waist = 15.0f,
+        .span = 0.51290f,
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    umber_ref_height_sample gs0 = umber_ref_eval_height(&gmat, &gp, 48.5f, 32.5f);
+    gp.span = 0.51295f;
+    umber_ref_height_sample gs1 = umber_ref_eval_height(&gmat, &gp, 48.5f, 32.5f);
+    assert(fabsf(gs1.sdf - gs0.sdf) < 0.001f && gs0.sdf < 0.5f && gs1.sdf > 0.5f && gs1.sdf < 0.501f);
+    memset(dst, 0, sz);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        dst[4 * i + 3] = 255;
+    }
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &gmat, NULL, &gp, false) == 1);
+    assert(abs((int)dst[(size_t)(32 * W + 48) * 4] - 151) <= 1);
+
     /* Extreme small-span witness: box={16,-24,32,48}, fold=0, waist=15, span=1e-38 at (47.5, 5e-39). */
     umber_ref_material rim_mat = mat;
     rim_mat.rim_band = 8.0f;
@@ -1701,7 +1739,18 @@ static void test_emission_glow_premul_and_fold(void) {
     uint8_t g_notch = fdst[(size_t)(32 * W + 18) * 4 + 1];
     uint8_t g_neck = fdst[(size_t)(32 * W + 30) * 4 + 1];
     uint8_t g_body = fdst[(size_t)(16 * W + 18) * 4 + 1];
-    assert(g_notch < 20 && g_neck > 80 && g_body > 200);
+    /* Compare against unfolded control at the same notch pixel to prove strong folded attenuation. */
+    umber_ref_placement uplace = fplace;
+    uplace.waist = 0.0f;
+    uint8_t *udst = calloc(sz, 1);
+    assert(udst != NULL);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        udst[4 * i + 3] = 255;
+    }
+    assert(umber_ref_composite_rgba8(udst, W, H, NULL, &fmat, NULL, &uplace, false) == 1);
+    uint8_t g_unfolded_notch = udst[(size_t)(32 * W + 18) * 4 + 1];
+    free(udst);
+    assert(g_notch + 100 < g_unfolded_notch && g_notch + 80 < g_neck && g_neck < g_body && g_body > 200);
 
     /* 3. Turned glow (40x12 bar turned 90 deg CW around centre): vertical tips glow, horizontal flanks dim. */
     umber_ref_placement tplace = {
