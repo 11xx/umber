@@ -48,6 +48,7 @@ enum {
     UMBER_TURNED = 4,
     UMBER_INST_FORCE_FALLBACK = 8,
     UMBER_INST_GLASS = 16,
+    UMBER_INST_GLOW = 64,
 };
 
 /* Packed GPU material row (12 float4/uint4 rows = 192 bytes; matches GpuMaterial in shapes.slang). */
@@ -106,6 +107,7 @@ typedef enum umber_pipeline {
     UMBER_PIPE_LIT_BORDER, /* directional/specular UMBER_I_BORDER (p[2] > 0) */
     UMBER_PIPE_MATERIAL_OPAQUE, /* opaque and fallback UMBER_I_MATERIAL */
     UMBER_PIPE_MATERIAL_GLASS, /* transmissive UMBER_I_MATERIAL and lowered UMBER_LENS */
+    UMBER_PIPE_MATERIAL_GLOW, /* additive outer emission glow for UMBER_I_MATERIAL */
     UMBER_PIPE_COUNT,
 } umber_pipeline;
 

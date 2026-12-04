@@ -913,9 +913,82 @@ float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 
     return best;
 }
 
-// Analytic folded outline distance and outward unit gradient.
+// Exact exterior Euclidean distance to the folded outline across the full box span for outer glow.
+float folded_exterior_dist_glow(float2 p, float2 centre, float2 half_size, float4 radii, float4 fold_info) {
+    float y_min = centre.y - half_size.y;
+    float y_max = centre.y + half_size.y;
+    if (y_max < y_min) {
+        return 1e9;
+    }
+    float crit[21];
+    folded_build_crit(p, y_min, y_max, centre, half_size, radii, fold_info, crit);
+    float bound = 1e9;
+    for (int k = 0; k < 21; k++) {
+        float y = crit[k];
+        if (y >= y_min && y <= y_max) {
+            bound = min(bound, folded_row_dist(p.x, p.y, y, centre, half_size, radii, fold_info));
+        }
+    }
+    float lo = bound < 1e8 ? max(y_min, p.y - bound) : y_min;
+    float hi = bound < 1e8 ? min(y_max, p.y + bound) : y_max;
+    if (hi < lo) {
+        return bound;
+    }
+    float best_lo_d = 1e9;
+    float best_lo_y = lo;
+    float best_hi_d = 1e9;
+    float best_hi_y = hi;
+    for (int k = 0; k < 46; k++) {
+        float y = k <= 24 ? lo + (hi - lo) * (float(k) / 24.0) : crit[k - 25];
+        if (y >= lo && y <= hi) {
+            float d = folded_row_dist(p.x, p.y, y, centre, half_size, radii, fold_info);
+            if (y <= fold_info.x && d < best_lo_d) {
+                best_lo_d = d;
+                best_lo_y = y;
+            }
+            if (y >= fold_info.x && d < best_hi_d) {
+                best_hi_d = d;
+                best_hi_y = y;
+            }
+        }
+    }
+    float best = min(bound, min(best_lo_d, best_hi_d));
+    if (fold_info.z < 1e-15 && half_size.y > fold_info.z && abs(p.y - fold_info.x) < fold_info.z &&
+        fold_info.x >= lo && fold_info.x <= hi) {
+        float dx = folded_row_dist(p.x, fold_info.x, fold_info.x, centre, half_size, radii, float4(0.0, 0.0, 1.0, 0.0));
+        if (dx < 1e8) {
+            best = min(best, length(float2(dx, fold_info.z - abs(p.y - fold_info.x))));
+        }
+    }
+    float left_lo = lo;
+    float right_lo = hi;
+    float left_hi = lo;
+    float right_hi = hi;
+    for (int k = 0; k < 46; k++) {
+        float y = k <= 24 ? lo + (hi - lo) * (float(k) / 24.0) : crit[k - 25];
+        if (y >= lo && y <= hi) {
+            left_lo = y < best_lo_y && y > left_lo ? y : left_lo;
+            right_lo = y > best_lo_y && y < right_lo ? y : right_lo;
+            left_hi = y < best_hi_y && y > left_hi ? y : left_hi;
+            right_hi = y > best_hi_y && y < right_hi ? y : right_hi;
+        }
+    }
+    for (int s = 0; s < 2; s++) {
+        bool run_s = s == 0 ? (best_lo_d < 1e8) : (best_hi_d < 1e8 && best_hi_y != best_lo_y);
+        if (run_s) {
+            float by = s == 0 ? best_lo_y : best_hi_y;
+            float bd = s == 0 ? best_lo_d : best_hi_d;
+            float ly = s == 0 ? left_lo : left_hi;
+            float ry = s == 0 ? right_lo : right_hi;
+            best = min(best, folded_refine_around(by, bd, ly, ry, p, centre, half_size, radii, fold_info));
+        }
+    }
+    return best;
+}
+
+// Analytic folded outline distance and outward unit gradient (exterior_mode: 0 fast, 1 aa, 2 full glow).
 void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size, float4 radii, float4 fold_info,
-                         bool exact_exterior, bool fold_empty, out float out_d, out float2 out_unit,
+                         int exterior_mode, bool fold_empty, out float out_d, out float2 out_unit,
                          out float out_has_grad) {
     float d_box;
     float2 g;
@@ -986,11 +1059,14 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
         }
     }
     if (has_fold && d_fold_pos) {
-        if (!exact_exterior || d_box >= 0.5 || fold_empty) {
+        if (exterior_mode == 0 || fold_empty || (exterior_mode == 1 && d_box >= 0.5)) {
             out_d = max(d_norm, d_box);
-        } else {
+        } else if (exterior_mode == 1) {
             float d_ext = folded_exterior_dist_aa(p, centre, half_size, radii, fold_info);
             out_d = d_ext < 1e8 ? d_ext : 1.0;
+        } else {
+            float d_ext = folded_exterior_dist_glow(p, centre, half_size, radii, fold_info);
+            out_d = d_ext < 1e8 ? d_ext : max(d_norm, d_box);
         }
     } else {
         out_d = d_norm;
@@ -1151,6 +1227,19 @@ float2 eval_dome_normal(float bulge, float2 local, float py, float2 half_size, f
     return abd >= 1e30 ? -2.0 * (bd * v) : (-2.0 * bd) * v;
 }
 
+// C^1 squared-distance dome height for Beer-Lambert optical thickness.
+float eval_dome_height(float bulge, float2 local, float py, float2 half_size, float rho0, float4 fold_info) {
+    float2 n;
+    float dm;
+    bool has_fold_t;
+    float fold_num;
+    if (bulge == 0.0 || !eval_dome_terms(local, py, half_size, rho0, fold_info, n, dm, has_fold_t, fold_num)) {
+        return 0.0;
+    }
+    float h = (bulge * dm) * (rho0 * dm);
+    return abs(h) < 3.4e38 ? h : 0.0;
+}
+
 static const uint MAT_FLAG_EXACT = 1;
 static const uint MAT_FLAG_ANCHOR_ELEMENT = 2;
 static const uint MAT_FLAG_MITRED_CORNERS = 16;
@@ -1272,12 +1361,19 @@ void apply_fold_rim(float d_box, float2 g_box, float py, float4 fold_info, out f
     out_d = d_fold_pos ? max(d_norm, d_box) : d_norm;
 }
 
-// Corrected rim normal gradient, displacement gradient, and inward scatter on the optical outline.
+float rim_h_prof(float k, float c, float b) {
+    float k3 = k * k * k;
+    return b * ((1.0 - c) * (1.0 - k3) / 3.0 + c * (1.0 - k3 * k) / 4.0);
+}
+
+// Corrected rim normal gradient, displacement gradient, inward scatter, and bevel height on the optical outline.
 void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, float2 half_size, float rho0,
-                       float4 r_true, float4 fold_info, out float2 grad_rim, out float2 disp_rim, out float2 smear) {
+                       float4 r_true, float4 fold_info, out float2 grad_rim, out float2 disp_rim, out float2 smear,
+                       out float out_h_rim) {
     grad_rim = float2(0.0);
     disp_rim = float2(0.0);
     smear = float2(0.0);
+    out_h_rim = 0.0;
     float band_eff = min(max(m.optics.z, 0.0), rho0);
     if (band_eff <= 1e-18) {
         return;
@@ -1304,7 +1400,9 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
         has_grad = n_rim > 1e-7 ? 1.0 : 0.0;
     }
     float s_rim = -d_rim;
-    if (s_rim >= band_eff || has_grad <= 0.0) {
+    float c = clamp(m.optics.w, 0.0, 1.0);
+    if (s_rim >= band_eff) {
+        out_h_rim = band_eff * ((1.0 - c) / 3.0 + c / 4.0);
         return;
     }
     float k_cap = 1.0;
@@ -1315,10 +1413,10 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
         k_cap = 1.0 + (cwx * cwy) * (k_corner - 1.0);
     }
     float k = clamp(1.0 - s_rim / band_eff, 0.0, k_cap);
-    if (k <= 0.0) {
+    out_h_rim = in_smooth_corner ? rim_h_prof(k, c, band_eff) : (s_rim >= 0.0 ? rim_h_prof(k, c, band_eff) : s_rim);
+    if (has_grad <= 0.0 || k <= 0.0) {
         return;
     }
-    float c = clamp(m.optics.w, 0.0, 1.0);
     float w = lerp(k * k, k * k * k, c);
     grad_rim = -w * n_unit;
     float gain = clamp(m.grade.x, 0.0, 1.0);
@@ -1471,23 +1569,47 @@ float3 studio_diffuse_env(float studio_gain) {
     return out_rgb * studio_gain;
 }
 
-// Dielectric Fresnel coupling of linear body radiance with studio reflection, encoded to sRGB + dither.
-float4 shade_studio_dielectric(GpuMaterial m, Instance i, Out input, float2 p, float2 centre, float2 grad_normal,
-                               float3 body_lin, float body_a, float noise) {
-    float cos_th = 0.0;
-    if (max(abs(grad_normal.x), abs(grad_normal.y)) <= 1e15) {
-        cos_th = 1.0 / sqrt(1.0 + dot(grad_normal, grad_normal));
+// Per-channel Beer-Lambert optical attenuation across elevation and positive heightfield thickness.
+float3 eval_absorption_atten(GpuMaterial m, float h_rim, float h_dome) {
+    float3 ab = max(m.absorption_glow.xyz, float3(0.0));
+    if (ab.r <= 0.0 && ab.g <= 0.0 && ab.b <= 0.0) {
+        return float3(1.0);
     }
-    float one_m = 1.0 - cos_th;
-    float one_m2 = one_m * one_m;
-    float schlick = one_m2 * one_m2 * one_m;
-    float ior = max(m.surface.w, 1.0);
-    float f0_r = (ior - 1.0) / (ior + 1.0);
-    float f0 = f0_r * f0_r;
-    float f_d = f0 + (1.0 - f0) * schlick;
-    float3 lstudio = eval_studio(m, i, input, p, centre, grad_normal);
-    float3 out_lin = body_lin * (1.0 - f_d) + f_d * lstudio;
-    float sa = clamp(body_a + (1.0 - body_a) * clamp(f_d, 0.0, 1.0), 0.0, 1.0);
+    float thick = min(max(m.depth_rim.x, 0.0) + max(h_rim + h_dome, 0.0), 1e30);
+    return float3(ab.r > 0.0 ? exp(-ab.r * thick) : 1.0,
+                  ab.g > 0.0 ? exp(-ab.g * thick) : 1.0,
+                  ab.b > 0.0 ? exp(-ab.b * thick) : 1.0);
+}
+
+// Unified dielectric/metallic Fresnel, studio reflection, and self-emission shading in linear light.
+float4 shade_material_surface(GpuMaterial m, Instance i, Out input, float2 p, float2 centre, float2 grad_normal,
+                              float3 base_lin, float3 body_lin, float body_a, float noise) {
+    bool has_studio = m.grade.w > 0.0;
+    float f_d = 0.0;
+    float schlick = 0.0;
+    float3 lstudio = float3(0.0);
+    if (has_studio) {
+        float cos_th = 0.0;
+        if (max(abs(grad_normal.x), abs(grad_normal.y)) <= 1e15) {
+            cos_th = 1.0 / sqrt(1.0 + dot(grad_normal, grad_normal));
+        }
+        float one_m = 1.0 - cos_th;
+        float one_m2 = one_m * one_m;
+        schlick = one_m2 * one_m2 * one_m;
+        float ior = max(m.surface.w, 1.0);
+        float f0_r = (ior - 1.0) / (ior + 1.0);
+        float f0_d = f0_r * f0_r;
+        f_d = f0_d + (1.0 - f0_d) * schlick;
+        lstudio = eval_studio(m, i, input, p, centre, grad_normal);
+    }
+    float metal = clamp(m.surface.x, 0.0, 1.0);
+    float3 f_m = base_lin + (1.0 - base_lin) * schlick;
+    float3 f_eff = lerp(float3(f_d), f_m, metal);
+    float em_str = max(m.emission.w, 0.0);
+    float3 em_lin = em_str > 0.0 ? mat_srgb_to_linear(clamp(m.emission.xyz, 0.0, 1.0)) * em_str : float3(0.0);
+    float3 out_lin = body_lin * (1.0 - metal) * (1.0 - f_d) + f_eff * lstudio + em_lin;
+    float spec_a = has_studio ? clamp(f_d, 0.0, 1.0) : 0.0;
+    float sa = clamp(body_a + (1.0 - body_a) * max(max(spec_a, metal), clamp(em_str, 0.0, 1.0)), 0.0, 1.0);
     float3 enc = sa > 1e-6 ? mat_linear_to_srgb(out_lin / sa) * sa : float3(0.0);
     float3 out_rgb = clamp(enc + noise * sa, float3(0.0), float3(sa));
     return float4(out_rgb, sa);
@@ -1550,7 +1672,7 @@ float4 material_opaque_main(Out input) : SV_Target {
             float2 dummy_u;
             float dummy_h;
             bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
-            folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, true, fold_empty, d_true, dummy_u,
+            folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, 1, fold_empty, d_true, dummy_u,
                                 dummy_h);
         }
         cover = clamp(0.5 - d_true, 0.0, 1.0);
@@ -1561,42 +1683,98 @@ float4 material_opaque_main(Out input) : SV_Target {
     }
     float cov = cover * clamp(i.c0.w, 0.0, 1.0);
     float noise = (ig_dither_noise(input.position.xy) - 0.5) * i.p0.x / 255.0;
+    bool force_fallback = (i.meta.w & INST_FORCE_FALLBACK) != 0;
+    bool has_studio = m.grade.w > 0.0;
+    float metal = clamp(m.surface.x, 0.0, 1.0);
+    float em_str = max(m.emission.w, 0.0);
+    bool has_absorption = m.absorption_glow.x > 0.0 || m.absorption_glow.y > 0.0 || m.absorption_glow.z > 0.0;
     float4 surface_premul;
-    if (m.grade.w > 0.0 && m.meta.y == 0) {
+    if (m.meta.y == 0 && (has_studio || metal > 0.0 || em_str > 0.0 || (force_fallback && has_absorption))) {
         float2 local = p - centre;
         float2 grad_rim = float2(0.0);
         float2 dummy_disp;
         float2 dummy_smear;
-        if (m.optics.z > 0.0) {
-            eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, grad_rim, dummy_disp, dummy_smear);
+        float h_rim = 0.0;
+        if (m.optics.z > 0.0 && (has_studio || (force_fallback && has_absorption))) {
+            eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, grad_rim, dummy_disp, dummy_smear,
+                              h_rim);
         }
-        float2 grad_dome = eval_dome_normal(m.depth_rim.y, local, p.y, half_size, rho0, i.c0);
-        float2 grad_normal = grad_rim + grad_dome;
+        float2 grad_normal =
+            has_studio ? (grad_rim + eval_dome_normal(m.depth_rim.y, local, p.y, half_size, rho0, i.c0)) : float2(0.0);
         float3 base_lin = mat_srgb_to_linear(clamp(m.base_colour.rgb, 0.0, 1.0));
         float base_a = clamp(m.base_colour.a, 0.0, 1.0);
-        float3 diff_env = studio_diffuse_env(m.grade.w);
+        float3 diff_env = has_studio ? studio_diffuse_env(m.grade.w) : float3(1.0);
         float3 body_lin;
         float body_a;
-        if ((i.meta.w & INST_FORCE_FALLBACK) != 0) {
+        if (force_fallback) {
+            float h_dome = has_absorption ? eval_dome_height(m.depth_rim.y, local, p.y, half_size, rho0, i.c0) : 0.0;
+            float3 atten = has_absorption ? eval_absorption_atten(m, h_rim, h_dome) : float3(1.0);
             float trans = clamp(m.surface.z, 0.0, 1.0);
             float f_a = (1.0 - trans) * base_a;
-            float3 trgb = mat_srgb_to_linear(clamp(m.fallback_tail.rgb, 0.0, 1.0));
+            float3 trgb = mat_srgb_to_linear(clamp(m.fallback_tail.rgb, 0.0, 1.0)) * atten;
             body_lin = base_lin * diff_env * f_a + (1.0 - f_a) * trgb;
             body_a = 1.0;
         } else {
             body_lin = base_lin * diff_env * base_a;
             body_a = base_a;
         }
-        float4 s = shade_studio_dielectric(m, i, input, p, centre, grad_normal, body_lin, body_a, noise);
+        float4 s = shade_material_surface(m, i, input, p, centre, grad_normal, base_lin, body_lin, body_a, noise);
         surface_premul = s * cov;
     } else {
-        float4 col = (i.meta.w & INST_FORCE_FALLBACK) != 0 ? float4(m.fallback_tail.rgb, 1.0) : m.base_colour;
+        float4 col = force_fallback ? float4(m.fallback_tail.rgb, 1.0) : m.base_colour;
         float3 rgb = clamp(col.rgb + noise, 0.0, 1.0);
         float a = clamp(col.a, 0.0, 1.0) * cov;
         surface_premul = float4(rgb * a, a);
     }
     float4 rim_premul = eval_rim_light(m, i, input, p, centre, d_true);
     return rim_premul + (1.0 - rim_premul.a) * surface_premul;
+}
+
+// Dedicated additive outer emission glow entry point (zero backdrop bindings).
+[shader("fragment")]
+float4 material_glow_main(Out input) : SV_Target {
+    Instance i = instances[input.index];
+    GpuMaterial m = materials[i.meta.w >> 8];
+    float glow_r = m.absorption_glow.w;
+    float em_str = max(m.emission.w, 0.0);
+    float op = clamp(i.c0.w, 0.0, 1.0);
+    float3 em_col = clamp(m.emission.xyz, 0.0, 1.0);
+    if (!(glow_r > 0.0) || !(em_str > 0.0) || !(op > 0.0) || (em_col.r + em_col.g + em_col.b) <= 0.0) {
+        return float4(0.0);
+    }
+    float2 p = shape_pos(i, input);
+    float2 centre = i.box.xy + 0.5 * i.box.zw;
+    float2 half_size = 0.5 * i.box.zw;
+    float rho0 = min(half_size.x, half_size.y);
+    if (!(rho0 > 0.0)) {
+        return float4(0.0);
+    }
+    float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
+    float d;
+    if (i.c0.y > 0.0 && i.c0.z > 0.0) {
+        float2 dummy_u;
+        float dummy_h;
+        bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
+        folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, 2, fold_empty, d, dummy_u, dummy_h);
+    } else {
+        d = rounded_box(p - centre, half_size, r_true);
+    }
+    float denom = glow_r * 0.5 * 1.41421356;
+    float glow_cover = clamp(0.5 - 0.5 * erf_of(d / denom), 0.0, 1.0);
+    float scale = em_str * glow_cover * op;
+    float3 em_base = mat_srgb_to_linear(em_col);
+    float3 glow_val = em_base * scale;
+    float3 glow_srgb = mat_linear_to_srgb(glow_val);
+    float glow_peak = max(glow_srgb.r, max(glow_srgb.g, glow_srgb.b));
+    float glow_a = max(clamp(scale, 0.0, 1.0), glow_peak);
+    if (glow_a <= 1e-5) {
+        return float4(0.0);
+    }
+    float noise = (ig_dither_noise(input.position.xy) - 0.5) * i.p0.x / 255.0;
+    float3 out_rgb = float3(glow_val.r > 0.0 ? clamp(glow_srgb.r + noise * glow_a, 0.0, glow_a) : 0.0,
+                            glow_val.g > 0.0 ? clamp(glow_srgb.g + noise * glow_a, 0.0, glow_a) : 0.0,
+                            glow_val.b > 0.0 ? clamp(glow_srgb.b + noise * glow_a, 0.0, glow_a) : 0.0);
+    return float4(out_rgb, glow_a);
 }
 
 // Sample a transmissive material's blurred backdrop with optional 8-tap inward scatter.
@@ -1661,7 +1839,7 @@ float eval_material_glass_cover(Out input) {
         float2 dummy_u;
         float dummy_h;
         bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
-        folded_outline_grad(local, centre, p, half_size, r_true, i.c0, true, fold_empty, d, dummy_u, dummy_h);
+        folded_outline_grad(local, centre, p, half_size, r_true, i.c0, 1, fold_empty, d, dummy_u, dummy_h);
     } else {
         d = rounded_box(local, half_size, r_true);
     }
@@ -1752,16 +1930,20 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
         float2 dummy_u;
         float dummy_h;
         bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
-        folded_outline_grad(local, centre, p, half_size, r_true, i.c0, true, fold_empty, d, dummy_u, dummy_h);
+        folded_outline_grad(local, centre, p, half_size, r_true, i.c0, 1, fold_empty, d, dummy_u, dummy_h);
     } else {
         d = rounded_box(local, half_size, r_true);
     }
     bool has_studio = m.grade.w > 0.0;
+    float metal = clamp(m.surface.x, 0.0, 1.0);
+    float em_str = max(m.emission.w, 0.0);
+    bool has_absorption = m.absorption_glow.x > 0.0 || m.absorption_glow.y > 0.0 || m.absorption_glow.z > 0.0;
     float2 grad_rim = float2(0.0);
     float2 disp_rim = float2(0.0);
     float2 smear = float2(0.0);
-    if (m.optics.y != 0.0 || m.grade.y > 0.0 || has_studio) {
-        eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, grad_rim, disp_rim, smear);
+    float h_rim = 0.0;
+    if (m.optics.y != 0.0 || m.grade.y > 0.0 || has_studio || has_absorption) {
+        eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, grad_rim, disp_rim, smear, h_rim);
     }
     float2 disp_dome = eval_dome_disp(asfloat(m.meta.z), local, p.y, half_size, rho0, i.c0);
     float2 q = p + m.optics.y * disp_rim + disp_dome;
@@ -1775,8 +1957,9 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
     float base_a = clamp(m.base_colour.a, 0.0, 1.0);
     float f_a = (1.0 - trans) * base_a;
     float noise = (ig_dither_noise(p) - 0.5) * dither / 255.0;
+    bool full_shade = has_studio || metal > 0.0 || em_str > 0.0;
     float4 surface_premul;
-    if (is_exact && !has_studio && f_a <= 0.0) {
+    if (is_exact && !full_shade && !has_absorption && f_a <= 0.0) {
         float3 srgb = float3(0.0);
         if (tra > 1e-6) {
             float3 st = clamp(sample.rgb / tra, 0.0, 1.0);
@@ -1790,6 +1973,8 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
         float3 out_rgb = clamp(srgb + noise * sa, float3(0.0), float3(sa));
         surface_premul = float4(out_rgb * cover, sa * cover);
     } else {
+        float h_dome = has_absorption ? eval_dome_height(m.depth_rim.y, local, p.y, half_size, rho0, i.c0) : 0.0;
+        float3 atten = has_absorption ? eval_absorption_atten(m, h_rim, h_dome) : float3(1.0);
         float3 trgb;
         if (is_exact) {
             float3 srgb = float3(0.0);
@@ -1801,26 +1986,27 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
             }
             srgb = tint.rgb * ta + srgb * (1.0 - ta);
             tra = clamp(ta + tra * (1.0 - ta), 0.0, 1.0);
-            trgb = tra > 1e-6 ? mat_srgb_to_linear(srgb / tra) * tra : float3(0.0);
+            trgb = tra > 1e-6 ? mat_srgb_to_linear(srgb / tra) * atten * tra : float3(0.0);
         } else {
             trgb = float3(0.0);
             if (tra > 1e-6) {
                 float3 st = sample.rgb / tra;
                 float grey = dot(st, float3(0.213, 0.715, 0.072));
                 st = max(grey + (st - grey) * (1.0 + vivid), 0.0);
-                trgb = st * tra;
+                trgb = st * atten * tra;
             }
             trgb = mat_srgb_to_linear(tint.rgb) * ta + trgb * (1.0 - ta);
             tra = clamp(ta + tra * (1.0 - ta), 0.0, 1.0);
         }
+        float3 base_lin = (f_a > 0.0 || metal > 0.0) ? mat_srgb_to_linear(clamp(m.base_colour.rgb, 0.0, 1.0)) : float3(0.0);
         float3 diff_env = has_studio ? studio_diffuse_env(m.grade.w) : float3(1.0);
-        float3 body_lin = (f_a > 0.0 ? mat_srgb_to_linear(clamp(m.base_colour.rgb, 0.0, 1.0)) * diff_env * f_a : float3(0.0)) +
-                          (1.0 - f_a) * trgb;
+        float3 body_lin = (f_a > 0.0 ? base_lin * diff_env * f_a : float3(0.0)) + (1.0 - f_a) * trgb;
         float body_a = clamp(f_a + (1.0 - f_a) * tra, 0.0, 1.0);
-        if (has_studio) {
-            float2 grad_dome = eval_dome_normal(m.depth_rim.y, local, p.y, half_size, rho0, i.c0);
-            float2 grad_normal = grad_rim + grad_dome;
-            float4 s = shade_studio_dielectric(m, i, input, p, centre, grad_normal, body_lin, body_a, noise);
+        if (full_shade) {
+            float2 grad_normal =
+                has_studio ? (grad_rim + eval_dome_normal(m.depth_rim.y, local, p.y, half_size, rho0, i.c0))
+                           : float2(0.0);
+            float4 s = shade_material_surface(m, i, input, p, centre, grad_normal, base_lin, body_lin, body_a, noise);
             surface_premul = s * cover;
         } else {
             float sa = body_a;

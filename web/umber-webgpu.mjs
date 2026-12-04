@@ -13,6 +13,7 @@ const LAYOUT = Object.freeze({
   STUDIO_BYTES: 256,
   PIPE_MATERIAL_OPAQUE: 6,
   PIPE_MATERIAL_GLASS: 7,
+  PIPE_MATERIAL_GLOW: 8,
   DRAW_BYTES: 76,
   DRAW_COUNT: 4,
   DRAW_PIPE: 8,
@@ -163,7 +164,7 @@ export class UmberWebGPU {
       fragment: { module, entryPoint, targets: [{ format: "rgba8unorm", blend: blend(src, dst) }] },
       primitive: { topology: "triangle-list" },
     });
-    const [flat, solid, textured, lens, punch, matOpaque, matGlassPunch, matGlass] = await Promise.all([
+    const [flat, solid, textured, lens, punch, matOpaque, matGlassPunch, matGlass, matGlow] = await Promise.all([
       pipeline(untexturedLayout, "flat_main", "one"),
       pipeline(untexturedLayout, "solid_main", "one"),
       pipeline(texturedLayout, "textured_main", "one"),
@@ -172,9 +173,10 @@ export class UmberWebGPU {
       pipeline(matOpaqueLayout, "material_opaque_main", "one"),
       pipeline(matGlassLayout, "material_glass_punch_main", "zero", "one-minus-src-alpha"),
       pipeline(matGlassLayout, "material_glass_main", "one", "one"),
+      pipeline(matOpaqueLayout, "material_glow_main", "one", "one"),
     ]);
     this.materialGlassPunch = matGlassPunch;
-    this.pipelines = [flat, solid, textured, lens, punch, flat, matOpaque, matGlass];
+    this.pipelines = [flat, solid, textured, lens, punch, flat, matOpaque, matGlass, matGlow];
     this.sampler = d.createSampler({
       magFilter: "linear",
       minFilter: "linear",
@@ -764,10 +766,10 @@ export class UmberWebGPU {
     if (pipe === 2 || pipe === 3 || pipe === LAYOUT.PIPE_MATERIAL_GLASS) {
       const slots = Array.from({ length: LAYOUT.PAGE }, (_, k) => v.getUint32(at + LAYOUT.DRAW_PAGES + 4 * k, true));
       pass.setBindGroup(1, this.page(slots));
-    } else if (pipe === LAYOUT.PIPE_MATERIAL_OPAQUE) {
+    } else if (pipe === LAYOUT.PIPE_MATERIAL_OPAQUE || pipe === LAYOUT.PIPE_MATERIAL_GLOW) {
       pass.setBindGroup(1, this.emptyGroup);
     }
-    if (pipe === LAYOUT.PIPE_MATERIAL_OPAQUE || pipe === LAYOUT.PIPE_MATERIAL_GLASS) {
+    if (pipe === LAYOUT.PIPE_MATERIAL_OPAQUE || pipe === LAYOUT.PIPE_MATERIAL_GLASS || pipe === LAYOUT.PIPE_MATERIAL_GLOW) {
       pass.setBindGroup(2, this.materialGroup);
     }
     if (pipe === LAYOUT.PIPE_MATERIAL_GLASS) {

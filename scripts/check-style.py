@@ -323,6 +323,9 @@ def check_webgpu_layout(errors: list[str]) -> None:
     expected["PIPE_MATERIAL_GLASS"] = need_match(
         r"_Static_assert\s*\(\s*UMBER_PIPE_MATERIAL_GLASS\s*==\s*(\d+)", webgpu_c, "UMBER_PIPE_MATERIAL_GLASS"
     )
+    expected["PIPE_MATERIAL_GLOW"] = need_match(
+        r"_Static_assert\s*\(\s*UMBER_PIPE_MATERIAL_GLOW\s*==\s*(\d+)", webgpu_c, "UMBER_PIPE_MATERIAL_GLOW"
+    )
     expected["LENS_BASE"] = max_images + 1
     expected["PAGE"] = need_match(r"\bPAGE\s*=\s*(\d+)", webgpu_c, "PAGE")
     expected["UNIFORM_STRIDE"] = need_match(r"\bUNIFORM_STRIDE\s*=\s*(\d+)", webgpu_c, "UNIFORM_STRIDE")

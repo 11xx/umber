@@ -86,6 +86,7 @@ _Static_assert(sizeof(take) == 24, "take size");
 _Static_assert(sizeof(lens_pass) == 32, "lens_pass size");
 _Static_assert(UMBER_PIPE_MATERIAL_OPAQUE == 6, "material opaque pipe index");
 _Static_assert(UMBER_PIPE_MATERIAL_GLASS == 7, "material glass pipe index");
+_Static_assert(UMBER_PIPE_MATERIAL_GLOW == 8, "material glow pipe index");
 _Static_assert(offsetof(draw, first) == 0, "draw.first");
 _Static_assert(offsetof(draw, count) == 4, "draw.count");
 _Static_assert(offsetof(draw, pipe) == 8, "draw.pipe");
@@ -537,7 +538,7 @@ static uint32_t count_descriptor_binds(const wg *w, uint32_t count, uint32_t tak
     uint32_t binds = take_passes_total;
     for (uint32_t k = 0; k < count; k++) {
         umber_pipeline p = (umber_pipeline)w->draws[k].pipe;
-        if (p == UMBER_PIPE_MATERIAL_OPAQUE || p == UMBER_PIPE_MATERIAL_GLASS) {
+        if (p == UMBER_PIPE_MATERIAL_OPAQUE || p == UMBER_PIPE_MATERIAL_GLASS || p == UMBER_PIPE_MATERIAL_GLOW) {
             binds += 3u;
         } else {
             binds += needs_page(p) ? 2u : 1u;

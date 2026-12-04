@@ -200,7 +200,8 @@ enum {
     CACHE_PIPE_MATERIAL_OPAQUE = 1u << 9,
     CACHE_PIPE_MATERIAL_GLASS = 1u << 10,
     CACHE_PIPE_MATERIAL_GLASS_PUNCH = 1u << 11,
-    CACHE_PIPE_ALL = (1u << 12) - 1u,
+    CACHE_PIPE_MATERIAL_GLOW = 1u << 12,
+    CACHE_PIPE_ALL = (1u << 13) - 1u,
     CACHE_CFG_DYNAMIC = 1u << 16,
     CACHE_CFG_BINDLESS = 1u << 17,
     CACHE_CFG_LENS_PUSH = 1u << 18,
@@ -5149,7 +5150,7 @@ static VkShaderModule shapes_module(vk *v) {
 }
 
 static VkPipelineLayout pipe_layout_for(const vk *v, umber_pipeline p) {
-    if (p == UMBER_PIPE_MATERIAL_OPAQUE) {
+    if (p == UMBER_PIPE_MATERIAL_OPAQUE || p == UMBER_PIPE_MATERIAL_GLOW) {
         return v->bindless ? v->material_pipe_layout : v->material_opaque_layout;
     }
     if (p == UMBER_PIPE_MATERIAL_GLASS) {
@@ -5238,6 +5239,18 @@ static bool make_material_opaque(vk *v) {
                  VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_MATERIAL_OPAQUE);
     vkDestroyShaderModule(v->device, shapes, NULL);
     return v->pipes[UMBER_PIPE_MATERIAL_OPAQUE] != VK_NULL_HANDLE;
+}
+
+static bool make_material_glow(vk *v) {
+    VkShaderModule shapes = shapes_module(v);
+    if (shapes == VK_NULL_HANDLE) {
+        return false;
+    }
+    v->pipes[UMBER_PIPE_MATERIAL_GLOW] =
+        pipeline(v, pipe_layout_for(v, UMBER_PIPE_MATERIAL_GLOW), shapes, "vertex_main", "material_glow_main",
+                 VK_FORMAT_R8G8B8A8_UNORM, ADD, CACHE_PIPE_MATERIAL_GLOW);
+    vkDestroyShaderModule(v->device, shapes, NULL);
+    return v->pipes[UMBER_PIPE_MATERIAL_GLOW] != VK_NULL_HANDLE;
 }
 
 static bool make_material_glass(vk *v) {
@@ -5336,6 +5349,10 @@ static bool frame_pipelines(vk *v, const umber_plan *plan) {
             !make_optional_pipeline(v, make_material_opaque)) {
             return false;
         }
+        if (o->kind == UMBER_OP_DRAW && o->pipe == UMBER_PIPE_MATERIAL_GLOW &&
+            v->pipes[UMBER_PIPE_MATERIAL_GLOW] == VK_NULL_HANDLE && !make_optional_pipeline(v, make_material_glow)) {
+            return false;
+        }
         if (o->kind == UMBER_OP_DRAW && o->pipe == UMBER_PIPE_MATERIAL_GLASS &&
             v->pipes[UMBER_PIPE_MATERIAL_GLASS] == VK_NULL_HANDLE && !make_optional_pipeline(v, make_material_glass)) {
             return false;
@@ -5380,7 +5397,7 @@ static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_unders
         return false;
     }
     bool need_down = false, need_blur = false, need_punch = false, need_lit_border = false;
-    bool has_lens_op = false, need_mat_opaque = false, has_mat_glass_op = false;
+    bool has_lens_op = false, need_mat_opaque = false, need_mat_glow = false, has_mat_glass_op = false;
     uint64_t fit_lenses = 0;
     for (uint32_t i = 0; i < plan->op_count; i++) {
         const umber_op *o = &plan->ops[i];
@@ -5402,6 +5419,8 @@ static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_unders
             has_lens_op = true;
         } else if (o->pipe == UMBER_PIPE_MATERIAL_OPAQUE) {
             need_mat_opaque = true;
+        } else if (o->pipe == UMBER_PIPE_MATERIAL_GLOW) {
+            need_mat_glow = true;
         } else if (o->pipe == UMBER_PIPE_MATERIAL_GLASS) {
             has_mat_glass_op = true;
         }
@@ -5433,6 +5452,10 @@ static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_unders
     }
     if (need_mat_opaque && v->pipes[UMBER_PIPE_MATERIAL_OPAQUE] == VK_NULL_HANDLE &&
         !make_optional_pipeline(v, make_material_opaque)) {
+        return false;
+    }
+    if (need_mat_glow && v->pipes[UMBER_PIPE_MATERIAL_GLOW] == VK_NULL_HANDLE &&
+        !make_optional_pipeline(v, make_material_glow)) {
         return false;
     }
     if (need_mat_glass && v->pipes[UMBER_PIPE_MATERIAL_GLASS] == VK_NULL_HANDLE &&
@@ -6090,7 +6113,7 @@ static uint32_t stretch_texture_page(draw_state *st, const umber_plan *plan, con
     bool full = i < end || used == TEXTURE_PAGE;
     for (const umber_op *p = o + 1; !full && p < plan->ops + plan->op_count && p->kind == UMBER_OP_DRAW; p++) {
         if (p->pipe == UMBER_PIPE_LENS || p->pipe == UMBER_PIPE_MATERIAL_GLASS ||
-            p->pipe == UMBER_PIPE_MATERIAL_OPAQUE) {
+            p->pipe == UMBER_PIPE_MATERIAL_OPAQUE || p->pipe == UMBER_PIPE_MATERIAL_GLOW) {
             break;
         }
         if (p->pipe != UMBER_PIPE_TEXTURED) {
@@ -6153,7 +6176,7 @@ static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
             for (uint32_t at = op->first; at < end; lens_images++) {
                 at = lens_run_end(plan->instances, at, end);
             }
-        } else if (!v->bindless && op->pipe == UMBER_PIPE_MATERIAL_OPAQUE) {
+        } else if (!v->bindless && (op->pipe == UMBER_PIPE_MATERIAL_OPAQUE || op->pipe == UMBER_PIPE_MATERIAL_GLOW)) {
             st.page_bound = false;
             st.page_used = 0;
         }
@@ -6325,7 +6348,8 @@ static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_o
         }
         st->bound = wanted;
     }
-    if ((o->pipe == UMBER_PIPE_MATERIAL_OPAQUE || o->pipe == UMBER_PIPE_MATERIAL_GLASS) &&
+    if ((o->pipe == UMBER_PIPE_MATERIAL_OPAQUE || o->pipe == UMBER_PIPE_MATERIAL_GLASS ||
+         o->pipe == UMBER_PIPE_MATERIAL_GLOW) &&
         st->mat_bound_layout != layout) {
         uint32_t set_idx = v->bindless ? 1u : 2u;
         vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, set_idx, 1, &r->material_set, 0, NULL);
@@ -6342,7 +6366,8 @@ static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_o
         return true;
     }
     if (v->bindless || o->pipe == UMBER_PIPE_FLAT || o->pipe == UMBER_PIPE_SOLID || o->pipe == UMBER_PIPE_PUNCH ||
-        o->pipe == UMBER_PIPE_LIT_BORDER || o->pipe == UMBER_PIPE_MATERIAL_OPAQUE) {
+        o->pipe == UMBER_PIPE_LIT_BORDER || o->pipe == UMBER_PIPE_MATERIAL_OPAQUE ||
+        o->pipe == UMBER_PIPE_MATERIAL_GLOW) {
         vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
                            &st->constants);
         vkCmdDraw(r->cmd, 6, count, 0, 0);
@@ -6894,6 +6919,9 @@ static uint32_t replaced_since_kept(const vk *v, const target *t) {
 
 static umber_pipeline pipe_for_replay(bool split, const umber_instance *in) {
     if (in->meta[0] == UMBER_I_MATERIAL) {
+        if ((in->meta[3] & UMBER_INST_GLOW) != 0) {
+            return UMBER_PIPE_MATERIAL_GLOW;
+        }
         return (in->meta[3] & UMBER_INST_GLASS) != 0 ? UMBER_PIPE_MATERIAL_GLASS : UMBER_PIPE_MATERIAL_OPAQUE;
     }
     if (!split) {

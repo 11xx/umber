@@ -413,6 +413,7 @@ VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAlloca
 
 static atomic_uint lens_pipelines;
 static atomic_uint blur_pipe_attempts;
+static atomic_uint glow_pipe_attempts;
 static atomic_bool fail_blur;
 static atomic_bool fail_blur_always;
 static atomic_uint pipeline_cache_data_calls;
@@ -829,6 +830,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
                     out[i] = VK_NULL_HANDLE;
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+            }
+            if (strcmp(entry, "material_glow_main") == 0) {
+                glow_pipe_attempts++;
             }
             if (strcmp(entry, "down_main") == 0 || strcmp(entry, "blur_main") == 0) {
                 lens_pipelines++;
@@ -6911,6 +6915,76 @@ static void test_material_storage_range_recovery(void) {
     active_list = NULL;
 }
 
+static void test_material_glow_prepare_and_replay(void) {
+    enum { W = 64, H = 64 };
+    uint8_t px_before[W * H * 4];
+    uint8_t px_after[W * H * 4];
+    char why[512] = "";
+    for (int dir = 0; dir < 2; dir++) {
+        bool start_paged = dir == 1;
+        hide_bindless = start_paged;
+        glow_pipe_attempts = 0;
+        umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        assert(strstr(umber_vulkan_describe(b), start_paged ? "textures=paged" : "textures=bindless") != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+        umber_material mat = umber_default_material();
+        mat.base_colour[0] = 0.1f;
+        mat.base_colour[1] = 0.1f;
+        mat.base_colour[2] = 0.1f;
+        mat.base_colour[3] = 1.0f;
+        mat.studio_gain = 0.0f;
+        mat.emission[0] = 1.0f;
+        mat.emission[1] = 0.0f;
+        mat.emission[2] = 0.0f;
+        mat.emission[3] = 1.0f;
+        mat.emission_glow = 8.0f;
+        umber_material_placement pl = umber_default_placement(0);
+        umber_command cmd = {.kind = UMBER_MATERIAL, .element = 1, .x = 16, .y = 16, .w = 32, .h = 32,
+                             .radii = {8, 8, 8, 8}, .ref = 0};
+        umber_frame fr = {.commands = &cmd,
+                          .count = 1,
+                          .clear = 0xff000000u,
+                          .materials = &mat,
+                          .material_count = 1,
+                          .placements = &pl,
+                          .placement_count = 1};
+
+        /* umber_prepare pre-warms material_glow_main; drawing reuses it without recreating. */
+        assert(umber_prepare(g, &fr));
+        assert(glow_pipe_attempts == 1);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, px_before, sizeof px_before));
+        assert(glow_pipe_attempts == 1);
+        const uint8_t *halo = &px_before[(32 * W + 49) * 4];
+        assert(abs((int)halo[0] - 160) <= 1 && halo[1] == 0 && halo[2] == 0 && halo[3] == 255);
+
+        /* Kept-frame replay across bindless <-> paged rebuilds glow ops without coalescing into opaque. */
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, NULL));
+        hide_bindless = !start_paged;
+        lose_fence = true;
+        memset(px_after, 0, sizeof px_after);
+        assert(umber_target_read(t, px_after, sizeof px_after) && !lose_fence);
+        assert(strstr(umber_vulkan_describe(b), start_paged ? "textures=bindless" : "textures=paged") != NULL);
+        assert(glow_pipe_attempts == 2);
+        assert(memcmp(px_after, px_before, sizeof px_before) == 0);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        hide_bindless = false;
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+}
+
 static void test_clear_take_without_blur_pipeline(void) {
     enum { W = 32, H = 32 };
     const uint32_t compats[2] = {0, UMBER_VULKAN_COMPAT_VK11};
@@ -7087,6 +7161,7 @@ int main(int argc, char **argv) {
     test_material_recovery_and_replay();
     test_material_storage_range_limit();
     test_material_storage_range_recovery();
+    test_material_glow_prepare_and_replay();
     test_clear_take_without_blur_pipeline();
     printf("test_interpose OK\n");
     return 0;
