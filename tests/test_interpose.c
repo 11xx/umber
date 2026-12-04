@@ -76,6 +76,10 @@ static uint32_t last_pool_max_sets;
 static uint32_t last_pool_sampled_images;
 static bool hide_bindless;
 static VkDeviceSize fake_max_buffer_size;
+static uint32_t fake_max_storage_range;
+static bool track_material_desc_writes;
+static uint32_t material_desc_writes;
+static VkDeviceSize last_material_desc_range;
 static VkDeviceSize max_buffer_created;
 static VkDeviceSize fail_buffer_above;
 static uint32_t buffer_create_failures;
@@ -232,6 +236,9 @@ void vkGetPhysicalDeviceProperties(VkPhysicalDevice d, VkPhysicalDevicePropertie
     }
     if (fake_timestamp_wrap) {
         p->limits.timestampPeriod = 10.0f;
+    }
+    if (fake_max_storage_range != 0) {
+        p->limits.maxStorageBufferRange = fake_max_storage_range;
     }
     if (l == NULL) {
         return;
@@ -1124,6 +1131,12 @@ void vkUpdateDescriptorSets(VkDevice device, uint32_t count, const VkWriteDescri
         if (writes[i].dstBinding == 0 && writes[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
             binding0_descriptor_writes++;
         }
+    }
+    if (track_material_desc_writes && count == 2 && writes[0].dstBinding == 0 &&
+        writes[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && writes[1].dstBinding == 1 &&
+        writes[1].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+        material_desc_writes++;
+        last_material_desc_range = writes[0].pBufferInfo->range;
     }
     if (switch_to_cpu_on_loss && !lose_fence) {
         for (uint32_t i = 0; i < count; i++) {
@@ -6466,6 +6479,125 @@ static void test_material_recovery_and_replay(void) {
     free(rec);
 }
 
+static void test_material_storage_range_limit(void) {
+    char why[512] = "";
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    /* 1. Tight maxStorageBufferRange (1024 B): fits 5 rows, rejects 6 rows, never binds VK_WHOLE_SIZE. */
+    fake_max_storage_range = 1024u;
+    track_material_desc_writes = true;
+    material_desc_writes = 0;
+    last_material_desc_range = 0;
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    umber_material mats[100];
+    umber_material_placement pls[8];
+    umber_command cmds[8];
+    memset(cmds, 0, sizeof cmds);
+    for (uint32_t i = 0; i < 100; i++) {
+        mats[i] = umber_default_material();
+        mats[i].base_colour[0] = (float)(i % 10) / 10.0f;
+    }
+    for (uint32_t i = 0; i < 8; i++) {
+        pls[i] = umber_default_placement(i);
+        cmds[i] = (umber_command){
+            .kind = UMBER_MATERIAL, .element = i + 1, .x = (float)(i * 4), .y = 0, .w = 4, .h = 4, .ref = i};
+    }
+
+    umber_frame fr = {.commands = cmds,
+                      .count = 4,
+                      .clear = 0xff000000u,
+                      .materials = mats,
+                      .material_count = 100,
+                      .placements = pls,
+                      .placement_count = 8};
+    assert(umber_draw(g, t, &fr, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(rec->material_bytes == 4u * sizeof(umber_gpu_material) + sizeof(umber_gpu_studio));
+    assert(material_desc_writes == 1 && last_material_desc_range == 1024u);
+
+    fr.count = 5;
+    assert(umber_draw(g, t, &fr, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(rec->material_bytes == 5u * sizeof(umber_gpu_material) + sizeof(umber_gpu_studio));
+    assert(material_desc_writes == 1 && last_material_desc_range == 1024u);
+
+    /* Drawing sparse high-index rows still packs only 2 rows and stays within 1024 B. */
+    pls[0].material = 0;
+    pls[1].material = 99;
+    fr.count = 2;
+    assert(umber_draw(g, t, &fr, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(rec->material_bytes == 2u * sizeof(umber_gpu_material) + sizeof(umber_gpu_studio));
+    assert(material_desc_writes == 1);
+
+    /* 6 live distinct rows (1152 B > 1024 B) fail cleanly before binding with 0 validation errors. */
+    pls[1].material = 1;
+    fr.count = 6;
+    assert(umber_draw(g, t, &fr, rec) == 0);
+    assert(strstr(umber_error(g), "maxStorageBufferRange") != NULL);
+    assert(material_desc_writes == 1);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+
+    /* 2. Buffer growth past maxStorageBufferRange clamps descriptor range and updates descriptor once. */
+    fake_max_storage_range = 100000u;
+    material_desc_writes = 0;
+    last_material_desc_range = 0;
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    g = umber_open(b, NULL, 0, why, sizeof why);
+    t = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    enum { BIG = 521 };
+    umber_material *bmats = calloc(BIG, sizeof *bmats);
+    umber_material_placement *bpls = calloc(BIG, sizeof *bpls);
+    umber_command *bcmds = calloc(BIG, sizeof *bcmds);
+    assert(bmats != NULL && bpls != NULL && bcmds != NULL);
+    for (uint32_t i = 0; i < BIG; i++) {
+        bmats[i] = umber_default_material();
+        bpls[i] = umber_default_placement(i);
+        bcmds[i] = (umber_command){.kind = UMBER_MATERIAL, .element = i + 1, .x = 0, .y = 0, .w = 4, .h = 4, .ref = i};
+    }
+    umber_frame bfr = {.commands = bcmds,
+                       .count = 300,
+                       .clear = 0xff000000u,
+                       .materials = bmats,
+                       .material_count = BIG,
+                       .placements = bpls,
+                       .placement_count = BIG};
+    assert(umber_draw(g, t, &bfr, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(material_desc_writes == 1 && last_material_desc_range == 65536u);
+    bfr.count = 400; /* 76800 B fits 100000 B, but fit_buffer grows to 131072 B */
+    assert(umber_draw(g, t, &bfr, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(material_desc_writes == 2 && last_material_desc_range == 100000u);
+    bfr.count = 400; /* steady-state reuse emits 0 descriptor updates */
+    assert(umber_draw(g, t, &bfr, rec) == 1 && umber_finish(g, rec) == 1);
+    assert(material_desc_writes == 2);
+    bfr.count = BIG; /* 521 * 192 = 100032 B > 100000 B */
+    assert(umber_draw(g, t, &bfr, rec) == 0);
+    assert(strstr(umber_error(g), "maxStorageBufferRange") != NULL);
+    assert(material_desc_writes == 2);
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(bcmds);
+    free(bpls);
+    free(bmats);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    fake_max_storage_range = 0;
+    track_material_desc_writes = false;
+    free(rec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -6526,6 +6658,7 @@ int main(int argc, char **argv) {
     test_recovery_sampled_image_selection();
     test_recovery_replan_sampled_image_changes();
     test_material_recovery_and_replay();
+    test_material_storage_range_limit();
     printf("test_interpose OK\n");
     return 0;
 }

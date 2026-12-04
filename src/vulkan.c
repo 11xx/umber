@@ -380,6 +380,7 @@ typedef struct slot {
     VkBuffer instances_bound;
     buffer materials;
     VkBuffer materials_bound;
+    VkDeviceSize materials_bound_range;
     buffer studio;
     VkBuffer studio_bound;
     buffer staging;
@@ -493,6 +494,7 @@ struct vk {
     uint32_t max_render_w;
     uint32_t max_render_h;
     VkDeviceSize max_buffer_size;
+    VkDeviceSize max_storage_range;
     bool validation;
     bool surfaces;
     uint32_t surface_maintenance;
@@ -2505,6 +2507,7 @@ static bool select_physical_device(vk *v, const device_candidate *cand, VkPhysic
     }
     const VkPhysicalDeviceLimits *lim = &props->limits;
     v->max_image_side = lim->maxImageDimension2D;
+    v->max_storage_range = lim->maxStorageBufferRange;
     device_render_limits(lim, &v->max_render_w, &v->max_render_h);
     v->base.no_lenses = (v->device_is_cpu && !v->cpu_lenses) || v->max_render_w == 0 || v->max_render_h == 0;
     v->base.max_render_width = v->max_render_w;
@@ -5707,8 +5710,13 @@ static bool prepare_material_uploads(vk *v, slot *r, const umber_plan *plan, VkD
     VkDeviceSize mbytes = (VkDeviceSize)plan->material_count * sizeof(umber_gpu_material);
     VkDeviceSize alloc_m = mbytes > 0 ? mbytes : sizeof(umber_gpu_material);
     VkDeviceSize sbytes = sizeof(umber_gpu_studio);
+    if (v->max_storage_range > 0 && alloc_m > v->max_storage_range) {
+        return fail_error(v, "material table (%llu bytes) exceeds device maxStorageBufferRange (%llu bytes)",
+                          (unsigned long long)alloc_m, (unsigned long long)v->max_storage_range);
+    }
     if (r->materials.size < alloc_m) {
         r->materials_bound = VK_NULL_HANDLE;
+        r->materials_bound_range = 0;
     }
     if (r->studio.size < sbytes) {
         r->studio_bound = VK_NULL_HANDLE;
@@ -5721,8 +5729,11 @@ static bool prepare_material_uploads(vk *v, slot *r, const umber_plan *plan, VkD
         memcpy(r->materials.mapped, plan->materials, mbytes);
     }
     memcpy(r->studio.mapped, &plan->studio, sbytes);
-    if (r->materials_bound != r->materials.buffer || r->studio_bound != r->studio.buffer) {
-        VkDescriptorBufferInfo mi = {r->materials.buffer, 0, VK_WHOLE_SIZE};
+    VkDeviceSize bound_range =
+        v->max_storage_range > 0 && r->materials.size > v->max_storage_range ? v->max_storage_range : r->materials.size;
+    if (r->materials_bound != r->materials.buffer || r->materials_bound_range != bound_range ||
+        r->studio_bound != r->studio.buffer) {
+        VkDescriptorBufferInfo mi = {r->materials.buffer, 0, bound_range};
         VkDescriptorBufferInfo si = {r->studio.buffer, 0, sbytes};
         VkWriteDescriptorSet writes[2] = {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = r->material_set, .dstBinding = 0, .descriptorCount = 1,
@@ -5732,6 +5743,7 @@ static bool prepare_material_uploads(vk *v, slot *r, const umber_plan *plan, VkD
         };
         vkUpdateDescriptorSets(v->device, 2, writes, 0, NULL);
         r->materials_bound = r->materials.buffer;
+        r->materials_bound_range = bound_range;
         r->studio_bound = r->studio.buffer;
     }
     *mbytes_out = mbytes + sbytes;
@@ -7552,6 +7564,7 @@ static void reset_device_state(vk *v) {
     v->max_render_w = 0;
     v->max_render_h = 0;
     v->max_buffer_size = 0;
+    v->max_storage_range = 0;
     v->own_queue = false;
     v->presents = false;
     v->present_fences = false;

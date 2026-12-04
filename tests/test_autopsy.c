@@ -2456,6 +2456,112 @@ static void test_json_codec_and_diff_presence(void) {
     puts("test_json_codec_and_diff_presence OK");
 }
 
+static char *strip_all_json_kind_entries(const char *src, const char *kind_key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, ",\"%s\":{", kind_key);
+    size_t pat_len = strlen(pat);
+    size_t len = strlen(src);
+    char *out = malloc(len + 1);
+    assert(out != NULL);
+    const char *p = src;
+    char *w = out;
+    int removed = 0;
+    while (*p != '\0') {
+        if (strncmp(p, pat, pat_len) == 0) {
+            const char *q = strchr(p + pat_len, '}');
+            assert(q != NULL);
+            p = q + 1;
+            removed++;
+            continue;
+        }
+        *w++ = *p++;
+    }
+    *w = '\0';
+    assert(removed > 0);
+    return out;
+}
+
+static void test_pre_l2_nine_kind_json_compat(void) {
+    char why[256] = "";
+    umber_autopsy_report rep = {
+        .width = 240,
+        .height = 160,
+        .frame_count = 1,
+        .rounds = 2,
+        .warmup = 0,
+        .seed = UINT64_C(0x554d42464155544f),
+        .glass = UMBER_GLASS_FULL,
+        .gpu_available = true,
+        .gpu_samples = 2,
+        .profile = "vk13/full",
+        .backend = "mock",
+    };
+    rep.full.gpu.p50_ns = 10000.0;
+    rep.full.cpu.p50_ns = 2000.0;
+    rep.full.viewport_pixels_available = true;
+    rep.full.viewport_total_pixels = 500;
+    rep.full.kind_instances[UMBER_STAT_FILL] = 2;
+    rep.full.kind_pixels[UMBER_STAT_FILL] = 600;
+    rep.full.viewport_kind_pixels[UMBER_STAT_FILL] = 500;
+    rep.floor.viewport_pixels_available = true;
+
+    /* 1. 9-kind umber-autopsy/2 report (no "material") with viewport pixels parses & diffs cleanly. */
+    size_t jlen = umber_autopsy_json(&rep, NULL, 0);
+    char *full_json = malloc(jlen + 1);
+    assert(full_json != NULL && umber_autopsy_json(&rep, full_json, jlen + 1) == jlen);
+    char *nine_kind = strip_all_json_kind_entries(full_json, "material");
+    umber_autopsy_report parsed = {0};
+    assert(umber_autopsy_parse_json(nine_kind, strlen(nine_kind), &parsed, why, sizeof why) == 1);
+    assert(parsed.full.viewport_pixels_available && parsed.floor.viewport_pixels_available);
+    assert(parsed.full.kind_instances[UMBER_STAT_MATERIAL] == 0 && parsed.full.kind_pixels[UMBER_STAT_MATERIAL] == 0 &&
+           parsed.full.viewport_kind_pixels[UMBER_STAT_MATERIAL] == 0);
+    assert(parsed.floor.kind_instances[UMBER_STAT_MATERIAL] == 0 &&
+           parsed.floor.viewport_kind_pixels[UMBER_STAT_MATERIAL] == 0);
+    umber_autopsy_diff_report diff = {0};
+    assert(umber_autopsy_diff(&parsed, &parsed, &diff, why, sizeof why) == 1);
+    umber_autopsy_diff_free(&diff);
+    assert(umber_autopsy_diff(&parsed, &rep, &diff, why, sizeof why) == 1);
+    umber_autopsy_diff_free(&diff);
+    umber_autopsy_free(&parsed);
+    free(nine_kind);
+
+    /* 2. Missing a legacy kind (e.g., "punch") is still strictly rejected. */
+    char *missing_punch = strip_all_json_kind_entries(full_json, "punch");
+    assert(umber_autopsy_parse_json(missing_punch, strlen(missing_punch), &parsed, why, sizeof why) == 0);
+    free(missing_punch);
+
+    /* 3. Present "material" entry with null viewport_pixels when viewport_pixels_available is true is rejected. */
+    const char *needle = "\"material\":{\"instances\":0,\"pixels\":0,\"viewport_pixels\":0}";
+    const char *hit = strstr(full_json, needle);
+    assert(hit != NULL);
+    const char *repl = "\"material\":{\"instances\":0,\"pixels\":0,\"viewport_pixels\":null}";
+    size_t bad_cap = strlen(full_json) + strlen(repl) + 1;
+    char *bad_vp = malloc(bad_cap);
+    assert(bad_vp != NULL);
+    size_t pre = (size_t)(hit - full_json);
+    memcpy(bad_vp, full_json, pre);
+    memcpy(bad_vp + pre, repl, strlen(repl));
+    strcpy(bad_vp + pre + strlen(repl), hit + strlen(needle));
+    assert(umber_autopsy_parse_json(bad_vp, strlen(bad_vp), &parsed, why, sizeof why) == 0);
+    free(bad_vp);
+    free(full_json);
+
+    /* 4. 9-kind umber-autopsy/2 report without viewport pixels parses cleanly too. */
+    rep.full.viewport_pixels_available = false;
+    rep.floor.viewport_pixels_available = false;
+    jlen = umber_autopsy_json(&rep, NULL, 0);
+    full_json = malloc(jlen + 1);
+    assert(full_json != NULL && umber_autopsy_json(&rep, full_json, jlen + 1) == jlen);
+    nine_kind = strip_all_json_kind_entries(full_json, "material");
+    assert(umber_autopsy_parse_json(nine_kind, strlen(nine_kind), &parsed, why, sizeof why) == 1);
+    assert(!parsed.full.viewport_pixels_available && !parsed.floor.viewport_pixels_available);
+    assert(parsed.full.kind_instances[UMBER_STAT_MATERIAL] == 0);
+    umber_autopsy_free(&parsed);
+    free(nine_kind);
+    free(full_json);
+    puts("test_pre_l2_nine_kind_json_compat OK");
+}
+
 static void test_autopsy_ablation_json_and_diff(const char *font_path) {
     char why[512] = "";
     umber_vulkan_options opts = {
@@ -2682,7 +2788,7 @@ static void test_overflow_pass_attribution_vulkan(void) {
     umber_command f0_cmd = {
         .kind = UMBER_FILL, .element = 9000, .x = 0, .y = 0, .w = 80.0f, .h = 80.0f, .colour = RGBA(40, 180, 90, 255)};
     umber_lens nested_lenses[2] = {
-        {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 1, .fallbacks = 1},
+        {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 513, .fallbacks = 1},
         {.deviation = 4.0f, .opacity = 1.0f, .backdrop = 1, .fallbacks = 0},
     };
     umber_command f1_cmds[514];
@@ -3247,6 +3353,7 @@ int main(int argc, char **argv) {
     test_turn_lens_fallback_pixel_parity();
     test_deterministic_mock_backend();
     test_json_codec_and_diff_presence();
+    test_pre_l2_nine_kind_json_compat();
     test_autopsy_ablation_json_and_diff(argv[1]);
     test_interleaved_clock_overdraw_and_untagged(argv[1], argv[2]);
     test_paired_cycles_and_long_clock_path(argv[2]);

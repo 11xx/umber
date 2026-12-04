@@ -102,6 +102,11 @@ typedef struct occ_box {
     float r[4];
 } occ_box;
 
+typedef struct mat_map_entry {
+    uint32_t src;
+    uint32_t dst;
+} mat_map_entry;
+
 struct umber {
     uint64_t id;
     umber_backend *backend;
@@ -129,6 +134,9 @@ struct umber {
     umber_gpu_material *materials;
     uint32_t material_capacity;
     uint32_t material_count;
+    mat_map_entry *mat_map;
+    uint32_t mat_map_cap;
+    uint32_t mat_map_count;
     umber_gpu_studio studio;
     bool has_materials;
     bool images[UMBER_IMAGES + 1];
@@ -302,6 +310,7 @@ void umber_close(umber *g) {
     free(g->batch_kinds);
     free(g->placed);
     free(g->materials);
+    free(g->mat_map);
     overflow_free(&g->overflow[0]);
     overflow_free(&g->overflow[1]);
     overflow_free(&g->overflow_staging);
@@ -619,10 +628,18 @@ typedef struct turn {
     float cy;
 } turn;
 
-static turn turn_of(const umber_command *c, uint32_t k) {
+static uint32_t span_end(uint32_t k, uint32_t count, uint32_t span) {
+    if (k >= count) {
+        return count;
+    }
+    uint32_t rem = count - k - 1;
+    return span >= rem ? count : k + 1 + span;
+}
+
+static turn turn_of(const umber_command *c, uint32_t k, uint32_t count) {
     float a = c->p[0] * 3.14159265358979f / 180.0f;
     return (turn){
-        .until = k + 1 + c->ref,
+        .until = span_end(k, count, c->ref),
         .cosine = cosf(a),
         .sine = sinf(a),
         .cx = c->x + 0.5f * c->w,
@@ -754,7 +771,10 @@ static float rim_reads(const umber_lens *lens, float thick) {
 
 static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, uint32_t faults, umber_glass glass,
                           uint32_t max_w, uint32_t max_h, umber_take *t) {
-    double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0 : lens->deviation;
+    double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0.0 : lens->deviation;
+    if (!isfinite(deviation) || deviation < 0.0) {
+        deviation = 0.0;
+    }
     int f = 1;
     while (f * 2 <= LARGEST_FACTOR && f * 2 <= deviation / 2.5) {
         f *= 2;
@@ -813,8 +833,48 @@ static const umber_material *material_of(const umber_frame *frame, const umber_m
                                                                                         : NULL;
 }
 
+static float san_finite(float x, float def) {
+    return isfinite(x) ? x : def;
+}
+
+static float san_clamp(float x, float lo, float hi, float def) {
+    return isfinite(x) ? fminf(fmaxf(x, lo), hi) : def;
+}
+
+static float san_nonneg(float x) {
+    return isfinite(x) && x > 0.0f ? x : 0.0f;
+}
+
+static void san_rgba(const float src[4], float dst[4]) {
+    for (int i = 0; i < 4; i++) {
+        dst[i] = san_clamp(src[i], 0.0f, 1.0f, 0.0f);
+    }
+}
+
+static bool placement_folded(const umber_material_placement *p) {
+    return isfinite(p->fold) && isfinite(p->waist) && isfinite(p->span) && p->waist > 0.0f && p->span > 0.0f;
+}
+
 static bool material_transmissive(const umber_material *m) {
-    return m != NULL && isfinite(m->transmission) && m->transmission > 0.0f;
+    return m != NULL && san_clamp(m->transmission, 0.0f, 1.0f, 0.0f) > 0.0f;
+}
+
+static umber_lens material_lens_view(const umber_material *m, const umber_material_placement *p, float opacity) {
+    bool folded = placement_folded(p);
+    return (umber_lens){
+        .deviation = san_nonneg(m->frost),
+        .reach = -san_finite(m->refraction, 0.0f),
+        .band = san_nonneg(m->rim_band),
+        .scatter = san_nonneg(m->rim_scatter),
+        .vivid = san_finite(m->vivid, 0.0f),
+        .opacity = opacity,
+        .fold = folded ? p->fold : 0.0f,
+        .waist = folded ? p->waist : 0.0f,
+        .span = folded ? p->span : 1.0f,
+        .backdrop = p->backdrop,
+        .fallbacks = p->fallbacks,
+        .rim_curve = san_clamp(m->rim_curve, 0.0f, 1.0f, 0.0f),
+    };
 }
 
 static void pack_studio(const umber_studio *src, umber_gpu_studio *dst) {
@@ -827,61 +887,66 @@ static void pack_studio(const umber_studio *src, umber_gpu_studio *dst) {
     uint32_t count = src->light_count <= UMBER_MAX_STUDIO_LIGHTS ? src->light_count : UMBER_MAX_STUDIO_LIGHTS;
     for (uint32_t i = 0; i < count; i++) {
         const umber_material_light *l = &src->lights[i];
-        dst->lights[i].dir_hx[0] = l->dir[0];
-        dst->lights[i].dir_hx[1] = l->dir[1];
-        dst->lights[i].dir_hx[2] = l->dir[2];
-        dst->lights[i].dir_hx[3] = l->half_angle_x;
-        dst->lights[i].right_hy[0] = l->right[0];
-        dst->lights[i].right_hy[1] = l->right[1];
-        dst->lights[i].right_hy[2] = l->right[2];
-        dst->lights[i].right_hy[3] = l->half_angle_y;
-        dst->lights[i].radiance[0] = l->radiance[0];
-        dst->lights[i].radiance[1] = l->radiance[1];
-        dst->lights[i].radiance[2] = l->radiance[2];
+        dst->lights[i].dir_hx[0] = san_finite(l->dir[0], 0.0f);
+        dst->lights[i].dir_hx[1] = san_finite(l->dir[1], 0.0f);
+        dst->lights[i].dir_hx[2] = san_finite(l->dir[2], 0.0f);
+        dst->lights[i].dir_hx[3] = san_nonneg(l->half_angle_x);
+        dst->lights[i].right_hy[0] = san_finite(l->right[0], 0.0f);
+        dst->lights[i].right_hy[1] = san_finite(l->right[1], 0.0f);
+        dst->lights[i].right_hy[2] = san_finite(l->right[2], 0.0f);
+        dst->lights[i].right_hy[3] = san_nonneg(l->half_angle_y);
+        dst->lights[i].radiance[0] = san_nonneg(l->radiance[0]);
+        dst->lights[i].radiance[1] = san_nonneg(l->radiance[1]);
+        dst->lights[i].radiance[2] = san_nonneg(l->radiance[2]);
     }
-    dst->lights[0].radiance[3] = src->shadow_alpha;
-    memcpy(dst->ambient_zenith, src->ambient_zenith, sizeof src->ambient_zenith);
-    dst->ambient_zenith[3] = src->shadow_dir[0];
-    memcpy(dst->ambient_horizon, src->ambient_horizon, sizeof src->ambient_horizon);
-    dst->ambient_horizon[3] = src->shadow_dir[1];
-    memcpy(dst->ambient_nadir, src->ambient_nadir, sizeof src->ambient_nadir);
-    dst->ambient_nadir[3] = src->shadow_blur_scale;
+    dst->lights[0].radiance[3] = san_clamp(src->shadow_alpha, 0.0f, 1.0f, 0.0f);
+    for (int i = 0; i < 3; i++) {
+        dst->ambient_zenith[i] = san_nonneg(src->ambient_zenith[i]);
+        dst->ambient_horizon[i] = san_nonneg(src->ambient_horizon[i]);
+        dst->ambient_nadir[i] = san_nonneg(src->ambient_nadir[i]);
+    }
+    dst->ambient_zenith[3] = san_finite(src->shadow_dir[0], 0.0f);
+    dst->ambient_horizon[3] = san_finite(src->shadow_dir[1], 0.0f);
+    dst->ambient_nadir[3] = san_nonneg(src->shadow_blur_scale);
     dst->meta[0] = count;
 }
 
 static void pack_material(const umber_material *m, const umber_material_placement *p, umber_gpu_material *dst) {
     memset(dst, 0, sizeof *dst);
-    memcpy(dst->base_colour, m->base_colour, sizeof dst->base_colour);
-    memcpy(dst->emission, m->emission, sizeof dst->emission);
-    dst->absorption_glow[0] = m->absorption[0];
-    dst->absorption_glow[1] = m->absorption[1];
-    dst->absorption_glow[2] = m->absorption[2];
-    dst->absorption_glow[3] = m->emission_glow;
+    san_rgba(m->base_colour, dst->base_colour);
+    for (int i = 0; i < 3; i++) {
+        dst->emission[i] = san_clamp(m->emission[i], 0.0f, 1.0f, 0.0f);
+    }
+    dst->emission[3] = san_nonneg(m->emission[3]);
+    dst->absorption_glow[0] = san_nonneg(m->absorption[0]);
+    dst->absorption_glow[1] = san_nonneg(m->absorption[1]);
+    dst->absorption_glow[2] = san_nonneg(m->absorption[2]);
+    dst->absorption_glow[3] = san_nonneg(m->emission_glow);
     bool tint_ov = p != NULL && (p->flags & UMBER_MATERIAL_FLAG_TINT_OVERRIDE) != 0;
     bool rim_ov = p != NULL && (p->flags & UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE) != 0;
-    memcpy(dst->tint, tint_ov ? p->tint : m->tint, sizeof dst->tint);
-    memcpy(dst->rim_light_colour, rim_ov ? p->rim_light_colour : m->rim_light_colour, sizeof dst->rim_light_colour);
-    memcpy(dst->rim_light_colour2, rim_ov ? p->rim_light_colour2 : m->rim_light_colour2, sizeof dst->rim_light_colour2);
-    dst->fallback_tail[0] = m->fallback_colour[0];
-    dst->fallback_tail[1] = m->fallback_colour[1];
-    dst->fallback_tail[2] = m->fallback_colour[2];
-    dst->fallback_tail[3] = m->rim_light_tail;
-    dst->surface[0] = m->metallic;
-    dst->surface[1] = m->roughness;
-    dst->surface[2] = m->transmission;
-    dst->surface[3] = m->ior;
-    dst->optics[0] = m->frost;
-    dst->optics[1] = m->refraction;
-    dst->optics[2] = m->rim_band;
-    dst->optics[3] = fminf(fmaxf(m->rim_curve, 0.0f), 1.0f);
-    dst->grade[0] = m->edge_gain;
-    dst->grade[1] = m->rim_scatter;
-    dst->grade[2] = m->vivid;
-    dst->grade[3] = m->studio_gain;
-    dst->depth_rim[0] = m->elevation;
-    dst->depth_rim[1] = m->bulge;
-    dst->depth_rim[2] = m->rim_light_width;
-    dst->depth_rim[3] = rim_ov ? p->rim_light_angle : m->rim_light_angle;
+    san_rgba(tint_ov ? p->tint : m->tint, dst->tint);
+    san_rgba(rim_ov ? p->rim_light_colour : m->rim_light_colour, dst->rim_light_colour);
+    san_rgba(rim_ov ? p->rim_light_colour2 : m->rim_light_colour2, dst->rim_light_colour2);
+    dst->fallback_tail[0] = san_clamp(m->fallback_colour[0], 0.0f, 1.0f, 0.0f);
+    dst->fallback_tail[1] = san_clamp(m->fallback_colour[1], 0.0f, 1.0f, 0.0f);
+    dst->fallback_tail[2] = san_clamp(m->fallback_colour[2], 0.0f, 1.0f, 0.0f);
+    dst->fallback_tail[3] = san_clamp(m->rim_light_tail, 0.0f, 1.0f, 0.0f);
+    dst->surface[0] = san_clamp(m->metallic, 0.0f, 1.0f, 0.0f);
+    dst->surface[1] = san_clamp(m->roughness, 0.0f, 1.0f, 0.15f);
+    dst->surface[2] = san_clamp(m->transmission, 0.0f, 1.0f, 0.0f);
+    dst->surface[3] = isfinite(m->ior) && m->ior > 0.0f ? m->ior : 1.5f;
+    dst->optics[0] = san_nonneg(m->frost);
+    dst->optics[1] = san_finite(m->refraction, 0.0f);
+    dst->optics[2] = san_nonneg(m->rim_band);
+    dst->optics[3] = san_clamp(m->rim_curve, 0.0f, 1.0f, 0.0f);
+    dst->grade[0] = san_clamp(m->edge_gain, 0.0f, 1.0f, 0.0f);
+    dst->grade[1] = san_nonneg(m->rim_scatter);
+    dst->grade[2] = san_finite(m->vivid, 0.0f);
+    dst->grade[3] = san_nonneg(m->studio_gain);
+    dst->depth_rim[0] = san_nonneg(m->elevation);
+    dst->depth_rim[1] = san_finite(m->bulge, 0.0f);
+    dst->depth_rim[2] = san_nonneg(m->rim_light_width);
+    dst->depth_rim[3] = san_finite(rim_ov ? p->rim_light_angle : m->rim_light_angle, 0.0f);
     uint32_t flags = m->flags & (UMBER_MATERIAL_FLAG_EXACT | UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT);
     if (m->frost_space == UMBER_FROST_EXACT) {
         flags |= UMBER_MATERIAL_FLAG_EXACT;
@@ -922,7 +987,75 @@ static bool append_gpu_material(umber *g, const umber_gpu_material *row, const u
     return true;
 }
 
-static bool pack_frame_materials(umber *g, const umber_frame *frame) {
+static void mat_map_reset(umber *g) {
+    if (g->mat_map_count > 0) {
+        memset(g->mat_map, 0, (size_t)g->mat_map_cap * sizeof *g->mat_map);
+        g->mat_map_count = 0;
+    }
+}
+
+static bool mat_map_grow(umber *g) {
+    uint32_t nc = g->mat_map_cap ? g->mat_map_cap * 2u : 64u;
+    if (nc <= g->mat_map_cap) {
+        snprintf(g->error, sizeof g->error, "the frame's materials: no memory");
+        return false;
+    }
+    mat_map_entry *nm = calloc(nc, sizeof *nm);
+    if (nm == NULL) {
+        snprintf(g->error, sizeof g->error, "the frame's materials: no memory");
+        return false;
+    }
+    uint32_t mask = nc - 1u;
+    for (uint32_t i = 0; i < g->mat_map_cap; i++) {
+        if (g->mat_map[i].src == 0) {
+            continue;
+        }
+        uint32_t slot = overflow_hash(g->mat_map[i].src - 1u) & mask;
+        while (nm[slot].src != 0) {
+            slot = (slot + 1u) & mask;
+        }
+        nm[slot] = g->mat_map[i];
+    }
+    free(g->mat_map);
+    g->mat_map = nm;
+    g->mat_map_cap = nc;
+    return true;
+}
+
+static bool resolve_base_material(umber *g, const umber_frame *frame, uint32_t src_idx, uint32_t *out_idx) {
+    uint32_t key = src_idx + 1u;
+    if (g->mat_map_cap > 0) {
+        uint32_t mask = g->mat_map_cap - 1u;
+        uint32_t slot = overflow_hash(src_idx) & mask;
+        while (g->mat_map[slot].src != 0) {
+            if (g->mat_map[slot].src == key) {
+                *out_idx = g->mat_map[slot].dst;
+                return true;
+            }
+            slot = (slot + 1u) & mask;
+        }
+    }
+    if ((g->mat_map_count + 1u) * 2u > g->mat_map_cap && !mat_map_grow(g)) {
+        return false;
+    }
+    umber_gpu_material row;
+    pack_material(&frame->materials[src_idx], NULL, &row);
+    uint32_t dst_idx = 0;
+    if (!append_gpu_material(g, &row, frame->studio, &dst_idx)) {
+        return false;
+    }
+    uint32_t mask = g->mat_map_cap - 1u;
+    uint32_t slot = overflow_hash(src_idx) & mask;
+    while (g->mat_map[slot].src != 0) {
+        slot = (slot + 1u) & mask;
+    }
+    g->mat_map[slot] = (mat_map_entry){.src = key, .dst = dst_idx};
+    g->mat_map_count++;
+    *out_idx = dst_idx;
+    return true;
+}
+
+static bool validate_frame_materials(umber *g, const umber_frame *frame) {
     if (frame->material_count == 0) {
         return true;
     }
@@ -934,26 +1067,20 @@ static bool pack_frame_materials(umber *g, const umber_frame *frame) {
         snprintf(g->error, sizeof g->error, "the frame's materials: too many entries");
         return false;
     }
-    if (frame->material_count > g->material_capacity) {
-        uint32_t cap = g->material_capacity ? g->material_capacity : 64u;
-        while (cap < frame->material_count) {
-            cap = cap > MAX_GPU_MATERIALS / 2u ? MAX_GPU_MATERIALS : cap * 2u;
-        }
-        umber_gpu_material *grown = realloc(g->materials, (size_t)cap * sizeof *grown);
-        if (grown == NULL) {
-            snprintf(g->error, sizeof g->error, "the frame's materials: no memory");
-            return false;
-        }
-        g->materials = grown;
-        g->material_capacity = cap;
-    }
-    for (uint32_t i = 0; i < frame->material_count; i++) {
-        pack_material(&frame->materials[i], NULL, &g->materials[i]);
-    }
-    g->material_count = frame->material_count;
-    pack_studio(frame->studio, &g->studio);
-    g->has_materials = true;
     return true;
+}
+
+static void prune_unused_materials(umber *g) {
+    if (!g->has_materials) {
+        return;
+    }
+    for (uint32_t i = 0; i < g->instance_count; i++) {
+        if (g->instances[i].meta[0] == UMBER_I_MATERIAL) {
+            return;
+        }
+    }
+    g->material_count = 0;
+    g->has_materials = false;
 }
 
 static intake_status starved(umber *g, const char *what) {
@@ -1107,7 +1234,10 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     }
     const umber_take *t = &lenses->takes[l];
     const umber_lens *lens = lens_of(frame, c);
-    *skip = k + 1 + lens->fallbacks;
+    uint32_t end = span_end(k, frame->count, lens->fallbacks);
+    if (end > *skip) {
+        *skip = end;
+    }
     if (!(c->w > 0 && c->h > 0)) {
         return false;
     }
@@ -1155,21 +1285,28 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
     if (p == NULL || m == NULL) {
         return false;
     }
+    float opacity = san_clamp(p->opacity, 0.0f, 1.0f, 0.0f);
+    if (opacity <= 0.0f) {
+        return false;
+    }
     bool transmissive = material_transmissive(m);
     uint32_t l = transmissive ? find_planned_take(lenses, k) : 0;
     bool has_take = transmissive && lenses != NULL && l < lenses->count;
     bool force_fallback = false;
     if (!transmissive || has_take) {
-        *skip = k + 1 + p->fallbacks;
-    } else if (!isfinite(p->opacity) || p->opacity <= 0.0f || p->fallbacks > 0) {
+        uint32_t end = span_end(k, frame->count, p->fallbacks);
+        if (end > *skip) {
+            *skip = end;
+        }
+    } else if (p->fallbacks > 0) {
         return false;
     } else {
         force_fallback = true;
     }
-    if (!isfinite(p->opacity) || p->opacity <= 0.0f || !(c->w > 0 && c->h > 0)) {
+    if (!(c->w > 0 && c->h > 0)) {
         return false;
     }
-    uint32_t mat_idx = p->material;
+    uint32_t mat_idx = 0;
     if ((p->flags & (UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE)) != 0) {
         umber_gpu_material derived;
         pack_material(m, p, &derived);
@@ -1177,8 +1314,11 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
             *failed = true;
             return false;
         }
+    } else if (!resolve_base_material(g, frame, p->material, &mat_idx)) {
+        *failed = true;
+        return false;
     }
-    bool folded = p->waist > 0.0f && p->span > 0.0f;
+    bool folded = placement_folded(p);
     i->meta[0] = UMBER_I_MATERIAL;
     i->meta[1] = has_take ? l : 0u;
     i->meta[3] =
@@ -1186,7 +1326,7 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
     i->c0[0] = folded ? p->fold : 0.0f;
     i->c0[1] = folded ? p->waist : 0.0f;
     i->c0[2] = folded ? p->span : 1.0f;
-    i->c0[3] = fminf(fmaxf(p->opacity, 0.0f), 1.0f);
+    i->c0[3] = opacity;
     i->p0[0] = (g->faults & UMBER_FAULT_UNDITHERED) ? 0.0f : 1.0f;
     if (has_take) {
         const umber_take *t = &lenses->takes[l];
@@ -1411,20 +1551,20 @@ static bool is_foldable_fill(const umber_command *c, const float clip[4], const 
 
 static intake_status overlay_made(umber *g, const umber_overlay_view *view);
 
-static void plan_one_take(umber *g, uint32_t k, const umber_command *c, const umber_lens *lens, umber_record *r,
+static bool plan_one_take(umber *g, uint32_t k, const umber_command *c, const umber_lens *lens, umber_record *r,
                           planned *lenses, uint64_t *bytes) {
     bool no_lenses = g->backend != NULL && g->backend->no_lenses;
     uint32_t max_w = g->backend != NULL ? g->backend->max_render_width : 0;
     uint32_t max_h = g->backend != NULL ? g->backend->max_render_height : 0;
     if (!isfinite(lens->opacity) || lens->opacity <= 0.0f) {
         lens_row(r, k, c, UMBER_LENS_UNSEEN, NULL);
-        return;
+        return false;
     }
     if (g->glass == UMBER_GLASS_FALLBACK || no_lenses) {
         uint32_t outcome = g->glass == UMBER_GLASS_FALLBACK ? UMBER_LENS_DISABLED : UMBER_LENS_NO_BACKDROPS;
         lens_row(r, k, c, outcome, NULL);
         r->lens_fallbacks++;
-        return;
+        return false;
     }
     umber_take t = {.lens = lenses->count, .element = c->element};
     uint64_t cost = plan_lens(c, lens, g->faults, g->glass, max_w, max_h, &t);
@@ -1435,17 +1575,22 @@ static void plan_one_take(umber *g, uint32_t k, const umber_command *c, const um
     lens_row(r, k, c, outcome, &t);
     if (outcome != UMBER_LENS_GLASS) {
         r->lens_fallbacks++;
-        return;
+        return false;
     }
     *bytes += cost;
     lenses->at[lenses->count] = k;
     lenses->backdrop[lenses->count] = lens->backdrop;
     lenses->takes[lenses->count++] = t;
+    return true;
 }
 
 static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *r, planned *lenses) {
     uint64_t bytes = 0;
+    uint32_t skip = 0;
     for (uint32_t k = 0; k < frame->count; k++) {
+        if (k < skip) {
+            continue;
+        }
         const umber_command *c = &frame->commands[k];
         if (c->kind == UMBER_LENS) {
             const umber_lens *lens = lens_of(frame, c);
@@ -1453,7 +1598,12 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
                 lens_row(r, k, c, UMBER_LENS_UNNAMED, NULL);
                 continue;
             }
-            plan_one_take(g, k, c, lens, r, lenses, &bytes);
+            if (plan_one_take(g, k, c, lens, r, lenses, &bytes)) {
+                uint32_t end = span_end(k, frame->count, lens->fallbacks);
+                if (end > skip) {
+                    skip = end;
+                }
+            }
         } else if (c->kind == UMBER_MATERIAL) {
             const umber_material_placement *p = placement_of(frame, c);
             const umber_material *m = material_of(frame, p);
@@ -1461,24 +1611,23 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
                 lens_row(r, k, c, UMBER_LENS_UNNAMED, NULL);
                 continue;
             }
+            float opacity = san_clamp(p->opacity, 0.0f, 1.0f, 0.0f);
             if (!material_transmissive(m)) {
+                if (opacity > 0.0f) {
+                    uint32_t end = span_end(k, frame->count, p->fallbacks);
+                    if (end > skip) {
+                        skip = end;
+                    }
+                }
                 continue;
             }
-            umber_lens view = {
-                .deviation = m->frost,
-                .reach = -m->refraction,
-                .band = m->rim_band,
-                .scatter = m->rim_scatter,
-                .vivid = m->vivid,
-                .opacity = p->opacity,
-                .fold = p->fold,
-                .waist = p->waist,
-                .span = p->span,
-                .backdrop = p->backdrop,
-                .fallbacks = p->fallbacks,
-                .rim_curve = m->rim_curve,
-            };
-            plan_one_take(g, k, c, &view, r, lenses, &bytes);
+            umber_lens view = material_lens_view(m, p, opacity);
+            if (plan_one_take(g, k, c, &view, r, lenses, &bytes)) {
+                uint32_t end = span_end(k, frame->count, p->fallbacks);
+                if (end > skip) {
+                    skip = end;
+                }
+            }
         }
     }
     r->lenses = lenses->count;
@@ -1487,16 +1636,16 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
 static uint32_t unturned_end(const umber_frame *frame, const umber_command *c, uint32_t k) {
     if (c->kind == UMBER_LENS) {
         const umber_lens *lens = lens_of(frame, c);
-        return k + 1 + (lens != NULL ? lens->fallbacks : 0);
+        return span_end(k, frame->count, lens != NULL ? lens->fallbacks : 0u);
     }
     if (c->kind == UMBER_MATERIAL) {
         const umber_material_placement *p = placement_of(frame, c);
         const umber_material *m = material_of(frame, p);
         if (p == NULL || m == NULL) {
-            return k + 1;
+            return span_end(k, frame->count, 0u);
         }
         if (material_transmissive(m)) {
-            return k + 1 + p->fallbacks;
+            return span_end(k, frame->count, p->fallbacks);
         }
     }
     return 0;
@@ -1546,7 +1695,7 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
         float clip[4];
         clip_of(frame->clips, frame->clip_count, c->clip, clip);
         if (c->kind == UMBER_TURN) {
-            turning = turn_of(c, k);
+            turning = turn_of(c, k, frame->count);
         }
         uint32_t end = unturned_end(frame, c, k);
         if (end > unturned) {
@@ -1609,7 +1758,7 @@ static intake_status intake_overlay_commands(umber *g, const umber_frame *frame,
     for (uint32_t k = 0; k < o->count; k++) {
         const umber_command *c = &o->commands[k];
         if (c->kind == UMBER_TURN) {
-            turning = turn_of(c, k);
+            turning = turn_of(c, k, o->count);
         }
         if (c->kind == UMBER_LENS || c->kind == UMBER_PUNCH || c->kind == UMBER_MATERIAL) {
             continue;
@@ -2473,6 +2622,7 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     g->op_count = 0;
     g->material_count = 0;
     g->has_materials = false;
+    mat_map_reset(g);
     r->instances = 0;
     r->viewport_width = 0;
     r->viewport_height = 0;
@@ -2500,7 +2650,7 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
         over->intake_ns = 0;
     }
     *cf = (clear_fold){.clear_rgba = frame->clear};
-    if (!pack_frame_materials(g, frame)) {
+    if (!validate_frame_materials(g, frame)) {
         return INTAKE_FAILED;
     }
     planned lenses = {0};
@@ -2519,6 +2669,7 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     if (!optimize_own_instances(g, split, cf)) {
         return starved(g, "instances");
     }
+    prune_unused_materials(g);
     tally_own_record(g, r, cf, tw, th);
     if (own_instances_out != NULL) {
         *own_instances_out = g->instance_count;
@@ -2584,7 +2735,7 @@ static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record 
         .materials = g->materials,
         .material_count = g->material_count,
         .studio = g->studio,
-        .has_materials = g->has_materials,
+        .has_materials = g->material_count > 0,
     };
     premul_rgba(cf->clear_rgba, plan.clear);
     if (cf->defer) {
@@ -2901,7 +3052,7 @@ int umber_prepare(umber *g, const umber_frame *frame) {
         .materials = g->materials,
         .material_count = g->material_count,
         .studio = g->studio,
-        .has_materials = g->has_materials,
+        .has_materials = g->material_count > 0,
     };
     if (made && !g->backend->ops->prepare(g->backend, &plan)) {
         snprintf(g->error, sizeof g->error, "preparing: %s", g->backend->ops->error(g->backend));

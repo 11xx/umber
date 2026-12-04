@@ -56,7 +56,7 @@ enum {
 };
 
 typedef enum umber_frost_space {
-    UMBER_FROST_LINEAR = 0, /* linear-light blur and shading (default) */
+    UMBER_FROST_LINEAR = 0, /* default material frost space; shaders currently grade in encoded sRGB */
     UMBER_FROST_EXACT = 1, /* encoded-sRGB blur and exact Liquid Glass grade order */
 } umber_frost_space;
 
@@ -305,7 +305,7 @@ typedef struct umber_record {
 typedef enum umber_glass {
     UMBER_GLASS_FULL = 0, /* full Gaussian kernel and refraction */
     UMBER_GLASS_REDUCED, /* shorter Gaussian kernel, with refraction */
-    UMBER_GLASS_FALLBACK, /* draw the caller's fallbacks without sampling the backdrop */
+    UMBER_GLASS_FALLBACK, /* render fallbacks without sampling the backdrop */
 } umber_glass;
 
 /* Returns default opaque white dielectric material (linear light, IOR 1.5, roughness 0.15). */
@@ -316,7 +316,7 @@ umber_studio umber_default_studio(void);
 umber_material_placement umber_default_placement(uint32_t material);
 
 /* Selects glass quality for subsequent frames. Defaults to FULL. Invalid values are ignored.
- * Backends without glass support always draw the caller's fallbacks. */
+ * Backends without glass support use caller fallbacks (or fallback_colour when fallbacks == 0). */
 void umber_glass_mode(umber *g, umber_glass mode);
 
 /* Opens one core on BACKEND (or NULL to measure only), copying FACES.

@@ -3891,6 +3891,7 @@ typedef struct jp_vp_meta {
     bool seen_avail;
     bool avail;
     bool seen_total_num;
+    uint32_t kind_seen_mask;
     uint32_t kind_num_mask;
 } jp_vp_meta;
 
@@ -4070,10 +4071,17 @@ static bool jp_kinds_obj(jp *p, umber_autopsy_baseline *b, jp_vp_meta *vp) {
     if (!ok) {
         return false;
     }
-    if (seen_k != ((1u << UMBER_STAT_KINDS) - 1u)) {
+    uint32_t req_kinds = ((1u << UMBER_STAT_KINDS) - 1u) & ~(1u << UMBER_STAT_MATERIAL);
+    if ((seen_k & req_kinds) != req_kinds) {
         p->err = true;
         return false;
     }
+    if ((seen_k & (1u << UMBER_STAT_MATERIAL)) == 0) {
+        b->kind_instances[UMBER_STAT_MATERIAL] = 0;
+        b->kind_pixels[UMBER_STAT_MATERIAL] = 0;
+        b->viewport_kind_pixels[UMBER_STAT_MATERIAL] = 0;
+    }
+    vp->kind_seen_mask = seen_k;
     return true;
 }
 
@@ -4158,8 +4166,7 @@ static bool jp_baseline_obj(jp *p, umber_autopsy_baseline *b) {
     if (!ok) {
         return false;
     }
-    uint32_t all_kinds = (1u << UMBER_STAT_KINDS) - 1u;
-    bool all_vp = vp.seen_total_num && vp.kind_num_mask == all_kinds;
+    bool all_vp = vp.seen_total_num && vp.kind_seen_mask != 0 && vp.kind_num_mask == vp.kind_seen_mask;
     bool no_vp = !vp.seen_total_num && vp.kind_num_mask == 0;
     bool vp_ok = vp.seen_avail ? (vp.avail ? all_vp : no_vp) : (all_vp || no_vp);
     if (seen != ((1u << 6) - 1u) || !vp_ok) {

@@ -2836,6 +2836,229 @@ static void test_material_api_and_fallbacks(void) {
     umber_backend_close(b);
 }
 
+static void test_material_planner_and_sanitization(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    const int W = 64, H = 64;
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    assert(t != NULL && g != NULL);
+    umber_record *rec = calloc(1, sizeof *rec);
+    size_t bytes = (size_t)W * (size_t)H * 4;
+    uint8_t *buf = malloc(bytes);
+    uint8_t *ref = malloc(bytes);
+    assert(rec != NULL && buf != NULL && ref != NULL);
+    umber_recording(g, UMBER_RECORD_KINDS | UMBER_RECORD_LENSES);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+    /* 1. Skipped fallback glass commands do not consume backdrop capacity or emit takes. */
+    umber_material mats[2] = {umber_default_material(), umber_default_material()};
+    mats[0].base_colour[0] = 0.2f;
+    mats[0].base_colour[1] = 0.3f;
+    mats[0].base_colour[2] = 0.4f;
+    mats[1].transmission = 1.0f;
+    mats[1].tint[0] = 1.0f;
+    mats[1].tint[3] = 1.0f;
+    mats[1].fallback_colour[0] = 0.0f;
+    mats[1].fallback_colour[1] = 1.0f;
+    mats[1].fallback_colour[2] = 0.0f;
+    umber_material_placement pls[2] = {umber_default_placement(0), umber_default_placement(1)};
+    pls[0].fallbacks = UMBER_MAX_LENSES;
+    umber_command cmds[UMBER_MAX_LENSES + 2];
+    memset(cmds, 0, sizeof cmds);
+    cmds[0] = (umber_command){.kind = UMBER_MATERIAL, .element = 1, .x = 2, .y = 2, .w = 16, .h = 16, .ref = 0};
+    for (uint32_t k = 1; k < UMBER_MAX_LENSES + 2; k++) {
+        cmds[k] =
+            (umber_command){.kind = UMBER_MATERIAL, .element = k + 1, .x = 28, .y = 4, .w = 24, .h = 24, .ref = 1};
+    }
+    umber_frame fr = {.commands = cmds,
+                      .count = UMBER_MAX_LENSES + 2,
+                      .clear = RGBA(48, 96, 208, 255),
+                      .materials = mats,
+                      .material_count = 2,
+                      .placements = pls,
+                      .placement_count = 2};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 1 && rec->lens_fallbacks == 0 && rec->lens_row_count == 1);
+    assert(rec->lens_rows[0].outcome == UMBER_LENS_GLASS && rec->kind_instances[UMBER_STAT_MATERIAL] == 2);
+    assert(memcmp(px(buf, W, 40, 16), (uint8_t[]){255, 0, 0, 255}, 4) == 0);
+
+    /* Opaque placement with only skipped glass fallbacks keeps 0 takes and 0 pass breaks. */
+    pls[0].fallbacks = 2;
+    fr.count = 3;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 0 && rec->pass_breaks == 0 && rec->lens_fallbacks == 0 && rec->lens_row_count == 0);
+    assert(rec->kind_instances[UMBER_STAT_MATERIAL] == 1);
+
+    /* 2. UINT32_MAX fallback/turn spans saturate without wrap on opaque, glass, lens, and unturned scopes. */
+    pls[0].fallbacks = UINT32_MAX;
+    cmds[1] = (umber_command){
+        .kind = UMBER_FILL, .element = 2, .x = 28, .y = 4, .w = 24, .h = 24, .colour = RGBA(255, 0, 0, 255)};
+    fr.count = 2;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->instances == 1 && rec->kind_instances[UMBER_STAT_MATERIAL] == 1 &&
+           rec->kind_instances[UMBER_STAT_FILL] == 0);
+    assert(memcmp(px(buf, W, 40, 16), (uint8_t[]){48, 96, 208, 255}, 4) == 0);
+
+    pls[1].backdrop = 1;
+    pls[1].fallbacks = UINT32_MAX;
+    umber_command glass_max[3] = {
+        {.kind = UMBER_FILL,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .colour = RGBA(20, 40, 80, 255)},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 4, .y = 4, .w = 16, .h = 16, .ref = 1},
+        {.kind = UMBER_FILL, .element = 3, .x = 28, .y = 4, .w = 24, .h = 24, .colour = RGBA(255, 0, 0, 255)},
+    };
+    umber_frame gmax_fr = {.commands = glass_max,
+                           .count = 3,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = mats,
+                           .material_count = 2,
+                           .placements = pls,
+                           .placement_count = 2};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &gmax_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 1 && rec->kind_instances[UMBER_STAT_MATERIAL] == 1);
+    assert(memcmp(px(buf, W, 40, 16), (uint8_t[]){20, 40, 80, 255}, 4) == 0);
+
+    umber_lens lmax = {.opacity = 1.0f, .backdrop = 1, .fallbacks = UINT32_MAX, .tint = {1.0f, 0.0f, 0.0f, 1.0f}};
+    umber_command lens_max[3] = {
+        glass_max[0],
+        {.kind = UMBER_LENS, .element = 2, .x = 4, .y = 4, .w = 16, .h = 16, .ref = 0},
+        glass_max[2],
+    };
+    umber_frame lmax_fr = {
+        .commands = lens_max, .count = 3, .lenses = &lmax, .lens_count = 1, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &lmax_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 1 && rec->kind_instances[UMBER_STAT_LENS] == 1);
+    assert(memcmp(px(buf, W, 40, 16), (uint8_t[]){20, 40, 80, 255}, 4) == 0);
+
+    umber_command turn_max[4] = {
+        glass_max[0],
+        {.kind = UMBER_TURN, .element = 10, .x = 16, .y = 16, .w = 32, .h = 32, .p = {30.0f}, .ref = UINT32_MAX},
+        {.kind = UMBER_MATERIAL, .element = 11, .x = 16, .y = 16, .w = 32, .h = 32, .ref = 1},
+        {.kind = UMBER_FILL, .element = 11, .x = 16, .y = 16, .w = 32, .h = 32, .colour = RGBA(240, 200, 30, 255)},
+    };
+    umber_frame tmax_fr = {.commands = turn_max,
+                           .count = 4,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = mats,
+                           .material_count = 2,
+                           .placements = pls,
+                           .placement_count = 2};
+    umber_glass_mode(g, UMBER_GLASS_FALLBACK);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &tmax_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 0 && rec->material_bytes == 0);
+    assert(memcmp(px(buf, W, 17, 17), (uint8_t[]){240, 200, 30, 255}, 4) == 0);
+    umber_glass_mode(g, UMBER_GLASS_FULL);
+
+    /* 3. Frames without surviving material instances upload zero material bytes. */
+    umber_command flat_cmd = {
+        .kind = UMBER_FILL, .element = 1, .x = 4, .y = 4, .w = 16, .h = 16, .colour = RGBA(100, 150, 200, 255)};
+    umber_frame flat_fr = {.commands = &flat_cmd,
+                           .count = 1,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = mats,
+                           .material_count = 2,
+                           .placements = pls,
+                           .placement_count = 2};
+    assert(umber_draw(g, t, &flat_fr, rec) && umber_finish(g, rec));
+    assert(rec->material_bytes == 0);
+
+    int32_t empty_clip[4] = {0, 0, 4, 4};
+    umber_command clipped_mat = {
+        .kind = UMBER_MATERIAL, .clip = 1, .element = 1, .x = 32, .y = 32, .w = 16, .h = 16, .ref = 0};
+    pls[0].fallbacks = 0;
+    umber_frame clip_fr = {.commands = &clipped_mat,
+                           .count = 1,
+                           .clips = empty_clip,
+                           .clip_count = 1,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = mats,
+                           .material_count = 2,
+                           .placements = pls,
+                           .placement_count = 2};
+    assert(umber_draw(g, t, &clip_fr, rec) && umber_finish(g, rec));
+    assert(rec->instances == 0 && rec->material_bytes == 0);
+
+    /* 4. Non-finite/out-of-range material, fold, and studio inputs normalize deterministically. */
+    umber_material clean_m = umber_default_material();
+    clean_m.transmission = 1.0f;
+    clean_m.tint[1] = 1.0f;
+    clean_m.tint[3] = 1.0f;
+    umber_material_placement clean_p = umber_default_placement(0);
+    clean_p.backdrop = 1;
+    umber_command san_cmds[2] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 12, .y = 2, .w = 40, .h = 56, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 16, .y = 8, .w = 24, .h = 40, .ref = 0},
+    };
+    umber_frame clean_fr = {.commands = san_cmds,
+                            .count = 2,
+                            .clear = RGBA(0, 0, 255, 255),
+                            .materials = &clean_m,
+                            .material_count = 1,
+                            .placements = &clean_p,
+                            .placement_count = 1};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &clean_fr, rec) && umber_finish(g, rec) && umber_target_read(t, ref, bytes));
+    assert(memcmp(px(ref, W, 28, 28), (uint8_t[]){0, 255, 0, 255}, 4) == 0);
+
+    umber_material dirty_m = clean_m;
+    dirty_m.frost = -10.0f;
+    dirty_m.refraction = NAN;
+    dirty_m.rim_band = -6.0f;
+    dirty_m.rim_curve = INFINITY;
+    dirty_m.rim_scatter = -2.0f;
+    dirty_m.vivid = NAN;
+    umber_material_placement dirty_p = clean_p;
+    dirty_p.fold = 28.0f;
+    dirty_p.waist = INFINITY;
+    dirty_p.span = INFINITY;
+    umber_studio dirty_s = umber_default_studio();
+    dirty_s.lights[0].dir[0] = NAN;
+    dirty_s.lights[0].half_angle_x = -INFINITY;
+    dirty_s.shadow_alpha = NAN;
+    umber_frame dirty_fr = clean_fr;
+    dirty_fr.materials = &dirty_m;
+    dirty_fr.placements = &dirty_p;
+    dirty_fr.studio = &dirty_s;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &dirty_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 1 && memcmp(buf, ref, bytes) == 0);
+
+    dirty_m.frost = INFINITY;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &dirty_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 1 && memcmp(buf, ref, bytes) == 0);
+
+    dirty_m.frost = NAN;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &dirty_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 1 && memcmp(buf, ref, bytes) == 0);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(ref);
+    free(buf);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -2860,6 +3083,7 @@ int main(int argc, char **argv) {
     test_neg_bearing_text_lens_coalescing(argv[1]);
     test_material_corpus_parity(argv[1]);
     test_material_api_and_fallbacks();
+    test_material_planner_and_sanitization();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -2884,6 +3108,7 @@ int main(int argc, char **argv) {
     test_neg_bearing_text_lens_coalescing(argv[1]);
     test_material_corpus_parity(argv[1]);
     test_material_api_and_fallbacks();
+    test_material_planner_and_sanitization();
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);
