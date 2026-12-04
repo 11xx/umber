@@ -287,17 +287,21 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   observed live-allocation counter (`umber_memory`), which reports actual live device allocations
   across targets, textures, buffers, and scratch images. The backdrop take region adds a closed-form
   conservative sample margin covering `rim_band > 0` displacement and scatter
-  (`rim_scale * (|refraction| + rim_scatter)`, where `rim_scale` is `1.45` for smooth corner bevels
-  with any corner `r_i < band_eff` and `1.0` when `UMBER_MATERIAL_FLAG_MITRED_CORNERS` is set or all
-  four corners satisfy `r_i >= band_eff`) plus the analytic dome slope bound (`8 / (3 * sqrt(3)) * |bulge|`
-  unfolded, plus `2 * rho0 * alpha * (16 / (3 * sqrt(3))) * |bulge| / span` when folded, where
+  (`1.70 * |refraction| + 1.35 * rim_scatter` for smooth corner bevels with any corner
+  `r_i < band_eff`, and `|refraction| + rim_scatter` when `UMBER_MATERIAL_FLAG_MITRED_CORNERS`
+  is set or all four corners satisfy `r_i >= band_eff`) plus the analytic dome slope bound
+  (`8 / (3 * sqrt(3)) * |bulge|` unfolded, plus
+  `2 * rho0 * alpha * (16 / (3 * sqrt(3))) * |bulge| / span` when folded, where
   `rho0 = 0.5 * min(w, h)`, `wr = clamp(waist / rho0, 0, 1)`, and `alpha = wr * (2 - wr)`).
   Active transmissive geometry evaluates the analytic 2.5D heightfield: inradius-clamped rim band
-  (`band_eff = min(rim_band, rho0)`), per-quadrant corner bevels (by default smooth C² blended
-  additive walls transitioning linearly in `u = r_q / band_eff` to the circular raised-radius bevel
-  when `r_q < band_eff`, or a crisp 45-degree mitred cut-glass bevel directly on true radii `r_i`
-  when `UMBER_MATERIAL_FLAG_MITRED_CORNERS` is set, while keeping coverage on true radii `r_i` and
-  producing byte-identical output across both modes for every corner with `r_i >= band_eff`),
+  (`band_eff = min(rim_band, rho0)`), per-quadrant corner bevels (by default a unified C²
+  super-ellipse `Lp` smooth corner guide with exponent `p = 4 - 2 * u` where `u = r_q / band_eff`
+  and smooth boundary `k_cap` fade into `1` on straight edges when `r_q < band_eff`, or a crisp
+  45-degree mitred cut-glass bevel directly on true radii `r_i` when
+  `UMBER_MATERIAL_FLAG_MITRED_CORNERS` is set, while keeping coverage on true radii `r_i`, passing
+  the raised optical radii `r_opt = min(max(r_true, band_eff), rho0)` to `continuous_edge_taper`
+  in both modes, and producing byte-identical output across both modes for every wide quadrant
+  with `r_q >= band_eff`),
   analytic rounded-box and normalized analytic folded-outline gradients, cubic/quartic rim slope
   (`rim_curve`), continuous whole-side `edge_gain` taper across all four sides between corner
   tangency points, inward `rim_scatter`, and the C¹ squared-distance spine dome (`bulge`,
@@ -431,8 +435,8 @@ and packed into the GPU buffers with the units and ranges below without active s
 | Optics | `refraction` | Material; `0` px/slope | Signed finite backdrop sample displacement per unit height slope ("Bends inside / outside"): negative pulls outside content inward (Liquid Glass rim pull); positive magnifies inward. |
 | Optics | `ior` | Material; `1.5` | Positive finite index of refraction governing dielectric Schlick Fresnel coupling (`f0 = ((ior - 1) / (ior + 1))^2`) when `studio_gain > 0`; defaults to `1.5` on invalid input. |
 | Optics | `absorption[4]` | Material; `0` | Non-negative RGB optical density per pixel (packed contract; not shaded yet). |
-| Rim & Grade | `rim_band` | Material; `0` px | Non-negative width of the perimeter bevel inward from the outline, clamped to the inradius `rho0 = 0.5 * min(w, h)`; corners with `r_i >= band_eff` use the circular bevel, while tight corners (`r_i < band_eff`) use smooth blended walls by default or a 45-degree mitred facet when `UMBER_MATERIAL_FLAG_MITRED_CORNERS` is set (skin key `rim-corners`: `smooth` \| `mitred`; Studio observable `Corner bevel`), while coverage always stays on true radii `r_i`. |
-| Rim & Grade | `flags` (`UMBER_MATERIAL_FLAG_MITRED_CORNERS`) | Material; `0` (`smooth`) | Selects mitred 45-degree cut-glass corner bevels on `r_i < band_eff` (skin key `rim-corners`: `smooth` \| `mitred`; Studio observable `Corner bevel`). Leaves `r_i >= band_eff` byte-identical and keeps the `1.0` take-margin scale instead of the `1.45` smooth tight-corner scale. |
+| Rim & Grade | `rim_band` | Material; `0` px | Non-negative width of the perimeter bevel inward from the outline, clamped to the inradius `rho0 = 0.5 * min(w, h)`; corners with `r_i >= band_eff` use the circular bevel, while tight corners (`r_i < band_eff`) use a smooth C² super-ellipse (`Lp`, `p = 4 - 2u`) bevel by default or a 45-degree mitred facet when `UMBER_MATERIAL_FLAG_MITRED_CORNERS` is set (skin key `rim-corners`: `smooth` \| `mitred`; Studio observable `Corner bevel`), while coverage always stays on true radii `r_i`. |
+| Rim & Grade | `flags` (`UMBER_MATERIAL_FLAG_MITRED_CORNERS`) | Material; `0` (`smooth`) | Selects mitred 45-degree cut-glass corner bevels on `r_i < band_eff` (skin key `rim-corners`: `smooth` \| `mitred`; Studio observable `Corner bevel`). Leaves wide quadrants (`r_q >= band_eff`) byte-identical via shared `r_opt` edge-taper tangencies and keeps the `1.0` take-margin bound (`|refraction| + rim_scatter`) instead of the `1.70 / 1.35` smooth tight-corner bound. |
 | Rim & Grade | `rim_curve` | Material; `0` (`0..1`) | Blends the rim bevel slope from quadratic (`0`) to a sharper cubic meniscus (`1`). |
 | Rim & Grade | `edge_gain` | Material; `0` (`0..1`) | Continuous whole-side displacement taper in `[0, 1]` that softens rim pull and scatter along straight edges between optical corner tangency points (does not attenuate `grad_normal`). |
 | Rim & Grade | `rim_scatter` | Material; `0` px | Non-negative anisotropic inward spread across the rim band softening sharp refracted edges. |

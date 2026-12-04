@@ -6089,12 +6089,225 @@ static void test_material_grazing_and_rim_light(void) {
     free(base_px);
 }
 
+static void test_material_corner_bevel_invariants(void) {
+    enum { W = 160, H = 144, N = 10 };
+    const size_t bytes = (size_t)W * H * 4;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1,
+                                 .cpu = test_profile == NATIVE,
+                                 .cpu_lenses = true,
+                                 .get_instance_proc_addr = test_vk_proc,
+                                 .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_record *rec = calloc(1, sizeof *rec);
+    uint8_t *bg = malloc(bytes);
+    uint8_t *gpu_a = malloc(bytes);
+    uint8_t *gpu_b = malloc(bytes);
+    uint8_t *ref_px = malloc(bytes);
+    float *raw_bg = malloc((size_t)W * H * 4 * sizeof *raw_bg);
+    assert(rec && bg && gpu_a && gpu_b && ref_px && raw_bg);
+
+    static const uint32_t colors[N] = {
+        RGBA(255, 0, 0, 255),    RGBA(0, 0, 255, 255),    RGBA(4, 12, 220, 255),   RGBA(0, 210, 0, 255),
+        RGBA(250, 255, 100, 255), RGBA(239, 50, 150, 255), RGBA(250, 210, 128, 255), RGBA(30, 75, 120, 255),
+        RGBA(175, 29, 34, 255),  RGBA(150, 200, 30, 255),
+    };
+    static const int edges[N + 1] = {0, 14, 25, 36, 45, 50, 61, 74, 89, 104, H};
+    umber_command cmds[N + 1];
+    memset(cmds, 0, sizeof cmds);
+    for (int i = 0; i < N; i++) {
+        cmds[i] = (umber_command){
+            .kind = UMBER_FILL,
+            .element = (uint32_t)i + 1,
+            .y = (float)edges[i],
+            .w = (float)W,
+            .h = (float)(edges[i + 1] - edges[i]),
+            .colour = colors[i],
+        };
+        for (int y = edges[i]; y < edges[i + 1]; y++) {
+            for (int x = 0; x < W; x++) {
+                for (int k = 0; k < 4; k++) {
+                    size_t ix = (size_t)(y * W + x) * 4 + (size_t)k;
+                    bg[ix] = (uint8_t)(colors[i] >> (8 * k));
+                    raw_bg[ix] = (float)bg[ix] / 255.0f;
+                }
+            }
+        }
+    }
+    umber_studio st = umber_default_studio();
+    umber_ref_studio rst = to_ref_studio(&st);
+
+    /* 1. Folded smooth tight-corner take containment: GPU matches independent full-backdrop evaluation. */
+    {
+        umber_material m = umber_default_material();
+        m.transmission = 1.0f;
+        m.rim_band = 14.0f;
+        m.rim_curve = 0.5f;
+        m.refraction = -20.0f;
+        m.rim_scatter = 1.0f;
+        m.studio_gain = 0.0f;
+        m.frost_space = UMBER_FROST_EXACT;
+        umber_material_placement pl = umber_default_placement(0);
+        pl.backdrop = N;
+        pl.fold = 80.0f;
+        pl.waist = 8.0f;
+        pl.span = 1.0f;
+        cmds[N] = (umber_command){
+            .kind = UMBER_MATERIAL, .element = 99, .x = 30.0f, .y = 80.0f, .w = 48.0f, .h = 40.0f, .ref = 0};
+        umber_frame fr = {.commands = cmds,
+                          .count = N + 1,
+                          .materials = &m,
+                          .material_count = 1,
+                          .placements = &pl,
+                          .placement_count = 1,
+                          .studio = &st};
+        umber_ref_take full = {
+            .region = {0, 0, W, H}, .width = W, .height = H, .factor = 1, .copy_only = true, .rgba = raw_bg};
+        for (int mode = 0; mode < 2; mode++) {
+            m.flags = mode ? UMBER_MATERIAL_FLAG_MITRED_CORNERS : 0;
+            umber_target_capture(t);
+            assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_a, bytes));
+            assert(rec->lenses == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+            if (mode == 0) {
+                assert(rec->lens_rows[0].region[1] <= 42);
+            } else {
+                assert(rec->lens_rows[0].region[1] == 57);
+            }
+            umber_ref_material rm = to_ref_material(&m, false);
+            umber_ref_placement rp = to_ref_placement(&cmds[N], &pl, W, H, false);
+            memcpy(ref_px, bg, bytes);
+            assert(umber_ref_composite_rgba8(ref_px, W, H, bg, &rm, &rst, &rp, false) == 1);
+            assert(max_rgba_diff(ref_px, gpu_a, bytes) <= 1);
+            float out[4], cov = 0.0f;
+            umber_ref_eval_pixel(&rm, &rst, &rp, &full, 35.5f, 80.5f, out, &cov);
+            size_t ch = (size_t)(80 * W + 35) * 4;
+            for (int c = 0; c < 3; c++) {
+                int expect = (int)lroundf((out[c] * cov + raw_bg[ch + (size_t)c] * (1.0f - cov)) * 255.0f);
+                assert(abs((int)gpu_a[ch + (size_t)c] - expect) <= 1);
+            }
+            umber_forget_record(g, rec);
+        }
+    }
+
+    /* 2. Folded unequal midline continuity across lx = 0 under +/-0.0001 px translation. */
+    {
+        umber_material m = umber_default_material();
+        m.transmission = 1.0f;
+        m.rim_band = 14.0f;
+        m.rim_curve = 0.5f;
+        m.edge_gain = 1.0f;
+        m.refraction = -20.0f;
+        m.rim_scatter = 1.0f;
+        m.studio_gain = 0.0f;
+        m.frost_space = UMBER_FROST_EXACT;
+        umber_material_placement pl = umber_default_placement(0);
+        pl.backdrop = N;
+        pl.fold = 63.875f;
+        pl.waist = 22.0f;
+        pl.span = 12.0f;
+        cmds[N] = (umber_command){.kind = UMBER_MATERIAL,
+                                  .element = 99,
+                                  .x = 30.5f,
+                                  .y = 59.875f,
+                                  .w = 48.0f,
+                                  .h = 40.0f,
+                                  .radii = {0.0f, 16.0f, 16.0f, 6.0f},
+                                  .ref = 0};
+        umber_frame fr = {.commands = cmds,
+                          .count = N + 1,
+                          .materials = &m,
+                          .material_count = 1,
+                          .placements = &pl,
+                          .placement_count = 1,
+                          .studio = &st};
+        for (int mode = 0; mode < 2; mode++) {
+            m.flags = mode ? UMBER_MATERIAL_FLAG_MITRED_CORNERS : 0;
+            cmds[N].x = 30.5f + 0.0001f;
+            umber_target_capture(t);
+            assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_a, bytes));
+            umber_forget_record(g, rec);
+            cmds[N].x = 30.5f - 0.0001f;
+            umber_target_capture(t);
+            assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_b, bytes));
+            umber_forget_record(g, rec);
+            size_t ch = (size_t)(70 * W + 54) * 4;
+            assert(memcmp(&gpu_a[ch], &gpu_b[ch], 4) == 0);
+        }
+    }
+
+    /* 3. Unequal wide-quadrant byte identity: wide quadrants (r_q >= band_eff) match across smooth and mitred. */
+    {
+        umber_material m = umber_default_material();
+        m.transmission = 1.0f;
+        m.rim_band = 14.0f;
+        m.rim_curve = 0.5f;
+        m.edge_gain = 1.0f;
+        m.refraction = -20.0f;
+        m.rim_scatter = 1.0f;
+        m.studio_gain = 0.0f;
+        m.frost_space = UMBER_FROST_EXACT;
+        umber_material_placement pl = umber_default_placement(0);
+        pl.backdrop = N;
+        cmds[N] = (umber_command){.kind = UMBER_MATERIAL,
+                                  .element = 99,
+                                  .x = 16.0f,
+                                  .y = 20.0f,
+                                  .w = 64.0f,
+                                  .h = 56.0f,
+                                  .radii = {0.0f, 16.0f, 16.0f, 6.0f},
+                                  .ref = 0};
+        umber_frame fr = {.commands = cmds,
+                          .count = N + 1,
+                          .materials = &m,
+                          .material_count = 1,
+                          .placements = &pl,
+                          .placement_count = 1,
+                          .studio = &st};
+        m.flags = 0;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_a, bytes));
+        umber_forget_record(g, rec);
+        m.flags = UMBER_MATERIAL_FLAG_MITRED_CORNERS;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_b, bytes));
+        umber_forget_record(g, rec);
+        for (int y = 0; y < H; y++) {
+            for (int x = 48; x < W; x++) {
+                size_t ch = (size_t)(y * W + x) * 4;
+                assert(memcmp(&gpu_a[ch], &gpu_b[ch], 4) == 0);
+            }
+        }
+    }
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    free(raw_bg);
+    free(ref_px);
+    free(gpu_b);
+    free(gpu_a);
+    free(bg);
+    free(rec);
+}
+
 static void test_material_corner_bevel(void) {
     enum { W = 96, H = 96 };
     const size_t bytes = (size_t)W * H * 4;
     char why[512] = "";
-    umber_vulkan_options opts = {
-        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_vulkan_options opts = {.frames_in_flight = 2,
+                                 .cpu = test_profile == NATIVE,
+                                 .cpu_lenses = true,
+                                 .get_instance_proc_addr = test_vk_proc,
+                                 .validation = true};
     umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
     assert(b != NULL);
     umber *g = umber_open(b, NULL, 0, why, sizeof why);
@@ -6263,7 +6476,6 @@ static void test_material_corner_bevel(void) {
     uint32_t errors = 0, warnings = 0;
     umber_vulkan_validation(b, &errors, &warnings);
     assert(errors == 0 && warnings == 0);
-    printf("mat_corner_bevel[%s] worst_ref_diff=%d wide_exact_diff=0 OK\n", prof, worst_diff);
     umber_target_close(t);
     umber_close(g);
     umber_backend_close(b);
@@ -6272,6 +6484,8 @@ static void test_material_corner_bevel(void) {
     free(gpu_smooth);
     free(base_px);
     free(rec);
+    test_material_corner_bevel_invariants();
+    printf("mat_corner_bevel[%s] worst_ref_diff=%d wide_exact_diff=0 invariants OK\n", prof, worst_diff);
 }
 
 int main(int argc, char **argv) {

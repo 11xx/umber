@@ -1155,115 +1155,121 @@ static const uint MAT_FLAG_EXACT = 1;
 static const uint MAT_FLAG_ANCHOR_ELEMENT = 2;
 static const uint MAT_FLAG_MITRED_CORNERS = 16;
 
-float rim_w_prof(float k, float c) {
-    return lerp(k * k, k * k * k, c);
-}
-
-float rim_scat_prof(float k, float c) {
-    return lerp(k, k * k, 0.5 * c);
-}
-
-// Smooth blended-wall corner bevel for tight corners (r_q < band_eff, !mitred).
-void eval_material_rim_smooth(GpuMaterial m, float2 local, float2 centre, float2 p, float2 half_size, float band_eff,
-                              float r_q, float4 r_opt, float4 fold_info, out float2 grad_rim, out float2 disp_rim,
-                              out float2 smear) {
-    float u = clamp(r_q / band_eff, 0.0, 1.0);
-    float c = clamp(m.optics.w, 0.0, 1.0);
-    float sgn_x = local.x < 0.0 ? -1.0 : 1.0;
-    float sgn_y = local.y < 0.0 ? -1.0 : 1.0;
-    float s_y = half_size.y - abs(local.y);
-    float k_y = clamp(1.0 - s_y / band_eff, 0.0, 1.0);
-    float w_y = rim_w_prof(k_y, c);
-    bool folded = fold_info.y > 0.0 && fold_info.z > 0.0;
-    float k_x = 0.0;
-    float2 u_x = float2(sgn_x, 0.0);
-    if (!folded) {
-        float s_x = half_size.x - abs(local.x);
-        k_x = clamp(1.0 - s_x / band_eff, 0.0, 1.0);
+// Unified C^2 super-ellipse (Lp, p = 4 - 2u) smooth box guide for tight corners.
+void smooth_box_grad(float2 local, float2 half_size, float4 r_true, float4 r_opt, float band_eff, bool mitred,
+                     out float out_d, out float2 out_g, out bool out_smooth, out float2 out_q, out float out_u,
+                     out float out_p) {
+    float r_q_true = local.x < 0.0 ? (local.y < 0.0 ? r_true.x : r_true.w) : (local.y < 0.0 ? r_true.y : r_true.z);
+    float r_q_opt = local.x < 0.0 ? (local.y < 0.0 ? r_opt.x : r_opt.w) : (local.y < 0.0 ? r_opt.y : r_opt.z);
+    float r_use = mitred ? r_q_true : r_q_opt;
+    float2 s = float2(local.x < 0.0 ? -1.0 : 1.0, local.y < 0.0 ? -1.0 : 1.0);
+    float2 q = abs(local) - half_size + r_use;
+    out_smooth = false;
+    out_q = q;
+    out_u = 1.0;
+    out_p = 2.0;
+    if (q.x > 0.0 && q.y > 0.0) {
+        if (!mitred && r_q_true < band_eff) {
+            float u = clamp(r_q_true / band_eff, 0.0, 1.0);
+            float p = 4.0 - 2.0 * u;
+            float m = max(q.x, q.y);
+            float rx = q.x / m;
+            float ry = q.y / m;
+            float rxp = rx > 0.0 ? pow(rx, p) : 0.0;
+            float ryp = ry > 0.0 ? pow(ry, p) : 0.0;
+            float norm_s = pow(rxp + ryp, 1.0 / p);
+            float rp = m * norm_s;
+            out_d = rp - r_use;
+            float ux = rx / norm_s;
+            float uy = ry / norm_s;
+            out_g = float2(s.x * (ux > 0.0 ? pow(ux, p - 1.0) : 0.0), s.y * (uy > 0.0 ? pow(uy, p - 1.0) : 0.0));
+            out_smooth = true;
+            out_u = u;
+            out_p = p;
+        } else {
+            float len = length(q);
+            out_d = len - r_use;
+            out_g = len > 1e-7 ? s * (q / len) : s * 0.70710678;
+        }
+    } else if (q.x > q.y) {
+        out_d = q.x - r_use;
+        out_g = float2(s.x, 0.0);
+    } else if (q.y > q.x) {
+        out_d = q.y - r_use;
+        out_g = float2(0.0, s.y);
     } else {
-        float w_fold = 0.0;
-        float dw_dy = 0.0;
-        bool huge_gy = false;
-        float huge_sign = 0.0;
-        if (dd_fold_safe(p.y, fold_info)) {
-            float2 w_dd;
-            float2 w1_dd;
-            float2 omt2_dd;
-            float abs_t;
-            float sgn;
-            if (dd_fold_eval(p.y, fold_info, w_dd, w1_dd, omt2_dd, abs_t, sgn)) {
-                w_fold = w_dd.x;
-                if (abs_t > 0.0 && w1_dd.x > 0.0) {
-                    float q = (w1_dd.x / fold_info.z) * (4.0 * abs_t);
-                    if (!(q < 1e18)) {
-                        huge_gy = true;
-                        huge_sign = -sgn;
-                    } else {
-                        dw_dy = (-sgn) * q;
-                    }
+        out_d = q.x - r_use;
+        out_g = s * 0.70710678;
+    }
+}
+
+// Apply horizontal fold pinch to an analytic box guide distance and gradient (rim exterior).
+void apply_fold_rim(float d_box, float2 g_box, float py, float4 fold_info, out float out_d, out float2 out_unit,
+                    out float out_has_grad) {
+    float2 g = g_box;
+    float d_fold = d_box;
+    bool d_fold_pos = d_box > 0.0;
+    bool huge_gy = false;
+    float huge_sign = 0.0;
+    if (dd_fold_safe(py, fold_info)) {
+        float2 w;
+        float2 w1;
+        float2 omt2;
+        float abs_t;
+        float sgn;
+        if (dd_fold_eval(py, fold_info, w, w1, omt2, abs_t, sgn)) {
+            if (abs(d_box) < 1e36) {
+                float2 d_fold_dd = dd_add(dd_from(d_box), w);
+                d_fold = d_fold_dd.x;
+                d_fold_pos = dd_gt_zero(d_fold_dd);
+            } else {
+                d_fold += w.x;
+                d_fold_pos = d_fold > 0.0;
+            }
+            if (abs_t > 0.0 && w1.x > 0.0) {
+                float q = (w1.x / fold_info.z) * (4.0 * abs_t);
+                if (!(q < 1e18)) {
+                    huge_gy = true;
+                    huge_sign = -sgn;
+                } else {
+                    g.y += (-sgn) * q;
                 }
             }
-        } else {
-            float df = p.y - fold_info.x;
-            if (abs(df) < fold_info.z) {
-                float t = df / fold_info.z;
-                float omt2 = 1.0 - t * t;
-                float w1 = fold_info.y * omt2;
-                w_fold = w1 * omt2;
-                if (t != 0.0 && w1 > 0.0) {
-                    float q = (w1 / fold_info.z) * (4.0 * abs(t));
-                    if (!(q < 1e18)) {
-                        huge_gy = true;
-                        huge_sign = t > 0.0 ? -1.0 : 1.0;
-                    } else {
-                        dw_dy = (t > 0.0 ? -1.0 : 1.0) * q;
-                    }
+        }
+    } else {
+        float df = py - fold_info.x;
+        if (abs(df) < fold_info.z) {
+            float t = df / fold_info.z;
+            float omt2 = 1.0 - t * t;
+            float w1 = fold_info.y * omt2;
+            d_fold += w1 * omt2;
+            d_fold_pos = d_fold > 0.0;
+            if (t != 0.0 && w1 > 0.0) {
+                float q = (w1 / fold_info.z) * (4.0 * abs(t));
+                if (!(q < 1e18)) {
+                    huge_gy = true;
+                    huge_sign = t > 0.0 ? -1.0 : 1.0;
+                } else {
+                    g.y += (t > 0.0 ? -1.0 : 1.0) * q;
                 }
             }
         }
-        if (huge_gy) {
-            u_x = float2(0.0, huge_sign);
-            k_x = 1.0;
-        } else {
-            float2 gn_x = float2(sgn_x, dw_dy);
-            float n_x = length(gn_x);
-            u_x = gn_x / n_x;
-            float s_x_fold = (half_size.x - w_fold - abs(local.x)) / n_x;
-            k_x = clamp(1.0 - s_x_fold / band_eff, 0.0, 1.0);
+    }
+    float d_norm = 0.0;
+    out_unit = float2(0.0);
+    out_has_grad = 0.0;
+    if (huge_gy) {
+        out_unit = float2(0.0, huge_sign);
+        out_has_grad = 1.0;
+    } else {
+        float n = length(g);
+        d_norm = d_fold / max(n, 1.0);
+        if (n > 1e-7) {
+            out_unit = g / n;
+            out_has_grad = 1.0;
         }
     }
-    float w_x = rim_w_prof(k_x, c);
-    float2 grad_add = -w_x * u_x + float2(0.0, -w_y * sgn_y);
-    float2 scat_add = -u_x * rim_scat_prof(k_x, c) + float2(0.0, -sgn_y * rim_scat_prof(k_y, c));
-    grad_rim = grad_add;
-    float2 scat_vec = scat_add;
-    if (u > 0.0) {
-        float d_rim;
-        float2 n_unit;
-        float has_grad;
-        if (folded) {
-            folded_outline_grad(local, centre, p, half_size, r_opt, fold_info, false, false, d_rim, n_unit, has_grad);
-        } else {
-            float2 g_rim;
-            rounded_box_grad(local, half_size, r_opt, d_rim, g_rim);
-            float n_rim = length(g_rim);
-            n_unit = n_rim > 1e-7 ? g_rim / n_rim : float2(0.0);
-            has_grad = n_rim > 1e-7 ? 1.0 : 0.0;
-        }
-        float k_cap = 1.41421356 - 0.41421356 * u;
-        float k_c = clamp(1.0 - (-d_rim) / band_eff, 0.0, k_cap);
-        float w_c = rim_w_prof(k_c, c);
-        float2 grad_circ = has_grad > 0.0 ? -w_c * n_unit : float2(0.0);
-        float2 scat_circ = has_grad > 0.0 ? -n_unit * rim_scat_prof(k_c, c) : float2(0.0);
-        grad_rim = lerp(grad_add, grad_circ, u);
-        scat_vec = lerp(scat_add, scat_circ, u);
-    }
-    float g_len = length(grad_rim);
-    float2 n_eff = g_len > 1e-7 ? -grad_rim / g_len : float2(0.0);
-    float gain = clamp(m.grade.x, 0.0, 1.0);
-    float taper = gain > 0.0 ? continuous_edge_taper(local, half_size, r_opt, n_eff, gain) : 1.0;
-    disp_rim = grad_rim * taper;
-    smear = m.grade.y * taper * scat_vec;
+    out_d = d_fold_pos ? max(d_norm, d_box) : d_norm;
 }
 
 // Corrected rim normal gradient, displacement gradient, and inward scatter on the optical outline.
@@ -1277,31 +1283,38 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
         return;
     }
     bool mitred = (m.meta.x & MAT_FLAG_MITRED_CORNERS) != 0;
-    float r_q = clamp(local.x < 0.0 ? (local.y < 0.0 ? r_true.x : r_true.w) : (local.y < 0.0 ? r_true.y : r_true.z),
-                      0.0, rho0);
-    float4 r_opt = mitred ? r_true : min(max(r_true, float4(band_eff)), float4(rho0));
-    if (!mitred && r_q < band_eff) {
-        eval_material_rim_smooth(m, local, centre, p, half_size, band_eff, r_q, r_opt, fold_info, grad_rim, disp_rim,
-                                 smear);
-        return;
-    }
+    float4 r_opt = min(max(r_true, float4(band_eff)), float4(rho0));
+    float d_box;
+    float2 g_box;
+    bool in_smooth_corner;
+    float2 q_corner;
+    float u_corner;
+    float p_corner;
+    smooth_box_grad(local, half_size, r_true, r_opt, band_eff, mitred, d_box, g_box, in_smooth_corner, q_corner,
+                    u_corner, p_corner);
     float d_rim;
     float2 n_unit;
     float has_grad;
     if (fold_info.y > 0.0 && fold_info.z > 0.0) {
-        folded_outline_grad(local, centre, p, half_size, r_opt, fold_info, false, false, d_rim, n_unit, has_grad);
+        apply_fold_rim(d_box, g_box, p.y, fold_info, d_rim, n_unit, has_grad);
     } else {
-        float2 g_rim;
-        rounded_box_grad(local, half_size, r_opt, d_rim, g_rim);
-        float n_rim = length(g_rim);
-        n_unit = n_rim > 1e-7 ? g_rim / n_rim : float2(0.0);
+        d_rim = d_box;
+        float n_rim = length(g_box);
+        n_unit = n_rim > 1e-7 ? g_box / n_rim : float2(0.0);
         has_grad = n_rim > 1e-7 ? 1.0 : 0.0;
     }
     float s_rim = -d_rim;
     if (s_rim >= band_eff || has_grad <= 0.0) {
         return;
     }
-    float k = clamp(1.0 - s_rim / band_eff, 0.0, 1.0);
+    float k_cap = 1.0;
+    if (in_smooth_corner) {
+        float k_corner = pow(2.0, 1.0 / p_corner) * (1.0 - u_corner + u_corner * 0.7071067811865476);
+        float cwx = q_corner.x >= 0.125 * band_eff ? 1.0 : smoothstep01((8.0 * q_corner.x) / band_eff);
+        float cwy = q_corner.y >= 0.125 * band_eff ? 1.0 : smoothstep01((8.0 * q_corner.y) / band_eff);
+        k_cap = 1.0 + (cwx * cwy) * (k_corner - 1.0);
+    }
+    float k = clamp(1.0 - s_rim / band_eff, 0.0, k_cap);
     if (k <= 0.0) {
         return;
     }

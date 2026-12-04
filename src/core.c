@@ -828,9 +828,10 @@ static float take_margin(float w, float h, const float radii[4], float refractio
             }
         }
     }
-    double rim_scale = has_tight_corner ? 1.45 : 1.0;
     double abs_ref = fabs((double)refraction);
-    double rim_disp = rim_band > 0.0f ? rim_scale * (abs_ref + fmax((double)rim_scatter, 0.0)) : 0.0;
+    double pos_scat = fmax((double)rim_scatter, 0.0);
+    double rim_disp =
+        rim_band > 0.0f ? (has_tight_corner ? (1.70 * abs_ref + 1.35 * pos_scat) : (abs_ref + pos_scat)) : 0.0;
     double dome_disp = 0.0;
     if (abs_ref > 0.0 && bulge != 0.0f && rho0 > 0.0) {
         double prod = (double)refraction * (double)bulge;

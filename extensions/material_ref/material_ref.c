@@ -548,128 +548,103 @@ static void eval_dome(const umber_ref_material *mat, const umber_ref_placement *
     out->grad_dome[1] = isfinite(gyf) ? gyf : 0.0f;
 }
 
-static float rim_w_prof(float k, float c) {
-    return lerpf(k * k, k * k * k, c);
-}
-
 static float rim_h_prof(float k, float c, float b) {
     float k3 = k * k * k;
     return b * ((1.0f - c) * (1.0f - k3) / 3.0f + c * (1.0f - k3 * k) / 4.0f);
 }
 
-static float rim_scat_prof(float k, float c) {
-    return lerpf(k, k * k, 0.5f * c);
-}
-
-static void eval_rim_additive_wall(const umber_ref_placement *place, float py, float lx, float ly, float hx, float hy,
-                                   float band_eff, float c, float *out_h, float out_grad[2], float out_scat[2]) {
-    float sgn_x = lx < 0.0f ? -1.0f : 1.0f;
-    float sgn_y = ly < 0.0f ? -1.0f : 1.0f;
-    float h_max = band_eff * ((1.0f - c) / 3.0f + c / 4.0f);
-    float s_y = hy - fabsf(ly);
-    float k_y = clampf(1.0f - s_y / band_eff, 0.0f, 1.0f);
-    float w_y = rim_w_prof(k_y, c);
-    bool folded = place->waist > 0.0f && place->span > 0.0f;
-    float k_x = 0.0f;
-    float u_x[2] = {sgn_x, 0.0f};
-    if (!folded) {
-        float s_x = hx - fabsf(lx);
-        k_x = clampf(1.0f - s_x / band_eff, 0.0f, 1.0f);
+static void smooth_box_grad(float lx, float ly, float hx, float hy, const float r_true[4], const float r_opt[4],
+                            float band_eff, bool mitred, float *out_d, float out_g[2], bool *out_smooth, float out_q[2],
+                            float *out_u, float *out_p) {
+    float r_q_true = lx < 0.0f ? (ly < 0.0f ? r_true[0] : r_true[3]) : (ly < 0.0f ? r_true[1] : r_true[2]);
+    float r_q_opt = lx < 0.0f ? (ly < 0.0f ? r_opt[0] : r_opt[3]) : (ly < 0.0f ? r_opt[1] : r_opt[2]);
+    float r_use = mitred ? r_q_true : r_q_opt;
+    float sx = lx < 0.0f ? -1.0f : 1.0f;
+    float sy = ly < 0.0f ? -1.0f : 1.0f;
+    float qx = fabsf(lx) - hx + r_use;
+    float qy = fabsf(ly) - hy + r_use;
+    *out_smooth = false;
+    out_q[0] = qx;
+    out_q[1] = qy;
+    *out_u = 1.0f;
+    *out_p = 2.0f;
+    if (qx > 0.0f && qy > 0.0f) {
+        if (!mitred && r_q_true < band_eff) {
+            float u = clampf(r_q_true / band_eff, 0.0f, 1.0f);
+            float p = 4.0f - 2.0f * u;
+            float m = fmaxf(qx, qy);
+            float rx = qx / m;
+            float ry = qy / m;
+            float rxp = rx > 0.0f ? powf(rx, p) : 0.0f;
+            float ryp = ry > 0.0f ? powf(ry, p) : 0.0f;
+            float norm_s = powf(rxp + ryp, 1.0f / p);
+            float rp = m * norm_s;
+            *out_d = rp - r_use;
+            float ux = rx / norm_s;
+            float uy = ry / norm_s;
+            out_g[0] = sx * (ux > 0.0f ? powf(ux, p - 1.0f) : 0.0f);
+            out_g[1] = sy * (uy > 0.0f ? powf(uy, p - 1.0f) : 0.0f);
+            *out_smooth = true;
+            *out_u = u;
+            *out_p = p;
+        } else {
+            float len = hypotf(qx, qy);
+            *out_d = len - r_use;
+            out_g[0] = len > 1e-7f ? sx * (qx / len) : sx * 0.70710678f;
+            out_g[1] = len > 1e-7f ? sy * (qy / len) : sy * 0.70710678f;
+        }
+    } else if (qx > qy) {
+        *out_d = qx - r_use;
+        out_g[0] = sx;
+        out_g[1] = 0.0f;
+    } else if (qy > qx) {
+        *out_d = qy - r_use;
+        out_g[0] = 0.0f;
+        out_g[1] = sy;
     } else {
-        double w_fold = 0.0;
-        double dw_dy = 0.0;
-        bool huge_gy = false;
-        double huge_sign = 0.0;
-        double dt = ((double)py - (double)place->fold) / (double)place->span;
-        if (fabs(dt) < 1.0) {
-            double omt2 = 1.0 - dt * dt;
-            w_fold = (double)place->waist * omt2 * omt2;
-            dw_dy = -4.0 * (double)place->waist * dt * omt2 / (double)place->span;
-            if (!isfinite(dw_dy) || fabs(dw_dy) >= 1e18) {
-                huge_gy = true;
-                huge_sign = dt > 0.0 ? -1.0 : 1.0;
-            }
-        }
-        if (huge_gy) {
-            u_x[0] = 0.0f;
-            u_x[1] = (float)huge_sign;
-            k_x = 1.0f;
-        } else {
-            double n_x = hypot((double)sgn_x, dw_dy);
-            u_x[0] = (float)((double)sgn_x / n_x);
-            u_x[1] = (float)(dw_dy / n_x);
-            double s_x_fold = ((double)hx - w_fold - fabs((double)lx)) / n_x;
-            k_x = clampf(1.0f - (float)s_x_fold / band_eff, 0.0f, 1.0f);
-        }
+        *out_d = qx - r_use;
+        out_g[0] = sx * 0.70710678f;
+        out_g[1] = sy * 0.70710678f;
     }
-    float w_x = rim_w_prof(k_x, c);
-    *out_h = rim_h_prof(k_x, c, band_eff) + rim_h_prof(k_y, c, band_eff) - h_max;
-    out_grad[0] = -w_x * u_x[0];
-    out_grad[1] = -w_x * u_x[1] - w_y * sgn_y;
-    float sc_x = rim_scat_prof(k_x, c);
-    float sc_y = rim_scat_prof(k_y, c);
-    out_scat[0] = -u_x[0] * sc_x;
-    out_scat[1] = -u_x[1] * sc_x - sgn_y * sc_y;
 }
 
-static void eval_rim_smooth(const umber_ref_material *mat, const umber_ref_placement *place, float px, float py,
-                            float lx, float ly, float hx, float hy, float band_eff, float r_q, const float r_opt[4],
-                            float d_true, umber_ref_height_sample *out) {
-    float u = clampf(r_q / band_eff, 0.0f, 1.0f);
-    float c = clampf(mat->rim_curve, 0.0f, 1.0f);
-    float h_add = 0.0f;
-    float grad_add[2] = {0.0f, 0.0f};
-    float scat_add[2] = {0.0f, 0.0f};
-    eval_rim_additive_wall(place, py, lx, ly, hx, hy, band_eff, c, &h_add, grad_add, scat_add);
-    float h_rim = h_add;
-    float grad_rim[2] = {grad_add[0], grad_add[1]};
-    float scat_vec[2] = {scat_add[0], scat_add[1]};
-    float s_rim = -d_true;
-    if (u > 0.0f) {
-        float d_rim = 0.0f;
-        float g_rim[2] = {0.0f, 0.0f};
-        float n_rim = 0.0f;
-        if (place->waist > 0.0f && place->span > 0.0f) {
-            folded_outline_eval(place, r_opt, px, py, false, false, &d_rim, g_rim, &n_rim);
+static void apply_fold_rim(const umber_ref_placement *place, float py, float d_box, const float g_box[2], float *out_d,
+                           float out_unit[2], float *out_has_grad) {
+    double gx = (double)g_box[0];
+    double gy = (double)g_box[1];
+    double d_fold = (double)d_box;
+    bool huge_gy = false;
+    double huge_sign = 0.0;
+    double dt = ((double)py - (double)place->fold) / (double)place->span;
+    if (fabs(dt) < 1.0) {
+        double omt2 = 1.0 - dt * dt;
+        d_fold += (double)place->waist * omt2 * omt2;
+        double dw_dy = -4.0 * (double)place->waist * dt * omt2 / (double)place->span;
+        if (!isfinite(dw_dy) || fabs(dw_dy) >= 1e18) {
+            huge_gy = true;
+            huge_sign = dt > 0.0 ? -1.0 : 1.0;
         } else {
-            rounded_box_grad(lx, ly, hx, hy, r_opt, &d_rim, g_rim);
-            n_rim = hypotf(g_rim[0], g_rim[1]);
+            gy += dw_dy;
         }
-        float k_cap = 1.41421356f - 0.41421356f * u;
-        float k_c = clampf(1.0f - (-d_rim) / band_eff, 0.0f, k_cap);
-        float w_c = rim_w_prof(k_c, c);
-        float h_circ = rim_h_prof(k_c, c, band_eff);
-        float grad_circ[2] = {0.0f, 0.0f};
-        float scat_circ[2] = {0.0f, 0.0f};
-        if (n_rim > 1e-7f) {
-            float nx = g_rim[0] / n_rim;
-            float ny = g_rim[1] / n_rim;
-            grad_circ[0] = -w_c * nx;
-            grad_circ[1] = -w_c * ny;
-            float sc_c = rim_scat_prof(k_c, c);
-            scat_circ[0] = -nx * sc_c;
-            scat_circ[1] = -ny * sc_c;
-        }
-        s_rim = lerpf(-d_true, -d_rim, u);
-        h_rim = lerpf(h_add, h_circ, u);
-        grad_rim[0] = lerpf(grad_add[0], grad_circ[0], u);
-        grad_rim[1] = lerpf(grad_add[1], grad_circ[1], u);
-        scat_vec[0] = lerpf(scat_add[0], scat_circ[0], u);
-        scat_vec[1] = lerpf(scat_add[1], scat_circ[1], u);
     }
-    out->s_rim = s_rim;
-    out->h_rim = h_rim;
-    out->grad_rim[0] = grad_rim[0];
-    out->grad_rim[1] = grad_rim[1];
-    float g_len = hypotf(grad_rim[0], grad_rim[1]);
-    float n_eff[2] = {g_len > 1e-7f ? -grad_rim[0] / g_len : 0.0f, g_len > 1e-7f ? -grad_rim[1] / g_len : 0.0f};
-    float gain = clampf(mat->edge_gain, 0.0f, 1.0f);
-    float taper = gain > 0.0f ? continuous_edge_taper(lx, ly, hx, hy, r_opt, n_eff[0], n_eff[1], gain) : 1.0f;
-    out->edge_taper = taper;
-    out->disp_rim[0] = grad_rim[0] * taper;
-    out->disp_rim[1] = grad_rim[1] * taper;
-    out->smear_dir[0] = mat->rim_scatter * taper * scat_vec[0];
-    out->smear_dir[1] = mat->rim_scatter * taper * scat_vec[1];
+    double d_norm = 0.0;
+    out_unit[0] = 0.0f;
+    out_unit[1] = 0.0f;
+    *out_has_grad = 0.0f;
+    if (huge_gy) {
+        out_unit[1] = (float)huge_sign;
+        *out_has_grad = 1.0f;
+    } else {
+        double n = hypot(gx, gy);
+        d_norm = isfinite(n) ? d_fold / fmax(n, 1.0) : 0.0;
+        if (isfinite(n) && n > 1e-7) {
+            out_unit[0] = (float)(gx / n);
+            out_unit[1] = (float)(gy / n);
+            *out_has_grad = 1.0f;
+        }
+    }
+    double d_out = d_fold > 0.0 ? fmax(d_norm, (double)d_box) : d_norm;
+    *out_d = isfinite(d_out) ? (float)d_out : d_box;
 }
 
 static void eval_rim(const umber_ref_material *mat, const umber_ref_placement *place, float px, float py, float lx,
@@ -680,37 +655,57 @@ static void eval_rim(const umber_ref_material *mat, const umber_ref_placement *p
     if (band_eff <= 1e-18f) {
         return;
     }
-    bool mitred = mat->mitred_corners || (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_CORNERS) != 0;
+    bool legacy_corners = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_CORNERS) != 0;
+    bool mitred = mat->mitred_corners || legacy_corners;
+    bool folded = place->waist > 0.0f && place->span > 0.0f;
+    bool legacy_fd = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_FD_GRAD) != 0;
     float r_true[4], r_opt[4];
     for (int k = 0; k < 4; k++) {
         float rk = clampf(place->radii[k], 0.0f, rho0);
         r_true[k] = rk;
-        r_opt[k] = mitred ? rk : fminf(fmaxf(rk, band_eff), rho0);
-    }
-    float r_q = lx < 0.0f ? (ly < 0.0f ? r_true[0] : r_true[3]) : (ly < 0.0f ? r_true[1] : r_true[2]);
-    if (!mitred && r_q < band_eff) {
-        eval_rim_smooth(mat, place, px, py, lx, ly, hx, hy, band_eff, r_q, r_opt, d_true, out);
-        return;
+        r_opt[k] = fminf(fmaxf(rk, band_eff), rho0);
     }
     float d_rim = d_true;
-    float g_rim[2] = {g_true[0], g_true[1]};
-    float n_rim = n_true;
-    bool folded = place->waist > 0.0f && place->span > 0.0f;
-    bool legacy_fd = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_FD_GRAD) != 0;
-    if (folded) {
-        if (!mitred) {
-            folded_outline_eval(place, r_opt, px, py, legacy_fd, false, &d_rim, g_rim, &n_rim);
+    float n_unit[2] = {0.0f, 0.0f};
+    float has_grad = 0.0f;
+    bool in_smooth_corner = false;
+    float q_corner[2] = {0.0f, 0.0f};
+    float u_corner = 1.0f;
+    float p_corner = 2.0f;
+    if (legacy_fd) {
+        float g_rim[2] = {g_true[0], g_true[1]};
+        float n_rim = n_true;
+        if (!folded) {
+            d_rim = rounded_box_sdf(lx, ly, hx, hy, r_true);
+            if (-d_rim < band_eff) {
+                g_rim[0] =
+                    rounded_box_sdf(lx + 0.5f, ly, hx, hy, r_true) - rounded_box_sdf(lx - 0.5f, ly, hx, hy, r_true);
+                g_rim[1] =
+                    rounded_box_sdf(lx, ly + 0.5f, hx, hy, r_true) - rounded_box_sdf(lx, ly - 0.5f, hx, hy, r_true);
+                n_rim = hypotf(g_rim[0], g_rim[1]);
+            }
         }
-    } else if (legacy_fd) {
-        d_rim = rounded_box_sdf(lx, ly, hx, hy, r_opt);
-        if (-d_rim < band_eff) {
-            g_rim[0] = rounded_box_sdf(lx + 0.5f, ly, hx, hy, r_opt) - rounded_box_sdf(lx - 0.5f, ly, hx, hy, r_opt);
-            g_rim[1] = rounded_box_sdf(lx, ly + 0.5f, hx, hy, r_opt) - rounded_box_sdf(lx, ly - 0.5f, hx, hy, r_opt);
-            n_rim = hypotf(g_rim[0], g_rim[1]);
+        if (n_rim > 1e-7f) {
+            n_unit[0] = g_rim[0] / n_rim;
+            n_unit[1] = g_rim[1] / n_rim;
+            has_grad = 1.0f;
         }
     } else {
-        rounded_box_grad(lx, ly, hx, hy, r_opt, &d_rim, g_rim);
-        n_rim = hypotf(g_rim[0], g_rim[1]);
+        float d_box = 0.0f;
+        float g_box[2] = {0.0f, 0.0f};
+        smooth_box_grad(lx, ly, hx, hy, r_true, r_opt, band_eff, mitred, &d_box, g_box, &in_smooth_corner, q_corner,
+                        &u_corner, &p_corner);
+        if (folded) {
+            apply_fold_rim(place, py, d_box, g_box, &d_rim, n_unit, &has_grad);
+        } else {
+            d_rim = d_box;
+            float n_rim = hypotf(g_box[0], g_box[1]);
+            if (n_rim > 1e-7f) {
+                n_unit[0] = g_box[0] / n_rim;
+                n_unit[1] = g_box[1] / n_rim;
+                has_grad = 1.0f;
+            }
+        }
     }
     float s_rim = -d_rim;
     out->s_rim = s_rim;
@@ -719,30 +714,35 @@ static void eval_rim(const umber_ref_material *mat, const umber_ref_placement *p
         out->h_rim = band_eff * ((1.0f - c) / 3.0f + c / 4.0f);
         return;
     }
-    float k = clampf(1.0f - s_rim / band_eff, 0.0f, 1.0f);
+    float k_cap = 1.0f;
+    if (in_smooth_corner) {
+        float k_corner = powf(2.0f, 1.0f / p_corner) * (1.0f - u_corner + u_corner * 0.7071067811865476f);
+        float cwx = q_corner[0] >= 0.125f * band_eff ? 1.0f : smoothstep01((8.0f * q_corner[0]) / band_eff);
+        float cwy = q_corner[1] >= 0.125f * band_eff ? 1.0f : smoothstep01((8.0f * q_corner[1]) / band_eff);
+        k_cap = 1.0f + (cwx * cwy) * (k_corner - 1.0f);
+    }
+    float k = clampf(1.0f - s_rim / band_eff, 0.0f, k_cap);
     float w = lerpf(k * k, k * k * k, c);
-    out->h_rim =
-        s_rim >= 0.0f ? band_eff * ((1.0f - c) * (1.0f - k * k * k) / 3.0f + c * (1.0f - k * k * k * k) / 4.0f) : s_rim;
-    if (n_rim <= 1e-7f || k <= 0.0f) {
+    out->h_rim = in_smooth_corner ? rim_h_prof(k, c, band_eff) : (s_rim >= 0.0f ? rim_h_prof(k, c, band_eff) : s_rim);
+    if (has_grad <= 0.0f || k <= 0.0f) {
         return;
     }
-    float nx = g_rim[0] / n_rim;
-    float ny = g_rim[1] / n_rim;
-    out->grad_rim[0] = -w * nx;
-    out->grad_rim[1] = -w * ny;
+    out->grad_rim[0] = -w * n_unit[0];
+    out->grad_rim[1] = -w * n_unit[1];
     float gain = clampf(mat->edge_gain, 0.0f, 1.0f);
     float taper = 1.0f;
     if (gain > 0.0f) {
+        const float *r_taper = legacy_corners ? r_true : r_opt;
         taper = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_TAPER)
-                    ? legacy_edge_taper(lx, ly, hx, hy, r_opt, gain)
-                    : continuous_edge_taper(lx, ly, hx, hy, r_opt, nx, ny, gain);
+                    ? legacy_edge_taper(lx, ly, hx, hy, r_taper, gain)
+                    : continuous_edge_taper(lx, ly, hx, hy, r_taper, n_unit[0], n_unit[1], gain);
     }
     out->edge_taper = taper;
     out->disp_rim[0] = out->grad_rim[0] * taper;
     out->disp_rim[1] = out->grad_rim[1] * taper;
     float scatter_k = lerpf(k, k * k, 0.5f * c) * taper;
-    out->smear_dir[0] = -nx * mat->rim_scatter * scatter_k;
-    out->smear_dir[1] = -ny * mat->rim_scatter * scatter_k;
+    out->smear_dir[0] = -n_unit[0] * mat->rim_scatter * scatter_k;
+    out->smear_dir[1] = -n_unit[1] * mat->rim_scatter * scatter_k;
 }
 
 umber_ref_material umber_ref_default_material(void) {
@@ -890,9 +890,10 @@ float umber_ref_take_margin(const umber_ref_material *mat, const umber_ref_place
             }
         }
     }
-    double rim_scale = has_tight_corner ? 1.45 : 1.0;
     double abs_ref = fabs((double)mat->refraction);
-    double rim_disp = mat->rim_band > 0.0f ? rim_scale * (abs_ref + fmax((double)mat->rim_scatter, 0.0)) : 0.0;
+    double pos_scat = fmax((double)mat->rim_scatter, 0.0);
+    double rim_disp =
+        mat->rim_band > 0.0f ? (has_tight_corner ? (1.70 * abs_ref + 1.35 * pos_scat) : (abs_ref + pos_scat)) : 0.0;
     double dome_slope = 0.0;
     if (mat->bulge != 0.0f && rho0 > 0.0) {
         double ab = fabs((double)mat->bulge);
