@@ -48,10 +48,10 @@ local frame (unturning around `turn_pivot` when `turned` is set):
   (holding unit slope chamfer `h_rim = s_rim` where `s_rim < 0` on sharp corners).
 - **Analytic gradients and whole-side edge gain:** unfolded shapes use analytic `rounded_box`
   gradients, and folded shapes use the analytic implicit gradient of `d_box + waist * b(t)` with
-  positive exterior normalized distance clamped to at least `d_box` (`LEGACY_FD_GRAD` selects
-  legacy finite differences). `edge_gain` tapers rim displacement smoothly over all four straight
-  sides between their corner tangency intervals weighted by the squared side normal, leaving
-  specular normals untapered.
+  positive exterior normalized distance bounded below by the half-pixel folded outline lower bound
+  (`LEGACY_FD_GRAD` selects legacy finite differences). `edge_gain` tapers rim displacement smoothly
+  over all four straight sides between their corner tangency intervals weighted by the squared side
+  normal, leaving specular normals untapered.
 - **Folded squared-distance dome:** with `u0 = dist(p, spine)^2 / rho0^2` measured to the box's
   long-axis centre segment and fold profile `b(t) = (1 - t^2)^2` for `|t| < 1`,
   `u = u0 + alpha * b(t)` and `h_dome = bulge * rho0 * max(1 - u, 0)^2`. The gradient is C1

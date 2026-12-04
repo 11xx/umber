@@ -147,25 +147,57 @@ static void folded_outline_eval(const umber_ref_placement *place, const float ra
     float d_box = 0.0f;
     float g[2] = {0.0f, 0.0f};
     rounded_box_grad(px - cx, py - cy, 0.5f * place->box[2], 0.5f * place->box[3], radii, &d_box, g);
-    float d_fold = d_box;
+    double gx = (double)g[0];
+    double gy = (double)g[1];
+    double d_fold = (double)d_box;
+    double d_lower = (double)d_box;
     if (place->waist > 0.0f && place->span > 0.0f) {
-        float t = (py - place->fold) / place->span;
-        if (fabsf(t) < 1.0f) {
-            float omt2 = 1.0f - t * t;
-            d_fold += place->waist * omt2 * omt2;
-            g[1] += -4.0f * place->waist * t * omt2 / place->span;
+        double dt = ((double)py - (double)place->fold) / (double)place->span;
+        if (fabs(dt) < 1.0) {
+            double omt2 = 1.0 - dt * dt;
+            d_fold += (double)place->waist * omt2 * omt2;
+            gy += -4.0 * (double)place->waist * dt * omt2 / (double)place->span;
+        }
+        double t_lo = ((double)py - 0.5 - (double)place->fold) / (double)place->span;
+        double t_hi = ((double)py + 0.5 - (double)place->fold) / (double)place->span;
+        double t_max = fmax(fabs(t_lo), fabs(t_hi));
+        if (t_max < 1.0) {
+            double omt2_min = 1.0 - t_max * t_max;
+            d_lower += (double)place->waist * omt2_min * omt2_min;
         }
     }
-    float n = hypotf(g[0], g[1]);
-    float d_norm = d_fold / fmaxf(n, 1.0f);
-    *out_d = d_fold > 0.0f ? fmaxf(d_box, d_norm) : d_norm;
-    out_g[0] = g[0];
-    out_g[1] = g[1];
-    *out_n = n;
+    double ugx = 0.0;
+    double ugy = 0.0;
+    float out_norm = 0.0f;
+    double d_norm = 0.0;
+    if (!isfinite(gy) || fabs(gy) > 1e100) {
+        ugy = copysign(1.0, gy);
+        out_norm = 1.0f;
+    } else {
+        double n = hypot(gx, gy);
+        d_norm = isfinite(n) ? d_fold / fmax(n, 1.0) : 0.0;
+        if (isfinite(n) && n > 1e-7) {
+            ugx = gx / n;
+            ugy = gy / n;
+            out_norm = 1.0f;
+        }
+    }
+    double d_out = d_fold > 0.0 ? fmax(d_norm, d_lower) : d_norm;
+    *out_d = isfinite(d_out) ? (float)d_out : (float)d_lower;
+    out_g[0] = (float)ugx;
+    out_g[1] = (float)ugy;
+    *out_n = out_norm;
+}
+
+static bool placement_is_turned(const umber_ref_placement *place) {
+    if (place == NULL || !place->turned || !isfinite(place->turn_angle)) {
+        return false;
+    }
+    return fmodf(place->turn_angle, 360.0f) != 0.0f;
 }
 
 static void to_local(const umber_ref_placement *place, float px, float py, float *lx, float *ly) {
-    if (!place->turned) {
+    if (!placement_is_turned(place)) {
         *lx = px;
         *ly = py;
         return;
@@ -180,7 +212,7 @@ static void to_local(const umber_ref_placement *place, float px, float py, float
 }
 
 static void local_vec_to_screen(const umber_ref_placement *place, float vx, float vy, float out[2]) {
-    if (!place->turned) {
+    if (!placement_is_turned(place)) {
         out[0] = vx;
         out[1] = vy;
         return;
@@ -208,21 +240,22 @@ static float legacy_edge_taper(float lx, float ly, float hx, float hy, const flo
     return 1.0f - 0.45f * gain * smoothstep01(edge_pos);
 }
 
-static float side_edge_pos(float coord, float lo, float hi) {
-    float half_span = 0.5f * (hi - lo);
-    if (half_span <= 1e-6f || coord <= lo || coord >= hi) {
+static float side_edge_pos(double coord, double lo, double hi) {
+    double half_span = 0.5 * (hi - lo);
+    if (!(half_span > 0.0) || coord <= lo || coord >= hi) {
         return 0.0f;
     }
-    float mid = 0.5f * (lo + hi);
-    return clampf(1.0f - fabsf(coord - mid) / half_span, 0.0f, 1.0f);
+    double mid = 0.5 * (lo + hi);
+    double u = 1.0 - fabs(coord - mid) / half_span;
+    return clampf((float)u, 0.0f, 1.0f);
 }
 
 static float continuous_edge_taper(float lx, float ly, float hx, float hy, const float r[4], float nx, float ny,
                                    float gain) {
-    float u_top = side_edge_pos(lx, -hx + r[0], hx - r[1]);
-    float u_bot = side_edge_pos(lx, -hx + r[3], hx - r[2]);
-    float u_left = side_edge_pos(ly, -hy + r[0], hy - r[3]);
-    float u_right = side_edge_pos(ly, -hy + r[1], hy - r[2]);
+    float u_top = side_edge_pos((double)lx, -(double)hx + (double)r[0], (double)hx - (double)r[1]);
+    float u_bot = side_edge_pos((double)lx, -(double)hx + (double)r[3], (double)hx - (double)r[2]);
+    float u_left = side_edge_pos((double)ly, -(double)hy + (double)r[0], (double)hy - (double)r[3]);
+    float u_right = side_edge_pos((double)ly, -(double)hy + (double)r[1], (double)hy - (double)r[2]);
     float w_top = fmaxf(-ny, 0.0f);
     float w_bot = fmaxf(ny, 0.0f);
     float w_left = fmaxf(-nx, 0.0f);
@@ -602,7 +635,7 @@ static void placement_screen_bounds(const umber_ref_placement *place, float out[
     float y0 = place->box[1];
     float x1 = x0 + place->box[2];
     float y1 = y0 + place->box[3];
-    if (!place->turned) {
+    if (!placement_is_turned(place)) {
         out[0] = x0;
         out[1] = y0;
         out[2] = x1;
@@ -677,7 +710,7 @@ int umber_ref_take_filter(const uint8_t *target_rgba, int target_w, int target_h
         radius = ceilf((reduced_blur ? 2.0f : 3.5f) * sigma);
     }
     bool use_legacy_margin =
-        (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_BAND) != 0 && mat->bulge == 0.0f && !place->turned;
+        (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_BAND) != 0 && mat->bulge == 0.0f && !placement_is_turned(place);
     float rim_m = use_legacy_margin ? legacy_rim_reads(mat, place) : umber_ref_take_margin(mat, place);
     float margin = rim_m + (radius + 2.0f) * (float)f;
     float bounds[4];
@@ -811,16 +844,27 @@ static float eval_softbox_vis(const float R[3], const umber_ref_softbox *box, fl
     float ldir[3];
     norm3(shifted, ldir);
     float lright[3], lup[3];
-    float r_hint[3] = {box->right[0], box->right[1], box->right[2]};
-    if (dot3(r_hint, r_hint) < 1e-7f) {
+    double rhx = (double)box->right[0];
+    double rhy = (double)box->right[1];
+    double rhz = (double)box->right[2];
+    double rh_len = hypot(hypot(rhx, rhy), rhz);
+    if (!(rh_len > 0.0) || !isfinite(rh_len)) {
         duff_onb(ldir, lright, lup);
     } else {
-        float proj = dot3(r_hint, ldir);
-        float r_ortho[3] = {r_hint[0] - proj * ldir[0], r_hint[1] - proj * ldir[1], r_hint[2] - proj * ldir[2]};
-        if (dot3(r_ortho, r_ortho) < 1e-7f) {
+        double ux = rhx / rh_len;
+        double uy = rhy / rh_len;
+        double uz = rhz / rh_len;
+        double proj = ux * (double)ldir[0] + uy * (double)ldir[1] + uz * (double)ldir[2];
+        double ox = ux - proj * (double)ldir[0];
+        double oy = uy - proj * (double)ldir[1];
+        double oz = uz - proj * (double)ldir[2];
+        double olen = hypot(hypot(ox, oy), oz);
+        if (!(olen > 1e-6) || !isfinite(olen)) {
             duff_onb(ldir, lright, lup);
         } else {
-            norm3(r_ortho, lright);
+            lright[0] = (float)(ox / olen);
+            lright[1] = (float)(oy / olen);
+            lright[2] = (float)(oz / olen);
             cross3(ldir, lright, lup);
         }
     }
@@ -850,7 +894,7 @@ void umber_ref_eval_studio(const umber_ref_material *mat, const umber_ref_studio
         return;
     }
     float g[2] = {grad != NULL ? grad[0] : 0.0f, grad != NULL ? grad[1] : 0.0f};
-    if (place != NULL && place->turned && mat->light_anchor == UMBER_REF_ANCHOR_SCREEN) {
+    if (place != NULL && placement_is_turned(place) && mat->light_anchor == UMBER_REF_ANCHOR_SCREEN) {
         local_vec_to_screen(place, g[0], g[1], g);
     }
     float g2 = g[0] * g[0] + g[1] * g[1];
@@ -1051,17 +1095,21 @@ static void eval_surface_pixel(const umber_ref_material *mat, const umber_ref_st
                       expf(-fmaxf(mat->absorption[2], 0.0f) * thick)};
     float diff_env[3];
     studio_diffuse_env(mat, studio, diff_env);
-    float body_rgb[3] = {base_lin[0] * diff_env[0] * base_a, base_lin[1] * diff_env[1] * base_a,
-                         base_lin[2] * diff_env[2] * base_a};
-    float body_a = base_a;
     float trans = clampf(mat->transmission, 0.0f, 1.0f);
+    float body_rgb[3];
+    float body_a = base_a;
     if (trans > 0.0f) {
+        float f_a = (1.0f - trans) * base_a;
         float trgb[3], tra = 0.0f;
         eval_transmitted_term(mat, place, take, hs, tint, atten, px, py, trgb, &tra);
         for (int k = 0; k < 3; k++) {
-            body_rgb[k] = lerpf(body_rgb[k], trgb[k], trans);
+            body_rgb[k] = base_lin[k] * diff_env[k] * f_a + (1.0f - f_a) * trgb[k];
         }
-        body_a = lerpf(body_a, tra, trans);
+        body_a = place->force_fallback ? 1.0f : clampf(f_a + (1.0f - f_a) * tra, 0.0f, 1.0f);
+    } else {
+        for (int k = 0; k < 3; k++) {
+            body_rgb[k] = base_lin[k] * diff_env[k] * base_a;
+        }
     }
     float g2 = hs->grad_normal[0] * hs->grad_normal[0] + hs->grad_normal[1] * hs->grad_normal[1];
     float cos_th = 1.0f / sqrtf(1.0f + g2);
@@ -1184,6 +1232,12 @@ static void composite_emission_glow(uint8_t *dst, int w, int h, const umber_ref_
     if (em_col[0] + em_col[1] + em_col[2] <= 0.0f) {
         return;
     }
+    bool linear = mat->frost_space == UMBER_REF_FROST_LINEAR;
+    float em_base[3] = {
+        linear ? srgb_to_linear(em_col[0]) : em_col[0],
+        linear ? srgb_to_linear(em_col[1]) : em_col[1],
+        linear ? srgb_to_linear(em_col[2]) : em_col[2],
+    };
     float denom = mat->emission_glow * 0.5f * REF_SQRT2;
     float cx = place->box[0] + 0.5f * place->box[2];
     float cy = place->box[1] + 0.5f * place->box[3];
@@ -1204,7 +1258,17 @@ static void composite_emission_glow(uint8_t *dst, int w, int h, const umber_ref_
                 d = rounded_box_sdf(plx - cx, ply - cy, hx, hy, place->radii);
             }
             float glow_cover = clampf(0.5f - 0.5f * erf_approx(d / denom), 0.0f, 1.0f);
-            float glow_a = clampf(em_str * glow_cover * op, 0.0f, 1.0f);
+            float scale = em_str * glow_cover * op;
+            float glow_val[3], glow_srgb[3];
+            float glow_peak = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                glow_val[c] = em_base[c] * scale;
+                glow_srgb[c] = linear ? linear_to_srgb(glow_val[c]) : clampf(glow_val[c], 0.0f, 1.0f);
+                if (glow_srgb[c] > glow_peak) {
+                    glow_peak = glow_srgb[c];
+                }
+            }
+            float glow_a = fmaxf(clampf(scale, 0.0f, 1.0f), glow_peak);
             if (glow_a <= 1e-5f) {
                 continue;
             }
@@ -1214,8 +1278,8 @@ static void composite_emission_glow(uint8_t *dst, int w, int h, const umber_ref_
             px[3] = to_u8(out_a);
             for (int c = 0; c < 3; c++) {
                 float dst_c = (float)px[c] / 255.0f;
-                float out_c = clampf(dst_c + em_col[c] * glow_a, 0.0f, out_a);
-                px[c] = to_u8(out_c);
+                float out_c = linear ? linear_to_srgb(srgb_to_linear(dst_c) + glow_val[c]) : dst_c + glow_srgb[c];
+                px[c] = to_u8(clampf(out_c, 0.0f, out_a));
             }
         }
     }
