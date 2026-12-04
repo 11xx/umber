@@ -162,8 +162,10 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
      command indices and allocates an independent lens or placement entry per kept command while
      preserving `frame->materials` and `frame->studio`. When filtering removes every command inside
      a kept transmissive `UMBER_MATERIAL`'s non-empty fallback span, an inert zero-area fallback
-     sentinel command is emitted (`fallbacks = 1`) so scoped-fallback semantics are preserved rather
-     than activating intrinsic `fallback_colour`.
+     sentinel command sharing the parent `UMBER_MATERIAL`'s element tag is emitted (`fallbacks = 1`)
+     so scoped-fallback semantics are preserved without activating intrinsic `fallback_colour` or
+     consuming an extra element recording slot; synthetic sentinels are excluded from reported
+     baseline and per-element command counts.
    - Non-dropped `UMBER_TURN` commands are retained whenever they cover a surviving turnable command
      (treating transmissive `UMBER_MATERIAL` with `transmission > 0` as unturned like `UMBER_LENS`
      and opaque `UMBER_MATERIAL` as turnable like `UMBER_FILL`) or lie inside an outer active turn,

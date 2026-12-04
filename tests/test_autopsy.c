@@ -4049,7 +4049,7 @@ static void test_material_filter_scope_and_rim_cardinality(void) {
         for (uint32_t i = 0; i < full.primitive_count; i++) {
             if (full.primitives[i].kind == UMBER_MATERIAL) {
                 saw_mat = true;
-                assert(full.primitives[i].commands_removed == 2);
+                assert(full.primitives[i].commands_removed == (nested == 0 ? 2u : 3u));
             }
         }
         assert(saw_mat);
@@ -4065,6 +4065,63 @@ static void test_material_filter_scope_and_rim_cardinality(void) {
         assert(flt.element_count == 1 && flt.elements[0].element == 30);
         umber_autopsy_free(&flt);
     }
+
+    /* 1b. Independently selected nested material expands its own fallback span, unlike parent-only removal. */
+    umber_material_placement ind_pls[2] = {umber_default_placement(1), umber_default_placement(0)};
+    ind_pls[0].fallbacks = 1;
+    ind_pls[1].fallbacks = 1;
+    umber_command ind_cmds[3] = {
+        {.kind = UMBER_MATERIAL, .element = 10, .x = 4, .y = 4, .w = 20, .h = 20, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 20, .x = 28, .y = 4, .w = 20, .h = 20, .ref = 1},
+        {.kind = UMBER_FILL, .element = 30, .x = 56, .y = 4, .w = 20, .h = 20, .colour = RGBA(10, 20, 30, 255)},
+    };
+    umber_frame ind_fr = {
+        .commands = ind_cmds,
+        .count = 3,
+        .materials = mats,
+        .material_count = 3,
+        .placements = ind_pls,
+        .placement_count = 2,
+    };
+    umber_capture ind_cap = {.width = 128, .height = 128, .frames = &ind_fr, .frame_count = 1};
+    umber_autopsy_options ind_opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .glass = UMBER_GLASS_FALLBACK, .all_elements = true};
+    umber_autopsy_report ind_base = {0};
+    assert(umber_autopsy_run(g, t, &ind_cap, &ind_opts, &ind_base, why, sizeof why) == 1);
+    assert(ind_base.full.kind_instances[UMBER_STAT_MATERIAL] == 1 &&
+           ind_base.full.kind_instances[UMBER_STAT_FILL] == 0);
+    bool ind_saw_mat = false;
+    for (uint32_t i = 0; i < ind_base.primitive_count; i++) {
+        if (ind_base.primitives[i].kind == UMBER_MATERIAL) {
+            ind_saw_mat = true;
+            assert(ind_base.primitives[i].commands_removed == 3);
+        }
+    }
+    assert(ind_saw_mat);
+    umber_autopsy_free(&ind_base);
+
+    uint32_t drop_both[2] = {10, 20};
+    umber_autopsy_options ind_parent = ind_opts;
+    ind_parent.filter = (umber_autopsy_filter){.without_elements = drop_both, .without_element_count = 1};
+    umber_autopsy_report ind_r = {0};
+    assert(umber_autopsy_run(g, t, &ind_cap, &ind_parent, &ind_r, why, sizeof why) == 1);
+    assert(ind_r.full.commands == 1 && ind_r.full.kind_instances[UMBER_STAT_FILL] == 1 &&
+           ind_r.full.kind_instances[UMBER_STAT_MATERIAL] == 0);
+    umber_autopsy_free(&ind_r);
+
+    umber_autopsy_options ind_both = ind_opts;
+    ind_both.filter = (umber_autopsy_filter){.without_elements = drop_both, .without_element_count = 2};
+    assert(umber_autopsy_run(g, t, &ind_cap, &ind_both, &ind_r, why, sizeof why) == 1);
+    assert(ind_r.full.commands == 0 && ind_r.full.kind_instances[UMBER_STAT_FILL] == 0 &&
+           ind_r.full.kind_instances[UMBER_STAT_MATERIAL] == 0);
+    umber_autopsy_free(&ind_r);
+
+    umber_autopsy_options ind_prim = ind_opts;
+    ind_prim.filter = (umber_autopsy_filter){.without_kinds = 1u << UMBER_MATERIAL};
+    assert(umber_autopsy_run(g, t, &ind_cap, &ind_prim, &ind_r, why, sizeof why) == 1);
+    assert(ind_r.full.commands == 0 && ind_r.full.kind_instances[UMBER_STAT_FILL] == 0 &&
+           ind_r.full.kind_instances[UMBER_STAT_MATERIAL] == 0);
+    umber_autopsy_free(&ind_r);
 
     /* 2. Filtering all scoped fallback commands preserves scoped fallback (no intrinsic fallback). */
     umber_material_placement sf_pls[2] = {umber_default_placement(1), umber_default_placement(0)};
@@ -4089,23 +4146,33 @@ static void test_material_filter_scope_and_rim_cardinality(void) {
     };
     for (int fi = 0; fi < 2; fi++) {
         umber_autopsy_options ro = {
-            .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_primitives = false, .no_elements = true};
+            .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_primitives = false, .all_elements = true};
         ro.filter = sf_filters[fi];
         ro.glass = UMBER_GLASS_FULL;
         umber_autopsy_report rfull = {0};
         assert(umber_autopsy_run(g, t, &sf_cap, &ro, &rfull, why, sizeof why) == 1);
+        assert(rfull.full.commands == 2);
         assert(rfull.full.kind_instances[UMBER_STAT_MATERIAL] == 2 && rfull.full.kind_instances[UMBER_STAT_FILL] == 0);
         assert(rfull.full.lenses == 1 && rfull.full.lens_fallbacks == 0);
         assert(rfull.primitive_count == 1 && rfull.primitives[0].kind == UMBER_MATERIAL);
         assert(rfull.primitives[0].commands_removed == 2);
+        assert(rfull.element_count == 2);
+        for (uint32_t i = 0; i < rfull.element_count; i++) {
+            assert((rfull.elements[i].element == 10 || rfull.elements[i].element == 30) &&
+                   rfull.elements[i].commands == 1);
+        }
         umber_autopsy_free(&rfull);
 
         ro.material_ablation = UMBER_ABLATE_FORCE_FALLBACK;
         umber_autopsy_report rfb = {0};
         assert(umber_autopsy_run(g, t, &sf_cap, &ro, &rfb, why, sizeof why) == 1);
-        assert(rfb.glass == UMBER_GLASS_FALLBACK);
+        assert(rfb.glass == UMBER_GLASS_FALLBACK && rfb.full.commands == 2);
         assert(rfb.full.kind_instances[UMBER_STAT_MATERIAL] == 1 && rfb.full.kind_instances[UMBER_STAT_FILL] == 0);
         assert(rfb.full.lenses == 0 && rfb.full.lens_fallbacks == 1);
+        assert(rfb.element_count == 2);
+        for (uint32_t i = 0; i < rfb.element_count; i++) {
+            assert((rfb.elements[i].element == 10 || rfb.elements[i].element == 30) && rfb.elements[i].commands == 1);
+        }
         umber_autopsy_free(&rfb);
 
         /* Single transmissive material with scoped fallback removed draws zero materials/fills. */
@@ -4115,6 +4182,7 @@ static void test_material_filter_scope_and_rim_cardinality(void) {
         rsingle.glass = UMBER_GLASS_FALLBACK;
         umber_autopsy_report rs = {0};
         assert(umber_autopsy_run(g, t, &sf_cap, &rsingle, &rs, why, sizeof why) == 1);
+        assert(rs.full.commands == 1);
         assert(rs.full.kind_instances[UMBER_STAT_MATERIAL] == 0 && rs.full.kind_instances[UMBER_STAT_FILL] == 0);
         assert(rs.full.lenses == 0 && rs.full.lens_fallbacks == 1);
         umber_autopsy_free(&rs);
@@ -4253,6 +4321,119 @@ static void test_material_filter_scope_and_rim_cardinality(void) {
     umber_close(g);
     umber_backend_close(&m->base);
     puts("test_material_filter_scope_and_rim_cardinality OK");
+}
+
+static void assert_element_row(const umber_autopsy_report *r, uint32_t element, uint32_t expected_cmds) {
+    for (uint32_t i = 0; i < r->element_count; i++) {
+        if (r->elements[i].element == element) {
+            assert(r->elements[i].commands == expected_cmds);
+            return;
+        }
+    }
+    assert(!"expected element row missing from report");
+}
+
+static void test_material_sentinel_element_limit(void) {
+    char why[256] = "";
+    mock_backend *m = calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->base.ops = &MOCK_OPS;
+    m->gpu_timed = true;
+    umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&m->base, 400, 220, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    umber_material mat = umber_default_material();
+    mat.transmission = 0.8f;
+    umber_material_placement pl = umber_default_placement(0);
+    pl.fallbacks = 1;
+    umber_command cmds[UMBER_MAX_ELEMENTS + 1];
+    cmds[0] = (umber_command){.kind = UMBER_MATERIAL, .element = 1, .x = 4, .y = 4, .w = 8, .h = 8};
+    for (uint32_t i = 1; i <= UMBER_MAX_ELEMENTS; i++) {
+        cmds[i] = (umber_command){
+            .kind = UMBER_FILL,
+            .element = i == 1 ? 900u : i,
+            .x = (float)((i % 32u) * 12u),
+            .y = (float)((i / 32u) * 12u),
+            .w = 8,
+            .h = 8,
+            .colour = RGBA(50, 70, 90, 255),
+        };
+    }
+    umber_frame fr = {
+        .commands = cmds,
+        .count = UMBER_MAX_ELEMENTS + 1,
+        .materials = &mat,
+        .material_count = 1,
+        .placements = &pl,
+        .placement_count = 1,
+    };
+    umber_capture cap = {.width = 400, .height = 220, .frames = &fr, .frame_count = 1};
+    uint32_t drop = 900;
+    for (int mode = 0; mode < 3; mode++) {
+        umber_autopsy_options opts = {
+            .rounds = 1,
+            .warmup = 0,
+            .warmup_disabled = true,
+            .no_primitives = true,
+            .top_elements = UMBER_MAX_ELEMENTS,
+            .glass = mode == 0 ? UMBER_GLASS_FALLBACK : UMBER_GLASS_FULL,
+            .material_ablation = mode == 1 ? UMBER_ABLATE_FORCE_FALLBACK : 0u,
+            .filter = {.without_elements = &drop, .without_element_count = 1},
+        };
+        umber_autopsy_report r = {0};
+        assert(umber_autopsy_run(g, t, &cap, &opts, &r, why, sizeof why) == 1);
+        assert(!r.elements_truncated);
+        assert(r.element_count == UMBER_MAX_ELEMENTS);
+        assert(r.full.commands == UMBER_MAX_ELEMENTS);
+        assert(r.full.kind_instances[UMBER_STAT_FILL] == UMBER_MAX_ELEMENTS - 1);
+        assert_element_row(&r, 1, 1);
+        assert_element_row(&r, UMBER_MAX_ELEMENTS, 1);
+        umber_autopsy_free(&r);
+    }
+
+    /* Lens-row overflow: >UMBER_MAX_LENS_ROWS transmissive materials with sentinels under fallback. */
+    enum { OVER_MATS = UMBER_MAX_LENS_ROWS + 4 };
+    umber_material_placement over_pls[OVER_MATS];
+    umber_command over_cmds[OVER_MATS * 2];
+    for (uint32_t i = 0; i < OVER_MATS; i++) {
+        over_pls[i] = umber_default_placement(0);
+        over_pls[i].fallbacks = 1;
+        over_cmds[i * 2] =
+            (umber_command){.kind = UMBER_MATERIAL, .element = i + 1, .x = 4, .y = 4, .w = 8, .h = 8, .ref = i};
+        over_cmds[i * 2 + 1] = (umber_command){
+            .kind = UMBER_FILL, .element = 900, .x = 4, .y = 4, .w = 8, .h = 8, .colour = RGBA(10, 20, 30, 255)};
+    }
+    umber_frame over_fr = {
+        .commands = over_cmds,
+        .count = OVER_MATS * 2,
+        .materials = &mat,
+        .material_count = 1,
+        .placements = over_pls,
+        .placement_count = OVER_MATS,
+    };
+    umber_capture over_cap = {.width = 400, .height = 220, .frames = &over_fr, .frame_count = 1};
+    umber_autopsy_options over_opts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .top_elements = OVER_MATS,
+        .glass = UMBER_GLASS_FALLBACK,
+        .filter = {.without_elements = &drop, .without_element_count = 1},
+    };
+    umber_autopsy_report over_r = {0};
+    assert(umber_autopsy_run(g, t, &over_cap, &over_opts, &over_r, why, sizeof why) == 1);
+    assert(!over_r.elements_truncated && over_r.element_count == OVER_MATS);
+    assert(over_r.full.commands == OVER_MATS);
+    assert_element_row(&over_r, 1, 1);
+    assert_element_row(&over_r, OVER_MATS, 1);
+    umber_autopsy_free(&over_r);
+
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&m->base);
+    puts("test_material_sentinel_element_limit OK");
 }
 
 static char *replace_all_substr(const char *src, const char *needle, const char *repl) {
@@ -4490,6 +4671,53 @@ static void test_material_bytes_json_and_vulkan(const char *font_path) {
     umber_autopsy_free(&vk_base);
     umber_autopsy_free(&vk_norim);
 
+    /* 6. Vulkan forced-fallback capacity test: synthetic sentinel preserves all 512 element slots. */
+    umber_material lim_mat = umber_default_material();
+    lim_mat.transmission = 0.8f;
+    umber_material_placement lim_pl = umber_default_placement(0);
+    lim_pl.fallbacks = 1;
+    umber_command lim_cmds[UMBER_MAX_ELEMENTS + 1];
+    lim_cmds[0] = (umber_command){.kind = UMBER_MATERIAL, .element = 1, .x = 4, .y = 4, .w = 8, .h = 8};
+    for (uint32_t i = 1; i <= UMBER_MAX_ELEMENTS; i++) {
+        lim_cmds[i] = (umber_command){
+            .kind = UMBER_FILL,
+            .element = i == 1 ? 900u : i,
+            .x = (float)((i % 32u) * 12u),
+            .y = (float)((i / 32u) * 12u),
+            .w = 8,
+            .h = 8,
+            .colour = RGBA(50, 70, 90, 255),
+        };
+    }
+    umber_frame lim_fr = {
+        .commands = lim_cmds,
+        .count = UMBER_MAX_ELEMENTS + 1,
+        .clear = RGBA(10, 14, 22, 255),
+        .materials = &lim_mat,
+        .material_count = 1,
+        .placements = &lim_pl,
+        .placement_count = 1,
+    };
+    umber_capture lim_cap = {.width = 400, .height = 220, .frames = &lim_fr, .frame_count = 1};
+    uint32_t lim_drop = 900;
+    umber_autopsy_options lim_opts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .top_elements = UMBER_MAX_ELEMENTS,
+        .material_ablation = UMBER_ABLATE_FORCE_FALLBACK,
+        .filter = {.without_elements = &lim_drop, .without_element_count = 1},
+    };
+    umber_autopsy_report vk_lim = {0};
+    assert(umber_autopsy_run(g, t, &lim_cap, &lim_opts, &vk_lim, why, sizeof why) == 1);
+    assert(!vk_lim.elements_truncated && vk_lim.element_count == UMBER_MAX_ELEMENTS);
+    assert(vk_lim.full.commands == UMBER_MAX_ELEMENTS);
+    assert(vk_lim.full.kind_instances[UMBER_STAT_FILL] == UMBER_MAX_ELEMENTS - 1);
+    assert_element_row(&vk_lim, 1, 1);
+    assert_element_row(&vk_lim, UMBER_MAX_ELEMENTS, 1);
+    umber_autopsy_free(&vk_lim);
+
     uint32_t errs = 0, warns = 0;
     umber_vulkan_validation(b, &errs, &warns);
     assert(errs == 0 && warns == 0);
@@ -4528,6 +4756,7 @@ int main(int argc, char **argv) {
     test_v3_capture_roundtrip_and_negative(argv[1], argv[2]);
     test_material_ablation_rewrite_and_turns();
     test_material_filter_scope_and_rim_cardinality();
+    test_material_sentinel_element_limit();
     test_material_bytes_json_and_vulkan(argv[1]);
     puts("test_autopsy OK");
     return 0;

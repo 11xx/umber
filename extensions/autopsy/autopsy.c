@@ -1923,6 +1923,7 @@ static bool filter_allows(const umber_command *cmd, const umber_autopsy_filter *
 typedef struct filtered_frame {
     umber_command *cmds;
     uint8_t *sentinels;
+    uint32_t sentinel_count;
     umber_lens *lenses;
     umber_material *materials;
     umber_material_placement *placements;
@@ -1990,12 +1991,12 @@ static void mark_kept_commands(const umber_frame *src, const uint8_t *src_sentin
     }
     uint32_t drop_until = 0;
     for (uint32_t k = 0; k < n; k++) {
+        bool direct_drop = keep[k] == 0;
         if (k < drop_until) {
             keep[k] = 0;
             dropped_fb[k] = 1;
-            continue;
         }
-        if (keep[k] != 0) {
+        if (!direct_drop) {
             continue;
         }
         const umber_command *c = &src->commands[k];
@@ -2117,7 +2118,7 @@ static void remap_kept_command(const umber_frame *src, uint32_t k, uint32_t out_
     }
 }
 
-static bool build_filtered_frame_from(const umber_frame *src, const uint8_t *src_sentinels,
+static bool build_filtered_frame_from(const umber_frame *src, const uint8_t *src_sentinels, uint32_t src_sentinel_count,
                                       const umber_autopsy_filter *flt, filtered_frame *dst, uint32_t *removed_out,
                                       uint32_t *direct_out) {
     memset(dst, 0, sizeof *dst);
@@ -2128,6 +2129,7 @@ static bool build_filtered_frame_from(const umber_frame *src, const uint8_t *src
     }
     if (direct == 0) {
         dst->frame = *src;
+        dst->sentinel_count = src_sentinel_count;
         if (removed_out != NULL) {
             *removed_out = 0;
         }
@@ -2175,26 +2177,31 @@ static bool build_filtered_frame_from(const umber_frame *src, const uint8_t *src
         filtered_frame_free(dst);
         return false;
     }
-    uint32_t out_k = 0, out_l = 0, out_p = 0;
+    uint32_t out_k = 0, out_l = 0, out_p = 0, out_sentinels = 0;
     for (uint32_t k = 0; k < n; k++) {
         if (!keep[k]) {
             continue;
         }
         umber_command cmd = src->commands[k];
         remap_kept_command(src, k, out_k, prefix, needs_sentinel[k] != 0, dst, &out_l, &out_p, &cmd);
-        if (dst->sentinels != NULL && src_sentinels != NULL && src_sentinels[k] != 0) {
-            dst->sentinels[out_k] = 1;
+        if (src_sentinels != NULL && src_sentinels[k] != 0) {
+            if (dst->sentinels != NULL) {
+                dst->sentinels[out_k] = 1;
+            }
+            out_sentinels++;
         }
         dst->cmds[out_k++] = cmd;
         if (needs_sentinel[k] != 0) {
             if (dst->sentinels != NULL) {
                 dst->sentinels[out_k] = 1;
             }
-            dst->cmds[out_k++] = (umber_command){.kind = UMBER_FILL};
+            dst->cmds[out_k++] = (umber_command){.kind = UMBER_FILL, .element = cmd.element};
+            out_sentinels++;
         }
     }
     free(flags);
     free(prefix);
+    dst->sentinel_count = out_sentinels;
     dst->frame.commands = dst->cmds;
     dst->frame.count = out_k;
     dst->frame.lenses = dst->lenses;
@@ -2206,7 +2213,7 @@ static bool build_filtered_frame_from(const umber_frame *src, const uint8_t *src
 
 static bool build_filtered_frame(const umber_frame *src, const umber_autopsy_filter *flt, filtered_frame *dst,
                                  uint32_t *removed_out, uint32_t *direct_out) {
-    return build_filtered_frame_from(src, NULL, flt, dst, removed_out, direct_out);
+    return build_filtered_frame_from(src, NULL, 0, flt, dst, removed_out, direct_out);
 }
 
 typedef struct filtered_seq {
@@ -2261,13 +2268,14 @@ static bool build_seq_from(const filtered_seq *base, const umber_autopsy_filter 
     if (filter_is_empty(flt)) {
         for (uint32_t i = 0; i < base->count; i++) {
             out->frames[i].frame = base->frames[i].frame;
+            out->frames[i].sentinel_count = base->frames[i].sentinel_count;
         }
         return true;
     }
     for (uint32_t i = 0; i < base->count; i++) {
         uint32_t rem = 0, direct = 0;
-        if (!build_filtered_frame_from(&base->frames[i].frame, base->frames[i].sentinels, flt, &out->frames[i], &rem,
-                                       &direct)) {
+        if (!build_filtered_frame_from(&base->frames[i].frame, base->frames[i].sentinels,
+                                       base->frames[i].sentinel_count, flt, &out->frames[i], &rem, &direct)) {
             seq_free(out);
             return false;
         }
@@ -2676,8 +2684,9 @@ static void accumulate_viewport_counters(seq_counters *counters, const umber_rec
     }
 }
 
-static void accumulate_seq_counters(seq_counters *counters, const umber_record *rec) {
-    u128_add(&counters->commands, rec->commands);
+static void accumulate_seq_counters(seq_counters *counters, const umber_record *rec, uint32_t sentinels) {
+    uint32_t cmds = rec->commands > sentinels ? rec->commands - sentinels : 0u;
+    u128_add(&counters->commands, cmds);
     u128_add(&counters->instances, rec->instances);
     u128_add(&counters->draws, rec->draws);
     u128_add(&counters->pipeline_binds, rec->pipeline_binds);
@@ -2755,7 +2764,8 @@ static bool measure_seq(umber *g, umber_target *target, const filtered_seq *seq,
             }
         }
         if (counters != NULL) {
-            accumulate_seq_counters(counters, rec);
+            uint32_t sentinels = empty_floor ? 0u : seq->frames[f].sentinel_count;
+            accumulate_seq_counters(counters, rec, sentinels);
         }
     }
     sample->gpu_valid = all_gpu;
@@ -2874,8 +2884,123 @@ static void probe_frame_main_and_px(const umber_record *rec, double *main_ns_out
     *px_out = u128_to_double(frame_px);
 }
 
-static bool probe_elements(umber *g, umber_target *target, const filtered_seq *full_seq, umber_record *rec,
-                           elem_probe **out_arr, uint32_t *out_count, bool *truncated_out, char *why, size_t why_size) {
+static bool cmd_visible_in_clip(const umber_frame *fr, const umber_command *c) {
+    if (!isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || !(c->w > 0.0f && c->h > 0.0f)) {
+        return false;
+    }
+    float x0 = c->x - 1.0f, y0 = c->y - 1.0f;
+    float x1 = c->x + c->w + 1.0f, y1 = c->y + c->h + 1.0f;
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) {
+        return false;
+    }
+    float clip[4] = {-1e9f, -1e9f, 1e9f, 1e9f};
+    if (c->clip > 0 && c->clip <= fr->clip_count) {
+        const int32_t *cr = &fr->clips[4 * (c->clip - 1)];
+        clip[0] = (float)cr[0];
+        clip[1] = (float)cr[1];
+        clip[2] = (float)((int64_t)cr[0] + (int64_t)cr[2]);
+        clip[3] = (float)((int64_t)cr[1] + (int64_t)cr[3]);
+    }
+    return fminf(x1, clip[2]) > fmaxf(x0, clip[0]) && fminf(y1, clip[3]) > fmaxf(y0, clip[1]);
+}
+
+static bool cmd_fallback_scope(const umber_frame *fr, const umber_command *c, uint32_t *fb_out, uint32_t *backdrop_out,
+                               bool *transmissive_out, bool *pos_opacity_out) {
+    if (c->kind == UMBER_LENS) {
+        if (c->ref >= fr->lens_count) {
+            return false;
+        }
+        const umber_lens *l = &fr->lenses[c->ref];
+        *fb_out = l->fallbacks;
+        *backdrop_out = l->backdrop;
+        *transmissive_out = true;
+        *pos_opacity_out = isfinite(l->opacity) && l->opacity > 0.0f;
+        return true;
+    }
+    if (c->kind == UMBER_MATERIAL) {
+        if (c->ref >= fr->placement_count || fr->placements[c->ref].material >= fr->material_count) {
+            return false;
+        }
+        const umber_material_placement *p = &fr->placements[c->ref];
+        *fb_out = p->fallbacks;
+        *backdrop_out = p->backdrop;
+        *transmissive_out = material_transmissive(&fr->materials[p->material]);
+        *pos_opacity_out = isfinite(p->opacity) && p->opacity > 0.0f;
+        return true;
+    }
+    return false;
+}
+
+static void collect_executed_sentinels(const filtered_frame *ff, const umber_record *rec, umber_glass glass,
+                                       uint32_t sub[UMBER_MAX_ELEMENTS]) {
+    memset(sub, 0, UMBER_MAX_ELEMENTS * sizeof *sub);
+    if (ff->sentinel_count == 0 || ff->sentinels == NULL) {
+        return;
+    }
+    const umber_frame *fr = &ff->frame;
+    bool lens_overflow = rec->lens_row_count == UMBER_MAX_LENS_ROWS;
+    uint32_t last_row_cmd = rec->lens_row_count > 0 ? rec->lens_rows[rec->lens_row_count - 1].command : 0;
+    bool saw_no_backdrops = false;
+    uint32_t recorded_glass = 0;
+    for (uint32_t i = 0; i < rec->lens_row_count; i++) {
+        if (rec->lens_rows[i].outcome == UMBER_LENS_GLASS) {
+            recorded_glass++;
+        } else if (rec->lens_rows[i].outcome == UMBER_LENS_NO_BACKDROPS) {
+            saw_no_backdrops = true;
+        }
+    }
+    bool glass_off = glass == UMBER_GLASS_FALLBACK || saw_no_backdrops;
+    bool all_glass_recorded = recorded_glass >= rec->lenses;
+    uint32_t ri = 0, skip = 0;
+    for (uint32_t k = 0; k < fr->count; k++) {
+        if (k < skip) {
+            continue;
+        }
+        const umber_command *c = &fr->commands[k];
+        if (ff->sentinels[k] != 0) {
+            if (c->element != 0) {
+                for (uint32_t e = 0; e < rec->element_count; e++) {
+                    if (rec->elements[e].element == c->element) {
+                        sub[e]++;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        uint32_t fb = 0, backdrop = 0;
+        bool transmissive = false, pos_opacity = false;
+        if (!cmd_fallback_scope(fr, c, &fb, &backdrop, &transmissive, &pos_opacity)) {
+            continue;
+        }
+        bool skips = false;
+        if (!transmissive) {
+            skips = pos_opacity;
+        } else {
+            while (ri < rec->lens_row_count && rec->lens_rows[ri].command < k) {
+                ri++;
+            }
+            if (ri < rec->lens_row_count && rec->lens_rows[ri].command == k) {
+                uint32_t out = rec->lens_rows[ri++].outcome;
+                skips = out == UMBER_LENS_GLASS || (out == UMBER_LENS_UNSEEN && pos_opacity);
+            } else if (lens_overflow && (rec->lens_row_count == 0 || k > last_row_cmd)) {
+                skips = pos_opacity && !glass_off &&
+                        (!cmd_visible_in_clip(fr, c) || (!all_glass_recorded && backdrop <= k));
+            }
+        }
+        if (skips && fb > 0) {
+            uint32_t left = fr->count - (k + 1);
+            uint32_t end = k + 1 + (fb < left ? fb : left);
+            if (end > skip) {
+                skip = end;
+            }
+        }
+    }
+}
+
+static bool probe_elements(umber *g, umber_target *target, const filtered_seq *full_seq, umber_glass glass,
+                           umber_record *rec, elem_probe **out_arr, uint32_t *out_count, bool *truncated_out, char *why,
+                           size_t why_size) {
     elem_probe *arr = NULL;
     uint32_t count = 0, cap = 0;
     *truncated_out = false;
@@ -2891,6 +3016,8 @@ static bool probe_elements(umber *g, umber_target *target, const filtered_seq *f
             set_why(why, why_size, "probe frame %u draw was skipped by the backend", f);
             return false;
         }
+        uint32_t sent_sub[UMBER_MAX_ELEMENTS];
+        collect_executed_sentinels(&full_seq->frames[f], rec, glass, sent_sub);
         double frame_main_ns = 0.0, frame_px = 0.0;
         probe_frame_main_and_px(rec, &frame_main_ns, &frame_px);
         for (uint32_t e = 0; e < rec->element_count; e++) {
@@ -2905,7 +3032,8 @@ static bool probe_elements(umber *g, umber_target *target, const filtered_seq *f
                 return false;
             }
             ep->measured = true;
-            u128_add(&ep->commands_sum, ec->commands);
+            uint32_t cmds = ec->commands > sent_sub[e] ? ec->commands - sent_sub[e] : 0u;
+            u128_add(&ep->commands_sum, cmds);
             u128_add(&ep->instances_sum, ec->instances);
             u128_add(&ep->glyphs_sum, ec->glyphs);
             u128_add(&ep->pixels_sum, ec->pixels);
@@ -3552,8 +3680,8 @@ static bool slots_run_phases(slot_state *st, uint32_t count, char *why, size_t w
     for (uint32_t i = 0; i < count; i++) {
         umber_glass_mode(st[i].core, st[i].opts.glass);
         if (!st[i].opts.no_elements &&
-            !probe_elements(st[i].core, st[i].target, &st[i].full_seq, st[i].rec, &st[i].elems, &st[i].elem_total,
-                            &st[i].elements_truncated, why, why_size)) {
+            !probe_elements(st[i].core, st[i].target, &st[i].full_seq, st[i].opts.glass, st[i].rec, &st[i].elems,
+                            &st[i].elem_total, &st[i].elements_truncated, why, why_size)) {
             return false;
         }
         if (!build_ablation_variants(&st[i].opts, &st[i].full_seq, st[i].elems, st[i].elem_total, st[i].opts.rounds,
