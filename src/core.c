@@ -24,7 +24,13 @@ enum {
     OCCLUDER_LIMIT = 32,
     MAX_GPU_MATERIALS = 1u << 24,
     COMPAT_LEGACY_940F6864 = 0x1Fu,
+    UMBER_INST_FOLD_EMPTY = 32u,
 };
+
+_Static_assert((UMBER_INST_FOLD_EMPTY &
+                (UMBER_COLOUR_GLYPH | UMBER_TURNED | UMBER_INST_FORCE_FALLBACK | UMBER_INST_GLASS)) == 0 &&
+                   UMBER_INST_FOLD_EMPTY < (1u << 8),
+               "UMBER_INST_FOLD_EMPTY must occupy an unused low flag bit in meta[3]");
 
 typedef enum intake_status {
     INTAKE_FAILED = -1,
@@ -1403,6 +1409,105 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     return true;
 }
 
+static bool folded_row_feasible_f64(double y, double cy, double hx, double hy, const float radii[4], double fold,
+                                    double waist, double span) {
+    double w = 0.0;
+    double dt = (y - fold) / span;
+    if (fabs(dt) < 1.0) {
+        double omt2 = 1.0 - dt * dt;
+        w = waist * omt2 * omt2;
+    }
+    double ly = y - cy;
+    double ay = fabs(ly);
+    if (ay > hy - w) {
+        return false;
+    }
+    double min_h = fmin(hx, hy);
+    double r_l = fmin(fmax((double)(ly < 0.0 ? radii[0] : radii[3]), 0.0), min_h);
+    double r_r = fmin(fmax((double)(ly < 0.0 ? radii[1] : radii[2]), 0.0), min_h);
+    bool ok_l = ay <= hy - r_l ? (hx >= w) : (r_l - w >= ay - (hy - r_l));
+    bool ok_r = ay <= hy - r_r ? (hx >= w) : (r_r - w >= ay - (hy - r_r));
+    return ok_l || ok_r;
+}
+
+static double folded_peak_t_f64(double span, double waist) {
+    double target = span / (4.0 * waist);
+    const double t_mid = 0.5773502691896258;
+    const double g_max = 0.3849001794597505;
+    if (!(target > 0.0 && target < g_max)) {
+        return 1.0;
+    }
+    double lo = t_mid;
+    double hi = 1.0;
+    for (int i = 0; i < 52; i++) {
+        double mid = 0.5 * (lo + hi);
+        double g = mid * (1.0 - mid * mid);
+        if (g > target) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0.5 * (lo + hi);
+}
+
+/* True if no row in [cy - hy, cy + hy] has non-empty folded horizontal extent in IEEE double. */
+static bool folded_shape_empty_f64(const umber_command *c, float fold_f, float waist_f, float span_f) {
+    double cy = (double)(c->y + 0.5f * c->h);
+    double hx = (double)(0.5f * c->w);
+    double hy = (double)(0.5f * c->h);
+    double fold = (double)fold_f;
+    double waist = (double)waist_f;
+    double span = (double)span_f;
+    if (!isfinite(cy) || !isfinite(hx) || !isfinite(hy) || !(hx > 0.0) || !(hy > 0.0)) {
+        return false;
+    }
+    double y_lo = cy - hy;
+    double y_hi = cy + hy;
+    double min_h = fmin(hx, hy);
+    double t_peak = folded_peak_t_f64(span, waist);
+    double t_width = 1.0;
+    if (waist > hx && hx >= 0.0) {
+        double inner = 1.0 - sqrt(hx / waist);
+        t_width = inner > 0.0 ? sqrt(inner) : 0.0;
+    }
+    double sh_y = hy > hx ? hy - hx : 0.0;
+    double crit[18] = {
+        cy,
+        y_lo,
+        y_hi,
+        cy - sh_y,
+        cy + sh_y,
+        fold,
+        fold - span,
+        fold + span,
+        fold - span * t_peak,
+        fold + span * t_peak,
+        fold - span * t_width,
+        fold + span * t_width,
+        fold - span * 0.5773502691896258,
+        fold + span * 0.5773502691896258,
+        cy - (hy - fmin(fmax((double)c->radii[0], 0.0), min_h)),
+        cy - (hy - fmin(fmax((double)c->radii[1], 0.0), min_h)),
+        cy + (hy - fmin(fmax((double)c->radii[2], 0.0), min_h)),
+        cy + (hy - fmin(fmax((double)c->radii[3], 0.0), min_h)),
+    };
+    for (int k = 0; k < 18; k++) {
+        double y = crit[k];
+        if (isfinite(y) && y >= y_lo && y <= y_hi &&
+            folded_row_feasible_f64(y, cy, hx, hy, c->radii, fold, waist, span)) {
+            return false;
+        }
+    }
+    for (int k = 0; k <= 24; k++) {
+        double y = y_lo + (y_hi - y_lo) * ((double)k / 24.0);
+        if (folded_row_feasible_f64(y, cy, hx, hy, c->radii, fold, waist, span)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
                                    const umber_frame *frame, const planned *lenses, uint32_t *skip, const turn *turned,
                                    bool *failed) {
@@ -1461,10 +1566,11 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
         return false;
     }
     bool folded = placement_folded(p);
+    bool fold_empty = folded && folded_shape_empty_f64(c, p->fold, p->waist, p->span);
     i->meta[0] = UMBER_I_MATERIAL;
     i->meta[1] = has_take ? l : 0u;
-    i->meta[3] =
-        (mat_idx << 8) | (has_take ? UMBER_INST_GLASS : 0u) | (force_fallback ? UMBER_INST_FORCE_FALLBACK : 0u);
+    i->meta[3] = (mat_idx << 8) | (has_take ? UMBER_INST_GLASS : 0u) |
+                 (force_fallback ? UMBER_INST_FORCE_FALLBACK : 0u) | (fold_empty ? UMBER_INST_FOLD_EMPTY : 0u);
     i->c0[0] = folded ? p->fold : 0.0f;
     i->c0[1] = folded ? p->waist : 0.0f;
     i->c0[2] = folded ? fmaxf(p->span, 1e-35f) : 1.0f;

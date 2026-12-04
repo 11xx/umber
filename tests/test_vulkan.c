@@ -3771,7 +3771,7 @@ static void test_material_geometry_and_bulge(void) {
     assert(umber_draw(g, st, &tiny_fr, rec) && umber_finish(g, rec) && umber_target_read(st, sbuf, 64 * 64 * 4));
     assert(abs((int)px(sbuf, 64, 32, 16)[0] - 204) <= 1 && abs((int)px(sbuf, 64, 32, 16)[2] - 153) <= 1);
 
-    /* Folded exterior AA parity (shallow, steep, narrow, distant closure, empty, subnormal span, occlusion). */
+    /* Folded exterior AA parity (shallow, steep, narrow, distant closure, near-tangent, empty, subnormal, occlusion). */
     enum { RW = 64, RH = 64, RBYTES = RW * RH * 4 };
     uint8_t *rbg = malloc(RBYTES);
     uint8_t *ract = malloc(RBYTES);
@@ -3805,6 +3805,9 @@ static void test_material_geometry_and_bulge(void) {
         {8.0f, 16.25f, 1000.0f, 4.0f, {0}, false, 15, 19, 0},
         {8.25f, 16.5f, FLT_MAX, FLT_MAX, {3, 5, 1, 4}, false, 15, 19, 0},
         {8.25f, 16.5f, 5.0f, FLT_TRUE_MIN, {3, 5, 1, 4}, false, 9, 16, 128},
+        {8.25f, -0x1.6478c6p+5f, 0x1.5a4552p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, 15, 21, 0},
+        {8.25f, -0x1.6478c6p+5f, 0x1.5a4558p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, 18, 22, 111},
+        {8.25f, -0x1.6478c6p+5f, 0x1.5a458p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, -1, -1, 0},
     };
     for (size_t i = 0; i < sizeof fold_cases / sizeof *fold_cases; i++) {
         umber_command fshape = {.kind = UMBER_MATERIAL, .x = fold_cases[i].x, .y = 4, .w = 16, .h = 24, .element = 2};

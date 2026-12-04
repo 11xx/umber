@@ -17,7 +17,7 @@ struct Instance {
 };
 
 static const uint FILL = 1, GRADIENT = 2, BORDER = 3, ARC = 4, SHADOW = 5, IMAGE = 6, GLYPH = 7, LENS = 8, MATERIAL = 9;
-static const uint COLOUR_GLYPH = 1, TURNED = 4, INST_FORCE_FALLBACK = 8, INST_GLASS = 16;
+static const uint COLOUR_GLYPH = 1, TURNED = 4, INST_FORCE_FALLBACK = 8, INST_GLASS = 16, INST_FOLD_EMPTY = 32;
 
 struct GpuMaterial {
     float4 base_colour;
@@ -489,47 +489,158 @@ void rounded_box_grad(float2 local, float2 half_size, float4 radii, out float ou
     }
 }
 
+#ifdef UMBER_WGSL
+#define DD_PRECISE
+#else
+#define DD_PRECISE precise
+#endif
+
+// Double-float (hi + lo, ~48-bit mantissa) helpers for near-tangent folded silhouettes.
+float2 dd_from(float a) {
+    return float2(a, 0.0);
+}
+
+float2 dd_quick_two_sum(float a, float b) {
+    DD_PRECISE float s = a + b;
+    DD_PRECISE float e = b - (s - a);
+    return float2(s, e);
+}
+
+float2 dd_two_sum(float a, float b) {
+    DD_PRECISE float s = a + b;
+    DD_PRECISE float bb = s - a;
+    DD_PRECISE float e = (a - (s - bb)) + (b - bb);
+    return float2(s, e);
+}
+
+float2 dd_two_prod(float a, float b) {
+    DD_PRECISE float p = a * b;
+    DD_PRECISE float e = fma(a, b, -p);
+    return float2(p, e);
+}
+
+float2 dd_add(float2 a, float2 b) {
+    float2 s = dd_two_sum(a.x, b.x);
+    float2 t = dd_two_sum(a.y, b.y);
+    DD_PRECISE float c = s.y + t.x;
+    float2 v = dd_quick_two_sum(s.x, c);
+    DD_PRECISE float w = t.y + v.y;
+    return dd_quick_two_sum(v.x, w);
+}
+
+float2 dd_sub(float2 a, float2 b) {
+    return dd_add(a, float2(-b.x, -b.y));
+}
+
+float2 dd_mul(float2 a, float2 b) {
+    float2 p = dd_two_prod(a.x, b.x);
+    DD_PRECISE float e = fma(a.x, b.y, a.y * b.x);
+    DD_PRECISE float pe = p.y + e;
+    return dd_quick_two_sum(p.x, pe);
+}
+
+float2 dd_div(float2 a, float2 b) {
+    DD_PRECISE float q1 = a.x / b.x;
+    float2 r = dd_sub(a, dd_mul(dd_from(q1), b));
+    DD_PRECISE float q2 = r.x / b.x;
+    r = dd_sub(r, dd_mul(dd_from(q2), b));
+    DD_PRECISE float q3 = r.x / b.x;
+    return dd_add(dd_quick_two_sum(q1, q2), dd_from(q3));
+}
+
+bool dd_ge_zero(float2 a) {
+    return a.x > 0.0 || (a.x == 0.0 && a.y >= 0.0);
+}
+
+bool dd_gt_zero(float2 a) {
+    return a.x > 0.0 || (a.x == 0.0 && a.y > 0.0);
+}
+
+bool dd_fold_safe(float y, float4 fold_info) {
+    return max(max(abs(y), abs(fold_info.x)), max(fold_info.y, fold_info.z)) <= 1e15 && fold_info.z >= 1e-15;
+}
+
+float2 dd_fold_waist(float y, float4 fold_info) {
+    float2 df = dd_sub(dd_from(y), dd_from(fold_info.x));
+    float2 adf = df.x < 0.0 || (df.x == 0.0 && df.y < 0.0) ? float2(-df.x, -df.y) : df;
+    if (dd_ge_zero(dd_sub(adf, dd_from(fold_info.z)))) {
+        return float2(0.0);
+    }
+    float2 dt = dd_div(df, dd_from(fold_info.z));
+    float2 omt2 = dd_sub(dd_from(1.0), dd_mul(dt, dt));
+    return dd_mul(dd_from(fold_info.y), dd_mul(omt2, omt2));
+}
+
+float folded_side_ext_dd(float2 ay_dd, float half_x, float half_y, float r_s, float2 w_dd) {
+    float2 qy_dd = dd_sub(ay_dd, dd_sub(dd_from(half_y), dd_from(r_s)));
+    if (!dd_gt_zero(qy_dd)) {
+        float2 slack = dd_sub(dd_from(half_x), w_dd);
+        return dd_ge_zero(slack) ? max(slack.x, 0.0) : -1.0;
+    }
+    float2 rw_dd = dd_sub(dd_from(r_s), w_dd);
+    float2 slack = dd_sub(rw_dd, qy_dd);
+    if (!dd_ge_zero(slack)) {
+        return -1.0;
+    }
+    float2 sum_dd = dd_add(rw_dd, qy_dd);
+    float rem = max(slack.x, 0.0) * max(sum_dd.x, 0.0);
+    return (half_x - r_s) + sqrt(rem);
+}
+
 // Horizontal distance from pixel (px, py) to the folded rounded box slice at row y.
 float folded_row_dist(float px, float py, float y, float2 centre, float2 half_size, float4 radii, float4 fold_info) {
-    float w = 0.0;
-    float df = y - fold_info.x;
-    if (abs(df) < fold_info.z) {
-        float dt = df / fold_info.z;
-        float omt2 = 1.0 - dt * dt;
-        w = fold_info.y * omt2 * omt2;
-    }
-    float ly = y - centre.y;
-    float ay = abs(ly);
-    if (ay > half_size.y - w) {
-        return 1e9;
-    }
     float min_h = min(half_size.x, half_size.y);
-    float r_l = clamp(ly < 0.0 ? radii.x : radii.w, 0.0, min_h);
-    float r_r = clamp(ly < 0.0 ? radii.y : radii.z, 0.0, min_h);
     float ext_l = -1.0;
-    if (ay <= half_size.y - r_l) {
-        if (half_size.x >= w) {
-            ext_l = half_size.x - w;
-        }
-    } else {
-        float qy = ay - (half_size.y - r_l);
-        float rw = r_l - w;
-        if (rw >= qy) {
-            float rem = rw * rw - qy * qy;
-            ext_l = (half_size.x - r_l) + sqrt(max(rem, 0.0));
-        }
-    }
     float ext_r = -1.0;
-    if (ay <= half_size.y - r_r) {
-        if (half_size.x >= w) {
-            ext_r = half_size.x - w;
+    bool use_dd = dd_fold_safe(y, fold_info) && max(max(abs(centre.y), half_size.y), half_size.x) <= 1e15;
+    if (use_dd) {
+        float2 w_dd = dd_fold_waist(y, fold_info);
+        float2 ly_dd = dd_sub(dd_from(y), dd_from(centre.y));
+        bool neg_ly = ly_dd.x < 0.0 || (ly_dd.x == 0.0 && ly_dd.y < 0.0);
+        float2 ay_dd = neg_ly ? float2(-ly_dd.x, -ly_dd.y) : ly_dd;
+        if (!dd_ge_zero(dd_sub(dd_sub(dd_from(half_size.y), ay_dd), w_dd))) {
+            return 1e9;
         }
+        float r_l = clamp(neg_ly ? radii.x : radii.w, 0.0, min_h);
+        float r_r = clamp(neg_ly ? radii.y : radii.z, 0.0, min_h);
+        ext_l = folded_side_ext_dd(ay_dd, half_size.x, half_size.y, r_l, w_dd);
+        ext_r = folded_side_ext_dd(ay_dd, half_size.x, half_size.y, r_r, w_dd);
     } else {
-        float qy = ay - (half_size.y - r_r);
-        float rw = r_r - w;
-        if (rw >= qy) {
-            float rem = rw * rw - qy * qy;
-            ext_r = (half_size.x - r_r) + sqrt(max(rem, 0.0));
+        float w = 0.0;
+        float df = y - fold_info.x;
+        if (abs(df) < fold_info.z) {
+            float dt = df / fold_info.z;
+            float omt2 = 1.0 - dt * dt;
+            w = fold_info.y * omt2 * omt2;
+        }
+        float ly = y - centre.y;
+        float ay = abs(ly);
+        if (ay > half_size.y - w) {
+            return 1e9;
+        }
+        float r_l = clamp(ly < 0.0 ? radii.x : radii.w, 0.0, min_h);
+        float r_r = clamp(ly < 0.0 ? radii.y : radii.z, 0.0, min_h);
+        if (ay <= half_size.y - r_l) {
+            if (half_size.x >= w) {
+                ext_l = half_size.x - w;
+            }
+        } else {
+            float qy = ay - (half_size.y - r_l);
+            float rw = r_l - w;
+            if (rw >= qy) {
+                ext_l = (half_size.x - r_l) + sqrt(max((rw - qy) * (rw + qy), 0.0));
+            }
+        }
+        if (ay <= half_size.y - r_r) {
+            if (half_size.x >= w) {
+                ext_r = half_size.x - w;
+            }
+        } else {
+            float qy = ay - (half_size.y - r_r);
+            float rw = r_r - w;
+            if (rw >= qy) {
+                ext_r = (half_size.x - r_r) + sqrt(max((rw - qy) * (rw + qy), 0.0));
+            }
         }
     }
     float lx = px - centre.x;
@@ -542,32 +653,46 @@ float folded_row_dist(float px, float py, float y, float2 centre, float2 half_si
         float dxr = lx < 0.0 ? -lx : (lx > ext_r ? lx - ext_r : 0.0);
         dx = min(dx, dxr);
     }
-    if (dx >= 1e8) {
-        return 1e9;
-    }
-    return length(float2(dx, y - py));
+    return dx >= 1e8 ? 1e9 : length(float2(dx, y - py));
 }
 
-// Stationary root t in [1/sqrt(3), 1] where |dw/dy| = 1 for narrow feasible folded islands.
-float folded_peak_t(float span, float waist) {
-    float target = span / (4.0 * waist);
-    const float t_mid = 0.57735027;
-    const float g_max = 0.38490018;
-    if (!(target > 0.0 && target < g_max)) {
-        return 1.0;
+// Stationary root t in [1/sqrt(3), 1] where |dw/dy| = 1 in double-float precision.
+float2 folded_peak_t_dd(float span, float waist) {
+    const float2 t_mid = float2(0.577350259, 1.03624167e-8);
+    const float2 g_max = float2(0.384900182, -3.02582981e-9);
+    if (!(max(span, waist) <= 1e15 && min(span, waist) >= 1e-15)) {
+        float target = span / (4.0 * waist);
+        if (!(target > 0.0 && target < 0.38490018)) {
+            return dd_from(1.0);
+        }
+        float lo = 0.57735027;
+        float hi = 1.0;
+        for (int i = 0; i < 20; i++) {
+            float mid = 0.5 * (lo + hi);
+            if (mid * (1.0 - mid * mid) > target) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return dd_from(0.5 * (lo + hi));
     }
-    float lo = t_mid;
-    float hi = 1.0;
-    for (int i = 0; i < 20; i++) {
-        float mid = 0.5 * (lo + hi);
-        float g = mid * (1.0 - mid * mid);
-        if (g > target) {
+    float2 target = dd_div(dd_from(span), dd_from(4.0 * waist));
+    if (!dd_gt_zero(target) || !dd_gt_zero(dd_sub(g_max, target))) {
+        return dd_from(1.0);
+    }
+    float2 lo = t_mid;
+    float2 hi = dd_from(1.0);
+    for (int i = 0; i < 40; i++) {
+        float2 mid = 0.5 * dd_add(lo, hi);
+        float2 g = dd_mul(mid, dd_sub(dd_from(1.0), dd_mul(mid, mid)));
+        if (dd_gt_zero(dd_sub(g, target))) {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    return 0.5 * (lo + hi);
+    return 0.5 * dd_add(lo, hi);
 }
 
 // Golden-section refinement of folded_row_dist across a single y bracket [a, b].
@@ -584,37 +709,46 @@ float folded_refine_bracket(float a, float b, float fa, float fb, float px, floa
     float best = min(min(fa, fb), min(fc, fd));
     for (int it = 0; it < 16; it++) {
         bool go_left = fc < fd || (fc >= 1e8 && fd >= 1e8 && fa < fb);
+        float y_next;
         if (go_left) {
             b = d;
             fb = fd;
             d = c;
             fd = fc;
             c = b - inv_phi * (b - a);
-            fc = folded_row_dist(px, py, c, centre, half_size, radii, fold_info);
-            best = min(best, fc);
+            y_next = c;
         } else {
             a = c;
             fa = fc;
             c = d;
             fc = fd;
             d = a + inv_phi * (b - a);
-            fd = folded_row_dist(px, py, d, centre, half_size, radii, fold_info);
-            best = min(best, fd);
+            y_next = d;
         }
+        float f_next = folded_row_dist(px, py, y_next, centre, half_size, radii, fold_info);
+        if (go_left) {
+            fc = f_next;
+        } else {
+            fd = f_next;
+        }
+        best = min(best, f_next);
     }
     return best;
 }
 
-// Exact exterior Euclidean distance to the folded outline within the 1-px AA strip [py - 0.5, py + 0.5].
-float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 radii, float4 fold_info) {
-    float lo = max(centre.y - half_size.y, p.y - 0.5);
-    float hi = min(centre.y + half_size.y, p.y + 0.5);
-    if (hi < lo) {
-        return 1e9;
-    }
+// Critical y rows for exact exterior search over [lo, hi].
+void folded_build_crit(float2 p, float lo, float hi, float2 centre, float2 half_size, float4 radii, float4 fold_info,
+                       out float crit[21]) {
     float min_h = min(half_size.x, half_size.y);
     float4 r = clamp(radii, float4(0.0), float4(min_h));
-    float t_peak = folded_peak_t(fold_info.z, fold_info.y);
+    float2 t_peak = folded_peak_t_dd(fold_info.z, fold_info.y);
+    float peak_lo = fold_info.x - fold_info.z * t_peak.x;
+    float peak_hi = fold_info.x + fold_info.z * t_peak.x;
+    if (max(abs(fold_info.x), fold_info.z) <= 1e15 && fold_info.z >= 1e-15) {
+        float2 span_tp = dd_mul(dd_from(fold_info.z), t_peak);
+        peak_lo = dd_sub(dd_from(fold_info.x), span_tp).x;
+        peak_hi = dd_add(dd_from(fold_info.x), span_tp).x;
+    }
     float t_width = 1.0;
     if (fold_info.y > half_size.x && half_size.x >= 0.0) {
         float inner = 1.0 - sqrt(half_size.x / fold_info.y);
@@ -627,7 +761,6 @@ float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 
         t_dx0 = inner > 0.0 ? sqrt(inner) : 0.0;
     }
     float sh_y = half_size.y > half_size.x ? half_size.y - half_size.x : 0.0;
-    float crit[21];
     crit[0] = p.y;
     crit[1] = centre.y;
     crit[2] = centre.y - sh_y;
@@ -637,8 +770,8 @@ float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 
     crit[6] = fold_info.x + fold_info.z;
     crit[7] = fold_info.x - fold_info.z * 0.57735027;
     crit[8] = fold_info.x + fold_info.z * 0.57735027;
-    crit[9] = fold_info.x - fold_info.z * t_peak;
-    crit[10] = fold_info.x + fold_info.z * t_peak;
+    crit[9] = peak_lo;
+    crit[10] = peak_hi;
     crit[11] = fold_info.x - fold_info.z * t_width;
     crit[12] = fold_info.x + fold_info.z * t_width;
     crit[13] = fold_info.x - fold_info.z * t_dx0;
@@ -649,25 +782,40 @@ float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 
     crit[18] = centre.y + (half_size.y - r.w);
     crit[19] = lo;
     crit[20] = hi;
+}
 
+float folded_refine_around(float best_y, float best_d, float left_y, float right_y, float2 p, float2 centre,
+                           float2 half_size, float4 radii, float4 fold_info) {
+    float best = best_d;
+    for (int side = 0; side < 2; side++) {
+        float ya = side == 0 ? left_y : best_y;
+        float yb = side == 0 ? best_y : right_y;
+        if (ya < yb) {
+            float y_end = side == 0 ? left_y : right_y;
+            float f_end = folded_row_dist(p.x, p.y, y_end, centre, half_size, radii, fold_info);
+            float fa = side == 0 ? f_end : best_d;
+            float fb = side == 0 ? best_d : f_end;
+            best = min(best, folded_refine_bracket(ya, yb, fa, fb, p.x, p.y, centre, half_size, radii, fold_info));
+        }
+    }
+    return best;
+}
+
+// Exact exterior Euclidean distance to the folded outline within the 1-px AA strip [py - 0.5, py + 0.5].
+float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 radii, float4 fold_info) {
+    float lo = max(centre.y - half_size.y, p.y - 0.5);
+    float hi = min(centre.y + half_size.y, p.y + 0.5);
+    if (hi < lo) {
+        return 1e9;
+    }
+    float crit[21];
+    folded_build_crit(p, lo, hi, centre, half_size, radii, fold_info, crit);
     float best_lo_d = 1e9;
     float best_lo_y = lo;
     float best_hi_d = 1e9;
     float best_hi_y = hi;
-    for (int k = 0; k <= 16; k++) {
-        float y = lo + (hi - lo) * (float(k) / 16.0);
-        float d = folded_row_dist(p.x, p.y, y, centre, half_size, radii, fold_info);
-        if (y <= fold_info.x && d < best_lo_d) {
-            best_lo_d = d;
-            best_lo_y = y;
-        }
-        if (y >= fold_info.x && d < best_hi_d) {
-            best_hi_d = d;
-            best_hi_y = y;
-        }
-    }
-    for (int k = 0; k < 21; k++) {
-        float y = crit[k];
+    for (int k = 0; k < 38; k++) {
+        float y = k <= 16 ? lo + (hi - lo) * (float(k) / 16.0) : crit[k - 17];
         if (y >= lo && y <= hi) {
             float d = folded_row_dist(p.x, p.y, y, centre, half_size, radii, fold_info);
             if (y <= fold_info.x && d < best_lo_d) {
@@ -681,124 +829,48 @@ float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 
         }
     }
     float best = min(best_lo_d, best_hi_d);
+    if (fold_info.z < 1e-15 && half_size.y > fold_info.z && abs(p.y - fold_info.x) < fold_info.z &&
+        fold_info.x >= lo && fold_info.x <= hi) {
+        float dx = folded_row_dist(p.x, fold_info.x, fold_info.x, centre, half_size, radii, float4(0.0, 0.0, 1.0, 0.0));
+        if (dx < 1e8) {
+            best = min(best, length(float2(dx, fold_info.z - abs(p.y - fold_info.x))));
+        }
+    }
     float left_lo = lo;
     float right_lo = hi;
     float left_hi = lo;
     float right_hi = hi;
-    for (int k = 0; k <= 16; k++) {
-        float y = lo + (hi - lo) * (float(k) / 16.0);
-        if (y < best_lo_y && y > left_lo) {
-            left_lo = y;
-        }
-        if (y > best_lo_y && y < right_lo) {
-            right_lo = y;
-        }
-        if (y < best_hi_y && y > left_hi) {
-            left_hi = y;
-        }
-        if (y > best_hi_y && y < right_hi) {
-            right_hi = y;
-        }
-    }
-    for (int k = 0; k < 21; k++) {
-        float y = crit[k];
+    for (int k = 0; k < 38; k++) {
+        float y = k <= 16 ? lo + (hi - lo) * (float(k) / 16.0) : crit[k - 17];
         if (y >= lo && y <= hi) {
-            if (y < best_lo_y && y > left_lo) {
-                left_lo = y;
-            }
-            if (y > best_lo_y && y < right_lo) {
-                right_lo = y;
-            }
-            if (y < best_hi_y && y > left_hi) {
-                left_hi = y;
-            }
-            if (y > best_hi_y && y < right_hi) {
-                right_hi = y;
-            }
+            left_lo = y < best_lo_y && y > left_lo ? y : left_lo;
+            right_lo = y > best_lo_y && y < right_lo ? y : right_lo;
+            left_hi = y < best_hi_y && y > left_hi ? y : left_hi;
+            right_hi = y > best_hi_y && y < right_hi ? y : right_hi;
         }
     }
-    if (best_lo_d < 1e8) {
-        if (left_lo < best_lo_y) {
-            float fl = folded_row_dist(p.x, p.y, left_lo, centre, half_size, radii, fold_info);
-            best = min(best, folded_refine_bracket(left_lo, best_lo_y, fl, best_lo_d, p.x, p.y, centre, half_size,
-                                                   radii, fold_info));
-        }
-        if (best_lo_y < right_lo) {
-            float fr = folded_row_dist(p.x, p.y, right_lo, centre, half_size, radii, fold_info);
-            best = min(best, folded_refine_bracket(best_lo_y, right_lo, best_lo_d, fr, p.x, p.y, centre, half_size,
-                                                   radii, fold_info));
-        }
-    }
-    if (best_hi_d < 1e8 && best_hi_y != best_lo_y) {
-        if (left_hi < best_hi_y) {
-            float fl = folded_row_dist(p.x, p.y, left_hi, centre, half_size, radii, fold_info);
-            best = min(best, folded_refine_bracket(left_hi, best_hi_y, fl, best_hi_d, p.x, p.y, centre, half_size,
-                                                   radii, fold_info));
-        }
-        if (best_hi_y < right_hi) {
-            float fr = folded_row_dist(p.x, p.y, right_hi, centre, half_size, radii, fold_info);
-            best = min(best, folded_refine_bracket(best_hi_y, right_hi, best_hi_d, fr, p.x, p.y, centre, half_size,
-                                                   radii, fold_info));
+    for (int s = 0; s < 2; s++) {
+        bool run_s = s == 0 ? (best_lo_d < 1e8) : (best_hi_d < 1e8 && best_hi_y != best_lo_y);
+        if (run_s) {
+            float by = s == 0 ? best_lo_y : best_hi_y;
+            float bd = s == 0 ? best_lo_d : best_hi_d;
+            float ly = s == 0 ? left_lo : left_hi;
+            float ry = s == 0 ? right_lo : right_hi;
+            best = min(best, folded_refine_around(by, bd, ly, ry, p, centre, half_size, radii, fold_info));
         }
     }
     return best;
 }
 
-// True if any row in [cy - hy, cy + hy] has non-empty folded horizontal extent.
-bool folded_any_row_feasible(float2 centre, float2 half_size, float4 radii, float4 fold_info) {
-    float y_lo = centre.y - half_size.y;
-    float y_hi = centre.y + half_size.y;
-    float min_h = min(half_size.x, half_size.y);
-    float4 r = clamp(radii, float4(0.0), float4(min_h));
-    float t_peak = folded_peak_t(fold_info.z, fold_info.y);
-    float t_width = 1.0;
-    if (fold_info.y > half_size.x && half_size.x >= 0.0) {
-        float inner = 1.0 - sqrt(half_size.x / fold_info.y);
-        t_width = inner > 0.0 ? sqrt(inner) : 0.0;
-    }
-    float sh_y = half_size.y > half_size.x ? half_size.y - half_size.x : 0.0;
-    float crit[18];
-    crit[0] = y_lo;
-    crit[1] = y_hi;
-    crit[2] = centre.y;
-    crit[3] = centre.y - sh_y;
-    crit[4] = centre.y + sh_y;
-    crit[5] = centre.y - (half_size.y - r.x);
-    crit[6] = centre.y - (half_size.y - r.y);
-    crit[7] = centre.y + (half_size.y - r.z);
-    crit[8] = centre.y + (half_size.y - r.w);
-    crit[9] = fold_info.x;
-    crit[10] = fold_info.x - fold_info.z;
-    crit[11] = fold_info.x + fold_info.z;
-    crit[12] = fold_info.x - fold_info.z * 0.57735027;
-    crit[13] = fold_info.x + fold_info.z * 0.57735027;
-    crit[14] = fold_info.x - fold_info.z * t_peak;
-    crit[15] = fold_info.x + fold_info.z * t_peak;
-    crit[16] = fold_info.x - fold_info.z * t_width;
-    crit[17] = fold_info.x + fold_info.z * t_width;
-    for (int k = 0; k < 18; k++) {
-        float y = crit[k];
-        if (y >= y_lo && y <= y_hi &&
-            folded_row_dist(centre.x, y, y, centre, half_size, radii, fold_info) < 1e8) {
-            return true;
-        }
-    }
-    for (int k = 0; k <= 16; k++) {
-        float y = y_lo + (y_hi - y_lo) * (float(k) / 16.0);
-        if (folded_row_dist(centre.x, y, y, centre, half_size, radii, fold_info) < 1e8) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // Analytic folded outline distance and outward unit gradient.
 void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size, float4 radii, float4 fold_info,
-                         bool exact_exterior, out float out_d, out float2 out_unit, out float out_has_grad) {
+                         bool exact_exterior, bool fold_empty, out float out_d, out float2 out_unit,
+                         out float out_has_grad) {
     float d_box;
     float2 g;
     rounded_box_grad(local, half_size, radii, d_box, g);
     float d_fold = d_box;
+    bool d_fold_pos = d_box > 0.0;
     bool has_fold = fold_info.y > 0.0 && fold_info.z > 0.0;
     bool huge_gy = false;
     float huge_sign = 0.0;
@@ -807,7 +879,14 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
         if (abs(df) < fold_info.z) {
             float t = df / fold_info.z;
             float omt2 = 1.0 - t * t;
-            d_fold += fold_info.y * omt2 * omt2;
+            if (dd_fold_safe(p.y, fold_info) && abs(d_box) <= 1e15) {
+                float2 d_fold_dd = dd_add(dd_from(d_box), dd_fold_waist(p.y, fold_info));
+                d_fold = d_fold_dd.x;
+                d_fold_pos = dd_gt_zero(d_fold_dd);
+            } else {
+                d_fold += fold_info.y * omt2 * omt2;
+                d_fold_pos = d_fold > 0.0;
+            }
             float k = -t * omt2;
             if (k != 0.0) {
                 float wz = fold_info.z >= 1e18 ? (fold_info.y / fold_info.z) * (4.0 * abs(k)) : 0.0;
@@ -836,16 +915,12 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
             out_has_grad = 1.0;
         }
     }
-    if (has_fold && d_fold > 0.0) {
-        if (!exact_exterior || d_box >= 0.5) {
+    if (has_fold && d_fold_pos) {
+        if (!exact_exterior || d_box >= 0.5 || fold_empty) {
             out_d = max(d_norm, d_box);
         } else {
             float d_ext = folded_exterior_dist_aa(p, centre, half_size, radii, fold_info);
-            if (d_ext < 1e8) {
-                out_d = d_ext;
-            } else {
-                out_d = folded_any_row_feasible(centre, half_size, radii, fold_info) ? 1.0 : max(d_norm, d_box);
-            }
+            out_d = d_ext < 1e8 ? d_ext : 1.0;
         }
     } else {
         out_d = d_norm;
@@ -942,7 +1017,7 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
     float2 n_unit;
     float has_grad;
     if (fold_info.y > 0.0 && fold_info.z > 0.0) {
-        folded_outline_grad(local, centre, p, half_size, r_opt, fold_info, false, d_rim, n_unit, has_grad);
+        folded_outline_grad(local, centre, p, half_size, r_opt, fold_info, false, false, d_rim, n_unit, has_grad);
     } else {
         float2 g_rim;
         rounded_box_grad(local, half_size, r_opt, d_rim, g_rim);
@@ -992,7 +1067,8 @@ float4 material_opaque_main(Out input) : SV_Target {
         } else {
             float2 dummy_u;
             float dummy_h;
-            folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, true, d, dummy_u, dummy_h);
+            bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
+            folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, true, fold_empty, d, dummy_u, dummy_h);
         }
         cover = clamp(0.5 - d, 0.0, 1.0);
     } else {
@@ -1008,13 +1084,45 @@ float4 material_opaque_main(Out input) : SV_Target {
     return float4(rgb * a, a);
 }
 
+// Sample a transmissive material's blurred backdrop with optional 8-tap inward scatter.
+float3 sample_material_backdrop(Instance i, float2 q, float2 smear) {
+    float4 region = i.p1;
+#ifdef UMBER_VK_PAGED
+    float3 c = page_0.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0).rgb;
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += page_0.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0).rgb;
+        }
+        c /= 8.0;
+    }
+#elif defined(UMBER_WGSL)
+    uint slot = find_page(i.meta.y + frame.lens_base);
+    float3 c = sample_page(slot, (q - region.xy) / region.zw).rgb;
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += sample_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+        }
+        c /= 8.0;
+    }
+#else
+    uint t = i.meta.y + frame.lens_base;
+    float3 c = sample_texture(t, (q - region.xy) / region.zw).rgb;
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+        }
+        c /= 8.0;
+    }
+#endif
+    return c;
+}
+
 // Dedicated transmissive material entry point (legacy compat or corrected rim/dome geometry).
 [shader("fragment")]
 float4 material_glass_main(Out input) : SV_Target {
     Instance i = instances[input.index];
     GpuMaterial m = materials[i.meta.w >> 8];
     float2 p = input.position.xy;
-    float4 region = i.p1;
     float opacity = i.c0.w;
     float dither = studio.meta.x == 0xffffffffu ? 0.0 : i.p0.x;
     float vivid = m.grade.z;
@@ -1080,7 +1188,8 @@ float4 material_glass_main(Out input) : SV_Target {
         if (i.c0.y > 0.0 && i.c0.z > 0.0) {
             float2 dummy_u;
             float dummy_h;
-            folded_outline_grad(local, centre, p, half_size, r_true, i.c0, true, d, dummy_u, dummy_h);
+            bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
+            folded_outline_grad(local, centre, p, half_size, r_true, i.c0, true, fold_empty, d, dummy_u, dummy_h);
         } else {
             d = rounded_box(local, half_size, r_true);
         }
@@ -1091,33 +1200,7 @@ float4 material_glass_main(Out input) : SV_Target {
         float2 disp_dome = eval_dome_disp(asfloat(m.meta.z), local, p.y, half_size, rho0, i.c0);
         q = p + m.optics.y * disp_rim + disp_dome;
     }
-#ifdef UMBER_VK_PAGED
-    float3 c = page_0.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0).rgb;
-    if (dot(smear, smear) > 0.0) {
-        for (int s = 1; s < 8; s++) {
-            c += page_0.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0).rgb;
-        }
-        c /= 8.0;
-    }
-#elif defined(UMBER_WGSL)
-    uint slot = find_page(i.meta.y + frame.lens_base);
-    float3 c = sample_page(slot, (q - region.xy) / region.zw).rgb;
-    if (dot(smear, smear) > 0.0) {
-        for (int s = 1; s < 8; s++) {
-            c += sample_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
-        }
-        c /= 8.0;
-    }
-#else
-    uint t = i.meta.y + frame.lens_base;
-    float3 c = sample_texture(t, (q - region.xy) / region.zw).rgb;
-    if (dot(smear, smear) > 0.0) {
-        for (int s = 1; s < 8; s++) {
-            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
-        }
-        c /= 8.0;
-    }
-#endif
+    float3 c = sample_material_backdrop(i, q, smear);
     float grey = dot(c, float3(0.213, 0.715, 0.072));
     c = clamp(grey + (c - grey) * (1.0 + vivid), 0.0, 1.0);
     c = lerp(c, m.tint.rgb, m.tint.a);
