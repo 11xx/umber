@@ -129,6 +129,148 @@ static float folded_outline_raw(const umber_ref_placement *place, const float ra
     return d;
 }
 
+static double folded_row_dist(double px, double py, double y, double cx, double cy, double hx, double hy,
+                              const float radii[4], double fold, double waist, double span) {
+    double w = 0.0;
+    double dt = (y - fold) / span;
+    if (fabs(dt) < 1.0) {
+        double omt2 = 1.0 - dt * dt;
+        w = waist * omt2 * omt2;
+    }
+    double ly = y - cy;
+    double ay = fabs(ly);
+    if (ay > hy - w) {
+        return 1e9;
+    }
+    double min_h = fmin(hx, hy);
+    double r_l = fmin(fmax((double)(ly < 0.0 ? radii[0] : radii[3]), 0.0), min_h);
+    double r_r = fmin(fmax((double)(ly < 0.0 ? radii[1] : radii[2]), 0.0), min_h);
+    double ext_l = -1.0;
+    if (ay <= hy - r_l) {
+        if (hx >= w) {
+            ext_l = hx - w;
+        }
+    } else {
+        double qy = ay - (hy - r_l);
+        double rw = r_l - w;
+        if (rw >= qy) {
+            double rem = rw * rw - qy * qy;
+            ext_l = (hx - r_l) + sqrt(rem > 0.0 ? rem : 0.0);
+        }
+    }
+    double ext_r = -1.0;
+    if (ay <= hy - r_r) {
+        if (hx >= w) {
+            ext_r = hx - w;
+        }
+    } else {
+        double qy = ay - (hy - r_r);
+        double rw = r_r - w;
+        if (rw >= qy) {
+            double rem = rw * rw - qy * qy;
+            ext_r = (hx - r_r) + sqrt(rem > 0.0 ? rem : 0.0);
+        }
+    }
+    double lx = px - cx;
+    double dx = 1e9;
+    if (ext_l >= 0.0) {
+        double dxl = lx < -ext_l ? -ext_l - lx : (lx > 0.0 ? lx : 0.0);
+        if (dxl < dx) {
+            dx = dxl;
+        }
+    }
+    if (ext_r >= 0.0) {
+        double dxr = lx < 0.0 ? -lx : (lx > ext_r ? lx - ext_r : 0.0);
+        if (dxr < dx) {
+            dx = dxr;
+        }
+    }
+    if (dx >= 1e8) {
+        return 1e9;
+    }
+    return hypot(dx, y - py);
+}
+
+static double folded_exterior_dist(double px, double py, double cx, double cy, double hx, double hy,
+                                   const float radii[4], double fold, double waist, double span) {
+    double lo = py - 0.5;
+    double hi = py + 0.5;
+    double ys[44];
+    int n = 0;
+    for (int i = 0; i <= 32; i++) {
+        ys[n++] = lo + (double)i / 32.0;
+    }
+    double min_h = fmin(hx, hy);
+    double crit[9] = {
+        fold,
+        fold - span,
+        fold + span,
+        cy - hy,
+        cy + hy,
+        cy - (hy - fmin(fmax((double)radii[0], 0.0), min_h)),
+        cy - (hy - fmin(fmax((double)radii[1], 0.0), min_h)),
+        cy + (hy - fmin(fmax((double)radii[2], 0.0), min_h)),
+        cy + (hy - fmin(fmax((double)radii[3], 0.0), min_h)),
+    };
+    for (int i = 0; i < 9; i++) {
+        if (isfinite(crit[i]) && crit[i] >= lo && crit[i] <= hi) {
+            ys[n++] = crit[i];
+        }
+    }
+    for (int i = 1; i < n; i++) {
+        double key = ys[i];
+        int j = i - 1;
+        while (j >= 0 && ys[j] > key) {
+            ys[j + 1] = ys[j];
+            j--;
+        }
+        ys[j + 1] = key;
+    }
+    double best = 1e9;
+    int best_idx = 0;
+    for (int i = 0; i < n; i++) {
+        double d = folded_row_dist(px, py, ys[i], cx, cy, hx, hy, radii, fold, waist, span);
+        if (d < best) {
+            best = d;
+            best_idx = i;
+        }
+    }
+    int left_i = best_idx > 0 ? best_idx - 1 : 0;
+    int right_i = best_idx + 1 < n ? best_idx + 1 : n - 1;
+    for (int seg = left_i; seg < right_i; seg++) {
+        double a = ys[seg];
+        double b = ys[seg + 1];
+        if (b - a <= 1e-12) {
+            continue;
+        }
+        const double inv_phi = 0.6180339887498949;
+        double c = b - inv_phi * (b - a);
+        double d = a + inv_phi * (b - a);
+        double fc = folded_row_dist(px, py, c, cx, cy, hx, hy, radii, fold, waist, span);
+        double fd = folded_row_dist(px, py, d, cx, cy, hx, hy, radii, fold, waist, span);
+        for (int it = 0; it < 20; it++) {
+            if (fc < fd) {
+                b = d;
+                d = c;
+                fd = fc;
+                c = b - inv_phi * (b - a);
+                fc = folded_row_dist(px, py, c, cx, cy, hx, hy, radii, fold, waist, span);
+            } else {
+                a = c;
+                c = d;
+                fc = fd;
+                d = a + inv_phi * (b - a);
+                fd = folded_row_dist(px, py, d, cx, cy, hx, hy, radii, fold, waist, span);
+            }
+        }
+        double fm = fmin(fc, fd);
+        if (fm < best) {
+            best = fm;
+        }
+    }
+    return best;
+}
+
 static void folded_outline_eval(const umber_ref_placement *place, const float radii[4], float px, float py,
                                 bool legacy_fd, float *out_d, float out_g[2], float *out_n) {
     if (legacy_fd) {
@@ -144,14 +286,17 @@ static void folded_outline_eval(const umber_ref_placement *place, const float ra
     }
     float cx = place->box[0] + 0.5f * place->box[2];
     float cy = place->box[1] + 0.5f * place->box[3];
+    float hx = 0.5f * place->box[2];
+    float hy = 0.5f * place->box[3];
     float d_box = 0.0f;
     float g[2] = {0.0f, 0.0f};
-    rounded_box_grad(px - cx, py - cy, 0.5f * place->box[2], 0.5f * place->box[3], radii, &d_box, g);
+    rounded_box_grad(px - cx, py - cy, hx, hy, radii, &d_box, g);
     double gx = (double)g[0];
     double gy = (double)g[1];
     double d_fold = (double)d_box;
     double d_lower = (double)d_box;
-    if (place->waist > 0.0f && place->span > 0.0f) {
+    bool has_fold = place->waist > 0.0f && place->span > 0.0f;
+    if (has_fold) {
         double dt = ((double)py - (double)place->fold) / (double)place->span;
         if (fabs(dt) < 1.0) {
             double omt2 = 1.0 - dt * dt;
@@ -183,6 +328,11 @@ static void folded_outline_eval(const umber_ref_placement *place, const float ra
         }
     }
     double d_out = d_fold > 0.0 ? fmax(d_norm, d_lower) : d_norm;
+    if (has_fold && d_fold > 0.0 && d_box < 0.5f && d_lower < 0.5) {
+        double d_ext = folded_exterior_dist((double)px, (double)py, (double)cx, (double)cy, (double)hx, (double)hy,
+                                            radii, (double)place->fold, (double)place->waist, (double)place->span);
+        d_out = d_ext < 0.5 ? d_ext : fmax(d_out, 0.5);
+    }
     *out_d = isfinite(d_out) ? (float)d_out : (float)d_lower;
     out_g[0] = (float)ugx;
     out_g[1] = (float)ugy;
@@ -1232,11 +1382,10 @@ static void composite_emission_glow(uint8_t *dst, int w, int h, const umber_ref_
     if (em_col[0] + em_col[1] + em_col[2] <= 0.0f) {
         return;
     }
-    bool linear = mat->frost_space == UMBER_REF_FROST_LINEAR;
     float em_base[3] = {
-        linear ? srgb_to_linear(em_col[0]) : em_col[0],
-        linear ? srgb_to_linear(em_col[1]) : em_col[1],
-        linear ? srgb_to_linear(em_col[2]) : em_col[2],
+        srgb_to_linear(em_col[0]),
+        srgb_to_linear(em_col[1]),
+        srgb_to_linear(em_col[2]),
     };
     float denom = mat->emission_glow * 0.5f * REF_SQRT2;
     float cx = place->box[0] + 0.5f * place->box[2];
@@ -1263,7 +1412,7 @@ static void composite_emission_glow(uint8_t *dst, int w, int h, const umber_ref_
             float glow_peak = 0.0f;
             for (int c = 0; c < 3; c++) {
                 glow_val[c] = em_base[c] * scale;
-                glow_srgb[c] = linear ? linear_to_srgb(glow_val[c]) : clampf(glow_val[c], 0.0f, 1.0f);
+                glow_srgb[c] = linear_to_srgb(glow_val[c]);
                 if (glow_srgb[c] > glow_peak) {
                     glow_peak = glow_srgb[c];
                 }
@@ -1278,7 +1427,7 @@ static void composite_emission_glow(uint8_t *dst, int w, int h, const umber_ref_
             px[3] = to_u8(out_a);
             for (int c = 0; c < 3; c++) {
                 float dst_c = (float)px[c] / 255.0f;
-                float out_c = linear ? linear_to_srgb(srgb_to_linear(dst_c) + glow_val[c]) : dst_c + glow_srgb[c];
+                float out_c = linear_to_srgb(srgb_to_linear(dst_c) + glow_val[c]);
                 px[c] = to_u8(clampf(out_c, 0.0f, out_a));
             }
         }

@@ -985,6 +985,19 @@ static void test_narrow_fold_silhouette_and_identity(void) {
     umber_ref_height_sample ext_hs = umber_ref_eval_height(&mat, &ext_place, 48.5f, 32.5f);
     assert(isfinite(ext_hs.sdf) && ext_hs.sdf >= 0.5f && ext_hs.coverage == 0.0f);
 
+    /* Tight circular-disk exterior witness: fold=31.15625 misses the half-pixel disk around (48.5, 32.5). */
+    ext_place.fold = 31.15625f;
+    umber_ref_height_sample disk_hs = umber_ref_eval_height(&mat, &ext_place, 48.5f, 32.5f);
+    assert(isfinite(disk_hs.sdf) && disk_hs.sdf >= 0.5f && disk_hs.coverage == 0.0f);
+    memset(dst, 0, sz);
+    umber_ref_material opaque_fold = umber_ref_default_material();
+    opaque_fold.ior = 1.0f;
+    opaque_fold.studio_gain = 0.0f;
+    opaque_fold.dither = 0.0f;
+    assert(umber_ref_composite_rgba8(dst, W, H, NULL, &opaque_fold, NULL, &ext_place, false) == 1);
+    const uint8_t *disk_px = &dst[(size_t)(32 * W + 48) * 4];
+    assert(disk_px[0] == 0 && disk_px[1] == 0 && disk_px[2] == 0 && disk_px[3] == 0);
+
     /* Extreme small-span witness: box={16,-24,32,48}, fold=0, waist=15, span=1e-38 at (47.5, 5e-39). */
     umber_ref_material rim_mat = mat;
     rim_mat.rim_band = 8.0f;
@@ -1646,6 +1659,20 @@ static void test_emission_glow_premul_and_fold(void) {
     assert(umber_ref_composite_rgba8(opaque_dst, W, H, NULL, &rmat, NULL, &rplace, false) == 1);
     const uint8_t *gr_px = &opaque_dst[(size_t)(32 * W + 49) * 4];
     assert(abs((int)gr_px[0] - 199) <= 2 && gr_px[1] == 128 && gr_px[2] == 128 && gr_px[3] == 255);
+
+    /* Exact frost mode preserves linear-light glow radiance over opaque black and clear targets. */
+    rmat.frost_space = UMBER_REF_FROST_EXACT;
+    memset(opaque_dst, 0, sz);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        opaque_dst[4 * i + 3] = 255;
+    }
+    assert(umber_ref_composite_rgba8(opaque_dst, W, H, NULL, &rmat, NULL, &rplace, false) == 1);
+    const uint8_t *ex_op = &opaque_dst[(size_t)(32 * W + 49) * 4];
+    assert(abs((int)ex_op[0] - 160) <= 1 && ex_op[1] == 0 && ex_op[2] == 0 && ex_op[3] == 255);
+    memset(clear_dst, 0, sz);
+    assert(umber_ref_composite_rgba8(clear_dst, W, H, NULL, &rmat, NULL, &rplace, false) == 1);
+    const uint8_t *ex_cl = &clear_dst[(size_t)(32 * W + 49) * 4];
+    assert(abs((int)ex_cl[0] - 160) <= 1 && ex_cl[1] == 0 && ex_cl[2] == 0 && ex_cl[3] >= ex_cl[0]);
     free(opaque_dst);
     free(clear_dst);
 
