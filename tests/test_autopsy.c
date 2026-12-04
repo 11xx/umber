@@ -1141,6 +1141,13 @@ typedef struct mock_backend {
     float last_fill_cos;
     float last_fill_sin;
     bool saw_fill_turned;
+    bool capture_materials;
+    uint32_t captured_mat_count;
+    umber_gpu_material captured_mats[8];
+    bool saw_material_turned;
+    bool saw_material_unturned;
+    bool saw_material_glass;
+    uint64_t mock_material_bytes;
     char error[128];
 } mock_backend;
 
@@ -1204,6 +1211,15 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
     uint32_t draws = 0;
     if (plan->instance_count > 0) {
         m->saw_fill_turned = false;
+        m->saw_material_turned = false;
+        m->saw_material_unturned = false;
+        m->saw_material_glass = false;
+    }
+    if (m->capture_materials && plan->instance_count > 0) {
+        m->captured_mat_count = plan->has_materials ? (plan->material_count < 8 ? plan->material_count : 8) : 0;
+        if (m->captured_mat_count > 0) {
+            memcpy(m->captured_mats, plan->materials, m->captured_mat_count * sizeof *m->captured_mats);
+        }
     }
     bool has_fill = false, has_shadow = false;
     for (uint32_t i = 0; i < plan->instance_count; i++) {
@@ -1221,6 +1237,17 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
             has_shadow = true;
             gpu += 7000u;
             cpu += 400u;
+        } else if (k == UMBER_I_MATERIAL) {
+            gpu += 5000u;
+            cpu += 300u;
+            if ((plan->instances[i].meta[3] & UMBER_TURNED) != 0) {
+                m->saw_material_turned = true;
+            } else {
+                m->saw_material_unturned = true;
+            }
+            if ((plan->instances[i].meta[3] & UMBER_INST_GLASS) != 0) {
+                m->saw_material_glass = true;
+            }
         }
     }
     if (m->paired_script && t == m->watch_target) {
@@ -1268,6 +1295,10 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
     rec->draws = draws;
     rec->pipeline_binds = draws;
     rec->descriptor_binds = draws;
+    if (m->mock_material_bytes > 0 && plan->has_materials) {
+        rec->material_bytes = m->mock_material_bytes;
+        rec->bytes_uploaded += m->mock_material_bytes;
+    }
     rec->cpu_ns[UMBER_SPAN_INTAKE] = 0;
     rec->cpu_ns[UMBER_SPAN_BATCH] = 0;
     rec->cpu_ns[UMBER_SPAN_RECORD] = cpu;
@@ -3332,6 +3363,841 @@ static void test_paired_cycles_and_long_clock_path(const char *dir) {
     puts("test_paired_cycles_and_long_clock_path OK");
 }
 
+static uint32_t get_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool material_eq_exact(const umber_material *a, const umber_material *b) {
+    return memcmp(a->base_colour, b->base_colour, sizeof a->base_colour) == 0 && a->metallic == b->metallic &&
+           a->roughness == b->roughness && memcmp(a->emission, b->emission, sizeof a->emission) == 0 &&
+           a->emission_glow == b->emission_glow && a->transmission == b->transmission && a->frost == b->frost &&
+           a->frost_space == b->frost_space && a->refraction == b->refraction && a->ior == b->ior &&
+           memcmp(a->absorption, b->absorption, sizeof a->absorption) == 0 && a->rim_band == b->rim_band &&
+           a->rim_curve == b->rim_curve && a->edge_gain == b->edge_gain && a->rim_scatter == b->rim_scatter &&
+           a->vivid == b->vivid && memcmp(a->tint, b->tint, sizeof a->tint) == 0 &&
+           a->light_anchor == b->light_anchor &&
+           memcmp(a->rim_light_colour, b->rim_light_colour, sizeof a->rim_light_colour) == 0 &&
+           memcmp(a->rim_light_colour2, b->rim_light_colour2, sizeof a->rim_light_colour2) == 0 &&
+           a->rim_light_width == b->rim_light_width && a->rim_light_angle == b->rim_light_angle &&
+           a->rim_light_tail == b->rim_light_tail && a->studio_gain == b->studio_gain && a->elevation == b->elevation &&
+           a->bulge == b->bulge && memcmp(a->fallback_colour, b->fallback_colour, sizeof a->fallback_colour) == 0 &&
+           a->flags == b->flags;
+}
+
+static bool placement_eq_exact(const umber_material_placement *a, const umber_material_placement *b) {
+    return a->material == b->material && a->backdrop == b->backdrop && a->fallbacks == b->fallbacks &&
+           a->flags == b->flags && a->opacity == b->opacity && a->fold == b->fold && a->waist == b->waist &&
+           a->span == b->span && memcmp(a->tint, b->tint, sizeof a->tint) == 0 &&
+           memcmp(a->rim_light_colour, b->rim_light_colour, sizeof a->rim_light_colour) == 0 &&
+           memcmp(a->rim_light_colour2, b->rim_light_colour2, sizeof a->rim_light_colour2) == 0 &&
+           a->rim_light_angle == b->rim_light_angle;
+}
+
+static bool studio_eq_exact(const umber_studio *a, const umber_studio *b) {
+    if (a->light_count != b->light_count) {
+        return false;
+    }
+    for (int i = 0; i < UMBER_MAX_STUDIO_LIGHTS; i++) {
+        if (memcmp(a->lights[i].dir, b->lights[i].dir, sizeof a->lights[i].dir) != 0 ||
+            memcmp(a->lights[i].right, b->lights[i].right, sizeof a->lights[i].right) != 0 ||
+            a->lights[i].half_angle_x != b->lights[i].half_angle_x ||
+            a->lights[i].half_angle_y != b->lights[i].half_angle_y ||
+            memcmp(a->lights[i].radiance, b->lights[i].radiance, sizeof a->lights[i].radiance) != 0) {
+            return false;
+        }
+    }
+    return memcmp(a->ambient_zenith, b->ambient_zenith, sizeof a->ambient_zenith) == 0 &&
+           memcmp(a->ambient_horizon, b->ambient_horizon, sizeof a->ambient_horizon) == 0 &&
+           memcmp(a->ambient_nadir, b->ambient_nadir, sizeof a->ambient_nadir) == 0 &&
+           memcmp(a->shadow_dir, b->shadow_dir, sizeof a->shadow_dir) == 0 &&
+           a->shadow_blur_scale == b->shadow_blur_scale && a->shadow_alpha == b->shadow_alpha;
+}
+
+static void test_v3_capture_roundtrip_and_negative(const char *font_path, const char *dir) {
+    char path[512], bad_path[512], why[256] = "";
+    snprintf(path, sizeof path, "%s/v3_roundtrip.umbf", dir);
+    snprintf(bad_path, sizeof bad_path, "%s/v3_bad.umbf", dir);
+
+    uint8_t img2[4 * 4 * 4], img5[4 * 4 * 4];
+    fill_img(img2, 4, 4, 10, 120, 220);
+    fill_img(img5, 4, 4, 220, 110, 30);
+    umber_capture_image imgs[2] = {
+        {.ref = 5, .width = 4, .height = 4, .rgba = img5},
+        {.ref = 2, .width = 4, .height = 4, .rgba = img2},
+    };
+    umber_face faces[2] = {
+        {.path = font_path, .weight = 400, .family = 0, .group = 0},
+        {.path = font_path, .weight = 700, .family = 2, .group = 1},
+    };
+    umber_capture_name names[2] = {{10, "mat-opaque"}, {11, "mat-glass"}};
+
+    umber_material mats[2];
+    mats[0] = (umber_material){
+        .base_colour = {0.25f, 0.35f, 0.55f, 0.95f},
+        .metallic = 0.8f,
+        .roughness = 0.22f,
+        .emission = {0.1f, 0.2f, 0.3f, 0.5f},
+        .emission_glow = 4.0f,
+        .transmission = 0.0f,
+        .frost = 0.0f,
+        .frost_space = UMBER_FROST_LINEAR,
+        .refraction = 0.0f,
+        .ior = 1.48f,
+        .absorption = {0.02f, 0.04f, 0.06f, 0.0f},
+        .rim_band = 8.0f,
+        .rim_curve = 0.25f,
+        .edge_gain = 0.3f,
+        .rim_scatter = 1.2f,
+        .vivid = 0.1f,
+        .tint = {0.9f, 0.92f, 0.95f, 0.15f},
+        .light_anchor = UMBER_ANCHOR_ELEMENT,
+        .rim_light_colour = {1.0f, 0.95f, 0.9f, 0.6f},
+        .rim_light_colour2 = {0.7f, 0.8f, 1.0f, 0.35f},
+        .rim_light_width = 2.5f,
+        .rim_light_angle = 135.0f,
+        .rim_light_tail = 0.45f,
+        .studio_gain = 1.25f,
+        .elevation = 8.0f,
+        .bulge = 0.35f,
+        .fallback_colour = {0.2f, 0.25f, 0.35f, 1.0f},
+        .flags = UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT,
+    };
+    mats[1] = (umber_material){
+        .base_colour = {0.95f, 0.98f, 1.0f, 0.15f},
+        .metallic = 0.0f,
+        .roughness = 0.1f,
+        .emission = {0.0f, 0.0f, 0.0f, 0.0f},
+        .emission_glow = 0.0f,
+        .transmission = 0.92f,
+        .frost = 9.0f,
+        .frost_space = UMBER_FROST_EXACT,
+        .refraction = 7.5f,
+        .ior = 1.52f,
+        .absorption = {0.01f, 0.02f, 0.03f, 0.0f},
+        .rim_band = 14.0f,
+        .rim_curve = 0.7f,
+        .edge_gain = 0.4f,
+        .rim_scatter = 1.8f,
+        .vivid = 0.22f,
+        .tint = {0.92f, 0.96f, 1.0f, 0.24f},
+        .light_anchor = UMBER_ANCHOR_SCREEN,
+        .rim_light_colour = {1.0f, 1.0f, 1.0f, 0.7f},
+        .rim_light_colour2 = {0.75f, 0.88f, 1.0f, 0.45f},
+        .rim_light_width = 1.75f,
+        .rim_light_angle = 150.0f,
+        .rim_light_tail = 0.55f,
+        .studio_gain = 1.05f,
+        .elevation = 5.0f,
+        .bulge = 0.42f,
+        .fallback_colour = {0.18f, 0.24f, 0.36f, 0.85f},
+        .flags = UMBER_MATERIAL_FLAG_EXACT,
+    };
+    umber_material_placement pls[2] = {
+        {
+            .material = 0,
+            .backdrop = 0,
+            .fallbacks = 0,
+            .flags = UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE,
+            .opacity = 1.0f,
+            .fold = 0.2f,
+            .waist = 12.0f,
+            .span = 24.0f,
+            .tint = {0.8f, 0.85f, 0.9f, 0.2f},
+            .rim_light_colour = {1.0f, 0.9f, 0.8f, 0.55f},
+            .rim_light_colour2 = {0.6f, 0.7f, 1.0f, 0.3f},
+            .rim_light_angle = 115.0f,
+        },
+        {
+            .material = 1,
+            .backdrop = 3,
+            .fallbacks = 1,
+            .flags = UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE,
+            .opacity = 0.95f,
+            .tint = {0.88f, 0.94f, 1.0f, 0.28f},
+            .rim_light_colour = {1.0f, 1.0f, 1.0f, 0.75f},
+            .rim_light_colour2 = {0.72f, 0.84f, 1.0f, 0.42f},
+            .rim_light_angle = 160.0f,
+        },
+    };
+    umber_studio studio = umber_default_studio();
+    studio.light_count = 3;
+    studio.lights[2] = (umber_material_light){
+        .dir = {0.2f, -0.8f, 0.55f},
+        .right = {0.9f, 0.1f, -0.4f},
+        .half_angle_x = 0.25f,
+        .half_angle_y = 0.18f,
+        .radiance = {0.9f, 0.85f, 1.1f},
+    };
+    studio.ambient_zenith[0] = 0.31f;
+    studio.shadow_blur_scale = 1.75f;
+    studio.shadow_alpha = 0.33f;
+
+    const char *t0 = "Fam2";
+    const char *t1 = "Fam0";
+    umber_command f0_cmds[6] = {
+        {.kind = UMBER_IMAGE, .element = 1, .x = 0, .y = 0, .w = 40, .h = 40, .colour = UINT32_MAX, .ref = 5},
+        {.kind = UMBER_TEXT,
+         .element = 2,
+         .x = 4,
+         .y = 4,
+         .w = 80,
+         .h = 20,
+         .colour = UINT32_MAX,
+         .p = {14.0f, 700.0f, 0.0f},
+         .ref = 2,
+         .length = 4,
+         .text = t0},
+        {.kind = UMBER_MATERIAL, .element = 10, .x = 10, .y = 10, .w = 80, .h = 40, .radii = {8, 8, 8, 8}, .ref = 0},
+        {.kind = UMBER_MATERIAL,
+         .element = 11,
+         .x = 20,
+         .y = 60,
+         .w = 120,
+         .h = 50,
+         .radii = {12, 12, 12, 12},
+         .ref = 1},
+        {.kind = UMBER_FILL, .element = 11, .x = 20, .y = 60, .w = 120, .h = 50, .colour = RGBA(30, 40, 60, 220)},
+        {.kind = UMBER_IMAGE, .element = 1, .x = 140, .y = 0, .w = 20, .h = 20, .colour = UINT32_MAX, .ref = 2},
+    };
+    umber_command f1_cmds[2] = {
+        {.kind = UMBER_TEXT,
+         .element = 2,
+         .x = 4,
+         .y = 4,
+         .w = 80,
+         .h = 20,
+         .colour = UINT32_MAX,
+         .p = {14.0f, 400.0f, 0.0f},
+         .ref = 0,
+         .length = 4,
+         .text = t1},
+        {.kind = UMBER_IMAGE, .element = 1, .x = 0, .y = 0, .w = 20, .h = 20, .colour = UINT32_MAX, .ref = 5},
+    };
+    umber_frame frames[2] = {
+        {.commands = f0_cmds,
+         .count = 6,
+         .clear = RGBA(10, 14, 20, 255),
+         .materials = mats,
+         .material_count = 2,
+         .placements = pls,
+         .placement_count = 2,
+         .studio = &studio},
+        {.commands = f1_cmds, .count = 2, .clear = RGBA(12, 16, 22, 255)},
+    };
+    umber_capture src = {
+        .width = 200,
+        .height = 140,
+        .faces = faces,
+        .face_count = 2,
+        .images = imgs,
+        .image_count = 2,
+        .names = names,
+        .name_count = 2,
+        .frames = frames,
+        .frame_count = 2,
+    };
+
+    assert(umber_capture_write(path, &src, why, sizeof why) == 1);
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long sz = ftell(fp);
+    assert(sz > 100);
+    rewind(fp);
+    uint8_t *raw = malloc((size_t)sz + 1);
+    assert(raw != NULL && fread(raw, 1, (size_t)sz, fp) == (size_t)sz && fclose(fp) == 0);
+
+    /* Verify v3 header & self-describing v3 metadata section bytes directly. */
+    assert(get_le32(raw + 4) == UMBER_CAPTURE_VERSION_V3);
+    assert(get_le32(raw + 48) == 36u + 4u * 4u); /* 2 families + 2 images */
+    assert(get_le32(raw + 52) == UMBER_VERSION_MAJOR && get_le32(raw + 56) == UMBER_VERSION_MINOR &&
+           get_le32(raw + 60) == UMBER_VERSION_PATCH && get_le32(raw + 64) == UMBER_VERSION_TWEAK);
+    assert(get_le32(raw + 68) == 196u && get_le32(raw + 72) == 84u && get_le32(raw + 76) == 232u);
+    assert(get_le32(raw + 80) == 2u && get_le32(raw + 84) == 0u && get_le32(raw + 88) == 2u);
+    assert(get_le32(raw + 92) == 2u && get_le32(raw + 96) == 2u && get_le32(raw + 100) == 5u);
+
+    /* Bit-exact round-trip read across both frames (studio present on frame 0, NULL on frame 1). */
+    umber_capture loaded = {0};
+    assert(umber_capture_read(path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frame_count == 2);
+    assert(loaded.frames[0].material_count == 2 && loaded.frames[0].placement_count == 2 &&
+           loaded.frames[0].studio != NULL);
+    assert(material_eq_exact(&loaded.frames[0].materials[0], &mats[0]));
+    assert(material_eq_exact(&loaded.frames[0].materials[1], &mats[1]));
+    assert(placement_eq_exact(&loaded.frames[0].placements[0], &pls[0]));
+    assert(placement_eq_exact(&loaded.frames[0].placements[1], &pls[1]));
+    assert(studio_eq_exact(loaded.frames[0].studio, &studio));
+    assert(loaded.frames[1].material_count == 0 && loaded.frames[1].placement_count == 0 &&
+           loaded.frames[1].studio == NULL);
+    umber_capture_free(&loaded);
+
+    /* Negative v3 metadata mutations (checksum-valid). */
+    uint8_t *mut = malloc((size_t)sz + 4);
+    assert(mut != NULL);
+    /* Bad meta_bytes (too small, too large). */
+    memcpy(mut, raw, (size_t)sz);
+    put_le32(mut + 48, 20u);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && loaded.owned == NULL);
+    memcpy(mut, raw, (size_t)sz);
+    put_le32(mut + 48, 36u + 20u);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && loaded.owned == NULL);
+    /* Wrong material/placement/studio record byte lengths. */
+    for (int off = 68; off <= 76; off += 4) {
+        memcpy(mut, raw, (size_t)sz);
+        put_le32(mut + off, get_le32(mut + off) + 4u);
+        write_rehashed_umbf(bad_path, mut, (size_t)sz);
+        assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "record sizes") != NULL);
+    }
+    /* Unsorted and duplicate ref_families (offsets 84, 88) and ref_images (offsets 96, 100). */
+    memcpy(mut, raw, (size_t)sz);
+    put_le32(mut + 84, 2u);
+    put_le32(mut + 88, 0u);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "ref_families") != NULL);
+    memcpy(mut, raw, (size_t)sz);
+    put_le32(mut + 84, 2u);
+    put_le32(mut + 88, 2u);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "ref_families") != NULL);
+    memcpy(mut, raw, (size_t)sz);
+    put_le32(mut + 96, 5u);
+    put_le32(mut + 100, 2u);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "ref_images") != NULL);
+    memcpy(mut, raw, (size_t)sz);
+    put_le32(mut + 96, 2u);
+    put_le32(mut + 100, 2u);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "ref_images") != NULL);
+    /* Sorted/unique ref_families that don't match frames (change family 2 -> 3). */
+    memcpy(mut, raw, (size_t)sz);
+    put_le32(mut + 88, 3u);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "resource IDs") != NULL);
+    /* Truncated & trailing bytes on v3 capture. */
+    memcpy(mut, raw, (size_t)sz - 8);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz - 8);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "checksum") == NULL);
+    memcpy(mut, raw, (size_t)sz);
+    mut[sz] = 0x5au;
+    write_rehashed_umbf(bad_path, mut, (size_t)sz + 1);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "trailing") != NULL);
+    free(mut);
+    free(raw);
+
+    /* Minimal v3 capture for per-frame material_section_bytes and invalid-index mutations. */
+    umber_material m0 = umber_default_material();
+    umber_material_placement p0 = umber_default_placement(0);
+    umber_command mc = {.kind = UMBER_MATERIAL, .element = 1, .x = 4, .y = 4, .w = 32, .h = 32, .ref = 0};
+    umber_frame mfr = {
+        .commands = &mc,
+        .count = 1,
+        .materials = &m0,
+        .material_count = 1,
+        .placements = &p0,
+        .placement_count = 1,
+        .studio = &studio,
+    };
+    umber_capture mcap = {.width = 64, .height = 64, .frames = &mfr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &mcap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long msz = ftell(fp);
+    assert(msz == 48 + 40 + 20 + 76 + 4 + 12 + 196 + 84 + 232);
+    rewind(fp);
+    uint8_t mbuf[712], mmut[712];
+    assert(fread(mbuf, 1, sizeof mbuf, fp) == sizeof mbuf && fclose(fp) == 0);
+
+    /* Mismatched material_section_bytes (offset 184), invalid has_studio=2 (offset 196), OOB placement.material (396),
+     * OOB placement.backdrop (400), OOB placement.fallbacks (404), OOB cmd.ref (108 + 64 = 172). */
+    memcpy(mmut, mbuf, sizeof mbuf);
+    put_le32(mmut + 184, 520u);
+    write_rehashed_umbf(bad_path, mmut, sizeof mmut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "material section") != NULL);
+
+    memcpy(mmut, mbuf, sizeof mbuf);
+    put_le32(mmut + 196, 2u);
+    write_rehashed_umbf(bad_path, mmut, sizeof mmut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "material section") != NULL);
+
+    memcpy(mmut, mbuf, sizeof mbuf);
+    put_le32(mmut + 396, 5u);
+    write_rehashed_umbf(bad_path, mmut, sizeof mmut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "placement") != NULL);
+
+    memcpy(mmut, mbuf, sizeof mbuf);
+    put_le32(mmut + 400, 9u);
+    write_rehashed_umbf(bad_path, mmut, sizeof mmut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "placement") != NULL);
+
+    memcpy(mmut, mbuf, sizeof mbuf);
+    put_le32(mmut + 404, 2u);
+    write_rehashed_umbf(bad_path, mmut, sizeof mmut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "placement") != NULL);
+
+    memcpy(mmut, mbuf, sizeof mbuf);
+    put_le32(mmut + 172, 1u);
+    write_rehashed_umbf(bad_path, mmut, sizeof mmut);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "placement") != NULL);
+
+    /* UMBER_MATERIAL inside v1 and v2 captures must be rejected on read. */
+    umber_command fill_c = {.kind = UMBER_FILL, .w = 10, .h = 10};
+    umber_frame fill_f = {.commands = &fill_c, .count = 1};
+    umber_capture fill_cap = {.width = 64, .height = 64, .frames = &fill_f, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &fill_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL);
+    uint8_t v1buf[48 + 20 + 76];
+    assert(fread(v1buf, 1, sizeof v1buf, fp) == sizeof v1buf && fclose(fp) == 0);
+    v1buf[68] = UMBER_MATERIAL;
+    v1buf[69] = 0;
+    write_rehashed_umbf(bad_path, v1buf, sizeof v1buf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0);
+    put_le32(v1buf + 4, UMBER_CAPTURE_VERSION_V2);
+    write_rehashed_umbf(bad_path, v1buf, sizeof v1buf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0);
+
+    /* Writer rejects NULL material/placement pointers, NaN material fields, and bad studio light_count. */
+    umber_frame bad_mfr = mfr;
+    bad_mfr.materials = NULL;
+    umber_capture bad_mcap = {.width = 64, .height = 64, .frames = &bad_mfr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &bad_mcap, why, sizeof why) == 0);
+    bad_mfr = mfr;
+    bad_mfr.placements = NULL;
+    assert(umber_capture_write(bad_path, &bad_mcap, why, sizeof why) == 0);
+    umber_material nan_mat = m0;
+    nan_mat.bulge = NAN;
+    bad_mfr = mfr;
+    bad_mfr.materials = &nan_mat;
+    assert(umber_capture_write(bad_path, &bad_mcap, why, sizeof why) == 0);
+    umber_studio bad_st = studio;
+    bad_st.light_count = UMBER_MAX_STUDIO_LIGHTS + 1;
+    bad_mfr = mfr;
+    bad_mfr.studio = &bad_st;
+    assert(umber_capture_write(bad_path, &bad_mcap, why, sizeof why) == 0);
+
+    puts("test_v3_capture_roundtrip_and_negative OK");
+}
+
+static void test_material_ablation_rewrite_and_turns(void) {
+    char why[256] = "";
+    mock_backend *m = calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->base.ops = &MOCK_OPS;
+    m->gpu_timed = true;
+    m->capture_materials = true;
+    m->mock_material_bytes = 768u;
+    umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&m->base, 256, 256, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    umber_material mats[2];
+    mats[0] = umber_default_material();
+    mats[0].studio_gain = 1.2f;
+    mats[0].ior = 1.52f;
+    mats[0].bulge = 0.4f;
+    mats[0].rim_light_width = 2.0f;
+    mats[0].rim_light_colour[3] = 0.6f;
+    mats[0].rim_light_colour2[3] = 0.4f;
+
+    mats[1] = mats[0];
+    mats[1].transmission = 0.9f;
+    mats[1].frost = 6.0f;
+
+    umber_material_placement pls[2] = {
+        {
+            .material = 0,
+            .flags = UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE,
+            .opacity = 1.0f,
+            .rim_light_colour = {1.0f, 0.9f, 0.8f, 0.75f},
+            .rim_light_colour2 = {0.5f, 0.6f, 1.0f, 0.5f},
+            .rim_light_angle = 90.0f,
+        },
+        {
+            .material = 1,
+            .backdrop = 1,
+            .fallbacks = 1,
+            .flags = UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE,
+            .opacity = 1.0f,
+            .tint = {0.9f, 0.95f, 1.0f, 0.25f},
+            .rim_light_colour = {1.0f, 1.0f, 1.0f, 0.8f},
+            .rim_light_colour2 = {0.7f, 0.8f, 1.0f, 0.45f},
+            .rim_light_angle = 135.0f,
+        },
+    };
+    umber_material mats_snap[2];
+    umber_material_placement pls_snap[2];
+    memcpy(mats_snap, mats, sizeof mats);
+    memcpy(pls_snap, pls, sizeof pls);
+
+    umber_command cmds[4] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 256, .h = 256, .colour = RGBA(20, 30, 50, 255)},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 10, .y = 10, .w = 60, .h = 60, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 3, .x = 80, .y = 10, .w = 60, .h = 60, .ref = 1},
+        {.kind = UMBER_FILL, .element = 3, .x = 80, .y = 10, .w = 60, .h = 60, .colour = RGBA(40, 50, 70, 220)},
+    };
+    umber_frame fr = {
+        .commands = cmds,
+        .count = 4,
+        .materials = mats,
+        .material_count = 2,
+        .placements = pls,
+        .placement_count = 2,
+    };
+    umber_capture cap = {.width = 256, .height = 256, .frames = &fr, .frame_count = 1};
+
+    /* 1. Invalid material_ablation bit rejected cleanly. */
+    umber_autopsy_options opts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_primitives = true, .no_elements = true};
+    umber_autopsy_report rep = {0};
+    opts.material_ablation = 1u << 4;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 0 &&
+           strstr(why, "material_ablation") != NULL);
+
+    /* 2. Baseline captures original studio_gain/ior/bulge/rim_light + material_bytes. */
+    opts.material_ablation = 0;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+    assert(rep.glass == UMBER_GLASS_FULL && rep.full.lenses == 1 && rep.full.lens_fallbacks == 0);
+    assert(rep.full.material_bytes == 768u && rep.floor.material_bytes == 0u);
+    assert(m->captured_mat_count == 2);
+    assert(fabsf(m->captured_mats[0].grade[3] - 1.2f) < 1e-5f && fabsf(m->captured_mats[0].surface[3] - 1.52f) < 1e-5f);
+    assert(fabsf(m->captured_mats[0].depth_rim[1] - 0.4f) < 1e-5f);
+    assert(fabsf(m->captured_mats[0].depth_rim[2] - 2.0f) < 1e-5f &&
+           fabsf(m->captured_mats[0].rim_light_colour[3] - 0.75f) < 1e-5f);
+    umber_autopsy_free(&rep);
+
+    /* 3. UMBER_ABLATE_NO_SPECULAR zeroes studio_gain and sets ior = 1.0 without mutating cap. */
+    opts.material_ablation = UMBER_ABLATE_NO_SPECULAR;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+    assert(m->captured_mat_count == 2);
+    for (uint32_t i = 0; i < m->captured_mat_count; i++) {
+        assert(m->captured_mats[i].grade[3] == 0.0f && m->captured_mats[i].surface[3] == 1.0f);
+        assert(fabsf(m->captured_mats[i].depth_rim[1] - 0.4f) < 1e-5f);
+    }
+    assert(memcmp(mats, mats_snap, sizeof mats) == 0 && memcmp(pls, pls_snap, sizeof pls) == 0);
+    umber_autopsy_free(&rep);
+
+    /* 4. UMBER_ABLATE_NO_DOME zeroes bulge without mutating cap. */
+    opts.material_ablation = UMBER_ABLATE_NO_DOME;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+    assert(m->captured_mat_count == 2);
+    for (uint32_t i = 0; i < m->captured_mat_count; i++) {
+        assert(m->captured_mats[i].depth_rim[1] == 0.0f);
+        assert(fabsf(m->captured_mats[i].grade[3] - 1.2f) < 1e-5f);
+    }
+    assert(memcmp(mats, mats_snap, sizeof mats) == 0 && memcmp(pls, pls_snap, sizeof pls) == 0);
+    umber_autopsy_free(&rep);
+
+    /* 5. UMBER_ABLATE_NO_RIM_LIGHT zeroes rim_light_width & material/placement rim alpha. */
+    opts.material_ablation = UMBER_ABLATE_NO_RIM_LIGHT;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+    assert(m->captured_mat_count == 2);
+    for (uint32_t i = 0; i < m->captured_mat_count; i++) {
+        assert(m->captured_mats[i].depth_rim[2] == 0.0f);
+        assert(m->captured_mats[i].rim_light_colour[3] == 0.0f && m->captured_mats[i].rim_light_colour2[3] == 0.0f);
+    }
+    assert(memcmp(mats, mats_snap, sizeof mats) == 0 && memcmp(pls, pls_snap, sizeof pls) == 0);
+    umber_autopsy_free(&rep);
+
+    /* 6. UMBER_ABLATE_FORCE_FALLBACK forces UMBER_GLASS_FALLBACK even when opts.glass == FULL. */
+    opts.glass = UMBER_GLASS_FULL;
+    opts.material_ablation = UMBER_ABLATE_FORCE_FALLBACK;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+    assert(rep.glass == UMBER_GLASS_FALLBACK && rep.full.lenses == 0 && rep.full.lens_fallbacks == 1);
+    assert(memcmp(mats, mats_snap, sizeof mats) == 0 && memcmp(pls, pls_snap, sizeof pls) == 0);
+    umber_autopsy_free(&rep);
+
+    /* 7. Interleaved run with distinct material_ablation masks sharing cap leaves cap unmutated. */
+    umber_autopsy_slot slots[2] = {
+        {.core = g,
+         .target = t,
+         .options = {.rounds = 1,
+                     .warmup = 0,
+                     .warmup_disabled = true,
+                     .no_primitives = true,
+                     .no_elements = true,
+                     .glass = UMBER_GLASS_FULL,
+                     .material_ablation = UMBER_ABLATE_NO_SPECULAR | UMBER_ABLATE_NO_DOME}},
+        {.core = g,
+         .target = t,
+         .options = {.rounds = 1,
+                     .warmup = 0,
+                     .warmup_disabled = true,
+                     .no_primitives = true,
+                     .no_elements = true,
+                     .glass = UMBER_GLASS_FULL,
+                     .material_ablation = UMBER_ABLATE_NO_RIM_LIGHT | UMBER_ABLATE_FORCE_FALLBACK}},
+    };
+    umber_autopsy_report ireps[2] = {0};
+    assert(umber_autopsy_run_interleaved(slots, 2, &cap, ireps, why, sizeof why) == 1);
+    assert(ireps[0].glass == UMBER_GLASS_FULL && ireps[0].full.lenses == 1);
+    assert(ireps[1].glass == UMBER_GLASS_FALLBACK && ireps[1].full.lenses == 0 && ireps[1].full.lens_fallbacks == 1);
+    assert(memcmp(mats, mats_snap, sizeof mats) == 0 && memcmp(pls, pls_snap, sizeof pls) == 0);
+    umber_autopsy_free(&ireps[0]);
+    umber_autopsy_free(&ireps[1]);
+
+    /* 8. UMBER_TURN interaction: opaque material turns under UMBER_TURN; transmissive material is unturned and
+     * dropping transmissive material drops its fallback UMBER_TURN without resurrecting fallback angle. */
+    umber_command turn_mat_cmds[7] = {
+        {.kind = UMBER_TURN, .element = 1, .x = 20, .y = 20, .w = 40, .h = 40, .p = {25.0f}, .ref = 1},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 20, .y = 20, .w = 40, .h = 40, .ref = 0},
+        {.kind = UMBER_TURN, .element = 3, .x = 90, .y = 20, .w = 40, .h = 40, .p = {30.0f}, .ref = 3},
+        {.kind = UMBER_MATERIAL, .element = 4, .x = 90, .y = 20, .w = 40, .h = 40, .ref = 1},
+        {.kind = UMBER_TURN, .element = 4, .x = 90, .y = 20, .w = 40, .h = 40, .p = {-45.0f}, .ref = 1},
+        {.kind = UMBER_FILL, .element = 5, .x = 90, .y = 20, .w = 40, .h = 40, .colour = RGBA(220, 60, 40, 255)},
+        {.kind = UMBER_SHADOW,
+         .element = 99,
+         .x = 0,
+         .y = 0,
+         .w = 8,
+         .h = 8,
+         .colour = RGBA(0, 0, 0, 255),
+         .p = {2.0f}},
+    };
+    umber_frame tmfr = {
+        .commands = turn_mat_cmds,
+        .count = 7,
+        .materials = mats,
+        .material_count = 2,
+        .placements = pls,
+        .placement_count = 2,
+    };
+    umber_capture tmcap = {.width = 256, .height = 256, .frames = &tmfr, .frame_count = 1};
+    uint32_t drop99 = 99;
+    umber_autopsy_options topts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .no_elements = true,
+        .glass = UMBER_GLASS_FULL,
+        .filter = {.without_elements = &drop99, .without_element_count = 1},
+    };
+    assert(umber_autopsy_run(g, t, &tmcap, &topts, &rep, why, sizeof why) == 1);
+    assert(m->saw_material_turned && m->saw_material_unturned && m->saw_material_glass);
+    assert(m->saw_fill_turned && fabsf(m->last_fill_sin - sinf(30.0f * 3.14159265f / 180.0f)) < 1e-4f);
+    umber_autopsy_free(&rep);
+
+    /* Ablating UMBER_MATERIAL drops fallback -45 deg turn so FILL keeps outer +30 deg turn. */
+    topts.filter = (umber_autopsy_filter){.without_kinds = 1u << UMBER_MATERIAL};
+    assert(umber_autopsy_run(g, t, &tmcap, &topts, &rep, why, sizeof why) == 1);
+    assert(!m->saw_material_turned && !m->saw_material_unturned);
+    assert(m->saw_fill_turned && fabsf(m->last_fill_sin - sinf(30.0f * 3.14159265f / 180.0f)) < 1e-4f);
+    umber_autopsy_free(&rep);
+
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&m->base);
+    puts("test_material_ablation_rewrite_and_turns OK");
+}
+
+static char *replace_all_substr(const char *src, const char *needle, const char *repl) {
+    size_t nlen = strlen(needle), rlen = strlen(repl), slen = strlen(src);
+    size_t count = 0;
+    for (const char *p = src; (p = strstr(p, needle)) != NULL; p += nlen) {
+        count++;
+    }
+    assert(count > 0);
+    size_t out_cap = slen + count * (rlen > nlen ? rlen - nlen : 0) + 1;
+    char *out = malloc(out_cap);
+    assert(out != NULL);
+    const char *cur = src;
+    char *dst = out;
+    const char *hit = NULL;
+    while ((hit = strstr(cur, needle)) != NULL) {
+        size_t chunk = (size_t)(hit - cur);
+        memcpy(dst, cur, chunk);
+        dst += chunk;
+        memcpy(dst, repl, rlen);
+        dst += rlen;
+        cur = hit + nlen;
+    }
+    strcpy(dst, cur);
+    return out;
+}
+
+static void test_material_bytes_json_and_vulkan(const char *font_path) {
+    char why[512] = "";
+    umber_vulkan_options vopts = {.frames_in_flight = 2, .validation = true, .cpu = true, .cpu_lenses = true};
+    umber_backend *b = umber_vulkan_open(&vopts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 200, 140, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    umber_material mats[2];
+    mats[0] = umber_default_material();
+    mats[0].metallic = 0.7f;
+    mats[0].bulge = 0.35f;
+    mats[0].studio_gain = 1.1f;
+    mats[0].rim_light_width = 2.0f;
+    mats[0].rim_light_colour[3] = 0.5f;
+    mats[1] = mats[0];
+    mats[1].transmission = 0.9f;
+    mats[1].frost = 8.0f;
+    mats[1].refraction = 6.0f;
+    mats[1].rim_band = 12.0f;
+
+    umber_material_placement pls[2] = {
+        umber_default_placement(0),
+        umber_default_placement(1),
+    };
+    pls[1].backdrop = 2;
+    pls[1].fallbacks = 1;
+    pls[1].flags = UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE;
+    pls[1].tint[3] = 0.25f;
+    pls[1].rim_light_colour[3] = 0.6f;
+
+    umber_studio studio = umber_default_studio();
+    umber_command cmds[4] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 200, .h = 140, .colour = RGBA(24, 34, 58, 255)},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 12, .y = 12, .w = 72, .h = 48, .radii = {8, 8, 8, 8}, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 3, .x = 96, .y = 12, .w = 88, .h = 64, .radii = {10, 10, 10, 10}, .ref = 1},
+        {.kind = UMBER_FILL, .element = 3, .x = 96, .y = 12, .w = 88, .h = 64, .colour = RGBA(40, 52, 74, 220)},
+    };
+    umber_capture_name names[3] = {{1, "bg"}, {2, "mat-opaque"}, {3, "mat-glass"}};
+    umber_frame fr = {
+        .commands = cmds,
+        .count = 4,
+        .clear = RGBA(10, 14, 22, 255),
+        .materials = mats,
+        .material_count = 2,
+        .placements = pls,
+        .placement_count = 2,
+        .studio = &studio,
+    };
+    umber_face face = {.path = font_path, .weight = 400};
+    umber_capture cap = {
+        .width = 200,
+        .height = 140,
+        .faces = &face,
+        .face_count = 1,
+        .names = names,
+        .name_count = 3,
+        .frames = &fr,
+        .frame_count = 1,
+    };
+
+    /* 1. Full Vulkan autopsy: UMBER_MATERIAL primitive/element ablation + material_bytes accounting. */
+    umber_autopsy_options opts = {.rounds = 2, .warmup = 1, .glass = UMBER_GLASS_FULL, .profile_name = "vk13/full"};
+    umber_autopsy_report rep = {0};
+    assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+    assert(rep.full.material_bytes > 0 && rep.full.bytes_uploaded >= rep.full.material_bytes);
+    assert(rep.floor.material_bytes == 0);
+    assert(rep.full.kind_instances[UMBER_STAT_MATERIAL] == 2);
+    assert(rep.full.lenses == 1 && rep.full.lens_fallbacks == 0);
+    bool saw_mat_prim = false, saw_mat_elem = false;
+    for (uint32_t i = 0; i < rep.primitive_count; i++) {
+        if (rep.primitives[i].kind == UMBER_MATERIAL) {
+            saw_mat_prim = true;
+            assert(rep.primitives[i].commands_removed == 3); /* 2 UMBER_MATERIAL + 1 scoped fallback */
+            assert(rep.primitives[i].instances == 2 && rep.primitives[i].pass_breaks_delta == 1);
+        }
+    }
+    for (uint32_t i = 0; i < rep.element_count; i++) {
+        if (rep.elements[i].element == 3) {
+            saw_mat_elem = true;
+            assert(strcmp(rep.elements[i].name, "mat-glass") == 0 && rep.elements[i].pass_breaks_delta == 1);
+        }
+    }
+    assert(saw_mat_prim && saw_mat_elem);
+
+    /* 2. JSON round-trip of material_bytes + pre-L2b legacy JSON without material_bytes + bad JSON rejection. */
+    size_t jlen = umber_autopsy_json(&rep, NULL, 0);
+    char *jbuf = malloc(jlen + 1);
+    assert(jbuf != NULL && umber_autopsy_json(&rep, jbuf, jlen + 1) == jlen);
+    assert(strstr(jbuf, "\"material_bytes\":") != NULL);
+    umber_autopsy_report parsed = {0};
+    assert(umber_autopsy_parse_json(jbuf, jlen, &parsed, why, sizeof why) == 1);
+    assert(parsed.full.material_bytes == rep.full.material_bytes && parsed.floor.material_bytes == 0);
+    umber_autopsy_free(&parsed);
+
+    char needle[64];
+    snprintf(needle, sizeof needle, ",\"material_bytes\":%llu", (unsigned long long)rep.full.material_bytes);
+    char *legacy = replace_all_substr(jbuf, needle, "");
+    char *legacy2 = replace_all_substr(legacy, ",\"material_bytes\":0", "");
+    assert(umber_autopsy_parse_json(legacy2, strlen(legacy2), &parsed, why, sizeof why) == 1);
+    assert(parsed.full.material_bytes == 0 && parsed.floor.material_bytes == 0);
+    umber_autopsy_free(&parsed);
+    free(legacy);
+    free(legacy2);
+
+    const char *bad_mb[] = {
+        ",\"material_bytes\":-1",
+        ",\"material_bytes\":1.5",
+        ",\"material_bytes\":\"64\"",
+        ",\"material_bytes\":null",
+        ",\"material_bytes\":1,\"material_bytes\":2",
+    };
+    for (size_t i = 0; i < sizeof bad_mb / sizeof *bad_mb; i++) {
+        char *mut = replace_all_substr(jbuf, needle, bad_mb[i]);
+        umber_autopsy_report bad = {0};
+        assert(umber_autopsy_parse_json(mut, strlen(mut), &bad, why, sizeof why) == 0);
+        free(mut);
+    }
+    free(jbuf);
+
+    /* 3. --without prim=material and --only prim=material filtering + diff with UMBER_MATERIAL primitive rows. */
+    umber_autopsy_options flt_opts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_elements = true,
+        .filter = {.without_kinds = 1u << UMBER_MATERIAL},
+    };
+    umber_autopsy_report rep_nomat = {0};
+    assert(umber_autopsy_run(g, t, &cap, &flt_opts, &rep_nomat, why, sizeof why) == 1);
+    assert(rep_nomat.full.commands == 1 && rep_nomat.full.kind_instances[UMBER_STAT_MATERIAL] == 0);
+    assert(rep_nomat.full.material_bytes == 0);
+
+    umber_autopsy_diff_report diff = {0};
+    assert(umber_autopsy_diff(&rep, &rep_nomat, &diff, why, sizeof why) == 1);
+    bool saw_mat_diff = false;
+    for (uint32_t i = 0; i < diff.primitive_count; i++) {
+        if (diff.primitives[i].kind == UMBER_MATERIAL) {
+            saw_mat_diff = true;
+            assert(diff.primitives[i].in_base && !diff.primitives[i].in_candidate);
+        }
+    }
+    assert(saw_mat_diff);
+    umber_autopsy_diff_free(&diff);
+    umber_autopsy_free(&rep_nomat);
+
+    flt_opts.filter = (umber_autopsy_filter){.only_kinds = 1u << UMBER_MATERIAL};
+    umber_autopsy_report rep_only = {0};
+    assert(umber_autopsy_run(g, t, &cap, &flt_opts, &rep_only, why, sizeof why) == 1);
+    assert(rep_only.full.kind_instances[UMBER_STAT_MATERIAL] == 2 &&
+           rep_only.full.kind_instances[UMBER_STAT_FILL] == 0);
+    assert(rep_only.full.material_bytes > 0);
+    umber_autopsy_free(&rep_only);
+
+    /* 4. Live Vulkan run with all 4 per-term material ablation flags combined (zero validation errors). */
+    umber_autopsy_options ab_opts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .no_elements = true,
+        .glass = UMBER_GLASS_FULL,
+        .material_ablation =
+            UMBER_ABLATE_NO_SPECULAR | UMBER_ABLATE_NO_DOME | UMBER_ABLATE_NO_RIM_LIGHT | UMBER_ABLATE_FORCE_FALLBACK,
+    };
+    umber_autopsy_report rep_ab = {0};
+    assert(umber_autopsy_run(g, t, &cap, &ab_opts, &rep_ab, why, sizeof why) == 1);
+    assert(rep_ab.glass == UMBER_GLASS_FALLBACK && rep_ab.full.lenses == 0 && rep_ab.full.lens_fallbacks == 1);
+    umber_autopsy_free(&rep_ab);
+    umber_autopsy_free(&rep);
+
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("test_material_bytes_json_and_vulkan OK");
+}
+
 int main(int argc, char **argv) {
 #ifdef UMBER_TEST_WRAP_CALLOC
     if (argc == 2 && strcmp(argv[1], "--test-overflow-oom") == 0) {
@@ -3358,6 +4224,9 @@ int main(int argc, char **argv) {
     test_interleaved_clock_overdraw_and_untagged(argv[1], argv[2]);
     test_paired_cycles_and_long_clock_path(argv[2]);
     test_overflow_pass_attribution_vulkan();
+    test_v3_capture_roundtrip_and_negative(argv[1], argv[2]);
+    test_material_ablation_rewrite_and_turns();
+    test_material_bytes_json_and_vulkan(argv[1]);
     puts("test_autopsy OK");
     return 0;
 }

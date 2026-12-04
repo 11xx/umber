@@ -16,6 +16,7 @@ extern "C" {
 #define UMBER_CAPTURE_MAGIC "UMBF"
 #define UMBER_CAPTURE_VERSION 1u
 #define UMBER_CAPTURE_VERSION_V2 2u
+#define UMBER_CAPTURE_VERSION_V3 3u
 
 typedef enum umber_autopsy_pass_kind {
     UMBER_AUTOPSY_PASS_UPLOAD = 0,
@@ -76,6 +77,13 @@ typedef struct umber_autopsy_filter {
     uint32_t only_element_count;
 } umber_autopsy_filter;
 
+typedef enum umber_autopsy_material_ablation {
+    UMBER_ABLATE_NO_SPECULAR = 1u << 0, /* zero studio_gain and set ior = 1.0 */
+    UMBER_ABLATE_NO_DOME = 1u << 1, /* zero bulge */
+    UMBER_ABLATE_NO_RIM_LIGHT = 1u << 2, /* zero rim_light_width and rim_light_colour/2 alpha */
+    UMBER_ABLATE_FORCE_FALLBACK = 1u << 3, /* force glass fallback mode (UMBER_GLASS_FALLBACK) */
+} umber_autopsy_material_ablation;
+
 typedef struct umber_autopsy_options {
     uint32_t rounds; /* measurement rounds (0 -> default 7) */
     uint32_t warmup; /* warmup frames before timing (0 -> default 3 unless warmup_disabled) */
@@ -86,6 +94,7 @@ typedef struct umber_autopsy_options {
     bool no_elements; /* skip element ablations */
     uint64_t seed; /* deterministic PRNG seed for round shuffling (0 -> default) */
     umber_glass glass; /* glass tier applied for this autopsy run */
+    uint32_t material_ablation; /* bitmask of umber_autopsy_material_ablation */
     umber_autopsy_filter filter;
     const char *profile_name; /* optional profile label recorded in report */
     const char *backend_desc; /* optional backend description recorded in report */
@@ -110,6 +119,7 @@ typedef struct umber_autopsy_baseline {
     uint64_t instance_bytes;
     uint64_t glyph_bytes;
     uint64_t image_bytes;
+    uint64_t material_bytes;
     uint64_t total_pixels;
     uint64_t memory_allocated;
     uint32_t kind_instances[UMBER_STAT_KINDS];
@@ -330,7 +340,7 @@ size_t umber_autopsy_diff_json(const umber_autopsy_diff_report *diff, char *out,
 
 /* Returns the canonical name for command KIND (e.g. "fill", "text", "lens"), or "unknown". */
 const char *umber_autopsy_kind_name(uint16_t kind);
-/* Parses a primitive kind name ("fill".."punch", "text" or "glyph") into *OUT; returns 1 if valid. */
+/* Parses a primitive kind name ("fill".."punch", "material", "text" or "glyph") into *OUT; returns 1 if valid. */
 int umber_autopsy_parse_kind(const char *name, uint16_t *out);
 /* Returns the canonical pass bucket name for PASS. */
 const char *umber_autopsy_pass_name(umber_autopsy_pass_kind pass);

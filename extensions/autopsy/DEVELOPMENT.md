@@ -16,7 +16,7 @@ floats are little-endian IEEE 754 `binary32`.
 | Offset | Type | Field | Constraints |
 | --- | --- | --- | --- |
 | 0 | `char[4]` | `magic` | `"UMBF"` |
-| 4 | `uint32_t` | `version` | `1` or `2` (`2` when any lens carries a non-zero `rim_curve` or any `UMBER_BORDER` has non-zero `p[2]`) |
+| 4 | `uint32_t` | `version` | `1`, `2`, or `3` (`3` when any frame carries materials, placements, a studio rig, or `UMBER_MATERIAL`; else `2` when any lens carries non-zero `rim_curve` or any `UMBER_BORDER` has non-zero `p[2]`; else `1`) |
 | 8 | `uint32_t` | `flags` | `0` |
 | 12 | `uint32_t` | `width` | `1..65536` target pixel width |
 | 16 | `uint32_t` | `height` | `1..65536` target pixel height |
@@ -29,7 +29,20 @@ floats are little-endian IEEE 754 `binary32`.
 
 ### Sections
 
-Four sections follow the header in order, ending at exact EOF:
+In v3 captures, a self-describing **v3 metadata section** immediately follows the 48-byte header
+(covered by `payload_fnv`):
+
+- `uint32_t meta_bytes` — exact byte length of the remaining metadata fields (`36 + (ref_family_count + ref_image_count) * 4`).
+- Semantic Umber API version tags: `uint32_t api_major`, `api_minor`, `api_patch`, `api_tweak`.
+- Serialized wire record sizes: `uint32_t material_record_bytes` (`196`), `uint32_t placement_record_bytes`
+  (`84`), and `uint32_t studio_record_bytes` (`232`).
+- Referenced resource ID tables (strictly ascending unique IDs matching all frames in the capture):
+  - `uint32_t ref_family_count`, followed by `ref_family_count` `uint32_t` font family IDs referenced
+    by `UMBER_TEXT` commands (`0 <= family < INT_MAX`).
+  - `uint32_t ref_image_count`, followed by `ref_image_count` `uint32_t` image slots referenced by
+    `UMBER_IMAGE` commands (`1..UMBER_MAX_IMAGES`, each present in the images section).
+
+Four data sections follow in order, ending at exact EOF:
 
 1. **Font faces (`face_count` entries):**
    `int64_t index`, `int32_t weight`, `int32_t family`, `int32_t group`, `uint32_t data_size`,
@@ -47,24 +60,43 @@ Four sections follow the header in order, ending at exact EOF:
    - Clips: `clip_count * 4` `int32_t` tuples (`x, y, w, h`).
    - Lenses: `lens_count` records — 60 bytes in v1 (`deviation`, `reach`, `band`, `scatter`,
      `vivid`, `opacity`, `fold`, `waist`, `span`, `tint[4]`, `backdrop`, `fallbacks`), or 64 bytes
-     in v2 adding `float rim_curve` (`0..1`, defaulting to `0` in v1). `umber_capture_write` emits
-     v2 whenever any lens has `rim_curve != 0` or any `UMBER_BORDER` command has `p[2] != 0`, and
-     v1 otherwise.
+     in v2/v3 adding `float rim_curve` (`0..1`, defaulting to `0` in v1).
    - Commands: `command_count` 76-byte records (`uint16_t kind`, `uint16_t clip`,
      `uint32_t element`, `float x, y, w, h`, `float radii[4]`, `uint32_t colour, colour2`,
      `float p[4]`, `uint32_t ref`, `uint32_t length`, `uint32_t text_offset`). When reading a v1
      capture, `UMBER_BORDER` commands clear `p[1..3]` to `0` so legacy captures retain flat-border
-     semantics.
+     semantics. `UMBER_MATERIAL` commands are valid in v3 captures and rejected in v1/v2 captures.
    - Text pool: `text_pool_bytes` UTF-8 bytes. Every command with `length > 0` satisfies
      `text_offset + length <= text_pool_bytes`.
+   - **Material section (v3 only):**
+     - `uint32_t material_section_bytes` — exact byte length of the remaining material section
+       (`12 + material_count * 196 + placement_count * 84 + (has_studio ? 232 : 0)`).
+     - `uint32_t material_count` (`0..65536`), `uint32_t placement_count` (`0..65536`),
+       `uint32_t has_studio` (`0` or `1`).
+     - `material_count` fixed 196-byte little-endian `umber_material` records (`base_colour[4]`,
+       `metallic`, `roughness`, `emission[4]`, `emission_glow`, `transmission`, `frost`,
+       `uint32_t frost_space`, `refraction`, `ior`, `absorption[4]`, `rim_band`, `rim_curve`,
+       `edge_gain`, `rim_scatter`, `vivid`, `tint[4]`, `uint32_t light_anchor`,
+       `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_width`, `rim_light_angle`,
+       `rim_light_tail`, `studio_gain`, `elevation`, `bulge`, `fallback_colour[4]`,
+       `uint32_t flags`).
+     - `placement_count` fixed 84-byte little-endian `umber_material_placement` records
+       (`material`, `backdrop`, `fallbacks`, `flags`, `opacity`, `fold`, `waist`, `span`,
+       `tint[4]`, `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_angle`).
+     - Optional fixed 232-byte little-endian `umber_studio` record when `has_studio == 1`
+       (`light_count`, four 44-byte `umber_material_light` records, `ambient_zenith[3]`,
+       `ambient_horizon[3]`, `ambient_nadir[3]`, `shadow_dir[2]`, `shadow_blur_scale`,
+       `shadow_alpha`).
 
 `umber_capture_write` and `umber_capture_read` share identical limits (maximum 512 MiB total file
-size enforced centrally during serialization, valid command kinds `UMBER_FILL..UMBER_TURN`, valid
-non-negative font metadata `0 <= family < INT_MAX`, clip/lens/image references, non-overflowing clip
-bounds, finite safe geometry, and in-bounds structural spans for `turn.ref`, `lens.backdrop`, and
-`lens.fallbacks`). `umber_capture_read` verifies the header, payload checksum, preflight section
-byte sizes, structural validity, and exact file length before returning. Any mismatch leaves the
-output zeroed and reports a diagnostic reason.
+size enforced centrally during serialization, valid command kinds `UMBER_FILL..UMBER_MATERIAL`,
+valid non-negative font metadata `0 <= family < INT_MAX`, clip/lens/material/placement/image
+references, non-overflowing clip bounds, finite safe geometry and material/studio parameters, and
+in-bounds structural spans for `turn.ref`, `lens.backdrop`, `lens.fallbacks`, `placement.backdrop`,
+and `placement.fallbacks`). `umber_capture_read` verifies the header, payload checksum, v3 metadata
+lengths, record sizes, and resource ID consistency, preflight section byte sizes, structural
+validity, and exact file length before returning. Any mismatch leaves the output zeroed and reports
+a diagnostic reason.
 
 ## Capture API
 
@@ -102,8 +134,16 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
    - **Floor:** an empty frame (`count = 0`) with the same clear colour and target, isolating fixed
      clear and submission overhead from scene work.
    - **Primitive-kind ablations:** leaves out one `umber_kind` at a time (`fill`, `gradient`,
-     `border`, `arc`, `shadow`, `text`, `image`, `lens`, `punch`) only for kinds directly matched in
-     the filtered capture.
+     `border`, `arc`, `shadow`, `text`, `image`, `lens`, `punch`, `material`) only for kinds
+     directly matched in the filtered capture.
+   - **Per-term material ablations:** optional bitmask `options.material_ablation`
+     (`UMBER_ABLATE_NO_SPECULAR`, `UMBER_ABLATE_NO_DOME`, `UMBER_ABLATE_NO_RIM_LIGHT`,
+     `UMBER_ABLATE_FORCE_FALLBACK`) non-destructively clones frame material and placement tables
+     without mutating the caller's capture (`NO_SPECULAR` zeroes `studio_gain` and sets `ior = 1.0`,
+     `NO_DOME` zeroes `bulge`, `NO_RIM_LIGHT` zeroes `rim_light_width`, material/placement rim-light
+     alpha channels, and clears `UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE`, and `FORCE_FALLBACK`
+     overrides the run's effective glass mode to `UMBER_GLASS_FALLBACK`). Unknown mask bits fail
+     validation cleanly.
    - **Element ablations:** collects tagged non-zero elements across all frames (skipped when
      `no_elements` is set; setting `elements_truncated` whenever core sets
      `UMBER_RECORD_ELEMENTS_OVERFLOW` and treating any executed element missed by overflow in any
@@ -113,13 +153,16 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
      (default 16, or all tagged elements when `all_elements` is set).
 3. **Structural command rewriting:**
    - Frames where zero non-turn commands match the filter are borrowed verbatim with no rewriting.
-   - Dropping a `UMBER_LENS` removes its following `lens.fallbacks` commands so fallback fills or
-     fallback turns do not substitute for or outlive the ablated lens.
-   - Keeping a `UMBER_LENS` remaps `lens.backdrop` and `lens.fallbacks` to the surviving command
-     indices and allocates an independent lens entry per kept lens command.
-   - Non-dropped `UMBER_TURN` commands are retained whenever they cover a surviving command or lie
-     inside an outer active turn, rewriting `turn.ref` to the surviving span without guessing
-     runtime glass vs fallback lens outcomes.
+   - Dropping a `UMBER_LENS` or `UMBER_MATERIAL` removes its following `lens.fallbacks` or
+     `placement.fallbacks` commands so fallback fills or fallback turns do not substitute for or
+     outlive the ablated surface.
+   - Keeping a `UMBER_LENS` or `UMBER_MATERIAL` remaps `backdrop` and `fallbacks` to the surviving
+     command indices and allocates an independent lens or placement entry per kept command while
+     preserving `frame->materials` and `frame->studio`.
+   - Non-dropped `UMBER_TURN` commands are retained whenever they cover a surviving turnable command
+     (treating transmissive `UMBER_MATERIAL` with `transmission > 0` as unturned like `UMBER_LENS`
+     and opaque `UMBER_MATERIAL` as turnable like `UMBER_FILL`) or lie inside an outer active turn,
+     rewriting `turn.ref` to the surviving span without guessing runtime glass vs fallback outcomes.
 4. **Shuffled multi-round measurement:**
    Runs `rounds` (default 7) rounds. Each round executes every variant in a deterministic
    Fisher-Yates shuffle seeded by `seed`, calling `umber_finish` after every frame. Skipped draws
@@ -136,10 +179,13 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
    flag when relative MAD exceeds 15% (using CPU MAD when `gpu_available` is `false`).
 
 `umber_autopsy_json` serializes a report as locale-independent RFC 8259 JSON (`"umber-autopsy/2"`),
-`umber_autopsy_parse_json` strictly validates and restores `"umber-autopsy/2"` reports (requiring
-complete maps, valid UTF-8, no embedded NULs, no duplicate decoded keys in any object, no duplicate
-primitive/element rows, strict integer syntax, consistent `gpu_available`/`gpu_samples`/`rounds`
-counts, and exact 64-bit integers) and also accepts legacy `"umber-autopsy/1"` reports in both their
+including per-baseline `material_bytes` upload accounting under `"counts"` alongside
+`bytes_uploaded`, `instance_bytes`, `glyph_bytes`, and `image_bytes`. `umber_autopsy_parse_json`
+strictly validates and restores `"umber-autopsy/2"` reports (requiring complete maps, valid UTF-8,
+no embedded NULs, no duplicate decoded keys in any object, no duplicate primitive/element rows,
+strict integer syntax, consistent `gpu_available`/`gpu_samples`/`rounds` counts, and exact 64-bit
+integers, while defaulting absent `"material_bytes"` or `"kinds.material"` to `0` for older saved
+`"umber-autopsy/2"` reports) and also accepts legacy `"umber-autopsy/1"` reports in both their
 original 15-field form (`gpu_available = false`, `gpu_samples = 0`, `elements_truncated = false`)
 and extended 18-field form (preserving explicit availability metadata). `umber_autopsy_diff` /
 `umber_autopsy_diff_json` (`"umber-autopsy-diff/2"`) compare two reports while tracking per-side GPU
@@ -180,15 +226,18 @@ reconstructing them from raw pixel counts.
 
 - `umber-autopsy run [options] CAPTURE.umbf` — runs an autopsy on a capture and prints a formatted
   summary table, with optional `--json OUT.json`. Supports `--rounds`, `--warmup`, `--seed`,
-  `--top-elements`, `--no-elements`, `--no-primitives`, `--glass full|reduced|fallback`,
+  `--top-elements`, `--no-elements`, `--no-primitives`, `--no-specular`, `--no-dome`,
+  `--no-rim-light`, `--force-fallback`, `--glass full|reduced|fallback`,
   `--profile vk13|vk11|custom`, `--compat-flags MASK`, `--cpu`, `--cpu-lenses`, `--validation`,
   and repeatable `--without prim=KIND|element=ID` / `--only prim=KIND|element=ID`.
 - `umber-autopsy compare [options] CAPTURE.umbf` — runs the capture across `--profiles P1,P2,...`
   and `--glasses G1,G2,...` (interleaved by round by default, or one row at a time with
   `--sequential`) and prints a side-by-side table plus diffs against the first run.
 - `umber-autopsy diff BASE.json CANDIDATE.json [--json OUT.json]` — compares two saved JSON reports.
-- `umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N]` — generates a
-  self-contained synthetic multi-primitive UI capture.
+- `umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N --with-materials]` —
+  generates a self-contained synthetic multi-primitive UI capture (or a v3 capture with opaque and
+  glass materials, overrides, scoped fallbacks, and a custom studio rig when `--with-materials` is
+  set).
 
 ### Lens ablation breakdown and JSON semantics
 

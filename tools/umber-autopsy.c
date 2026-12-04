@@ -44,6 +44,7 @@ typedef struct cli_opts {
     bool no_primitives;
     umber_glass glass;
     bool glass_set;
+    uint32_t material_ablation;
     profile_spec profile;
     bool profile_set;
     bool compat_set;
@@ -71,7 +72,7 @@ static void print_usage(FILE *fp) {
                 "  umber-autopsy run [options] CAPTURE.umbf\n"
                 "  umber-autopsy compare [options] CAPTURE.umbf\n"
                 "  umber-autopsy diff BASE.json CANDIDATE.json [--json OUT.json]\n"
-                "  umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N]\n"
+                "  umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N --with-materials]\n"
                 "\noptions (run / compare):\n"
                 "  --rounds N                 measurement rounds (default 7)\n"
                 "  --warmup N                 warmup iterations (default 3; 0 disables)\n"
@@ -79,6 +80,10 @@ static void print_usage(FILE *fp) {
                 "  --top-elements N           top tagged elements to ablate (default 16; 0 = all)\n"
                 "  --no-elements              skip element ablations\n"
                 "  --no-primitives            skip primitive-kind ablations\n"
+                "  --no-specular              material ablation: zero studio_gain and set ior = 1.0\n"
+                "  --no-dome                  material ablation: zero bulge\n"
+                "  --no-rim-light             material ablation: zero rim light width and colours\n"
+                "  --force-fallback           material ablation: force glass fallback mode\n"
                 "  --glass full|reduced|fallback  (run only)\n"
                 "  --profile vk13|vk11|custom Vulkan capability profile (run only)\n"
                 "  --compat-flags MASK        override Vulkan compat flags (decimal or 0xHEX)\n"
@@ -229,9 +234,32 @@ static bool parse_csv_glasses(const char *csv, cli_opts *o) {
     return o->glass_count > 0;
 }
 
+static bool parse_material_ablation_flag(const char *a, uint32_t *mask) {
+    if (strcmp(a, "--no-specular") == 0) {
+        *mask |= UMBER_ABLATE_NO_SPECULAR;
+        return true;
+    }
+    if (strcmp(a, "--no-dome") == 0) {
+        *mask |= UMBER_ABLATE_NO_DOME;
+        return true;
+    }
+    if (strcmp(a, "--no-rim-light") == 0) {
+        *mask |= UMBER_ABLATE_NO_RIM_LIGHT;
+        return true;
+    }
+    if (strcmp(a, "--force-fallback") == 0) {
+        *mask |= UMBER_ABLATE_FORCE_FALLBACK;
+        return true;
+    }
+    return false;
+}
+
 static bool parse_common_opt_item(int argc, char **argv, int *i, cli_opts *o, const char **pos_arg) {
     const char *a = argv[*i];
     uint64_t v = 0;
+    if (parse_material_ablation_flag(a, &o->material_ablation)) {
+        return true;
+    }
     if (strcmp(a, "--rounds") == 0) {
         if (!parse_u64_opt(argc, argv, i, a, 1, 10000, &v)) {
             return false;
@@ -430,7 +458,11 @@ static void print_report_summary(const umber_autopsy_report *r) {
     } else {
         printf("vp_px=n/a (n/a) ");
     }
-    printf("up=%lluB\n", (unsigned long long)r->full.bytes_uploaded);
+    printf("up=%lluB", (unsigned long long)r->full.bytes_uploaded);
+    if (r->full.material_bytes > 0) {
+        printf(" (mat=%lluB)", (unsigned long long)r->full.material_bytes);
+    }
+    printf("\n");
     if (r->gpu_available) {
         printf("\nGPU Passes (p50 / p95 us):\n");
         for (int p = 0; p < UMBER_AUTOPSY_PASS_COUNT; p++) {
@@ -690,8 +722,9 @@ static bool run_single_profile(const umber_capture *cap, const cli_opts *o, cons
         return false;
     }
     const char *bdesc = umber_vulkan_describe(b);
+    umber_glass eff_glass = (o->material_ablation & UMBER_ABLATE_FORCE_FALLBACK) != 0 ? UMBER_GLASS_FALLBACK : glass;
     char label[64];
-    format_effective_profile(prof->name, bdesc, glass, label);
+    format_effective_profile(prof->name, bdesc, eff_glass, label);
     umber_autopsy_options aopts = {
         .rounds = o->rounds,
         .warmup = o->warmup,
@@ -702,6 +735,7 @@ static bool run_single_profile(const umber_capture *cap, const cli_opts *o, cons
         .no_elements = o->no_elements,
         .seed = o->seed,
         .glass = glass,
+        .material_ablation = o->material_ablation,
         .filter =
             {
                 .without_kinds = o->without_kinds,
@@ -872,7 +906,8 @@ static bool open_compare_owner(const umber_capture *cap, const cli_opts *o, cons
         return false;
     }
     const char *bdesc = umber_vulkan_describe(owner->backend);
-    format_effective_profile(prof->name, bdesc, glass, owner->label);
+    umber_glass eff_glass = (o->material_ablation & UMBER_ABLATE_FORCE_FALLBACK) != 0 ? UMBER_GLASS_FALLBACK : glass;
+    format_effective_profile(prof->name, bdesc, eff_glass, owner->label);
     *slot = (umber_autopsy_slot){
         .core = owner->core,
         .target = owner->target,
@@ -887,6 +922,7 @@ static bool open_compare_owner(const umber_capture *cap, const cli_opts *o, cons
                 .no_elements = o->no_elements,
                 .seed = o->seed,
                 .glass = glass,
+                .material_ablation = o->material_ablation,
                 .filter =
                     {
                         .without_kinds = o->without_kinds,
@@ -1335,16 +1371,103 @@ static uint32_t add_synth_chrome(umber_command *cmds, umber_lens *lenses, uint32
     return n;
 }
 
-static uint32_t build_synth_commands(umber_command *cmds, umber_lens *lenses, int w, int h, float scroll,
-                                     bool has_font) {
+static void init_synth_materials(umber_material mats[2]) {
+    umber_material opaque = umber_default_material();
+    memcpy(opaque.base_colour, (float[4]){0.22f, 0.28f, 0.42f, 0.96f}, sizeof opaque.base_colour);
+    opaque.metallic = 0.75f;
+    opaque.roughness = 0.24f;
+    opaque.studio_gain = 1.15f;
+    opaque.elevation = 6.0f;
+    opaque.bulge = 0.35f;
+    opaque.rim_light_width = 2.0f;
+    opaque.rim_light_angle = 135.0f;
+    opaque.rim_light_tail = 0.40f;
+    memcpy(opaque.rim_light_colour, (float[4]){1.0f, 1.0f, 1.0f, 0.55f}, sizeof opaque.rim_light_colour);
+    memcpy(opaque.rim_light_colour2, (float[4]){0.65f, 0.82f, 1.0f, 0.35f}, sizeof opaque.rim_light_colour2);
+
+    umber_material glass = umber_default_material();
+    memcpy(glass.base_colour, (float[4]){0.92f, 0.96f, 1.0f, 0.12f}, sizeof glass.base_colour);
+    glass.roughness = 0.12f;
+    glass.transmission = 0.92f;
+    glass.frost = 8.0f;
+    glass.frost_space = UMBER_FROST_EXACT;
+    glass.refraction = 7.0f;
+    glass.ior = 1.52f;
+    glass.rim_band = 14.0f;
+    glass.rim_curve = 0.60f;
+    glass.edge_gain = 0.35f;
+    glass.rim_scatter = 1.5f;
+    glass.vivid = 0.18f;
+    memcpy(glass.tint, (float[4]){0.93f, 0.97f, 1.0f, 0.22f}, sizeof glass.tint);
+    glass.studio_gain = 1.0f;
+    glass.elevation = 4.0f;
+    glass.bulge = 0.40f;
+    glass.rim_light_width = 1.5f;
+    glass.rim_light_angle = 145.0f;
+    glass.rim_light_tail = 0.50f;
+    memcpy(glass.rim_light_colour, (float[4]){1.0f, 1.0f, 1.0f, 0.65f}, sizeof glass.rim_light_colour);
+    memcpy(glass.rim_light_colour2, (float[4]){0.75f, 0.88f, 1.0f, 0.40f}, sizeof glass.rim_light_colour2);
+    memcpy(glass.fallback_colour, (float[4]){0.16f, 0.22f, 0.34f, 0.88f}, sizeof glass.fallback_colour);
+    glass.flags = UMBER_MATERIAL_FLAG_EXACT;
+
+    mats[0] = opaque;
+    mats[1] = glass;
+}
+
+static uint32_t add_synth_materials(umber_command *cmds, umber_material *mats, umber_material_placement *pls,
+                                    uint32_t n, float fw, float fh) {
+    init_synth_materials(mats);
+    pls[0] = umber_default_placement(0);
+    pls[0].flags = UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE;
+    memcpy(pls[0].rim_light_colour, (float[4]){1.0f, 0.96f, 0.88f, 0.60f}, sizeof pls[0].rim_light_colour);
+    memcpy(pls[0].rim_light_colour2, (float[4]){0.60f, 0.78f, 1.0f, 0.30f}, sizeof pls[0].rim_light_colour2);
+    pls[0].rim_light_angle = 120.0f;
+
+    float cw = fw > 160.0f ? 120.0f : fw * 0.40f;
+    float ch = fh > 160.0f ? 48.0f : fh * 0.30f;
+    cmds[n++] = (umber_command){
+        .kind = UMBER_MATERIAL, .element = 50, .x = 12, .y = 12, .w = cw, .h = ch, .radii = {10, 10, 10, 10}, .ref = 0};
+
+    pls[1] = umber_default_placement(1);
+    pls[1].backdrop = n;
+    pls[1].fallbacks = 1;
+    pls[1].flags = UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE;
+    memcpy(pls[1].tint, (float[4]){0.90f, 0.95f, 1.0f, 0.26f}, sizeof pls[1].tint);
+    memcpy(pls[1].rim_light_colour, (float[4]){1.0f, 1.0f, 1.0f, 0.70f}, sizeof pls[1].rim_light_colour);
+    memcpy(pls[1].rim_light_colour2, (float[4]){0.70f, 0.85f, 1.0f, 0.42f}, sizeof pls[1].rim_light_colour2);
+    pls[1].rim_light_angle = 150.0f;
+
+    float gw = fw > 160.0f ? 140.0f : fw * 0.50f;
+    float gh = fh > 160.0f ? 44.0f : fh * 0.35f;
+    float gy = fh > 160.0f ? fh - 136.0f : fh * 0.50f;
+    cmds[n++] = (umber_command){
+        .kind = UMBER_MATERIAL, .element = 51, .x = 12, .y = gy, .w = gw, .h = gh, .radii = {12, 12, 12, 12}, .ref = 1};
+    cmds[n++] = (umber_command){.kind = UMBER_FILL,
+                                .element = 51,
+                                .x = 12,
+                                .y = gy,
+                                .w = gw,
+                                .h = gh,
+                                .radii = {12, 12, 12, 12},
+                                .colour = RGBA(36, 48, 72, 224)};
+    return n;
+}
+
+static uint32_t build_synth_commands(umber_command *cmds, umber_lens *lenses, umber_material *mats,
+                                     umber_material_placement *pls, int w, int h, float scroll, bool has_font,
+                                     bool with_materials) {
     float fw = (float)w, fh = (float)h;
     uint32_t n = add_synth_hero(cmds, 0, fw, fh, has_font);
     n = add_synth_rows(cmds, n, fw, scroll, has_font);
-    return add_synth_chrome(cmds, lenses, n, fw, fh);
+    n = add_synth_chrome(cmds, lenses, n, fw, fh);
+    if (with_materials) {
+        n = add_synth_materials(cmds, mats, pls, n, fw, fh);
+    }
+    return n;
 }
 
 static bool parse_synth_opts(int argc, char **argv, const char **out_path, const char **font_path, int *width,
-                             int *height, uint32_t *frame_count) {
+                             int *height, uint32_t *frame_count, bool *with_materials) {
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         uint64_t v = 0;
@@ -1369,6 +1492,8 @@ static bool parse_synth_opts(int argc, char **argv, const char **out_path, const
                 return false;
             }
             *frame_count = (uint32_t)v;
+        } else if (strcmp(a, "--with-materials") == 0) {
+            *with_materials = true;
         } else if (a[0] == '-') {
             fprintf(stderr, "error: unrecognized option '%s'\n", a);
             return false;
@@ -1387,20 +1512,26 @@ static int cmd_synth(int argc, char **argv) {
     const char *font_path = NULL;
     int width = 1280, height = 800;
     uint32_t frame_count = 1;
-    if (!parse_synth_opts(argc, argv, &out_path, &font_path, &width, &height, &frame_count)) {
+    bool with_materials = false;
+    if (!parse_synth_opts(argc, argv, &out_path, &font_path, &width, &height, &frame_count, &with_materials)) {
         print_usage(stderr);
         return 2;
     }
-    enum { IMG_SIDE = 64, MAX_SYNTH_CMDS = 64 };
+    enum { IMG_SIDE = 64, MAX_SYNTH_CMDS = 80 };
     uint8_t *pixels = malloc(4u * IMG_SIDE * IMG_SIDE * 4u);
     umber_frame *frames = calloc(frame_count, sizeof *frames);
     umber_command *all_cmds = calloc((size_t)frame_count * MAX_SYNTH_CMDS, sizeof *all_cmds);
     umber_lens *all_lenses = calloc((size_t)frame_count * 2, sizeof *all_lenses);
-    if (pixels == NULL || frames == NULL || all_cmds == NULL || all_lenses == NULL) {
+    umber_material *all_mats = with_materials ? calloc((size_t)frame_count * 2, sizeof *all_mats) : NULL;
+    umber_material_placement *all_pls = with_materials ? calloc((size_t)frame_count * 2, sizeof *all_pls) : NULL;
+    if (pixels == NULL || frames == NULL || all_cmds == NULL || all_lenses == NULL ||
+        (with_materials && (all_mats == NULL || all_pls == NULL))) {
         free(pixels);
         free(frames);
         free(all_cmds);
         free(all_lenses);
+        free(all_mats);
+        free(all_pls);
         return 1;
     }
     umber_capture_image images[4];
@@ -1413,10 +1544,16 @@ static int cmd_synth(int argc, char **argv) {
     if (clip[3] < 32) {
         clip[3] = height;
     }
+    umber_studio studio = umber_default_studio();
+    studio.shadow_alpha = 0.28f;
+    studio.ambient_zenith[2] = 0.26f;
     for (uint32_t f = 0; f < frame_count; f++) {
         umber_command *cmds = all_cmds + (size_t)f * MAX_SYNTH_CMDS;
         umber_lens *lns = all_lenses + (size_t)f * 2;
-        uint32_t cnt = build_synth_commands(cmds, lns, width, height, (float)f * 12.0f, font_path != NULL);
+        umber_material *mats = with_materials ? all_mats + (size_t)f * 2 : NULL;
+        umber_material_placement *pls = with_materials ? all_pls + (size_t)f * 2 : NULL;
+        uint32_t cnt = build_synth_commands(cmds, lns, mats, pls, width, height, (float)f * 12.0f, font_path != NULL,
+                                            with_materials);
         frames[f] = (umber_frame){
             .commands = cmds,
             .count = cnt,
@@ -1425,13 +1562,20 @@ static int cmd_synth(int argc, char **argv) {
             .lenses = lns,
             .lens_count = 2,
             .clear = RGBA(14, 18, 28, 255),
+            .materials = mats,
+            .material_count = with_materials ? 2u : 0u,
+            .placements = pls,
+            .placement_count = with_materials ? 2u : 0u,
+            .studio = with_materials ? &studio : NULL,
         };
     }
     static const umber_capture_name NAMES[] = {
-        {1, "bg-gradient"}, {2, "hero-shadow"}, {3, "hero-card"},   {4, "hero-title"}, {10, "row-0"},
-        {11, "row-1"},      {12, "row-2"},      {13, "row-3"},      {14, "row-4"},     {15, "row-5"},
-        {20, "tilted-art"}, {30, "glass-nav"},  {31, "glass-pill"}, {40, "punch-dot"},
+        {1, "bg-gradient"}, {2, "hero-shadow"}, {3, "hero-card"},      {4, "hero-title"},
+        {10, "row-0"},      {11, "row-1"},      {12, "row-2"},         {13, "row-3"},
+        {14, "row-4"},      {15, "row-5"},      {20, "tilted-art"},    {30, "glass-nav"},
+        {31, "glass-pill"}, {40, "punch-dot"},  {50, "material-card"}, {51, "material-glass"},
     };
+    uint32_t name_count = (uint32_t)(sizeof NAMES / sizeof *NAMES) - (with_materials ? 0u : 2u);
     umber_face face = {.path = font_path, .weight = 400, .family = 0};
     umber_capture cap = {
         .width = width,
@@ -1441,7 +1585,7 @@ static int cmd_synth(int argc, char **argv) {
         .images = images,
         .image_count = 4,
         .names = NAMES,
-        .name_count = (uint32_t)(sizeof NAMES / sizeof *NAMES),
+        .name_count = name_count,
         .frames = frames,
         .frame_count = frame_count,
     };
@@ -1451,12 +1595,14 @@ static int cmd_synth(int argc, char **argv) {
     free(frames);
     free(all_cmds);
     free(all_lenses);
+    free(all_mats);
+    free(all_pls);
     if (!ok) {
         fprintf(stderr, "error: synth write %s: %s\n", out_path, why);
         return 1;
     }
-    printf("wrote %s (%dx%d, %u frame%s%s)\n", out_path, width, height, frame_count, frame_count == 1 ? "" : "s",
-           font_path != NULL ? ", with font" : "");
+    printf("wrote %s (%dx%d, %u frame%s%s%s)\n", out_path, width, height, frame_count, frame_count == 1 ? "" : "s",
+           font_path != NULL ? ", with font" : "", with_materials ? ", with materials" : "");
     return flush_stdout_ok() ? 0 : 1;
 }
 
