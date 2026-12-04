@@ -16,6 +16,7 @@ VkPhysicalDevice test_strip_blit_dst_device;
 void (*test_on_create_device)(VkPhysicalDevice d);
 uint32_t test_extra_graphics_families;
 uint32_t test_last_device_queue_family;
+bool test_hide_dual_src_blend;
 
 static const test_fake_device *find_fake_device(VkPhysicalDevice d) {
     for (uint32_t i = 0; i < test_fake_device_count; i++) {
@@ -269,6 +270,9 @@ void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 
     const test_fake_device *fake = find_fake_device(d);
     VkPhysicalDevice query = fake != NULL && fake->backed_by_real ? test_real_physical_device : d;
     REAL(vkGetPhysicalDeviceFeatures2)(query, features);
+    if (test_hide_dual_src_blend) {
+        features->features.dualSrcBlend = VK_FALSE;
+    }
     if (test_profile == NATIVE || test_profile == EXTENSIONS_11 || test_profile == NO_PUSH_13) {
         return;
     }

@@ -20,12 +20,13 @@ const LAYOUT = Object.freeze({
   LENS_BASE: 2049,
   MAX_LENSES: 64,
   TAKE_STEP: 0x80000000,
-  TAKE_BYTES: 20,
+  TAKE_BYTES: 24,
   TAKE_LENS: 0,
   TAKE_WIDTH: 4,
   TAKE_HEIGHT: 8,
   TAKE_UNIFORM: 12,
   TAKE_ELEMENT: 16,
+  TAKE_FLAGS: 20,
   PASS_BYTES: 32,
   ARGS_TARGET: 0,
   ARGS_WIDTH: 4,
@@ -53,6 +54,7 @@ const LAYOUT = Object.freeze({
 });
 
 const LENS_FORMAT = "rgba16float";
+const TAKE_COPY_ONLY = 1;
 const QUERIES = 2 * (4 * LAYOUT.MAX_LENSES + 1);
 
 /** Requests a WebGPU adapter and device, enabling timestamp-query when available. */
@@ -150,25 +152,27 @@ export class UmberWebGPU {
     const matGlassLayout = d.createPipelineLayout({
       bindGroupLayouts: [this.frameLayout, this.pageLayout, this.materialLayout],
     });
-    const blend = (src) => ({
-      color: { srcFactor: src, dstFactor: "one-minus-src-alpha", operation: "add" },
-      alpha: { srcFactor: src, dstFactor: "one-minus-src-alpha", operation: "add" },
+    const blend = (src, dst = "one-minus-src-alpha") => ({
+      color: { srcFactor: src, dstFactor: dst, operation: "add" },
+      alpha: { srcFactor: src, dstFactor: dst, operation: "add" },
     });
-    const pipeline = (layout, entryPoint, src) => d.createRenderPipelineAsync({
+    const pipeline = (layout, entryPoint, src, dst) => d.createRenderPipelineAsync({
       layout,
       vertex: { module, entryPoint: "vertex_main" },
-      fragment: { module, entryPoint, targets: [{ format: "rgba8unorm", blend: blend(src) }] },
+      fragment: { module, entryPoint, targets: [{ format: "rgba8unorm", blend: blend(src, dst) }] },
       primitive: { topology: "triangle-list" },
     });
-    const [flat, solid, textured, lens, punch, matOpaque, matGlass] = await Promise.all([
+    const [flat, solid, textured, lens, punch, matOpaque, matGlassPunch, matGlass] = await Promise.all([
       pipeline(untexturedLayout, "flat_main", "one"),
       pipeline(untexturedLayout, "solid_main", "one"),
       pipeline(texturedLayout, "textured_main", "one"),
       pipeline(texturedLayout, "lens_main", "one"),
       pipeline(untexturedLayout, "flat_main", "zero"),
       pipeline(matOpaqueLayout, "material_opaque_main", "one"),
-      pipeline(matGlassLayout, "material_glass_main", "one"),
+      pipeline(matGlassLayout, "material_glass_punch_main", "zero", "one-minus-src-alpha"),
+      pipeline(matGlassLayout, "material_glass_main", "one", "one"),
     ]);
+    this.materialGlassPunch = matGlassPunch;
     this.pipelines = [flat, solid, textured, lens, punch, flat, matOpaque, matGlass];
     this.sampler = d.createSampler({
       magFilter: "linear",
@@ -348,8 +352,8 @@ export class UmberWebGPU {
       this.drop(t.readback);
     }
     for (const l of this.lenses) {
-      l?.low.destroy();
-      l?.other.destroy();
+      l?.low?.destroy();
+      l?.other?.destroy();
     }
     this.blank?.destroy();
     this.instances?.destroy();
@@ -387,19 +391,32 @@ export class UmberWebGPU {
     return this.textures.get(slot)?.view ?? this.blankView;
   }
 
-  fitLens(l, w, h) {
+  fitLens(l, w, h, copyOnly) {
     const held = this.lenses[l];
-    if (held !== undefined && held.w === w && held.h === h) return held;
-    held?.low.destroy();
-    held?.other.destroy();
     const make = () => this.device.createTexture({
       size: [w, h],
       format: LENS_FORMAT,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
+    if (held !== undefined && held.w === w && held.h === h) {
+      if (copyOnly) {
+        if (held.other !== null) {
+          held.other.destroy();
+          held.other = null;
+          held.otherView = null;
+        }
+        return held;
+      }
+      if (held.other !== null) return held;
+      held.other = make();
+      held.otherView = held.other.createView();
+      return held;
+    }
+    held?.low?.destroy();
+    held?.other?.destroy();
     const low = make();
-    const other = make();
-    this.lenses[l] = { low, other, lowView: low.createView(), otherView: other.createView(), w, h };
+    const other = copyOnly ? null : make();
+    this.lenses[l] = { low, other, lowView: low.createView(), otherView: other ? other.createView() : null, w, h };
     this.pages.clear();
     return this.lenses[l];
   }
@@ -521,7 +538,7 @@ export class UmberWebGPU {
   memoryImport() {
     const tex = [...this.textures.values()].reduce((n, t) => n + t.bytes, 0);
     const tgt = [...this.targets.values()].reduce((n, t) => n + t.w * t.h * 4, 0);
-    const lns = this.lenses.reduce((n, l) => n + (l ? 2 * l.w * l.h * 8 : 0), 0);
+    const lns = this.lenses.reduce((n, l) => n + (l ? (l.other !== null ? 2 : 1) * l.w * l.h * 8 : 0), 0);
     return tex + tgt + lns + this.bufferBytes;
   }
 
@@ -677,10 +694,12 @@ export class UmberWebGPU {
       const lens = v.getUint32(at + LAYOUT.TAKE_LENS, true);
       const w = v.getUint32(at + LAYOUT.TAKE_WIDTH, true);
       const h = v.getUint32(at + LAYOUT.TAKE_HEIGHT, true);
+      const copyOnly = (v.getUint32(at + LAYOUT.TAKE_FLAGS, true) & TAKE_COPY_ONLY) !== 0;
       return {
-        lens: this.fitLens(lens, w, h),
+        lens: this.fitLens(lens, w, h, copyOnly),
         uniform: v.getUint32(at + LAYOUT.TAKE_UNIFORM, true),
         element: v.getUint32(at + LAYOUT.TAKE_ELEMENT, true),
+        copyOnly,
       };
     });
   }
@@ -708,7 +727,7 @@ export class UmberWebGPU {
     const at = f.draws + step * LAYOUT.DRAW_BYTES;
     const count = v.getUint32(at + LAYOUT.DRAW_COUNT, true);
     const pipe = v.getUint32(at + LAYOUT.DRAW_PIPE, true);
-    const wanted = this.pipelines[pipe];
+    const wanted = pipe === LAYOUT.PIPE_MATERIAL_GLASS ? this.materialGlassPunch : this.pipelines[pipe];
     if (bound !== wanted) {
       pass.setPipeline(wanted);
     }
@@ -721,6 +740,16 @@ export class UmberWebGPU {
     }
     if (pipe === LAYOUT.PIPE_MATERIAL_OPAQUE || pipe === LAYOUT.PIPE_MATERIAL_GLASS) {
       pass.setBindGroup(2, this.materialGroup);
+    }
+    if (pipe === LAYOUT.PIPE_MATERIAL_GLASS) {
+      const addPipe = this.pipelines[pipe];
+      for (let k = 0; k < count; k++) {
+        if (k > 0) pass.setPipeline(this.materialGlassPunch);
+        pass.draw(6, 1, 0, k);
+        pass.setPipeline(addPipe);
+        pass.draw(6, 1, 0, k);
+      }
+      return count > 0 ? addPipe : wanted;
     }
     pass.draw(6, count);
     return wanted;
@@ -756,13 +785,15 @@ export class UmberWebGPU {
         pass.end();
         for (;;) {
           takesLeft--;
-          const { lens, uniform, element } = taken[step - LAYOUT.TAKE_STEP];
+          const { lens, uniform, element, copyOnly } = taken[step - LAYOUT.TAKE_STEP];
           const k0 = timing(element);
           this.lensPass(encoder, this.down, target.view, lens.lowView, uniform, writes(k0, k0 === null ? null : k0 + 1));
-          const k1 = timing(element);
-          this.lensPass(encoder, this.blur, lens.lowView, lens.otherView, uniform + 1, writes(k1, k1 === null ? null : k1 + 1));
-          const k2 = timing(element);
-          this.lensPass(encoder, this.blur, lens.otherView, lens.lowView, uniform + 2, writes(k2, k2 === null ? null : k2 + 1));
+          if (!copyOnly) {
+            const k1 = timing(element + 0x100000000);
+            this.lensPass(encoder, this.blur, lens.lowView, lens.otherView, uniform + 1, writes(k1, k1 === null ? null : k1 + 1));
+            const k2 = timing(element + 0x200000000);
+            this.lensPass(encoder, this.blur, lens.otherView, lens.lowView, uniform + 2, writes(k2, k2 === null ? null : k2 + 1));
+          }
           if (s + 1 < f.stepCount && v.getUint32(f.steps + 4 * (s + 1), true) >= LAYOUT.TAKE_STEP) {
             s++;
             step = v.getUint32(f.steps + 4 * s, true);

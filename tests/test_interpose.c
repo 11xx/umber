@@ -75,6 +75,7 @@ static uint32_t desc_pool_calls;
 static uint32_t last_pool_max_sets;
 static uint32_t last_pool_sampled_images;
 static bool hide_bindless;
+static bool hide_dual_src_blend;
 static VkDeviceSize fake_max_buffer_size;
 static uint32_t fake_max_storage_range;
 static const char *storage_range_limit_name;
@@ -140,6 +141,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice d, Vk
 
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 *out) {
     REAL(vkGetPhysicalDeviceFeatures2)(real_backing(d), out);
+    if (hide_dual_src_blend) {
+        out->features.dualSrcBlend = VK_FALSE;
+    }
     if (!hide_bindless) {
         return;
     }
@@ -5136,7 +5140,7 @@ static void test_recovery_extent_replan_pipelines(void) {
 
     /* 2. Surviving smaller lens alongside an oversized lens validates make_lens (bindless) and make_material_glass (paged). */
     const uint32_t compats[2] = {0, UMBER_VULKAN_COMPAT_VK11};
-    const char *fail_entries[2] = {"blur_main", "material_glass_main"};
+    const char *fail_entries[2] = {"blur_main", "material_glass_dual_main"};
     for (int mode = 0; mode < 2; mode++) {
         active_list = &OPEN_GPU;
         char why[512] = "";
@@ -6477,6 +6481,81 @@ static void test_material_recovery_and_replay(void) {
         umber_vulkan_validation(b, &errors, &warnings);
         assert(errors == 0 && warnings == 0);
         hide_bindless = false;
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    /* 4. Kept-frame replay preserves alpha & overlapping glass across dualSrcBlend <-> PUNCH+ADD recovery. */
+    for (int dir = 0; dir < 2; dir++) {
+        bool start_no_dual = dir == 1;
+        hide_dual_src_blend = start_no_dual;
+        umber_vulkan_options dopts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+        b = umber_vulkan_open(&dopts, why, sizeof why);
+        assert(b != NULL);
+        assert(strstr(umber_vulkan_describe(b), start_no_dual ? "glass_blend=punch_add" : "glass_blend=dual") != NULL);
+        g = umber_open(b, NULL, 0, why, sizeof why);
+        t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_material dmats[3] = {umber_default_material(), umber_default_material(), umber_default_material()};
+        dmats[0].transmission = 1.0f; /* copy-only clear identity pane */
+        dmats[0].frost = 0.0f;
+        dmats[1].transmission = 1.0f;
+        dmats[1].frost = 2.0f;
+        dmats[1].tint[0] = 0.95f;
+        dmats[1].tint[1] = 0.25f;
+        dmats[1].tint[2] = 0.20f;
+        dmats[1].tint[3] = 0.45f;
+        dmats[2].transmission = 1.0f;
+        dmats[2].frost = 2.0f;
+        dmats[2].tint[0] = 0.15f;
+        dmats[2].tint[1] = 0.65f;
+        dmats[2].tint[2] = 0.95f;
+        dmats[2].tint[3] = 0.55f;
+        umber_material_placement dpls[3] = {
+            umber_default_placement(0),
+            umber_default_placement(1),
+            umber_default_placement(2),
+        };
+        dpls[0].backdrop = 2;
+        dpls[1].backdrop = 2;
+        dpls[1].opacity = 0.85f;
+        dpls[2].backdrop = 2;
+        dpls[2].opacity = 0.75f;
+        umber_command dcmds[5] = {
+            {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = 0x80d06030u},
+            {.kind = UMBER_PUNCH, .element = 2, .x = 24, .y = 20, .w = 16, .h = 24},
+            {.kind = UMBER_MATERIAL, .element = 3, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+            {.kind = UMBER_MATERIAL, .element = 4, .x = 18, .y = 14, .w = 28, .h = 28, .ref = 1},
+            {.kind = UMBER_MATERIAL, .element = 5, .x = 28, .y = 22, .w = 28, .h = 28, .ref = 2},
+        };
+        umber_frame dfr = {.commands = dcmds,
+                           .count = 5,
+                           .clear = 0x00000000u,
+                           .materials = dmats,
+                           .material_count = 3,
+                           .placements = dpls,
+                           .placement_count = 3};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &dfr, NULL) && umber_target_read(t, px_before, sizeof px_before));
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &dfr, NULL));
+        hide_dual_src_blend = !start_no_dual;
+        lose_fence = true;
+        memset(px_after, 0, sizeof px_after);
+        assert(umber_target_read(t, px_after, sizeof px_after) && !lose_fence);
+        assert(strstr(umber_vulkan_describe(b), start_no_dual ? "glass_blend=dual" : "glass_blend=punch_add") != NULL);
+        int worst = 0;
+        for (size_t i = 0; i < sizeof px_before; i++) {
+            int diff = abs((int)px_before[i] - (int)px_after[i]);
+            if (diff > worst) {
+                worst = diff;
+            }
+        }
+        assert(worst <= 1);
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        hide_dual_src_blend = false;
         umber_target_close(t);
         umber_close(g);
         umber_backend_close(b);

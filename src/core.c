@@ -841,28 +841,38 @@ static float take_margin(float w, float h, float refraction, float rim_band, flo
 }
 
 static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, float bulge, bool legacy_sizing,
-                          uint32_t faults, umber_glass glass, uint32_t max_w, uint32_t max_h, umber_take *t) {
+                          bool linear_light, uint32_t faults, umber_glass glass, uint32_t max_w, uint32_t max_h,
+                          umber_take *t) {
     double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0.0 : lens->deviation;
     if (!isfinite(deviation) || deviation < 0.0) {
         deviation = 0.0;
     }
-    int f = 1;
-    while (f * 2 <= LARGEST_FACTOR && f * 2 <= deviation / 2.5) {
-        f *= 2;
-    }
-    if (faults & UMBER_FAULT_COARSE) {
-        f *= 4;
-    }
+    bool copy_only = !legacy_sizing && !(deviation > 0.0);
+    t->copy_only = copy_only;
+    t->linear_light = linear_light;
     t->aliased = (faults & UMBER_FAULT_ALIASED) != 0;
-    /* tent downsample and linear reconstruction each contribute f^2 / 6 variance */
-    double left = deviation * deviation / ((double)f * f) - (f > 1 ? 1.0 / 3.0 : 0.0);
-    t->factor = f;
-    t->sigma = (float)sqrt(fmax(left, 0.25));
-    t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2.0f : 3.5f) * t->sigma);
+    int f = 1;
+    if (copy_only) {
+        t->factor = 1;
+        t->sigma = 0.0f;
+        t->radius = 0.0f;
+    } else {
+        while (f * 2 <= LARGEST_FACTOR && f * 2 <= deviation / 2.5) {
+            f *= 2;
+        }
+        if (faults & UMBER_FAULT_COARSE) {
+            f *= 4;
+        }
+        /* tent downsample and linear reconstruction each contribute f^2 / 6 variance */
+        double left = deviation * deviation / ((double)f * f) - (f > 1 ? 1.0 / 3.0 : 0.0);
+        t->factor = f;
+        t->sigma = (float)sqrt(fmax(left, 0.25));
+        t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2.0f : 3.5f) * t->sigma);
+    }
     float rim_m = legacy_sizing ? legacy_rim_reads(lens, fminf(c->w, c->h))
                                 : take_margin(c->w, c->h, -lens->reach, lens->band, lens->scatter, bulge, lens->waist,
                                               lens->span);
-    float margin = rim_m + (t->radius + 2) * (float)f;
+    float margin = rim_m + (t->radius + 2.0f) * (float)f;
     if (!isfinite(margin) || !isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || c->w < 0.0f ||
         c->h < 0.0f) {
         return UINT64_MAX;
@@ -1815,8 +1825,8 @@ typedef enum {
 } take_plan_result;
 
 static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command *c, const float clip[4],
-                                      const umber_lens *lens, float bulge, bool legacy_sizing, umber_record *r,
-                                      planned *lenses, uint64_t *bytes) {
+                                      const umber_lens *lens, float bulge, bool legacy_sizing, bool linear_light,
+                                      umber_record *r, planned *lenses, uint64_t *bytes) {
     bool no_lenses = g->backend != NULL && g->backend->no_lenses;
     uint32_t max_w = g->backend != NULL ? g->backend->max_render_width : 0;
     uint32_t max_h = g->backend != NULL ? g->backend->max_render_height : 0;
@@ -1835,7 +1845,7 @@ static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command 
         return TAKE_UNSEEN_SKIP;
     }
     umber_take t = {.lens = lenses->count, .element = c->element};
-    uint64_t cost = plan_lens(c, lens, bulge, legacy_sizing, g->faults, g->glass, max_w, max_h, &t);
+    uint64_t cost = plan_lens(c, lens, bulge, legacy_sizing, linear_light, g->faults, g->glass, max_w, max_h, &t);
     uint32_t outcome = lenses->count == UMBER_MAX_LENSES                   ? UMBER_LENS_TOO_MANY
                        : cost > LENS_BUDGET || *bytes > LENS_BUDGET - cost ? UMBER_LENS_PAST_BUDGET
                        : lens->backdrop > k                                ? UMBER_LENS_BACKDROP_AFTER
@@ -1868,7 +1878,7 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             }
             float clip[4];
             clip_of(frame->clips, frame->clip_count, c->clip, clip);
-            if (plan_one_take(g, k, c, clip, lens, 0.0f, true, r, lenses, &bytes) != TAKE_NONE) {
+            if (plan_one_take(g, k, c, clip, lens, 0.0f, true, false, r, lenses, &bytes) != TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, lens->fallbacks);
                 if (end > skip) {
                     skip = end;
@@ -1895,7 +1905,8 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             clip_of(frame->clips, frame->clip_count, c->clip, clip);
             umber_lens view = material_lens_view(m, p, opacity);
             float bulge = san_finite(m->bulge, 0.0f);
-            if (plan_one_take(g, k, c, clip, &view, bulge, false, r, lenses, &bytes) != TAKE_NONE) {
+            bool linear_light = m->frost_space != UMBER_FROST_EXACT && (m->flags & UMBER_MATERIAL_FLAG_EXACT) == 0;
+            if (plan_one_take(g, k, c, clip, &view, bulge, false, linear_light, r, lenses, &bytes) != TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, p->fallbacks);
                 if (end > skip) {
                     skip = end;

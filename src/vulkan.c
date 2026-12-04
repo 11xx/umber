@@ -199,14 +199,16 @@ enum {
     CACHE_PIPE_LENS_BLUR = 1u << 8,
     CACHE_PIPE_MATERIAL_OPAQUE = 1u << 9,
     CACHE_PIPE_MATERIAL_GLASS = 1u << 10,
-    CACHE_PIPE_ALL = (1u << 11) - 1u,
+    CACHE_PIPE_MATERIAL_GLASS_PUNCH = 1u << 11,
+    CACHE_PIPE_ALL = (1u << 12) - 1u,
     CACHE_CFG_DYNAMIC = 1u << 16,
     CACHE_CFG_BINDLESS = 1u << 17,
     CACHE_CFG_LENS_PUSH = 1u << 18,
     CACHE_CFG_BINDLESS11 = 1u << 19,
     CACHE_CFG_LENSES = 1u << 20,
+    CACHE_CFG_DUAL_SRC = 1u << 21,
     CACHE_CFG_MASK = CACHE_CFG_DYNAMIC | CACHE_CFG_BINDLESS | CACHE_CFG_LENS_PUSH | CACHE_CFG_BINDLESS11 |
-        CACHE_CFG_LENSES,
+        CACHE_CFG_LENSES | CACHE_CFG_DUAL_SRC,
     CACHE_PIPE_KNOWN_MASK = CACHE_PIPE_ALL | CACHE_CFG_MASK,
 };
 
@@ -407,6 +409,7 @@ struct vk {
     uint32_t instance_api;
     uint32_t api;
     bool bindless;
+    bool dual_src_blend;
     PFN_vkCmdBeginRendering begin_rendering;
     PFN_vkCmdEndRendering end_rendering;
     PFN_vkCmdPipelineBarrier2 barrier2;
@@ -463,6 +466,7 @@ struct vk {
     VkPipelineLayout material_opaque_layout;
     VkPipelineLayout material_glass_layout;
     VkPipeline pipes[UMBER_PIPE_COUNT];
+    VkPipeline material_glass_punch;
     VkPipeline down;
     VkPipeline blur;
     VkPipelineCache cache;
@@ -1199,7 +1203,7 @@ static VkShaderModule module(vk *v, const uint32_t *code, size_t size) {
     return m;
 }
 
-typedef enum blending { REPLACE, OVER, PUNCH } blending;
+typedef enum blending { REPLACE, OVER, PUNCH, ADD, DUAL_REPLACE } blending;
 
 static uint32_t cache_config_bits(const vk *v) {
     uint32_t cfg = 0;
@@ -1218,6 +1222,9 @@ static uint32_t cache_config_bits(const vk *v) {
     if (!v->base.no_lenses) {
         cfg |= CACHE_CFG_LENSES;
     }
+    if (v->dual_src_blend) {
+        cfg |= CACHE_CFG_DUAL_SRC;
+    }
     return cfg;
 }
 
@@ -1226,8 +1233,11 @@ static bool cache_cfg_matches(const vk *v, uint32_t pipes) {
 }
 
 static uint32_t cache_glass_pipes(const vk *v) {
-    (void)v;
-    return CACHE_PIPE_LENS_DOWN | CACHE_PIPE_LENS_BLUR | CACHE_PIPE_MATERIAL_GLASS;
+    uint32_t pipes = CACHE_PIPE_LENS_DOWN | CACHE_PIPE_LENS_BLUR | CACHE_PIPE_MATERIAL_GLASS;
+    if (!v->dual_src_blend) {
+        pipes |= CACHE_PIPE_MATERIAL_GLASS_PUNCH;
+    }
+    return pipes;
 }
 
 static bool cache_glass_ready(const vk *v) {
@@ -1283,13 +1293,17 @@ static VkPipeline pipeline(vk *v, VkPipelineLayout layout, VkShaderModule m, con
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
     };
+    VkBlendFactor src_factor = blend == PUNCH ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+    VkBlendFactor dst_factor = blend == ADD            ? VK_BLEND_FACTOR_ONE
+                               : blend == DUAL_REPLACE ? VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
+                                                       : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     VkPipelineColorBlendAttachmentState attachment = {
         .blendEnable = blend != REPLACE,
-        .srcColorBlendFactor = blend == PUNCH ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE,
-        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .srcColorBlendFactor = src_factor,
+        .dstColorBlendFactor = dst_factor,
         .colorBlendOp = VK_BLEND_OP_ADD,
-        .srcAlphaBlendFactor = blend == PUNCH ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE,
-        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .srcAlphaBlendFactor = src_factor,
+        .dstAlphaBlendFactor = dst_factor,
         .alphaBlendOp = VK_BLEND_OP_ADD,
         .colorWriteMask = 0xf,
     };
@@ -2623,6 +2637,7 @@ static bool query_features(vk *v, device_features *f, void **features) {
     chain(features, &f->maintenance, v->presents && maintenance_mask);
     VkPhysicalDeviceFeatures2 available = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = *features};
     vkGetPhysicalDeviceFeatures2(v->physical, &available);
+    v->dual_src_blend = available.features.dualSrcBlend == VK_TRUE;
     if (!f->timeline.timelineSemaphore) {
         return fail_error(v, "the device lacks timelineSemaphore (VK_KHR_timeline_semaphore on Vulkan 1.1)");
     }
@@ -2741,12 +2756,14 @@ static bool create_logical_device(vk *v, uint32_t queue_count) {
     float priorities[2] = {1.0f, 0.0f};
     VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = v->family,
                                   .queueCount = v->own_queue ? 2 : 1, .pQueuePriorities = priorities};
+    VkPhysicalDeviceFeatures enabled_features = {.dualSrcBlend = v->dual_src_blend ? VK_TRUE : VK_FALSE};
     VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                              .pNext = features,
                              .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi,
                              .enabledExtensionCount = count,
-                             .ppEnabledExtensionNames = extensions};
+                             .ppEnabledExtensionNames = extensions,
+                             .pEnabledFeatures = &enabled_features};
     if (!check(v, vkCreateDevice(v->physical, &di, NULL, &v->device), "vkCreateDevice") || !device_dispatch(v, &f)) {
         return false;
     }
@@ -3166,10 +3183,11 @@ static void describe(vk *v) {
     }
     snprintf(v->described, sizeof v->described,
              "device=%.160s driver=%s frames_in_flight=%d background=%s present_fences=%s validation=%s "
-             "pipeline_cache=%s rendering=%s sync=%s textures=%s lens_descriptors=%s",
+             "pipeline_cache=%s rendering=%s sync=%s textures=%s lens_descriptors=%s glass_blend=%s",
              props.deviceName, drv, v->frames, v->own_queue ? "own" : "shared", v->present_fences ? "on" : "off",
              v->validation ? "on" : "off", FOUND[v->cache_found], v->begin_rendering ? "dynamic" : "renderpass",
-             v->submit2 ? "sync2" : "legacy", v->bindless ? "bindless" : "paged", v->push_descriptor ? "push" : "sets");
+             v->submit2 ? "sync2" : "legacy", v->bindless ? "bindless" : "paged", v->push_descriptor ? "push" : "sets",
+             v->dual_src_blend ? "dual" : "punch_add");
 }
 
 static bool device_teardown_idle(vk *v, VkResult *idle_out);
@@ -4141,22 +4159,33 @@ static uint32_t lens_base(int s) {
     return LENS_SLOTS + (uint32_t)(s < RING ? s : 0) * UMBER_MAX_LENSES;
 }
 
-static bool fit_lens(vk *v, int s, uint32_t l, int w, int h) {
+static bool fit_lens(vk *v, int s, uint32_t l, int w, int h, bool copy_only) {
     slot *r = &v->slots[s];
-    if (r->low[l].image != VK_NULL_HANDLE && r->other[l].image != VK_NULL_HANDLE && r->low[l].w == w &&
-        r->low[l].h == h) {
-        return true;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (r->low[l].image != VK_NULL_HANDLE && r->low[l].w == w && r->low[l].h == h) {
+        if (copy_only) {
+            free_image(v, &r->other[l]);
+            return true;
+        }
+        if (r->other[l].image != VK_NULL_HANDLE && r->other[l].w == w && r->other[l].h == h) {
+            return true;
+        }
+        free_image(v, &r->other[l]);
+        int outer = v->fitting;
+        v->fitting = s;
+        bool made = make_image(v, &r->other[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
+        v->fitting = outer;
+        return made;
     }
     if (!render_target_fits(v, w, h)) {
         return false;
     }
     free_image(v, &r->low[l]);
     free_image(v, &r->other[l]);
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     int outer = v->fitting;
     v->fitting = s;
     bool made = make_image(v, &r->low[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage) &&
-                make_image(v, &r->other[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
+                (copy_only || make_image(v, &r->other[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage));
     v->fitting = outer;
     if (!made) {
         return false;
@@ -4179,16 +4208,19 @@ static bool take_backdrop(vk *v, target *into, slot *r, const umber_take *t, boo
         1.0f / W,
         1.0f / H,
         t->aliased ? 1.0f : (float)f,
-        0,
+        t->linear_light ? 1.0f : 0.0f,
     };
-    float across[8] = {0, 0, 1, 1, 1.0f / (float)low->w, 0, t->sigma, t->radius};
-    float along[8] = {0, 0, 1, 1, 0, 1.0f / (float)low->h, t->sigma, t->radius};
     if (passes) {
         stamp(v, r, "lens-down", t->element);
     }
     if (!lens_pass(v, r, v->down, &into->image, low, down)) {
         return false;
     }
+    if (t->copy_only) {
+        return true;
+    }
+    float across[8] = {0, 0, 1, 1, 1.0f / (float)low->w, 0, t->sigma, t->radius};
+    float along[8] = {0, 0, 1, 1, 0, 1.0f / (float)low->h, t->sigma, t->radius};
     if (passes) {
         stamp(v, r, "lens-blur-x", t->element);
     }
@@ -5203,11 +5235,24 @@ static bool make_material_glass(vk *v) {
     if (shapes == VK_NULL_HANDLE) {
         return false;
     }
-    v->pipes[UMBER_PIPE_MATERIAL_GLASS] =
-        pipeline(v, pipe_layout_for(v, UMBER_PIPE_MATERIAL_GLASS), shapes, "vertex_main", "material_glass_main",
-                 VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_MATERIAL_GLASS);
+    VkPipelineLayout layout = pipe_layout_for(v, UMBER_PIPE_MATERIAL_GLASS);
+    if (v->dual_src_blend) {
+        v->pipes[UMBER_PIPE_MATERIAL_GLASS] =
+            pipeline(v, layout, shapes, "vertex_main", "material_glass_dual_main", VK_FORMAT_R8G8B8A8_UNORM,
+                     DUAL_REPLACE, CACHE_PIPE_MATERIAL_GLASS);
+        vkDestroyShaderModule(v->device, shapes, NULL);
+        return v->pipes[UMBER_PIPE_MATERIAL_GLASS] != VK_NULL_HANDLE;
+    }
+    if (v->material_glass_punch == VK_NULL_HANDLE) {
+        v->material_glass_punch = pipeline(v, layout, shapes, "vertex_main", "material_glass_punch_main",
+                                           VK_FORMAT_R8G8B8A8_UNORM, PUNCH, CACHE_PIPE_MATERIAL_GLASS_PUNCH);
+    }
+    if (v->material_glass_punch != VK_NULL_HANDLE && v->pipes[UMBER_PIPE_MATERIAL_GLASS] == VK_NULL_HANDLE) {
+        v->pipes[UMBER_PIPE_MATERIAL_GLASS] = pipeline(v, layout, shapes, "vertex_main", "material_glass_main",
+                                                       VK_FORMAT_R8G8B8A8_UNORM, ADD, CACHE_PIPE_MATERIAL_GLASS);
+    }
     vkDestroyShaderModule(v->device, shapes, NULL);
-    return v->pipes[UMBER_PIPE_MATERIAL_GLASS] != VK_NULL_HANDLE;
+    return v->material_glass_punch != VK_NULL_HANDLE && v->pipes[UMBER_PIPE_MATERIAL_GLASS] != VK_NULL_HANDLE;
 }
 
 static bool make_lens(vk *v) {
@@ -5851,8 +5896,8 @@ static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan,
         }
     }
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
-        if (o->kind == UMBER_OP_TAKE &&
-            !fit_lens(v, s, o->take.lens, o->take.region[2] / o->take.factor, o->take.region[3] / o->take.factor)) {
+        if (o->kind == UMBER_OP_TAKE && !fit_lens(v, s, o->take.lens, o->take.region[2] / o->take.factor,
+                                                  o->take.region[3] / o->take.factor, o->take.copy_only)) {
             return false;
         }
     }
@@ -5871,7 +5916,7 @@ static uint32_t query_budget(const umber_plan *plan, bool passes, bool tail_pass
         if (plan->ops[i].kind != UMBER_OP_TAKE) {
             continue;
         }
-        n += 3;
+        n += plan->ops[i].take.copy_only ? 1u : 3u;
         if (i + 1 == plan->op_count || plan->ops[i + 1].kind != UMBER_OP_TAKE) {
             n += 1;
         }
@@ -6054,7 +6099,7 @@ static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
         const umber_op *op = &plan->ops[i];
         if (op->kind == UMBER_OP_TAKE) {
             if (!v->push_descriptor) {
-                lenses += 3;
+                lenses += op->take.copy_only ? 1u : 3u;
             }
             st.page_bound = false;
             st.page_used = 0;
@@ -6204,9 +6249,38 @@ static bool stretch_bounds(const umber_plan *plan, const umber_op *from, int w, 
     return true;
 }
 
+static void record_glass_run(vk *v, slot *r, VkPipelineLayout layout, uint32_t push_base, uint32_t first,
+                             uint32_t count, draw_state *st, umber_record *rec) {
+    if (v->dual_src_blend) {
+        st->constants.first = first;
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
+                           &st->constants);
+        vkCmdDraw(r->cmd, 6, count, 0, 0);
+        rec->draws++;
+        return;
+    }
+    for (uint32_t k = 0; k < count; k++) {
+        st->constants.first = first + k;
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
+                           &st->constants);
+        if (st->bound != v->material_glass_punch) {
+            vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->material_glass_punch);
+            rec->pipeline_binds++;
+            st->bound = v->material_glass_punch;
+        }
+        vkCmdDraw(r->cmd, 6, 1, 0, 0);
+        vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipes[UMBER_PIPE_MATERIAL_GLASS]);
+        rec->pipeline_binds++;
+        st->bound = v->pipes[UMBER_PIPE_MATERIAL_GLASS];
+        vkCmdDraw(r->cmd, 6, 1, 0, 0);
+        rec->draws += 2;
+    }
+}
+
 static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_op *o, uint32_t first, uint32_t count,
                            draw_state *st, umber_record *rec) {
-    VkPipeline wanted = v->pipes[o->pipe];
+    VkPipeline wanted =
+        (o->pipe == UMBER_PIPE_MATERIAL_GLASS && !v->dual_src_blend) ? v->material_glass_punch : v->pipes[o->pipe];
     VkPipelineLayout layout = pipe_layout_for(v, o->pipe);
     if (st->bound != wanted) {
         vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
@@ -6230,6 +6304,10 @@ static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_o
     }
     st->constants.first = first;
     uint32_t push_base = (uint32_t)offsetof(shape_constants, pages);
+    if (v->bindless && o->pipe == UMBER_PIPE_MATERIAL_GLASS) {
+        record_glass_run(v, r, layout, push_base, first, count, st, rec);
+        return true;
+    }
     if (v->bindless || o->pipe == UMBER_PIPE_FLAT || o->pipe == UMBER_PIPE_SOLID || o->pipe == UMBER_PIPE_PUNCH ||
         o->pipe == UMBER_PIPE_LIT_BORDER || o->pipe == UMBER_PIPE_MATERIAL_OPAQUE) {
         vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
@@ -6245,15 +6323,20 @@ static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_o
             st->mat_bound_layout = VK_NULL_HANDLE;
         }
         while (st->constants.first < end) {
-            uint32_t next = lens_run_end(plan->instances, st->constants.first, end);
-            if (!bind_lens_image(v, r, layout, plan->instances[st->constants.first].meta[1])) {
+            uint32_t run_first = st->constants.first;
+            uint32_t next = lens_run_end(plan->instances, run_first, end);
+            if (!bind_lens_image(v, r, layout, plan->instances[run_first].meta[1])) {
                 return false;
             }
-            vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
-                               &st->constants);
-            vkCmdDraw(r->cmd, 6, next - st->constants.first, 0, 0);
             rec->descriptor_binds++;
-            rec->draws++;
+            if (o->pipe == UMBER_PIPE_MATERIAL_GLASS) {
+                record_glass_run(v, r, layout, push_base, run_first, next - run_first, st, rec);
+            } else {
+                vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                   push_base, &st->constants);
+                vkCmdDraw(r->cmd, 6, next - run_first, 0, 0);
+                rec->draws++;
+            }
             st->constants.first = next;
         }
         return true;
@@ -6345,9 +6428,10 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
             if (!take_backdrop(v, t, r, &o->take, passes)) {
                 return false;
             }
-            rec->draws += 3;
-            rec->pipeline_binds += 3;
-            rec->descriptor_binds += 3;
+            uint32_t take_steps = o->take.copy_only ? 1u : 3u;
+            rec->draws += take_steps;
+            rec->pipeline_binds += take_steps;
+            rec->descriptor_binds += take_steps;
             if (o + 1 < plan->ops + plan->op_count && (o + 1)->kind == UMBER_OP_TAKE) {
                 o++;
                 continue;
@@ -7371,8 +7455,8 @@ static int op_prepare(umber_backend *b, const umber_plan *plan) {
             }
         }
         for (const umber_op *o = plan->ops; prep_lenses && o < plan->ops + plan->op_count; o++) {
-            if (o->kind == UMBER_OP_TAKE &&
-                !fit_lens(v, s, o->take.lens, o->take.region[2] / o->take.factor, o->take.region[3] / o->take.factor)) {
+            if (o->kind == UMBER_OP_TAKE && !fit_lens(v, s, o->take.lens, o->take.region[2] / o->take.factor,
+                                                      o->take.region[3] / o->take.factor, o->take.copy_only)) {
                 return 0;
             }
         }
@@ -7550,6 +7634,7 @@ static void destroy_device_objects(vk *v) {
             vkDestroyPipeline(v->device, v->pipes[p], NULL);
         }
     }
+    vkDestroyPipeline(v->device, v->material_glass_punch, NULL);
     vkDestroyPipeline(v->device, v->down, NULL);
     vkDestroyPipeline(v->device, v->blur, NULL);
     vkDestroyPipelineCache(v->device, v->cache, NULL);
@@ -7611,6 +7696,7 @@ static void reset_device_state(vk *v) {
     v->material_opaque_layout = VK_NULL_HANDLE;
     v->material_glass_layout = VK_NULL_HANDLE;
     memset(v->pipes, 0, sizeof v->pipes);
+    v->material_glass_punch = VK_NULL_HANDLE;
     v->down = VK_NULL_HANDLE;
     v->blur = VK_NULL_HANDLE;
     v->cache = VK_NULL_HANDLE;
@@ -7639,6 +7725,7 @@ static void reset_device_state(vk *v) {
     v->push_descriptor = NULL;
     v->api = 0;
     v->bindless = false;
+    v->dual_src_blend = false;
     v->base.split_pipelines = false;
     v->base.max_render_width = 0;
     v->base.max_render_height = 0;

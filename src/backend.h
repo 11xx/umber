@@ -93,6 +93,8 @@ typedef struct umber_take {
     float sigma;
     float radius;
     bool aliased;
+    bool copy_only;
+    bool linear_light;
 } umber_take;
 
 typedef enum umber_pipeline {

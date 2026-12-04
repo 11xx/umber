@@ -5,7 +5,7 @@ struct Pass {
     float4 uv;      // the source's texture coordinates at the target's top left and bottom right
     float2 texel;   // one source pixel (down) or one texel along the pass (blur), in texture coordinates
     float factor;   // down: pixels to a texel, a side; blur: the deviation, in texels
-    float radius;   // blur: taps each side, in texels
+    float radius;   // down: > 0.5 decodes premultiplied sRGB to linear; blur: taps each side, in texels
 };
 
 #ifdef UMBER_WGSL
@@ -41,14 +41,44 @@ float2 tap(int k, float f) {
     return float2(side * (a + wb / (wa + wb)), wa + wb);
 }
 
+float srgb_to_linear_ch(float c) {
+    float x = clamp(c, 0.0, 1.0);
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+
+float4 decode_premul_linear(float4 s) {
+    if (s.a > 1e-6) {
+        float3 st = clamp(s.rgb / s.a, 0.0, 1.0);
+        return float4(srgb_to_linear_ch(st.r) * s.a, srgb_to_linear_ch(st.g) * s.a, srgb_to_linear_ch(st.b) * s.a, s.a);
+    }
+    return float4(0.0, 0.0, 0.0, s.a);
+}
+
 [shader("fragment")]
 float4 down_main(Out input) : SV_Target {
     int f = int(pass.factor + 0.5);
+    bool linear_light = pass.radius > 0.5;
     if (f <= 1) {
-        return source.SampleLevel(input.uv, 0.0);
+        float4 s = source.SampleLevel(input.uv, 0.0);
+        return linear_light ? decode_premul_linear(s) : s;
     }
     float4 sum = float4(0.0);
     float total = 0.0;
+    if (linear_light) {
+        int taps = 2 * f;
+        for (int j = 0; j < taps; j++) {
+            float oy = float(j) - pass.factor + 0.5;
+            float wy = 1.0 - abs(oy) / pass.factor;
+            for (int i = 0; i < taps; i++) {
+                float ox = float(i) - pass.factor + 0.5;
+                float wx = 1.0 - abs(ox) / pass.factor;
+                float w = wx * wy;
+                sum += decode_premul_linear(source.SampleLevel(input.uv + float2(ox, oy) * pass.texel, 0.0)) * w;
+                total += w;
+            }
+        }
+        return sum / total;
+    }
     for (int j = 0; j < f; j++) {
         float2 tj = tap(j, pass.factor);
         for (int i = 0; i < f; i++) {

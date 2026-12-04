@@ -20,6 +20,7 @@ enum {
 
 static const uint32_t NO_SLOT = 0xffffffffu;
 static const uint32_t TAKE_STEP = 0x80000000u;
+static const uint32_t TAKE_COPY_ONLY = 1u;
 
 typedef struct uniform {
     float viewport[2];
@@ -49,6 +50,7 @@ typedef struct take {
     uint32_t height;
     uint32_t uniform;
     uint32_t element;
+    uint32_t flags;
 } take;
 
 typedef struct frame_args {
@@ -80,7 +82,7 @@ typedef struct frame_args {
 /* Verified mechanically against web/umber-webgpu.mjs LAYOUT by scripts/check-style.py. */
 _Static_assert(sizeof(uniform) == UNIFORM_STRIDE, "uniform stride");
 _Static_assert(sizeof(draw) == 76, "draw size");
-_Static_assert(sizeof(take) == 20, "take size");
+_Static_assert(sizeof(take) == 24, "take size");
 _Static_assert(sizeof(lens_pass) == 32, "lens_pass size");
 _Static_assert(UMBER_PIPE_MATERIAL_OPAQUE == 6, "material opaque pipe index");
 _Static_assert(UMBER_PIPE_MATERIAL_GLASS == 7, "material glass pipe index");
@@ -93,6 +95,7 @@ _Static_assert(offsetof(take, width) == 4, "take.width");
 _Static_assert(offsetof(take, height) == 8, "take.height");
 _Static_assert(offsetof(take, uniform) == 12, "take.uniform");
 _Static_assert(offsetof(take, element) == 16, "take.element");
+_Static_assert(offsetof(take, flags) == 20, "take.flags");
 _Static_assert(offsetof(frame_args, target) == 0, "frame_args.target");
 _Static_assert(offsetof(frame_args, width) == 4, "frame_args.width");
 _Static_assert(offsetof(frame_args, height) == 8, "frame_args.height");
@@ -367,7 +370,9 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
                 return 0;
             }
             w->steps[s++] = TAKE_STEP | t;
-            w->takes[t++].lens = o->take.lens;
+            w->takes[t].lens = o->take.lens;
+            w->takes[t].flags = o->take.copy_only ? TAKE_COPY_ONLY : 0u;
+            t++;
             continue;
         }
         uint32_t start = o->first;
@@ -434,7 +439,7 @@ static void take_passes(const umber_take *take, int width, int height, int low_w
         {(float)r[0] / W, (float)r[1] / H, (float)(r[0] + r[2]) / W, (float)(r[1] + r[3]) / H},
         {1.0f / W, 1.0f / H},
         take->aliased ? 1.0f : (float)take->factor,
-        0,
+        take->linear_light ? 1.0f : 0.0f,
     };
     p[1] = (lens_pass){{0, 0, 1, 1}, {1.0f / (float)low_w, 0}, take->sigma, take->radius};
     p[2] = (lens_pass){{0, 0, 1, 1}, {0, 1.0f / (float)low_h}, take->sigma, take->radius};
@@ -460,6 +465,7 @@ static void fill_uniforms(wg *w, const target *t, const umber_plan *plan, uint32
         k->height = (uint32_t)(o->take.region[3] / o->take.factor);
         k->uniform = draw_count + TAKE_PASSES * taken;
         k->element = o->take.element;
+        k->flags = o->take.copy_only ? TAKE_COPY_ONLY : 0u;
         lens_pass p[TAKE_PASSES];
         take_passes(&o->take, t->width, t->height, (int)k->width, (int)k->height, p);
         for (int q = 0; q < TAKE_PASSES; q++) {
@@ -468,6 +474,22 @@ static void fill_uniforms(wg *w, const target *t, const umber_plan *plan, uint32
         }
         taken++;
     }
+}
+
+static uint32_t count_take_passes(const wg *w, uint32_t takes) {
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < takes; i++) {
+        total += (w->takes[i].flags & TAKE_COPY_ONLY) != 0 ? 1u : TAKE_PASSES;
+    }
+    return total;
+}
+
+static uint32_t count_draws(const wg *w, uint32_t count, uint32_t take_passes_total) {
+    uint32_t total = take_passes_total;
+    for (uint32_t k = 0; k < count; k++) {
+        total += w->draws[k].pipe == UMBER_PIPE_MATERIAL_GLASS ? 2u * w->draws[k].count : 1u;
+    }
+    return total;
 }
 
 static uint32_t count_pass_breaks(const wg *w, uint32_t steps) {
@@ -480,8 +502,8 @@ static uint32_t count_pass_breaks(const wg *w, uint32_t steps) {
     return breaks;
 }
 
-static uint32_t count_pipeline_binds(const wg *w, uint32_t steps, uint32_t takes) {
-    uint32_t binds = TAKE_PASSES * takes;
+static uint32_t count_pipeline_binds(const wg *w, uint32_t steps, uint32_t take_passes_total) {
+    uint32_t binds = take_passes_total;
     bool bound = false;
     uint32_t last_pipe = 0;
     for (uint32_t s = 0; s < steps; s++) {
@@ -489,18 +511,24 @@ static uint32_t count_pipeline_binds(const wg *w, uint32_t steps, uint32_t takes
             bound = false;
             continue;
         }
-        uint32_t pipe = w->draws[w->steps[s]].pipe;
-        if (!bound || pipe != last_pipe) {
+        const draw *d = &w->draws[w->steps[s]];
+        if (d->pipe == UMBER_PIPE_MATERIAL_GLASS) {
+            binds += 2u * d->count;
+            bound = d->count > 0;
+            last_pipe = d->pipe;
+            continue;
+        }
+        if (!bound || d->pipe != last_pipe) {
             binds++;
         }
         bound = true;
-        last_pipe = pipe;
+        last_pipe = d->pipe;
     }
     return binds;
 }
 
-static uint32_t count_descriptor_binds(const wg *w, uint32_t count, uint32_t takes) {
-    uint32_t binds = TAKE_PASSES * takes;
+static uint32_t count_descriptor_binds(const wg *w, uint32_t count, uint32_t take_passes_total) {
+    uint32_t binds = take_passes_total;
     for (uint32_t k = 0; k < count; k++) {
         umber_pipeline p = (umber_pipeline)w->draws[k].pipe;
         if (p == UMBER_PIPE_MATERIAL_OPAQUE || p == UMBER_PIPE_MATERIAL_GLASS) {
@@ -574,10 +602,11 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     rec->material_bytes = material_bytes;
     rec->bytes_uploaded = instance_bytes + glyph_bytes + material_bytes + w->image_bytes;
     w->image_bytes = 0;
-    rec->draws = count + TAKE_PASSES * takes;
+    uint32_t take_passes_total = count_take_passes(w, takes);
+    rec->draws = count_draws(w, count, take_passes_total);
     rec->pass_breaks = count_pass_breaks(w, steps);
-    rec->descriptor_binds = count_descriptor_binds(w, count, takes);
-    rec->pipeline_binds = count_pipeline_binds(w, steps, takes);
+    rec->descriptor_binds = count_descriptor_binds(w, count, take_passes_total);
+    rec->pipeline_binds = count_pipeline_binds(w, steps, take_passes_total);
     rec->cpu_ns[UMBER_SPAN_UPLOAD] = (uint64_t)(a.spans_ms[0] * 1e6);
     rec->cpu_ns[UMBER_SPAN_RECORD] = (uint64_t)(a.spans_ms[1] * 1e6);
     rec->cpu_ns[UMBER_SPAN_SUBMIT] = (uint64_t)(a.spans_ms[2] * 1e6);
@@ -599,14 +628,14 @@ static int op_finish(umber_backend *b, umber_record *rec) {
         rec->gpu_ns = (uint64_t)(passes[3 * (n - 1) + 1] - passes[0]);
         if (rec->recorded & UMBER_RECORD_PASSES) {
             rec->pass_count = 0;
-            int lens_sub = 0;
             for (int p = 0; p < n && p < UMBER_MAX_PASSES; p++) {
                 umber_pass_time *into = &rec->passes[rec->pass_count++];
                 bool lens = passes[3 * p + 2] >= 0;
-                const char *name = lens ? LENS_PASS_NAMES[lens_sub] : "main";
-                lens_sub = lens ? (lens_sub + 1) % TAKE_PASSES : 0;
+                uint64_t tag = lens ? (uint64_t)passes[3 * p + 2] : 0;
+                uint32_t sub = (uint32_t)(tag >> 32);
+                const char *name = lens ? LENS_PASS_NAMES[sub < TAKE_PASSES ? sub : 0] : "main";
                 snprintf(into->name, sizeof into->name, "%s", name);
-                into->element = lens ? (uint32_t)passes[3 * p + 2] : 0;
+                into->element = lens ? (uint32_t)(tag & 0xffffffffu) : 0;
                 double end = p + 1 < n ? passes[3 * (p + 1)] : passes[3 * p + 1];
                 into->gpu_ns = (uint64_t)(end - passes[3 * p]);
             }

@@ -271,13 +271,17 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   swapchain compatibility, shading rounded or folded outline coverage with `base_colour` multiplied
   by `placement.opacity` and optional dithering. Any `placement.fallbacks` commands following an
   opaque placement with positive opacity are skipped during both take planning and command intake.
-- **Transmissive materials (`transmission > 0`):** plan a backdrop take through the downsample and
-  blur pipeline (including when `frost == 0`) under the same `UMBER_MAX_LENSES`, 128 MiB budget,
-  device 2D extent limits, and `umber_glass_mode` controls as `UMBER_LENS`, recording distinct
-  `umber_lens_outcome` values (`glass`, `no-backdrops`, `too-many`, `past-budget`, `backdrop-after`,
-  `unnamed`, `unseen`, `disabled`). The backdrop take region adds a closed-form conservative sample
-  margin covering `rim_band > 0` displacement and scatter (`|refraction| + rim_scatter`) plus the
-  analytic dome slope bound (`8 / (3 * sqrt(3)) * |bulge|` unfolded, plus
+- **Transmissive materials (`transmission > 0`):** plan a backdrop take under the same
+  `UMBER_MAX_LENSES`, 128 MiB budget, device 2D extent limits, and `umber_glass_mode` controls as
+  `UMBER_LENS`, recording distinct `umber_lens_outcome` values (`glass`, `no-backdrops`,
+  `too-many`, `past-budget`, `backdrop-after`, `unnamed`, `unseen`, `disabled`). When `frost > 0`,
+  the take allocates two ping-pong `RGBA16F` scratch images and runs the tent downsample plus
+  separable horizontal and vertical Gaussian passes; when `frost == 0`, it plans a 1:1 copy-only
+  take (`factor = 1`, `sigma = 0`, `radius = 0`) that allocates a single `RGBA16F` scratch image
+  and executes only the single downsample/decode pass (skipping both blur passes and recording one
+  backdrop pass instead of three). The backdrop take region adds a closed-form conservative
+  sample margin covering `rim_band > 0` displacement and scatter (`|refraction| + rim_scatter`)
+  plus the analytic dome slope bound (`8 / (3 * sqrt(3)) * |bulge|` unfolded, plus
   `2 * rho0 * alpha * (16 / (3 * sqrt(3))) * |bulge| / span` when folded, where
   `rho0 = 0.5 * min(w, h)`, `wr = clamp(waist / rho0, 0, 1)`, and `alpha = wr * (2 - wr)`).
   Active transmissive geometry evaluates the analytic 2.5D heightfield: inradius-clamped rim band
@@ -291,11 +295,21 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   `4 * refraction * bulge / rho0 < 1` (positive centre transverse Jacobian
   `1 - 4 * refraction * bulge / rho0 > 0`); stronger curvature inverts the interior image
   deliberately, while folded geometry adds the pinch derivative and rim displacement also alters
-  the sample mapping. Colour transport and grading currently execute in encoded sRGB
-  (`vivid` saturation, clamp, `tint` lerp, and screen-pixel dithering) regardless of `frost_space`
-  or `UMBER_MATERIAL_FLAG_EXACT`. `UMBER_LENS` lowers onto a legacy-compatibility exact-mode
-  transmissive GPU material row preserving `UMBER_STAT_LENS`, legacy Liquid Glass rim/fold
-  semantics, and all lens counters.
+  the sample mapping. By default (`UMBER_FROST_LINEAR`), backdrop downsampling decodes each
+  premultiplied sRGB source texel to premultiplied linear light before tent weighting, blurs in
+  linear `RGBA16F`, applies Rec.709 `vivid` without upper clamp, blends linear `tint` and partial
+  `transmission` (`base_colour`), and encodes once to sRGB; setting `UMBER_FROST_EXACT` or
+  `UMBER_MATERIAL_FLAG_EXACT` keeps encoded-sRGB downsampling, blurring, and clamped grading.
+  Transmissive materials preserve destination alpha by coverage-weighted replacement
+  (`out = c * S_premul + (1 - c) * D_premul`), using single-pass dual-source blending on Vulkan
+  devices that support `dualSrcBlend` (`glass_blend=dual`) and a portable per-instance
+  `PUNCH + ADD` pair in painter's order on Vulkan devices without `dualSrcBlend`
+  (`glass_blend=punch_add`) and unconditionally on WebGPU. Universal interleaved-gradient
+  screen-pixel dithering (disabled by `UMBER_FAULT_UNDITHERED`) applies across opaque, fallback,
+  exact, and linear glass outputs, scaled by output alpha so transparent pixels stay zero;
+  `roughness` stays independent from `frost`. `UMBER_LENS` lowers onto a legacy-compatibility
+  exact-mode transmissive GPU material row preserving `UMBER_STAT_LENS`, legacy Liquid Glass
+  rim/fold semantics, legacy opaque-alpha `OVER` compositing, and all lens counters.
 - **Fallback contract:** when a transmissive placement draws as glass, any following
   `placement.fallbacks` commands are skipped during both take planning and command intake. When
   glass cannot draw:
@@ -349,8 +363,8 @@ and packed into the GPU buffers with the units and ranges below without active s
 | Surface | `roughness` | Material; `0.15` (`0..1`) | Specular roughness factor independent from glass `frost` (packed contract; not shaded yet). |
 | Surface | `emission[4]`, `emission_glow` | Material; `0` | Unlit sRGB RGB in `[0, 1]`, non-negative linear strength in `emission[3]`, and outer glow diameter in px (packed contract; not shaded yet). |
 | Optics | `transmission` | Material; `0` (`0..1`) | Clamped to `[0, 1]`; `<= 0` selects the opaque pipeline and skips backdrop capture, `> 0` plans a glass backdrop take. |
-| Optics | `frost` | Material; `0` px | Non-negative Gaussian blur standard deviation in pixels for the captured backdrop take (`0` still runs through the take pipeline with minimum kernel sigma). |
-| Optics | `frost_space` | Material; `UMBER_FROST_LINEAR` | Frost-space contract enum (`UMBER_FROST_LINEAR` or `UMBER_FROST_EXACT`, also flagged via `UMBER_MATERIAL_FLAG_EXACT`); the glass shader currently evaluates encoded-sRGB Liquid Glass transport and grade order for both values. |
+| Optics | `frost` | Material; `0` px | Non-negative Gaussian blur standard deviation in pixels for the captured backdrop take (`0` runs a 1:1 copy-only single-pass take with one scratch image and no blur passes). |
+| Optics | `frost_space` | Material; `UMBER_FROST_LINEAR` | Backdrop transport and grading space (`UMBER_FROST_LINEAR` decodes to linear light per texel before tent filtering and encodes once after grading; `UMBER_FROST_EXACT` or `UMBER_MATERIAL_FLAG_EXACT` blurs and grades in encoded sRGB). |
 | Optics | `refraction` | Material; `0` px/slope | Signed finite backdrop sample displacement per unit height slope ("Bends inside / outside"): negative pulls outside content inward (Liquid Glass rim pull); positive magnifies inward. |
 | Optics | `ior` | Material; `1.5` | Positive finite index of refraction; defaults to `1.5` on invalid input (packed contract; not shaded yet). |
 | Optics | `absorption[4]` | Material; `0` | Non-negative RGB optical density per pixel (packed contract; not shaded yet). |

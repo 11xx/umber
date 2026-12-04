@@ -1116,6 +1116,30 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
     smear = -n_unit * m.grade.y * scatter_k;
 }
 
+static const uint MAT_FLAG_EXACT = 1;
+
+float mat_srgb_to_linear_ch(float c) {
+    float x = clamp(c, 0.0, 1.0);
+    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+
+float3 mat_srgb_to_linear(float3 c) {
+    return float3(mat_srgb_to_linear_ch(c.r), mat_srgb_to_linear_ch(c.g), mat_srgb_to_linear_ch(c.b));
+}
+
+float mat_linear_to_srgb_ch(float c) {
+    float x = clamp(c, 0.0, 1.0);
+    return x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+float3 mat_linear_to_srgb(float3 c) {
+    return float3(mat_linear_to_srgb_ch(c.r), mat_linear_to_srgb_ch(c.g), mat_linear_to_srgb_ch(c.b));
+}
+
+float ig_dither_noise(float2 p) {
+    return frac(52.9829189 * frac(dot(floor(p), float2(0.06711056, 0.00583715))));
+}
+
 // Dedicated opaque/fallback material entry point (zero backdrop bindings).
 [shader("fragment")]
 float4 material_opaque_main(Out input) : SV_Target {
@@ -1152,38 +1176,38 @@ float4 material_opaque_main(Out input) : SV_Target {
     }
     float4 col = (i.meta.w & INST_FORCE_FALLBACK) != 0 ? float4(m.fallback_tail.rgb, 1.0) : m.base_colour;
     float dither = studio.meta.x == 0xffffffffu ? 0.0 : i.p0.x;
-    float noise = frac(52.9829189 * frac(dot(floor(input.position.xy), float2(0.06711056, 0.00583715))));
-    float3 rgb = clamp(col.rgb + (noise - 0.5) * dither / 255.0, 0.0, 1.0);
+    float noise = (ig_dither_noise(input.position.xy) - 0.5) * dither / 255.0;
+    float3 rgb = clamp(col.rgb + noise, 0.0, 1.0);
     float a = clamp(col.a, 0.0, 1.0) * cover * clamp(i.c0.w, 0.0, 1.0);
     return float4(rgb * a, a);
 }
 
 // Sample a transmissive material's blurred backdrop with optional 8-tap inward scatter.
-float3 sample_material_backdrop(Instance i, float2 q, float2 smear) {
+float4 sample_material_backdrop(Instance i, float2 q, float2 smear) {
     float4 region = i.p1;
 #ifdef UMBER_VK_PAGED
-    float3 c = page_0.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0).rgb;
+    float4 c = page_0.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0);
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += page_0.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0).rgb;
+            c += page_0.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0);
         }
         c /= 8.0;
     }
 #elif defined(UMBER_WGSL)
     uint slot = find_page(i.meta.y + frame.lens_base);
-    float3 c = sample_page(slot, (q - region.xy) / region.zw).rgb;
+    float4 c = sample_page(slot, (q - region.xy) / region.zw);
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += sample_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+            c += sample_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw);
         }
         c /= 8.0;
     }
 #else
     uint t = i.meta.y + frame.lens_base;
-    float3 c = sample_texture(t, (q - region.xy) / region.zw).rgb;
+    float4 c = sample_texture(t, (q - region.xy) / region.zw);
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw);
         }
         c /= 8.0;
     }
@@ -1191,9 +1215,43 @@ float3 sample_material_backdrop(Instance i, float2 q, float2 smear) {
     return c;
 }
 
-// Dedicated transmissive material entry point (legacy compat or corrected rim/dome geometry).
-[shader("fragment")]
-float4 material_glass_main(Out input) : SV_Target {
+float eval_material_glass_cover(Out input) {
+    Instance i = instances[input.index];
+    GpuMaterial m = materials[i.meta.w >> 8];
+    float2 p = input.position.xy;
+    float2 centre = i.box.xy + 0.5 * i.box.zw;
+    float2 half_size = 0.5 * i.box.zw;
+    float rho0 = min(half_size.x, half_size.y);
+    if (!(rho0 > 0.0)) {
+        return 0.0;
+    }
+    float d;
+    if (m.meta.y != 0) {
+        if (i.c0.y > 0.0) {
+            d = lens_outline(i, p);
+            float2 g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
+                              lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
+            float n = length(g);
+            d = n > 0.0 ? d / n : d;
+        } else {
+            d = rounded_box(p - centre, half_size, i.radii);
+        }
+        return clamp(0.5 - d, 0.0, 1.0) * i.c0.w;
+    }
+    float2 local = p - centre;
+    float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
+    if (i.c0.y > 0.0 && i.c0.z > 0.0) {
+        float2 dummy_u;
+        float dummy_h;
+        bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
+        folded_outline_grad(local, centre, p, half_size, r_true, i.c0, true, fold_empty, d, dummy_u, dummy_h);
+    } else {
+        d = rounded_box(local, half_size, r_true);
+    }
+    return clamp(0.5 - d, 0.0, 1.0) * clamp(i.c0.w, 0.0, 1.0);
+}
+
+void eval_material_glass(Out input, out float4 out_premul, out float out_cover) {
     Instance i = instances[input.index];
     GpuMaterial m = materials[i.meta.w >> 8];
     float2 p = input.position.xy;
@@ -1204,13 +1262,13 @@ float4 material_glass_main(Out input) : SV_Target {
     float2 half_size = 0.5 * i.box.zw;
     float rho0 = min(half_size.x, half_size.y);
     if (!(rho0 > 0.0)) {
-        return float4(0.0);
+        out_premul = float4(0.0);
+        out_cover = 0.0;
+        return;
     }
-    float d;
-    float2 q = p;
-    float2 smear = float2(0.0);
     if (m.meta.y != 0) {
         float reach = -m.optics.y, band = m.optics.z, scatter = m.grade.y, rim_curve = m.optics.w;
+        float d;
         float2 g = float2(0.0);
         float n = 0.0;
         bool rim_active = band > 0.0 && (reach != 0.0 || scatter != 0.0);
@@ -1228,6 +1286,8 @@ float4 material_glass_main(Out input) : SV_Target {
                 n = length(g);
             }
         }
+        float2 q = p;
+        float2 smear = float2(0.0);
         if (rim_active && -d < band) {
             float k = clamp(1.0 - (-d) / band, 0.0, 1.0);
             if (n > 0.0 && k > 0.0) {
@@ -1256,30 +1316,119 @@ float4 material_glass_main(Out input) : SV_Target {
                 }
             }
         }
-    } else {
-        float2 local = p - centre;
-        float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
-        if (i.c0.y > 0.0 && i.c0.z > 0.0) {
-            float2 dummy_u;
-            float dummy_h;
-            bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
-            folded_outline_grad(local, centre, p, half_size, r_true, i.c0, true, fold_empty, d, dummy_u, dummy_h);
-        } else {
-            d = rounded_box(local, half_size, r_true);
-        }
-        float2 disp_rim = float2(0.0);
-        if (m.optics.y != 0.0 || m.grade.y > 0.0) {
-            eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, disp_rim, smear);
-        }
-        float2 disp_dome = eval_dome_disp(asfloat(m.meta.z), local, p.y, half_size, rho0, i.c0);
-        q = p + m.optics.y * disp_rim + disp_dome;
+        float3 c = sample_material_backdrop(i, q, smear).rgb;
+        float grey = dot(c, float3(0.213, 0.715, 0.072));
+        c = clamp(grey + (c - grey) * (1.0 + vivid), 0.0, 1.0);
+        c = lerp(c, m.tint.rgb, m.tint.a);
+        c += (ig_dither_noise(p) - 0.5) * dither / 255.0;
+        float coverage = clamp(0.5 - d, 0.0, 1.0) * opacity;
+        out_cover = coverage;
+        out_premul = float4(c * coverage, coverage);
+        return;
     }
-    float3 c = sample_material_backdrop(i, q, smear);
-    float grey = dot(c, float3(0.213, 0.715, 0.072));
-    c = clamp(grey + (c - grey) * (1.0 + vivid), 0.0, 1.0);
-    c = lerp(c, m.tint.rgb, m.tint.a);
-    float noise = frac(52.9829189 * frac(dot(floor(p), float2(0.06711056, 0.00583715))));
-    c += (noise - 0.5) * dither / 255.0;
-    float coverage = clamp(0.5 - d, 0.0, 1.0) * opacity;
-    return float4(c * coverage, coverage);
+    float2 local = p - centre;
+    float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
+    float d;
+    if (i.c0.y > 0.0 && i.c0.z > 0.0) {
+        float2 dummy_u;
+        float dummy_h;
+        bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
+        folded_outline_grad(local, centre, p, half_size, r_true, i.c0, true, fold_empty, d, dummy_u, dummy_h);
+    } else {
+        d = rounded_box(local, half_size, r_true);
+    }
+    float2 disp_rim = float2(0.0);
+    float2 smear = float2(0.0);
+    if (m.optics.y != 0.0 || m.grade.y > 0.0) {
+        eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, disp_rim, smear);
+    }
+    float2 disp_dome = eval_dome_disp(asfloat(m.meta.z), local, p.y, half_size, rho0, i.c0);
+    float2 q = p + m.optics.y * disp_rim + disp_dome;
+    float cover = clamp(0.5 - d, 0.0, 1.0) * clamp(opacity, 0.0, 1.0);
+    out_cover = cover;
+    float4 sample = sample_material_backdrop(i, q, smear);
+    float tra = clamp(sample.a, 0.0, 1.0);
+    float4 tint = clamp(m.tint, 0.0, 1.0);
+    float ta = tint.a;
+    bool is_exact = (m.meta.x & MAT_FLAG_EXACT) != 0;
+    float trans = clamp(m.surface.z, 0.0, 1.0);
+    float base_a = clamp(m.base_colour.a, 0.0, 1.0);
+    float f_a = (1.0 - trans) * base_a;
+    float noise = (ig_dither_noise(p) - 0.5) * dither / 255.0;
+    if (is_exact) {
+        float3 srgb = float3(0.0);
+        if (tra > 1e-6) {
+            float3 st = clamp(sample.rgb / tra, 0.0, 1.0);
+            float grey = dot(st, float3(0.213, 0.715, 0.072));
+            st = clamp(grey + (st - grey) * (1.0 + vivid), 0.0, 1.0);
+            srgb = st * tra;
+        }
+        srgb = tint.rgb * ta + srgb * (1.0 - ta);
+        tra = clamp(ta + tra * (1.0 - ta), 0.0, 1.0);
+        if (f_a > 0.0) {
+            float3 trgb_lin = tra > 1e-6 ? mat_srgb_to_linear(srgb / tra) * tra : float3(0.0);
+            float3 body_lin = mat_srgb_to_linear(clamp(m.base_colour.rgb, 0.0, 1.0)) * f_a + (1.0 - f_a) * trgb_lin;
+            float sa = clamp(f_a + (1.0 - f_a) * tra, 0.0, 1.0);
+            float3 enc = sa > 1e-6 ? mat_linear_to_srgb(body_lin / sa) * sa : float3(0.0);
+            float3 out_rgb = clamp(enc + noise * sa, float3(0.0), float3(sa));
+            out_premul = float4(out_rgb * cover, sa * cover);
+        } else {
+            float sa = tra;
+            float3 out_rgb = clamp(srgb + noise * sa, float3(0.0), float3(sa));
+            out_premul = float4(out_rgb * cover, sa * cover);
+        }
+        return;
+    }
+    float3 trgb = float3(0.0);
+    if (tra > 1e-6) {
+        float3 st = sample.rgb / tra;
+        float grey = dot(st, float3(0.213, 0.715, 0.072));
+        st = max(grey + (st - grey) * (1.0 + vivid), 0.0);
+        trgb = st * tra;
+    }
+    trgb = mat_srgb_to_linear(tint.rgb) * ta + trgb * (1.0 - ta);
+    tra = clamp(ta + tra * (1.0 - ta), 0.0, 1.0);
+    float3 body_lin = trgb;
+    float sa = tra;
+    if (f_a > 0.0) {
+        body_lin = mat_srgb_to_linear(clamp(m.base_colour.rgb, 0.0, 1.0)) * f_a + (1.0 - f_a) * trgb;
+        sa = clamp(f_a + (1.0 - f_a) * tra, 0.0, 1.0);
+    }
+    float3 enc = sa > 1e-6 ? mat_linear_to_srgb(body_lin / sa) * sa : float3(0.0);
+    float3 out_rgb = clamp(enc + noise * sa, float3(0.0), float3(sa));
+    out_premul = float4(out_rgb * cover, sa * cover);
+}
+
+#ifndef UMBER_WGSL
+struct GlassDualOut {
+    [[vk::location(0)]] [[vk::index(0)]] float4 colour : SV_Target0;
+    [[vk::location(0)]] [[vk::index(1)]] float4 cover : SV_Target1;
+};
+
+// Single-pass dual-source transmissive material entry point for Vulkan dualSrcBlend.
+[shader("fragment")]
+GlassDualOut material_glass_dual_main(Out input) {
+    float4 premul;
+    float cover;
+    eval_material_glass(input, premul, cover);
+    GlassDualOut o;
+    o.colour = premul;
+    o.cover = float4(0.0, 0.0, 0.0, cover);
+    return o;
+}
+#endif
+
+// Portable coverage-punch entry point for two-pass PUNCH + ADD glass compositing.
+[shader("fragment")]
+float4 material_glass_punch_main(Out input) : SV_Target {
+    return float4(0.0, 0.0, 0.0, eval_material_glass_cover(input));
+}
+
+// Portable premultiplied-source entry point for two-pass PUNCH + ADD glass compositing.
+[shader("fragment")]
+float4 material_glass_main(Out input) : SV_Target {
+    float4 premul;
+    float cover;
+    eval_material_glass(input, premul, cover);
+    return premul;
 }
