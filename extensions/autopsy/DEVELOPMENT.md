@@ -140,8 +140,9 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
      (`UMBER_ABLATE_NO_SPECULAR`, `UMBER_ABLATE_NO_DOME`, `UMBER_ABLATE_NO_RIM_LIGHT`,
      `UMBER_ABLATE_FORCE_FALLBACK`) non-destructively clones frame material and placement tables
      without mutating the caller's capture (`NO_SPECULAR` zeroes `studio_gain` and sets `ior = 1.0`,
-     `NO_DOME` zeroes `bulge`, `NO_RIM_LIGHT` zeroes `rim_light_width`, material/placement rim-light
-     alpha channels, and clears `UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE`, and `FORCE_FALLBACK`
+     `NO_DOME` zeroes `bulge`, `NO_RIM_LIGHT` zeroes `rim_light_width` and material/placement
+     rim-light alpha channels while preserving `UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE` so GPU
+     material row cardinality and `material_bytes` remain unchanged, and `FORCE_FALLBACK`
      overrides the run's effective glass mode to `UMBER_GLASS_FALLBACK`). Unknown mask bits fail
      validation cleanly.
    - **Element ablations:** collects tagged non-zero elements across all frames (skipped when
@@ -154,11 +155,15 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
 3. **Structural command rewriting:**
    - Frames where zero non-turn commands match the filter are borrowed verbatim with no rewriting.
    - Dropping a `UMBER_LENS` or `UMBER_MATERIAL` removes its following `lens.fallbacks` or
-     `placement.fallbacks` commands so fallback fills or fallback turns do not substitute for or
-     outlive the ablated surface.
+     `placement.fallbacks` commands (without recursively expanding fallback spans of nested commands
+     dropped only because they lie inside an outer dropped span) so fallback fills or fallback turns
+     do not substitute for or outlive the ablated surface.
    - Keeping a `UMBER_LENS` or `UMBER_MATERIAL` remaps `backdrop` and `fallbacks` to the surviving
      command indices and allocates an independent lens or placement entry per kept command while
-     preserving `frame->materials` and `frame->studio`.
+     preserving `frame->materials` and `frame->studio`. When filtering removes every command inside
+     a kept transmissive `UMBER_MATERIAL`'s non-empty fallback span, an inert zero-area fallback
+     sentinel command is emitted (`fallbacks = 1`) so scoped-fallback semantics are preserved rather
+     than activating intrinsic `fallback_colour`.
    - Non-dropped `UMBER_TURN` commands are retained whenever they cover a surviving turnable command
      (treating transmissive `UMBER_MATERIAL` with `transmission > 0` as unturned like `UMBER_LENS`
      and opaque `UMBER_MATERIAL` as turnable like `UMBER_FILL`) or lie inside an outer active turn,
