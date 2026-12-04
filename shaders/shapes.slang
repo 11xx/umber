@@ -548,6 +548,15 @@ float2 dd_div(float2 a, float2 b) {
     return dd_add(dd_quick_two_sum(q1, q2), dd_from(q3));
 }
 
+float2 dd_sqrt(float2 a) {
+    if (!(a.x > 0.0)) {
+        return float2(0.0);
+    }
+    float2 x0 = dd_from(sqrt(a.x));
+    float2 s = dd_add(x0, dd_div(a, x0));
+    return float2(0.5 * s.x, 0.5 * s.y);
+}
+
 bool dd_ge_zero(float2 a) {
     return a.x > 0.0 || (a.x == 0.0 && a.y >= 0.0);
 }
@@ -1017,10 +1026,15 @@ float continuous_edge_taper(float2 local, float2 half_size, float4 r, float2 n_u
     return 1.0 - 0.45 * gain * clamp(weight_pos, 0.0, 1.0);
 }
 
-// C^1 squared-distance dome displacement (refraction * grad_dome) for unfolded and folded shapes.
-float2 eval_dome_disp(float rb, float2 local, float py, float2 half_size, float rho0, float4 fold_info) {
-    if (rb == 0.0 || !(rho0 > 0.0)) {
-        return float2(0.0);
+// Shared C^1 squared-distance dome geometry terms for displacement and normal evaluation.
+bool eval_dome_terms(float2 local, float py, float2 half_size, float rho0, float4 fold_info, out float2 out_n,
+                     out float out_dm, out bool out_has_fold_t, out float out_fold_num) {
+    out_n = float2(0.0);
+    out_dm = 0.0;
+    out_has_fold_t = false;
+    out_fold_num = 0.0;
+    if (!(rho0 > 0.0)) {
+        return false;
     }
     float2 d = local;
     if (half_size.x >= half_size.y) {
@@ -1032,8 +1046,6 @@ float2 eval_dome_disp(float rb, float2 local, float py, float2 half_size, float 
     }
     float2 n = d / rho0;
     float u = dot(n, n);
-    bool has_fold_t = false;
-    float fold_num = 0.0;
     if (fold_info.y > 0.0 && fold_info.z > 0.0) {
         float wr = clamp(fold_info.y / rho0, 0.0, 1.0);
         float alpha = wr * (2.0 - wr);
@@ -1045,8 +1057,8 @@ float2 eval_dome_disp(float rb, float2 local, float py, float2 half_size, float 
             float sgn;
             if (dd_fold_eval(py, fold_info, w, w1, omt2, abs_t, sgn)) {
                 u += alpha * (omt2.x * omt2.x);
-                fold_num = alpha * (-4.0 * sgn * abs_t * omt2.x);
-                has_fold_t = true;
+                out_fold_num = alpha * (-4.0 * sgn * abs_t * omt2.x);
+                out_has_fold_t = true;
             }
         } else {
             float df = py - fold_info.x;
@@ -1054,13 +1066,27 @@ float2 eval_dome_disp(float rb, float2 local, float py, float2 half_size, float 
                 float t = df / fold_info.z;
                 float omt2 = 1.0 - t * t;
                 u += alpha * omt2 * omt2;
-                fold_num = alpha * (-4.0 * t * omt2);
-                has_fold_t = true;
+                out_fold_num = alpha * (-4.0 * t * omt2);
+                out_has_fold_t = true;
             }
         }
     }
     float dm = max(1.0 - u, 0.0);
     if (dm <= 0.0) {
+        return false;
+    }
+    out_n = n;
+    out_dm = dm;
+    return true;
+}
+
+// C^1 squared-distance dome displacement (refraction * grad_dome) for unfolded and folded shapes.
+float2 eval_dome_disp(float rb, float2 local, float py, float2 half_size, float rho0, float4 fold_info) {
+    float2 n;
+    float dm;
+    bool has_fold_t;
+    float fold_num;
+    if (rb == 0.0 || !eval_dome_terms(local, py, half_size, rho0, fold_info, n, dm, has_fold_t, fold_num)) {
         return float2(0.0);
     }
     float s = -2.0 * rb * dm;
@@ -1075,6 +1101,54 @@ float2 eval_dome_disp(float rb, float2 local, float py, float2 half_size, float 
         disp_dome.y = 0.0;
     }
     return disp_dome;
+}
+
+// Analytic dome normal gradient for lighting, saturating extreme finite slopes cleanly toward nadir.
+float2 eval_dome_normal(float bulge, float2 local, float py, float2 half_size, float rho0, float4 fold_info) {
+    float2 n;
+    float dm;
+    bool has_fold_t;
+    float fold_num;
+    if (bulge == 0.0 || !eval_dome_terms(local, py, half_size, rho0, fold_info, n, dm, has_fold_t, fold_num)) {
+        return float2(0.0);
+    }
+    float bd = bulge * dm;
+    float abd = abs(bd);
+    if (!(abd > 0.0)) {
+        return float2(0.0);
+    }
+    float2 v = 2.0 * n;
+    if (has_fold_t && fold_num != 0.0) {
+        float span = fold_info.z;
+        bool safe_rs = span >= 1e9 || rho0 < 1e29 * span;
+        if (!safe_rs) {
+            float fold_sgn = (bd > 0.0) == (fold_num > 0.0) ? -1.0 : 1.0;
+            if (abd >= 1e16 || abd * abs(fold_num) >= 1e-13) {
+                return float2(0.0, fold_sgn * 1e16);
+            }
+            float gy_num = -2.0 * (bd * fold_num);
+            if (!(rho0 < 1e15) || !(abs(gy_num) < 1e16 * span)) {
+                return float2(0.0, fold_sgn * 1e16);
+            }
+            float gx = -4.0 * (bd * n.x);
+            float gy = -4.0 * (bd * n.y) + (gy_num / span) * rho0;
+            float mg = max(abs(gx), abs(gy));
+            if (mg >= 1e16) {
+                return float2(gx, gy) * (1e16 / mg);
+            }
+            return float2(gx, gy);
+        }
+        v.y += (rho0 / span) * fold_num;
+    }
+    float mv = max(abs(v.x), abs(v.y));
+    if (!(mv > 0.0)) {
+        return float2(0.0);
+    }
+    if (mv >= 1.0 ? (abd >= 0.5e16 / mv) : (abd >= 0.5e16 && abd * mv >= 0.5e16)) {
+        float sgn = bd > 0.0 ? -1.0 : 1.0;
+        return (v / mv) * (sgn * 1e16);
+    }
+    return abd >= 1e30 ? -2.0 * (bd * v) : (-2.0 * bd) * v;
 }
 
 // Corrected rim normal gradient, displacement gradient, and inward scatter on the raised optical outline.
@@ -1173,17 +1247,26 @@ float eval_softbox_vis(float3 R, GpuStudioLight box, float ax, float ay, float r
     float3 rh = box.right_hy.xyz;
     float3 lright;
     float3 lup;
-    float rh_len = length(rh);
-    if (!(rh_len > 0.0)) {
+    float rmax = max(max(abs(rh.x), abs(rh.y)), abs(rh.z));
+    if (!(rmax > 0.0)) {
         duff_onb(ldir, lright, lup);
     } else {
-        float3 u = rh / rh_len;
-        float3 orth = u - dot(u, ldir) * ldir;
-        float olen = length(orth);
+        float2 r2 = dd_add(dd_add(dd_two_prod(rh.x, rh.x), dd_two_prod(rh.y, rh.y)), dd_two_prod(rh.z, rh.z));
+        float2 rlen = dd_sqrt(r2);
+        float2 ux = dd_div(dd_from(rh.x), rlen);
+        float2 uy = dd_div(dd_from(rh.y), rlen);
+        float2 uz = dd_div(dd_from(rh.z), rlen);
+        float2 proj = dd_add(dd_add(dd_mul(ux, dd_from(ldir.x)), dd_mul(uy, dd_from(ldir.y))),
+                             dd_mul(uz, dd_from(ldir.z)));
+        float2 ox = dd_sub(ux, dd_mul(proj, dd_from(ldir.x)));
+        float2 oy = dd_sub(uy, dd_mul(proj, dd_from(ldir.y)));
+        float2 oz = dd_sub(uz, dd_mul(proj, dd_from(ldir.z)));
+        float2 o2 = dd_add(dd_add(dd_mul(ox, ox), dd_mul(oy, oy)), dd_mul(oz, oz));
+        float olen = sqrt(max(o2.x, 0.0));
         if (!(olen > 1e-6)) {
             duff_onb(ldir, lright, lup);
         } else {
-            lright = orth / olen;
+            lright = float3(ox.x, oy.x, oz.x) / olen;
             lup = cross(ldir, lright);
         }
     }
@@ -1354,7 +1437,7 @@ float4 material_opaque_main(Out input) : SV_Target {
         if (m.optics.z > 0.0) {
             eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, grad_rim, dummy_disp, dummy_smear);
         }
-        float2 grad_dome = eval_dome_disp(m.depth_rim.y, local, p.y, half_size, rho0, i.c0);
+        float2 grad_dome = eval_dome_normal(m.depth_rim.y, local, p.y, half_size, rho0, i.c0);
         float2 grad_normal = grad_rim + grad_dome;
         float3 base_lin = mat_srgb_to_linear(clamp(m.base_colour.rgb, 0.0, 1.0));
         float base_a = clamp(m.base_colour.a, 0.0, 1.0);
@@ -1602,7 +1685,7 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
                           (1.0 - f_a) * trgb;
         float body_a = clamp(f_a + (1.0 - f_a) * tra, 0.0, 1.0);
         if (has_studio) {
-            float2 grad_dome = eval_dome_disp(m.depth_rim.y, local, p.y, half_size, rho0, i.c0);
+            float2 grad_dome = eval_dome_normal(m.depth_rim.y, local, p.y, half_size, rho0, i.c0);
             float2 grad_normal = grad_rim + grad_dome;
             float4 s = shade_studio_dielectric(m, i, input, p, centre, grad_normal, body_lin, body_a, noise);
             surface_premul = s * cover;

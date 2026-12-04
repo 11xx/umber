@@ -987,11 +987,13 @@ static void pack_studio(const umber_studio *src, umber_gpu_studio *dst) {
         double rx = (double)san_finite(l->right[0], 0.0f);
         double ry = (double)san_finite(l->right[1], 0.0f);
         double rz = (double)san_finite(l->right[2], 0.0f);
-        double rlen = hypot(hypot(rx, ry), rz);
-        if (rlen > 0.0 && isfinite(rlen)) {
-            dst->lights[i].right_hy[0] = (float)(rx / rlen);
-            dst->lights[i].right_hy[1] = (float)(ry / rlen);
-            dst->lights[i].right_hy[2] = (float)(rz / rlen);
+        double rmax = fmax(fabs(rx), fmax(fabs(ry), fabs(rz)));
+        if (rmax > 0.0 && isfinite(rmax)) {
+            int e = 0;
+            frexp(rmax, &e);
+            dst->lights[i].right_hy[0] = (float)ldexp(rx, -e);
+            dst->lights[i].right_hy[1] = (float)ldexp(ry, -e);
+            dst->lights[i].right_hy[2] = (float)ldexp(rz, -e);
         } else {
             dst->lights[i].right_hy[0] = 0.0f;
             dst->lights[i].right_hy[1] = 0.0f;

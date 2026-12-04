@@ -337,9 +337,11 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
     extreme gradients cleanly toward `(0, 0, -1)`. The studio rig evaluates a three-band ambient
     hemisphere (`ambient_zenith`, `ambient_horizon`, `ambient_nadir`) plus up to four rectangular
     angular softboxes (`studio.light_count`, clamped to `4`) whose directions shift subtly with the
-    normalized anchor coordinates `(ax, ay)` and whose `right` orientation hints are pre-normalized in
-    double precision on the CPU (falling back to a Duff orthonormal basis when zero or collinear with
-    the shifted light direction). `roughness` softens the softbox edges independently of glass `frost`.
+    normalized anchor coordinates `(ax, ay)` and whose `right` orientation hints are
+    exponent-rescaled on the CPU without mantissa rounding and normalized/orthogonalized in extended
+    double-float precision on the GPU (falling back to a Duff orthonormal basis when zero or
+    collinear with the shifted light direction). `roughness` softens the softbox edges independently
+    of glass `frost`.
     Dielectric Fresnel coupling (`ior`, Schlick `f_d = f0 + (1 - f0) * (1 - cos_theta)^5`) blends the
     diffuse-environment-lit body (`studio_diffuse_env`) with the studio reflection in linear light and
     updates premultiplied output alpha (`sa = body_a + (1 - body_a) * f_d`) before sRGB encoding and
@@ -360,10 +362,11 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
     combined coverage `cover + rim.a - cover * rim.a` identically across both `glass_blend=dual` and
     `glass_blend=punch_add` (including `material_glass_punch_main`). Because the rim highlight is
     composed in floating point before a single target blend, it stays within `<= 1` LSB/channel of
-    exact single-pass compositing (and `<= 1` LSB between `glass_blend=dual` and
-    `glass_blend=punch_add`), while sequential two-pass `RGBA8` compositing can differ by up to
-    `2` LSB on partially covered rim pixels (`0 < cover < 1` or `opacity < 1`) over non-zero
-    destinations.
+    continuous single-pass floating-point compositing (and `<= 1` LSB between `glass_blend=dual` and
+    `glass_blend=punch_add`), while sequential two-pass `uint8_t` compositing (`surface` quantized
+    to 8-bit, then `rim_light` quantized to 8-bit) can differ by up to `<= 2` LSB whenever either
+    surface or rim alpha is non-trivial (`0 < a < 1`, including intrinsic translucent surface or rim
+    alpha even at full geometric coverage and full placement opacity).
 - **Fallback contract:** when a transmissive placement draws as glass, any following
   `placement.fallbacks` commands are skipped during both take planning and command intake. When
   glass cannot draw:
