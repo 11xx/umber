@@ -252,19 +252,29 @@ static double folded_refine_bracket(double a, double b, double fa, double fb, do
 }
 
 static int folded_collect_crit(double py, double cy, double hx, double hy, const float radii[4], double fold,
-                               double waist, double span, double out[15]) {
+                               double waist, double span, double out[19]) {
     double min_h = fmin(hx, hy);
     double t_peak = folded_peak_t(span, waist);
-    double raw[15] = {
+    double t_width = 1.0;
+    if (waist > hx && hx >= 0.0) {
+        double inner = 1.0 - sqrt(hx / waist);
+        t_width = inner > 0.0 ? sqrt(inner) : 0.0;
+    }
+    double sh_y = hy > hx ? hy - hx : 0.0;
+    double raw[19] = {
         py,
         cy,
         cy - hy,
         cy + hy,
+        cy - sh_y,
+        cy + sh_y,
         fold,
         fold - span,
         fold + span,
         fold - span * t_peak,
         fold + span * t_peak,
+        fold - span * t_width,
+        fold + span * t_width,
         fold - span * 0.5773502691896258,
         fold + span * 0.5773502691896258,
         cy - (hy - fmin(fmax((double)radii[0], 0.0), min_h)),
@@ -273,7 +283,7 @@ static int folded_collect_crit(double py, double cy, double hx, double hy, const
         cy + (hy - fmin(fmax((double)radii[3], 0.0), min_h)),
     };
     int n = 0;
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < 19; i++) {
         if (isfinite(raw[i]) && raw[i] >= cy - hy && raw[i] <= cy + hy) {
             out[n++] = raw[i];
         }
@@ -283,7 +293,7 @@ static int folded_collect_crit(double py, double cy, double hx, double hy, const
 
 static double folded_exterior_dist(double px, double py, double cx, double cy, double hx, double hy,
                                    const float radii[4], double fold, double waist, double span) {
-    double crit[15];
+    double crit[19];
     int cn = folded_collect_crit(py, cy, hx, hy, radii, fold, waist, span, crit);
     double best = 1e9;
     for (int i = 0; i < cn; i++) {

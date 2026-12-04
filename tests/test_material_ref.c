@@ -1036,6 +1036,21 @@ static void test_narrow_fold_silhouette_and_identity(void) {
     assert(umber_ref_composite_rgba8(dst, W, H, NULL, &gmat, NULL, &gp, false) == 1);
     assert(abs((int)dst[(size_t)(32 * W + 48) * 4] - 151) <= 1);
 
+    /* Tall-pane width-capped narrow shoulder witness: exact distance 0.2158 px at (32.5, 32.5). */
+    umber_ref_placement shoulder = {
+        .box = {31.5f, 31.28f, 2.0f, 48.0f},
+        .radii = {0.0f, 0.5f, 0.75f, 0.25f},
+        .fold = 36.5f,
+        .waist = 1.91676784f,
+        .span = 8.0f,
+        .opacity = 1.0f,
+        .viewport = {(float)W, 96.0f},
+    };
+    umber_ref_height_sample sh_hs = umber_ref_eval_height(&opaque_fold, &shoulder, 32.5f, 32.5f);
+    assert(isfinite(sh_hs.sdf) && fabsf(sh_hs.sdf - 0.21581f) < 0.001f && sh_hs.coverage > 0.28f);
+    umber_ref_height_sample sh_far = umber_ref_eval_height(&opaque_fold, &shoulder, 32.5f, 33.5f);
+    assert(isfinite(sh_far.sdf) && fabsf(sh_far.sdf - 1.21581f) < 0.001f && sh_far.coverage == 0.0f);
+
     /* Extreme small-span witness: box={16,-24,32,48}, fold=0, waist=15, span=1e-38 at (47.5, 5e-39). */
     umber_ref_material rim_mat = mat;
     rim_mat.rim_band = 8.0f;
