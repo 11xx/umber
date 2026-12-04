@@ -268,9 +268,10 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
 
 - **Opaque materials (`transmission <= 0`):** render through the dedicated opaque material pipeline
   inside the main pass with zero backdrop takes, zero pass breaks, zero lens rows, and direct-to-
-  swapchain compatibility, shading rounded or folded outline coverage with `base_colour` multiplied
-  by `placement.opacity` and optional dithering. Any `placement.fallbacks` commands following an
-  opaque placement with positive opacity are skipped during both take planning and command intake.
+  swapchain compatibility, shading rounded or folded outline coverage with `base_colour`, studio
+  lighting (when `studio_gain > 0`), positional rim light (when `rim_light_width > 0`),
+  `placement.opacity`, and dithering. Any `placement.fallbacks` commands following an opaque
+  placement with positive opacity are skipped during both take planning and command intake.
 - **Transmissive materials (`transmission > 0`):** plan a backdrop take under the same
   `UMBER_MAX_LENSES`, 128 MiB planner budget, device 2D extent limits, and `umber_glass_mode`
   controls as `UMBER_LENS`, recording distinct `umber_lens_outcome` values (`glass`, `no-backdrops`,
@@ -327,6 +328,42 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   `roughness` stays independent from `frost`. `UMBER_LENS` lowers onto a legacy-compatibility
   exact-mode transmissive GPU material row preserving `UMBER_STAT_LENS`, legacy Liquid Glass
   rim/fold semantics, legacy opaque-alpha `OVER` compositing, and all lens counters.
+- **Studio lighting, anchors, and positional rim light:**
+  - **Studio softboxes and ambient (`studio_gain > 0`):** both opaque/fallback and transmissive
+    materials evaluate the un-tapered analytic surface normal gradient `grad_normal = grad_rim + grad_dome`
+    (independent of `refraction`, so sloped bevels and domes reflect even when `refraction == 0`).
+    The view reflection vector `R = (-2 * g.x, -2 * g.y, 1 - |g|^2) / (1 + |g|^2)` stays finite and
+    smooth across grazing `>= 45°` slopes (`|g| >= 1`, `R.z <= 0`) without `R_z` division, guarding
+    extreme gradients cleanly toward `(0, 0, -1)`. The studio rig evaluates a three-band ambient
+    hemisphere (`ambient_zenith`, `ambient_horizon`, `ambient_nadir`) plus up to four rectangular
+    angular softboxes (`studio.light_count`, clamped to `4`) whose directions shift subtly with the
+    normalized anchor coordinates `(ax, ay)` and whose `right` orientation hints are pre-normalized in
+    double precision on the CPU (falling back to a Duff orthonormal basis when zero or collinear with
+    the shifted light direction). `roughness` softens the softbox edges independently of glass `frost`.
+    Dielectric Fresnel coupling (`ior`, Schlick `f_d = f0 + (1 - f0) * (1 - cos_theta)^5`) blends the
+    diffuse-environment-lit body (`studio_diffuse_env`) with the studio reflection in linear light and
+    updates premultiplied output alpha (`sa = body_a + (1 - body_a) * f_d`) before sRGB encoding and
+    dithering. Setting `studio_gain == 0` disables studio lighting and diffuse-environment scaling.
+  - **Light anchors (`light_anchor`):** `UMBER_ANCHOR_SCREEN` (the default) anchors both studio
+    softbox parallax `(ax, ay)` and positional rim-light projection to the full viewport (and rotates
+    `grad_normal` into screen space on turned opaque placements), so identical elements placed at
+    different screen coordinates reflect their shared environment consistently; `UMBER_ANCHOR_ELEMENT`
+    (or `UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT`) anchors both to the element's local box, so identical
+    elements shade identically regardless of screen position.
+  - **Positional rim light (`rim_light_width > 0`):** evaluates a directional specular band along the
+    true outline SDF (`band_cover(-d_true, min(w, h), rim_light_width)`) across opaque, fallback, and
+    transmissive materials (skipped on legacy `UMBER_LENS`), interpolating `rim_light_colour`,
+    `rim_light_colour2`, and `rim_light_tail` along `rim_light_angle` (with per-placement colour and
+    angle overrides via `UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE`). The rim highlight composites
+    Porter-Duff `OVER` the shaded material surface in the same draw: opaque outputs
+    `rim + (1 - rim.a) * surface`, while transmissive outputs `rim + (1 - rim.a) * surface` with
+    combined coverage `cover + rim.a - cover * rim.a` identically across both `glass_blend=dual` and
+    `glass_blend=punch_add` (including `material_glass_punch_main`). Because the rim highlight is
+    composed in floating point before a single target blend, it stays within `<= 1` LSB/channel of
+    exact single-pass compositing (and `<= 1` LSB between `glass_blend=dual` and
+    `glass_blend=punch_add`), while sequential two-pass `RGBA8` compositing can differ by up to
+    `2` LSB on partially covered rim pixels (`0 < cover < 1` or `opacity < 1`) over non-zero
+    destinations.
 - **Fallback contract:** when a transmissive placement draws as glass, any following
   `placement.fallbacks` commands are skipped during both take planning and command intake. When
   glass cannot draw:
@@ -363,39 +400,40 @@ and studio bytes and is included in `bytes_uploaded` and `umber_record_json`.
 
 Core planning and command intake use `transmission` to select the opaque or glass pipeline, `frost`,
 `refraction`, `rim_band`, `rim_scatter`, `bulge`, and fold parameters to size backdrop takes, and
-placement `backdrop` and `fallbacks` to schedule backdrop capture and fallback spans. The opaque
-material shader evaluates shape coverage (including placement `fold`, `waist`, and `span`) and its
-selected colour (`base_colour`, or `fallback_colour` when a transmissive placement falls back with
-`placement.fallbacks == 0`) with placement `opacity` and dithering. The transmissive glass shader
-evaluates shape coverage (including `fold`, `waist`, and `span`), rim displacement (`refraction`,
-`rim_band`, `rim_curve`, `edge_gain`), rim scatter (`rim_scatter`), dome curvature (`bulge`),
-colour grade (`vivid`, `tint`, and placement `tint` override), placement `opacity`, and dithering;
-placement rim-light overrides and the remaining material and `umber_studio` fields are validated
+placement `backdrop` and `fallbacks` to schedule backdrop capture and fallback spans. Both the
+opaque and transmissive material shaders evaluate shape coverage (including placement `fold`,
+`waist`, and `span`), analytic rim and dome surface normals (`rim_band`, `rim_curve`, `bulge`),
+studio softbox and ambient lighting (`studio_gain`, `roughness`, `ior`, `light_anchor`, and
+`umber_studio`), positional rim light (`rim_light_*` and placement rim-light overrides), placement
+`opacity`, and dithering; the transmissive glass shader additionally evaluates rim displacement
+(`refraction`, `edge_gain`), rim scatter (`rim_scatter`), and colour grading (`vivid`, `tint`, and
+placement `tint` override). The remaining material and `umber_studio` fields (`metallic`,
+`emission`, `emission_glow`, `absorption`, `elevation`, and studio shadow parameters) are validated
 and packed into the GPU buffers with the units and ranges below without active shader terms yet.
 
 | Group | API field | Scope / default | Contract and units |
 | --- | --- | --- | --- |
-| Surface | `base_colour[4]` | Material; `(1, 1, 1, 1)` | Intrinsic straight sRGB RGBA surface colour in `[0, 1]`; shaded directly by the opaque pipeline. |
+| Surface | `base_colour[4]` | Material; `(1, 1, 1, 1)` | Intrinsic straight sRGB RGBA surface colour in `[0, 1]`; shaded by the opaque pipeline and partial-transmission glass (`1 - transmission`), modulated by `studio_diffuse_env` when `studio_gain > 0`. |
 | Surface | `metallic` | Material; `0` (`0..1`) | Dielectric (`0`) to conductor (`1`) metallic factor (packed contract; not shaded yet). |
-| Surface | `roughness` | Material; `0.15` (`0..1`) | Specular roughness factor independent from glass `frost` (packed contract; not shaded yet). |
+| Surface | `roughness` | Material; `0.15` (`0..1`) | Specular roughness factor controlling studio softbox edge softness independently from glass `frost`. |
 | Surface | `emission[4]`, `emission_glow` | Material; `0` | Unlit sRGB RGB in `[0, 1]`, non-negative linear strength in `emission[3]`, and outer glow diameter in px (packed contract; not shaded yet). |
 | Optics | `transmission` | Material; `0` (`0..1`) | Clamped to `[0, 1]`; `<= 0` selects the opaque pipeline and skips backdrop capture, `> 0` plans a glass backdrop take. |
 | Optics | `frost` | Material; `0` px | Non-negative Gaussian blur standard deviation in pixels for the captured backdrop take (`0` runs a 1:1 copy-only single-pass take with one scratch image and no blur passes). |
 | Optics | `frost_space` | Material; `UMBER_FROST_LINEAR` | Backdrop transport and grading space (`UMBER_FROST_LINEAR` decodes to linear light per texel before tent filtering and encodes once after grading; `UMBER_FROST_EXACT` or `UMBER_MATERIAL_FLAG_EXACT` blurs and grades in encoded sRGB). |
 | Optics | `refraction` | Material; `0` px/slope | Signed finite backdrop sample displacement per unit height slope ("Bends inside / outside"): negative pulls outside content inward (Liquid Glass rim pull); positive magnifies inward. |
-| Optics | `ior` | Material; `1.5` | Positive finite index of refraction; defaults to `1.5` on invalid input (packed contract; not shaded yet). |
+| Optics | `ior` | Material; `1.5` | Positive finite index of refraction governing dielectric Schlick Fresnel coupling (`f0 = ((ior - 1) / (ior + 1))^2`) when `studio_gain > 0`; defaults to `1.5` on invalid input. |
 | Optics | `absorption[4]` | Material; `0` | Non-negative RGB optical density per pixel (packed contract; not shaded yet). |
 | Rim & Grade | `rim_band` | Material; `0` px | Non-negative width of the perimeter bevel inward from the outline, clamped to the inradius `rho0 = 0.5 * min(w, h)`; rim depth uses raised optical corner radii `r_i' = min(max(r_i, band_eff), rho0)` while coverage stays on true radii. |
 | Rim & Grade | `rim_curve` | Material; `0` (`0..1`) | Blends the rim bevel slope from quadratic (`0`) to a sharper cubic meniscus (`1`). |
-| Rim & Grade | `edge_gain` | Material; `0` (`0..1`) | Continuous whole-side displacement taper in `[0, 1]` that softens rim pull and scatter along straight edges between optical corner tangency points. |
+| Rim & Grade | `edge_gain` | Material; `0` (`0..1`) | Continuous whole-side displacement taper in `[0, 1]` that softens rim pull and scatter along straight edges between optical corner tangency points (does not attenuate `grad_normal`). |
 | Rim & Grade | `rim_scatter` | Material; `0` px | Non-negative anisotropic inward spread across the rim band softening sharp refracted edges. |
 | Rim & Grade | `vivid` | Material; `0` | Signed finite Rec.709 saturation adjustment applied to the transmitted backdrop grade. |
 | Rim & Grade | `tint[4]` | Material (+ placement override); `0` | Straight sRGB RGBA scattering colour in `[0, 1]` blended over the transmitted backdrop. |
-| Highlight | `light_anchor` | Material; `UMBER_ANCHOR_SCREEN` | Light anchor enum (`UMBER_ANCHOR_SCREEN` or `UMBER_ANCHOR_ELEMENT`, also via `UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT`; packed contract, not shaded yet). |
-| Highlight | `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_width`, `rim_light_angle`, `rim_light_tail` | Material (+ placement override); width `0`, angle `60` deg | Directional rim highlight colours in `[0, 1]`, non-negative width in px, signed angle in clockwise degrees (0 right, 90 down), and `tail` in `[0, 1]` (packed contract; not shaded yet). |
-| Highlight | `studio_gain` | Material; `1` | Non-negative studio light scale factor (packed contract; not shaded yet). |
+| Highlight | `light_anchor` | Material; `UMBER_ANCHOR_SCREEN` | Light anchor enum (`UMBER_ANCHOR_SCREEN` anchors studio parallax and rim light to the viewport; `UMBER_ANCHOR_ELEMENT` or `UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT` anchors both to the element box). |
+| Highlight | `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_width`, `rim_light_angle`, `rim_light_tail` | Material (+ placement override); width `0`, angle `60` deg | Directional specular rim highlight colours in `[0, 1]`, non-negative width in px, signed angle in clockwise degrees (0 right, 90 down), and `tail` in `[0, 1]`, composited `OVER` the shaded surface. |
+| Highlight | `studio_gain` | Material; `1` | Non-negative studio light and diffuse-environment scale factor (`0` disables studio lighting). |
 | Depth | `elevation` | Material; `0` px | Non-negative virtual height in pixels (packed contract; not shaded yet). |
-| Depth | `bulge` | Material; `0` | Signed finite C¹ squared-distance dome curvature parameter across the interior spine (folded cleanly with `waist`/`span`, evaluated by the glass shader); for an unfolded dome, non-inverting everyday magnification at the centre satisfies `4 * refraction * bulge / rho0 < 1` (folded geometry adds the pinch derivative and rim displacement also alters the sample mapping). |
+| Depth | `bulge` | Material; `0` | Signed finite C¹ squared-distance dome curvature parameter across the interior spine (folded cleanly with `waist`/`span`, driving both glass refraction and studio surface normals); for an unfolded dome, non-inverting everyday magnification at the centre satisfies `4 * refraction * bulge / rho0 < 1` (folded geometry adds the pinch derivative and rim displacement also alters the sample mapping). |
 | Fallback | `fallback_colour[4]` | Material; `(0.9, 0.9, 0.92, 1)` | Opaque straight sRGB RGB in `[0, 1]` rendered when a transmissive placement falls back with `placement.fallbacks == 0`. |
 | Placement | `fold`, `waist`, `span` | Placement only; `0` | Horizontal pinch around row `fold` with depth `waist` and half-span `span` in pixels; active only when all three are finite with `waist > 0` and `span > 0`. |
 | Placement | `backdrop`, `opacity`, `fallbacks`, `flags` | Placement only; `opacity = 1` | Command-stream backdrop capture point, opacity clamped to `[0, 1]` (non-finite -> `0`), optional scoped fallback command count, and override bitmask. |

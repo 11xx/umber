@@ -6333,6 +6333,7 @@ static void test_material_recovery_and_replay(void) {
     umber_faults(g, UMBER_FAULT_UNDITHERED);
 
     umber_material mat = umber_default_material();
+    mat.studio_gain = 0.0f;
     mat.transmission = 1.0f;
     mat.frost = 2.0f;
     mat.frost_space = UMBER_FROST_EXACT;
@@ -6944,6 +6945,7 @@ static void test_clear_take_without_blur_pipeline(void) {
             umber_faults(g, UMBER_FAULT_UNDITHERED);
 
             umber_material mat = umber_default_material();
+            mat.studio_gain = 0.0f;
             mat.transmission = 1.0f;
             mat.frost = 0.0f;
             umber_material_placement pl = umber_default_placement(0);

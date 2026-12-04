@@ -984,9 +984,19 @@ static void pack_studio(const umber_studio *src, umber_gpu_studio *dst) {
         dst->lights[i].dir_hx[1] = san_finite(l->dir[1], 0.0f);
         dst->lights[i].dir_hx[2] = san_finite(l->dir[2], 0.0f);
         dst->lights[i].dir_hx[3] = san_nonneg(l->half_angle_x);
-        dst->lights[i].right_hy[0] = san_finite(l->right[0], 0.0f);
-        dst->lights[i].right_hy[1] = san_finite(l->right[1], 0.0f);
-        dst->lights[i].right_hy[2] = san_finite(l->right[2], 0.0f);
+        double rx = (double)san_finite(l->right[0], 0.0f);
+        double ry = (double)san_finite(l->right[1], 0.0f);
+        double rz = (double)san_finite(l->right[2], 0.0f);
+        double rlen = hypot(hypot(rx, ry), rz);
+        if (rlen > 0.0 && isfinite(rlen)) {
+            dst->lights[i].right_hy[0] = (float)(rx / rlen);
+            dst->lights[i].right_hy[1] = (float)(ry / rlen);
+            dst->lights[i].right_hy[2] = (float)(rz / rlen);
+        } else {
+            dst->lights[i].right_hy[0] = 0.0f;
+            dst->lights[i].right_hy[1] = 0.0f;
+            dst->lights[i].right_hy[2] = 0.0f;
+        }
         dst->lights[i].right_hy[3] = san_nonneg(l->half_angle_y);
         dst->lights[i].radiance[0] = san_nonneg(l->radiance[0]);
         dst->lights[i].radiance[1] = san_nonneg(l->radiance[1]);
