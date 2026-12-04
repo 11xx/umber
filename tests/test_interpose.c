@@ -7000,6 +7000,58 @@ static void test_material_glow_prepare_and_replay(void) {
     }
 }
 
+static void test_turned_glass_replay(void) {
+    enum { W = 64, H = 64 };
+    uint8_t before[W * H * 4], after[W * H * 4];
+    char why[256] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g && t);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_material mat = umber_default_material();
+    mat.studio_gain = 0.0f;
+    mat.transmission = 1.0f;
+    mat.frost_space = UMBER_FROST_EXACT;
+    mat.refraction = -8.0f;
+    mat.rim_band = 8.0f;
+    umber_material_placement pl = umber_default_placement(0);
+    pl.backdrop = 3;
+    pl.opacity = 0.625f;
+    const umber_command cmds[] = {
+        {.kind = UMBER_FILL, .w = W, .h = H, .colour = 0xff100c08u},
+        {.kind = UMBER_FILL, .y = 55, .w = W, .h = 9, .colour = 0xff0a14f0u},
+        {.kind = UMBER_PUNCH, .x = 24, .y = 51, .w = 3, .h = 3, .colour = UINT32_MAX},
+        {.kind = UMBER_TURN, .x = 30, .y = 30, .ref = 1, .p = {90.0f}},
+        {.kind = UMBER_MATERIAL, .x = 34, .y = 30, .w = 20, .h = 10, .radii = {1, 2, 3, 0}},
+    };
+    umber_frame fr = {.commands = cmds, .count = 5, .materials = &mat, .material_count = 1,
+                      .placements = &pl, .placement_count = 1};
+    assert(umber_prepare(g, &fr));
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, before, sizeof before));
+    const uint8_t *glass = &before[(53 * W + 25) * 4];
+    assert(glass[0] >= 149 && glass[0] <= 151 && glass[3] >= 158 && glass[3] <= 160);
+    assert(before[(54 * W + 25) * 4] == 8);
+
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, NULL));
+    hide_bindless = true;
+    lose_fence = true;
+    assert(umber_target_read(t, after, sizeof after) && !lose_fence);
+    assert(strstr(umber_vulkan_describe(b), "textures=paged") != NULL);
+    assert(memcmp(before, after, sizeof before) == 0);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    hide_bindless = false;
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 static void test_elevated_opaque_replay(void) {
     enum { W = 96, H = 64 };
     uint8_t before[W * H * 4], after[W * H * 4];
@@ -7242,6 +7294,7 @@ int main(int argc, char **argv) {
     test_material_storage_range_limit();
     test_material_storage_range_recovery();
     test_material_glow_prepare_and_replay();
+    test_turned_glass_replay();
     test_elevated_opaque_replay();
     test_clear_take_without_blur_pipeline();
     printf("test_interpose OK\n");

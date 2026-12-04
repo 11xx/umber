@@ -1883,10 +1883,14 @@ float4 sample_material_backdrop(Instance i, float2 q, float2 smear) {
     return c;
 }
 
+float2 glass_screen_vector(Instance i, float2 v) {
+    return float2(i.p2.x * v.x - i.p2.y * v.y, i.p2.y * v.x + i.p2.x * v.y);
+}
+
 float eval_material_glass_cover(Out input) {
     Instance i = instances[input.index];
     GpuMaterial m = materials[i.meta.w >> 8];
-    float2 p = input.position.xy;
+    float2 p = shape_pos(i, input);
     float2 centre = i.box.xy + 0.5 * i.box.zw;
     float2 half_size = 0.5 * i.box.zw;
     float rho0 = min(half_size.x, half_size.y);
@@ -1924,7 +1928,7 @@ float eval_material_glass_cover(Out input) {
 void eval_material_glass(Out input, out float4 out_premul, out float out_cover) {
     Instance i = instances[input.index];
     GpuMaterial m = materials[i.meta.w >> 8];
-    float2 p = input.position.xy;
+    float2 p = shape_pos(i, input);
     float opacity = i.c0.w;
     float dither = i.p0.x;
     float vivid = m.grade.z;
@@ -1986,11 +1990,15 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
                 }
             }
         }
+        if ((i.meta.w & TURNED) != 0) {
+            q = input.position.xy + glass_screen_vector(i, q - p);
+            smear = glass_screen_vector(i, smear);
+        }
         float3 c = sample_material_backdrop(i, q, smear).rgb;
         float grey = dot(c, float3(0.213, 0.715, 0.072));
         c = clamp(grey + (c - grey) * (1.0 + vivid), 0.0, 1.0);
         c = lerp(c, m.tint.rgb, m.tint.a);
-        c += (ig_dither_noise(p) - 0.5) * dither / 255.0;
+        c += (ig_dither_noise(input.position.xy) - 0.5) * dither / 255.0;
         float coverage = clamp(0.5 - d, 0.0, 1.0) * opacity;
         out_cover = coverage;
         out_premul = float4(c * coverage, coverage);
@@ -2020,6 +2028,10 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
     }
     float2 disp_dome = eval_dome_disp(asfloat(m.meta.z), local, p.y, half_size, rho0, i.c0);
     float2 q = p + m.optics.y * disp_rim + disp_dome;
+    if ((i.meta.w & TURNED) != 0) {
+        q = input.position.xy + glass_screen_vector(i, m.optics.y * disp_rim + disp_dome);
+        smear = glass_screen_vector(i, smear);
+    }
     float cover = clamp(0.5 - d, 0.0, 1.0) * clamp(opacity, 0.0, 1.0);
     float4 sample = sample_material_backdrop(i, q, smear);
     float tra = clamp(sample.a, 0.0, 1.0);
@@ -2029,7 +2041,7 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
     float trans = clamp(m.surface.z, 0.0, 1.0);
     float base_a = clamp(m.base_colour.a, 0.0, 1.0);
     float f_a = (1.0 - trans) * base_a;
-    float noise = (ig_dither_noise(p) - 0.5) * dither / 255.0;
+    float noise = (ig_dither_noise(input.position.xy) - 0.5) * dither / 255.0;
     bool full_shade = has_studio || metal > 0.0 || em_str > 0.0;
     float4 surface_premul;
     if (is_exact && !full_shade && !has_absorption && f_a <= 0.0) {

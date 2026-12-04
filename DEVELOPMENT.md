@@ -53,9 +53,9 @@ names its entry by index, so every command is 80 bytes.
 A turn (`UMBER_TURN`) draws the commands after it, as many as its `ref`, turned `p[0]` degrees
 clockwise about its box's centre: the fills, gradients, borders, arcs, shadows, images and punches
 among them, as a host fans cards or tilts a cover. It draws nothing itself; a text among its
-commands draws unturned, and so do a lens and its fallbacks, so the fallbacks draw where the lens
-would, whether it draws as glass or not; the commands after them are turned again, and another turn
-among them ends it. Each instance a turn holds
+commands draws unturned. A lens and a material use the enclosing turn for their surfaces.
+Caller-authored fallback spans draw unturned. A turn within an executed span replaces the enclosing
+turn, and its rotation applies after the fallback span through the end of its own range. Each instance a turn holds
 carries the turn's cosine, sine and centre. The vertex shader turns each corner of its quad back
 into the shape's own frame, and since a turn is affine the fragment shader is given its pixel's
 centre turned back exactly, and works out everything there from it, so a turned shape's edges keep
@@ -414,8 +414,7 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   - With `placement.fallbacks == 0`, the material renders through the opaque material pipeline
     using its opaque `fallback_colour` (zero takes, zero pass breaks).
   - With `placement.fallbacks > 0`, no material instance is emitted and the following
-    `placement.fallbacks` commands execute and are planned in place (kept unturned alongside their
-    transmissive placement under `UMBER_TURN`).
+    `placement.fallbacks` commands execute and are planned in place with unturned placement geometry.
 - **Input sanitization:** non-finite (`NaN`, `±Inf`) and out-of-range material, placement, and
   studio inputs are normalized deterministically before both backdrop take planning and GPU packing:
   - Clamped to `[0, 1]` with non-finite mapped to `0`: `base_colour`, `emission[0..2]`, `tint`,
@@ -460,7 +459,10 @@ shadow in screen space, and the blur diameter is at least one pixel. Placement o
 the studio shadow alpha.
 
 A material emits its shadow after its backdrop take and before its glow and surface. Subsequent
-takes can see the shadow. Intrinsic fallback emits the shadow, while a scoped fallback span
+takes can see the shadow. For turned glass, the take bounds enclose the turned footprint plus
+optical displacement and filtering support, aligned to the downsample grid. The clip gates writes,
+and the shader rotates local refraction and scatter into screen space before sampling the take.
+Intrinsic fallback emits the shadow, while a scoped fallback span
 supplies its own drawing. The shadow quad is clipped independently of the surface. Simple
 unturned, uniform-radius outlines with precise shifted origins reuse the rounded-box shadow
 pipeline. Other outlines use the opaque material pipeline to evaluate the shifted silhouette.

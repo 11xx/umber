@@ -7275,7 +7275,7 @@ static void assert_shadow_parity(umber *g, umber_target *t, umber_record *rec) {
     memset(white, 255, sizeof white);
     for (int glass = 0; glass <= 1; glass++) {
         mats[0].transmission = (float)glass;
-        for (int shape = 0; shape < (glass ? 3 : 4); shape++) {
+        for (int shape = 0; shape < 4; shape++) {
             cmds[1].p[0] = shape == 3 ? 90.0f : 0.0f;
             cmds[1].ref = shape == 3 ? 1u : 0u;
             cmds[2].radii[1] = shape == 1 ? 10.0f : 5.5f;
@@ -7446,6 +7446,61 @@ static void test_material_elevation_shadows(void) {
     umber_backend_close(b);
 }
 
+static int test_turned_optics(void) {
+    char why[256] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b);
+    fprintf(stderr, "turned optics: %s\n", umber_vulkan_describe(b));
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, SHADOW_W, SHADOW_H, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g && t && rec);
+    umber_recording(g, UMBER_RECORD_LENSES | UMBER_RECORD_ELEMENTS);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_material m = umber_default_material();
+    m.transmission = 1.0f;
+    m.frost_space = UMBER_FROST_EXACT;
+    m.refraction = -8.0f;
+    m.rim_band = 8.0f;
+    umber_material_placement pl = umber_default_placement(0);
+    pl.backdrop = 1;
+    umber_lens lens = {.backdrop = 1, .opacity = 1.0f, .reach = 8.0f, .band = 8.0f};
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .y = 55, .w = 64, .h = 9, .colour = RGBA(240, 20, 10, 255)},
+        {.kind = UMBER_TURN, .x = 30, .y = 30, .ref = 1, .p = {90.0f}},
+        {.kind = UMBER_MATERIAL, .element = 17, .x = 34, .y = 30, .w = 20, .h = 10, .radii = {1, 2, 3, 0}},
+    };
+    const int32_t clip[] = {19, 34, 36, 20};
+    cmds[2].clip = 1;
+    umber_frame fr = {.commands = cmds, .count = 3, .clear = RGBA(8, 12, 16, 255), .clips = clip, .clip_count = 1,
+                      .materials = &m, .material_count = 1, .placements = &pl, .placement_count = 1,
+                      .lenses = &lens, .lens_count = 1};
+    uint8_t gpu[SHADOW_BYTES];
+    int failures = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        cmds[2].kind = mode == 0 ? UMBER_MATERIAL : UMBER_LENS;
+        read_shadow_frame(g, t, &fr, rec, gpu);
+        int red = px(gpu, SHADOW_W, 25, 53)[0];
+        int outside = px(gpu, SHADOW_W, 25, 54)[0];
+        const umber_lens_row *row = &rec->lens_rows[0];
+        fprintf(stderr, "kind=%u turned red=%d outside=%d takes=%u region=%d,%d,%d,%d\n",
+                cmds[2].kind, red, outside, rec->lenses, row->region[0], row->region[1], row->region[2],
+                row->region[3]);
+        failures += red < 230 || outside != 8 || rec->lenses != 1 || row->region[1] + row->region[3] < 62;
+    }
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    fprintf(stderr, "validation errors=%u warnings=%u\n", errors, warnings);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    return failures + (errors != 0 || warnings != 0);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -7482,6 +7537,9 @@ int main(int argc, char **argv) {
     test_material_dither_and_direct_swapchain();
     test_material_surface_edge_regressions();
     test_material_elevation_shadows();
+    test_hide_dual_src_blend = test_profile == NOTE_10;
+    assert(test_turned_optics() == 0);
+    test_hide_dual_src_blend = false;
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
@@ -7521,6 +7579,9 @@ int main(int argc, char **argv) {
     test_material_dither_and_direct_swapchain();
     test_material_surface_edge_regressions();
     test_material_elevation_shadows();
+    test_hide_dual_src_blend = test_profile == NOTE_10;
+    assert(test_turned_optics() == 0);
+    test_hide_dual_src_blend = false;
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
