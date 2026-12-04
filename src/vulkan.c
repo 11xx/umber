@@ -3518,6 +3518,15 @@ static bool takes_backdrops(const umber_op *ops, uint32_t count) {
     return false;
 }
 
+static bool takes_blur(const umber_op *ops, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        if (ops[i].kind == UMBER_OP_TAKE && !ops[i].take.copy_only) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool take_fits_lens(const vk *v, const umber_take *t) {
     if (t->factor <= 0 || t->region[2] < t->factor || t->region[3] < t->factor) {
         return false;
@@ -3539,10 +3548,11 @@ static bool takes_fit_lenses(const vk *v, const umber_op *ops, uint32_t count) {
 static bool plan_needs_rebuild(const vk *v, const umber_plan *plan) {
     if (plan->replay) {
         return (v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
+               (v->base.no_blur && takes_blur(plan->ops, plan->op_count)) ||
                !takes_fit_lenses(v, plan->ops, plan->op_count) || v->base.split_pipelines != plan->split_pipelines;
     }
-    return v->base.no_lenses != plan->no_lenses || v->base.split_pipelines != plan->split_pipelines ||
-           !takes_fit_lenses(v, plan->ops, plan->op_count) ||
+    return v->base.no_lenses != plan->no_lenses || v->base.no_blur != plan->no_blur ||
+           v->base.split_pipelines != plan->split_pipelines || !takes_fit_lenses(v, plan->ops, plan->op_count) ||
            (plan->max_render_width != 0 && v->base.max_render_width != plan->max_render_width) ||
            (plan->max_render_height != 0 && v->base.max_render_height != plan->max_render_height);
 }
@@ -5255,19 +5265,30 @@ static bool make_material_glass(vk *v) {
     return v->material_glass_punch != VK_NULL_HANDLE && v->pipes[UMBER_PIPE_MATERIAL_GLASS] != VK_NULL_HANDLE;
 }
 
-static bool make_lens(vk *v) {
+static bool make_lens_down(vk *v) {
+    if (v->down != VK_NULL_HANDLE) {
+        return true;
+    }
     VkShaderModule lens = module(v, umber_lens_spv, sizeof umber_lens_spv);
     if (lens == VK_NULL_HANDLE) {
         return false;
     }
-    if (v->down == VK_NULL_HANDLE) {
-        v->down = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "down_main", VK_FORMAT_R16G16B16A16_SFLOAT,
-                           REPLACE, CACHE_PIPE_LENS_DOWN);
+    v->down = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "down_main", VK_FORMAT_R16G16B16A16_SFLOAT,
+                       REPLACE, CACHE_PIPE_LENS_DOWN);
+    vkDestroyShaderModule(v->device, lens, NULL);
+    return v->down != VK_NULL_HANDLE;
+}
+
+static bool make_lens_blur(vk *v) {
+    if (v->blur != VK_NULL_HANDLE) {
+        return true;
     }
-    if (v->down != VK_NULL_HANDLE) {
-        v->blur = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "blur_main", VK_FORMAT_R16G16B16A16_SFLOAT,
-                           REPLACE, CACHE_PIPE_LENS_BLUR);
+    VkShaderModule lens = module(v, umber_lens_spv, sizeof umber_lens_spv);
+    if (lens == VK_NULL_HANDLE) {
+        return false;
     }
+    v->blur = pipeline(v, v->lens_pipeline_layout, lens, "cover_main", "blur_main", VK_FORMAT_R16G16B16A16_SFLOAT,
+                       REPLACE, CACHE_PIPE_LENS_BLUR);
     vkDestroyShaderModule(v->device, lens, NULL);
     return v->blur != VK_NULL_HANDLE;
 }
@@ -5288,11 +5309,16 @@ static bool make_optional_pipeline(vk *v, bool (*make)(vk *)) {
 }
 
 static bool frame_pipelines(vk *v, const umber_plan *plan) {
+    if (takes_backdrops(plan->ops, plan->op_count) && v->down == VK_NULL_HANDLE &&
+        !make_optional_pipeline(v, make_lens_down)) {
+        return false;
+    }
+    if (takes_blur(plan->ops, plan->op_count) && v->blur == VK_NULL_HANDLE &&
+        !make_optional_pipeline(v, make_lens_blur)) {
+        return false;
+    }
     for (uint32_t i = 0; i < plan->op_count; i++) {
         const umber_op *o = &plan->ops[i];
-        if (o->kind == UMBER_OP_TAKE && v->blur == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lens)) {
-            return false;
-        }
         if (o->kind == UMBER_OP_DRAW && o->pipe == UMBER_PIPE_PUNCH && v->pipes[UMBER_PIPE_PUNCH] == VK_NULL_HANDLE &&
             !make_optional_pipeline(v, make_punch)) {
             return false;
@@ -5346,20 +5372,24 @@ static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_unders
         return false;
     }
     if (plan->replay && ((v->base.no_lenses && takes_backdrops(plan->ops, plan->op_count)) ||
+                         (v->base.no_blur && takes_blur(plan->ops, plan->op_count)) ||
                          !takes_fit_lenses(v, plan->ops, plan->op_count))) {
         return true;
     }
     if (!plan_images_fit(v, plan)) {
         return false;
     }
-    bool need_lens = false, need_punch = false, need_lit_border = false;
+    bool need_down = false, need_blur = false, need_punch = false, need_lit_border = false;
     bool has_lens_op = false, need_mat_opaque = false, has_mat_glass_op = false;
     uint64_t fit_lenses = 0;
     for (uint32_t i = 0; i < plan->op_count; i++) {
         const umber_op *o = &plan->ops[i];
         if (o->kind == UMBER_OP_TAKE) {
-            if (!v->base.no_lenses && take_fits_lens(v, &o->take)) {
-                need_lens = true;
+            if (!v->base.no_lenses && !(v->base.no_blur && !o->take.copy_only) && take_fits_lens(v, &o->take)) {
+                need_down = true;
+                if (!o->take.copy_only) {
+                    need_blur = true;
+                }
                 if (o->take.lens < UMBER_MAX_LENSES) {
                     fit_lenses |= UINT64_C(1) << o->take.lens;
                 }
@@ -5380,12 +5410,15 @@ static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_unders
         need_lit_border = plan_has_lit_border_instance(plan);
     }
     bool need_lens_shape =
-        need_lens && v->pipes[UMBER_PIPE_LENS] == VK_NULL_HANDLE &&
+        need_down && v->pipes[UMBER_PIPE_LENS] == VK_NULL_HANDLE &&
         (plan->instance_count == 0 ? has_lens_op : plan_has_surviving_lens_instance(plan, fit_lenses, false));
     bool need_mat_glass =
-        need_lens && v->pipes[UMBER_PIPE_MATERIAL_GLASS] == VK_NULL_HANDLE &&
+        need_down && v->pipes[UMBER_PIPE_MATERIAL_GLASS] == VK_NULL_HANDLE &&
         (plan->instance_count == 0 ? has_mat_glass_op : plan_has_surviving_lens_instance(plan, fit_lenses, true));
-    if (need_lens && v->blur == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lens)) {
+    if (need_down && v->down == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lens_down)) {
+        return false;
+    }
+    if (need_blur && v->blur == VK_NULL_HANDLE && !make_optional_pipeline(v, make_lens_blur)) {
         return false;
     }
     if (need_punch && v->pipes[UMBER_PIPE_PUNCH] == VK_NULL_HANDLE && !make_optional_pipeline(v, make_punch)) {
@@ -7010,6 +7043,7 @@ static bool redraw(vk *v, target *t) {
         t->capture_presented = capture_presented;
         if (drawn != UMBER_FRAME_REPLAN || v->base.split_pipelines == t->kept.split_pipelines ||
             (v->base.no_lenses && takes_backdrops(t->kept.ops, t->kept.op_count)) ||
+            (v->base.no_blur && takes_blur(t->kept.ops, t->kept.op_count)) ||
             !takes_fit_lenses(v, t->kept.ops, t->kept.op_count) || !replay_target_matches(t, &plan)) {
             break;
         }
@@ -7019,7 +7053,8 @@ static bool redraw(vk *v, target *t) {
         const char *reason = (t->w != t->kept.w || t->h != t->kept.h) ? "the target's size changed"
                              : (t->kept.presented && (!t->swap_readable || t->swap_format != t->kept.swap_format))
                                  ? "the swapchain's format or readability changed"
-                             : v->base.no_lenses || !takes_fit_lenses(v, t->kept.ops, t->kept.op_count)
+                             : v->base.no_lenses || (v->base.no_blur && takes_blur(t->kept.ops, t->kept.op_count)) ||
+                                     !takes_fit_lenses(v, t->kept.ops, t->kept.op_count)
                                  ? "its lens backdrops are unavailable"
                                  : "the recovered device requires a new frame plan";
         return lose_capture(v, t, reason);
@@ -7436,7 +7471,8 @@ static int op_prepare(umber_backend *b, const umber_plan *plan) {
     if (broken(v) && !recover(v, NULL)) {
         return 0;
     }
-    bool prep_lenses = !b->no_lenses && takes_fit_lenses(v, plan->ops, plan->op_count);
+    bool prep_lenses = !b->no_lenses && !(b->no_blur && takes_blur(plan->ops, plan->op_count)) &&
+                       takes_fit_lenses(v, plan->ops, plan->op_count);
     if (!prep_lenses && !plan->has_materials) {
         return 1;
     }

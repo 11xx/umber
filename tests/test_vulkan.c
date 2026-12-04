@@ -4638,6 +4638,333 @@ static void test_material_transport_and_alpha(void) {
     free(bg);
 }
 
+static void test_material_copy_budget(void) {
+    enum { W = 64, H = 64 };
+    const size_t bytes = (size_t)W * H * 4;
+    uint8_t *px_buf = malloc(bytes);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(px_buf != NULL && rec != NULL);
+    const char *prof = test_profile == NOTE_10 ? "note10" : "vk13";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .validation = true,
+    };
+
+    for (int hide_dual = 0; hide_dual < 2; hide_dual++) {
+        test_hide_dual_src_blend = hide_dual != 0;
+        char why[256] = "";
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_recording(g, UMBER_RECORD_LENSES);
+        umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+        umber_material mat = umber_default_material();
+        mat.transmission = 1.0f;
+        mat.fallback_colour[0] = 20.0f / 255.0f;
+        mat.fallback_colour[1] = 210.0f / 255.0f;
+        mat.fallback_colour[2] = 40.0f / 255.0f;
+        mat.fallback_colour[3] = 1.0f;
+        umber_material_placement pl = umber_default_placement(0);
+        pl.backdrop = 1;
+        int32_t clip[4] = {0, 0, W, H};
+        umber_command cmds[2] = {
+            {.kind = UMBER_FILL, .element = 1, .w = W, .h = H, .colour = RGBA(120, 160, 200, 255)},
+            {.kind = UMBER_MATERIAL, .element = 2, .x = 0, .y = 0, .w = 3000, .h = 3000, .clip = 1, .ref = 0},
+        };
+        umber_frame fr = {
+            .commands = cmds,
+            .count = 2,
+            .clips = clip,
+            .clip_count = 1,
+            .materials = &mat,
+            .material_count = 1,
+            .placements = &pl,
+            .placement_count = 1,
+        };
+
+        /* 1. 3000x3000 clear take (3004^2 * 8 B = 68.8 MiB < 128 MiB) renders glass. */
+        mat.frost = 0.0f;
+        cmds[1].w = 3000.0f;
+        cmds[1].h = 3000.0f;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, px_buf, bytes));
+        assert(rec->lenses == 1 && rec->lens_fallbacks == 0 && rec->lens_row_count == 1);
+        assert(rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+        const uint8_t *mid = px(px_buf, W, 32, 32);
+        assert(mid[0] == 120 && mid[1] == 160 && mid[2] == 200 && mid[3] == 255);
+
+        /* 2. 3000x3000 blurred take (3012^2 * 16 B = 138.4 MiB > 128 MiB) hits PAST_BUDGET. */
+        mat.frost = 1.0f;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, px_buf, bytes));
+        assert(rec->lenses == 0 && rec->lens_fallbacks == 1 && rec->lens_row_count == 1);
+        assert(rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+        assert(mid[0] == 20 && mid[1] == 210 && mid[2] == 40 && mid[3] == 255);
+
+        /* 3. 4200x4200 clear take (4204^2 * 8 B = 134.8 MiB > 128 MiB) hits PAST_BUDGET. */
+        mat.frost = 0.0f;
+        cmds[1].w = 4200.0f;
+        cmds[1].h = 4200.0f;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, px_buf, bytes));
+        assert(rec->lenses == 0 && rec->lens_fallbacks == 1 && rec->lens_row_count == 1);
+        assert(rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+        assert(mid[0] == 20 && mid[1] == 210 && mid[2] == 40 && mid[3] == 255);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+    test_hide_dual_src_blend = false;
+    printf("mat_copy_budget[%s] 3000_clear=glass 3000_blur=past_budget 4200_clear=past_budget OK\n", prof);
+    free(rec);
+    free(px_buf);
+}
+
+static void test_material_vivid_precision(void) {
+    enum { W = 48, H = 48 };
+    const size_t bytes = (size_t)W * H * 4;
+    uint8_t *base_px = malloc(bytes);
+    uint8_t *gpu_px = malloc(bytes);
+    uint8_t *ref_px = malloc(bytes);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(base_px != NULL && gpu_px != NULL && ref_px != NULL && rec != NULL);
+    const char *prof = test_profile == NOTE_10 ? "note10" : "vk13";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .validation = true,
+    };
+
+    static const struct {
+        uint8_t r, g, b;
+        float vivid;
+        float frost;
+        int linear_tol;
+    } cases[] = {
+        {30, 30, 19, 0.5f, 0.0f, 1},    {20, 37, 20, 0.5f, 0.0f, 1},     {190, 217, 190, 4.0f, 0.0f, 7},
+        {219, 219, 197, 4.0f, 0.0f, 7}, {231, 248, 231, 8.0f, 0.0f, 13}, {231, 248, 231, 8.0f, 8.0f, 13},
+    };
+
+    for (int hide_dual = 0; hide_dual < 2; hide_dual++) {
+        test_hide_dual_src_blend = hide_dual != 0;
+        char why[256] = "";
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+        for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ci++) {
+            uint32_t bg_col = RGBA(cases[ci].r, cases[ci].g, cases[ci].b, 255);
+            umber_command cmds[2] = {
+                {.kind = UMBER_FILL, .element = 1, .w = W, .h = H, .colour = bg_col},
+                {.kind = UMBER_MATERIAL, .element = 2, .x = 4, .y = 4, .w = 40, .h = 40, .ref = 0},
+            };
+            umber_frame bg_fr = {.commands = cmds, .count = 1};
+            umber_target_capture(t);
+            assert(umber_draw(g, t, &bg_fr, rec) && umber_finish(g, rec) && umber_target_read(t, base_px, bytes));
+
+            umber_material mat = umber_default_material();
+            mat.transmission = 1.0f;
+            mat.frost = cases[ci].frost;
+            mat.vivid = cases[ci].vivid;
+            mat.studio_gain = 0.0f;
+            umber_material_placement pl = umber_default_placement(0);
+            pl.backdrop = 1;
+            umber_frame fr = {
+                .commands = cmds,
+                .count = 2,
+                .materials = &mat,
+                .material_count = 1,
+                .placements = &pl,
+                .placement_count = 1,
+            };
+            for (int exact = 0; exact < 2; exact++) {
+                mat.frost_space = exact ? UMBER_FROST_EXACT : UMBER_FROST_LINEAR;
+                umber_target_capture(t);
+                assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+
+                umber_ref_material rm = umber_ref_default_material();
+                rm.transmission = 1.0f;
+                rm.frost = cases[ci].frost;
+                rm.frost_space = exact ? UMBER_REF_FROST_EXACT : UMBER_REF_FROST_LINEAR;
+                rm.vivid = cases[ci].vivid;
+                rm.ior = 1.0f;
+                rm.studio_gain = 0.0f;
+                rm.dither = 0;
+                umber_ref_placement rp = {.box = {4, 4, 40, 40}, .opacity = 1.0f, .viewport = {W, H}};
+                memcpy(ref_px, base_px, bytes);
+                assert(umber_ref_composite_rgba8(ref_px, W, H, NULL, &rm, NULL, &rp, false) == 1);
+                int tol = exact ? 1 : cases[ci].linear_tol;
+                int d = max_rgba_diff(ref_px, gpu_px, bytes);
+                assert(d <= tol);
+            }
+        }
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+    test_hide_dual_src_blend = false;
+    printf("mat_vivid_precision[%s] vivid=0.5/4/8 linear+exact bounds OK\n", prof);
+    free(rec);
+    free(ref_px);
+    free(gpu_px);
+    free(base_px);
+}
+
+static void test_material_stacked_translucent(void) {
+    enum { W = 40, H = 36 };
+    const size_t bytes = (size_t)W * H * 4;
+    uint8_t *base_px = malloc(bytes);
+    uint8_t *ref_px = malloc(bytes);
+    uint8_t *dual_px = malloc(bytes);
+    uint8_t *punch_px = malloc(bytes);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(base_px != NULL && ref_px != NULL && dual_px != NULL && punch_px != NULL && rec != NULL);
+    const char *prof = test_profile == NOTE_10 ? "note10" : "vk13";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .validation = true,
+    };
+
+    umber_material mats[2] = {umber_default_material(), umber_default_material()};
+    mats[0].transmission = 1.0f;
+    mats[0].frost = 0.0f;
+    mats[0].tint[0] = 0.25f;
+    mats[0].tint[1] = 0.72f;
+    mats[0].tint[2] = 0.45f;
+    mats[0].tint[3] = 0.30f;
+    mats[0].studio_gain = 0.0f;
+    mats[1].transmission = 1.0f;
+    mats[1].frost = 1.5f;
+    mats[1].refraction = 1.8f;
+    mats[1].rim_band = 3.0f;
+    mats[1].tint[0] = 0.85f;
+    mats[1].tint[1] = 0.28f;
+    mats[1].tint[2] = 0.62f;
+    mats[1].tint[3] = 0.35f;
+    mats[1].studio_gain = 0.0f;
+
+    umber_material_placement pls[2] = {umber_default_placement(0), umber_default_placement(1)};
+    pls[0].backdrop = 2;
+    pls[0].opacity = 0.55f;
+    pls[1].backdrop = 2;
+    pls[1].opacity = 0.60f;
+    pls[1].fold = 16.5f;
+    pls[1].waist = 1.25f;
+    pls[1].span = 8.0f;
+
+    umber_command cmds[4] = {
+        {.kind = UMBER_FILL, .element = 1, .w = W, .h = H, .colour = RGBA(198, 145, 203, 125)},
+        {.kind = UMBER_PUNCH, .element = 2, .x = 18, .y = 0, .w = 5, .h = H},
+        {.kind = UMBER_MATERIAL,
+         .element = 3,
+         .x = 2.3f,
+         .y = 2.4f,
+         .w = W - 4.5f,
+         .h = H - 4.25f,
+         .radii = {3, 5, 9, 0},
+         .ref = 0},
+        {.kind = UMBER_MATERIAL,
+         .element = 4,
+         .x = 6.0f,
+         .y = 5.0f,
+         .w = W - 10.0f,
+         .h = H - 9.0f,
+         .radii = {4, 6, 8, 2},
+         .ref = 1},
+    };
+    umber_frame fr = {
+        .commands = cmds,
+        .count = 4,
+        .materials = mats,
+        .material_count = 2,
+        .placements = pls,
+        .placement_count = 2,
+    };
+
+    int max_vs_ref[2] = {0, 0};
+    for (int hide_dual = 0; hide_dual < 2; hide_dual++) {
+        test_hide_dual_src_blend = hide_dual != 0;
+        char why[256] = "";
+        umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b != NULL);
+        umber *g = umber_open(b, NULL, 0, why, sizeof why);
+        umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+        umber_frame bg_fr = {.commands = cmds, .count = 2};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &bg_fr, rec) && umber_finish(g, rec) && umber_target_read(t, base_px, bytes));
+
+        if (hide_dual == 0) {
+            memcpy(ref_px, base_px, bytes);
+            for (int i = 0; i < 2; i++) {
+                umber_ref_material rm = umber_ref_default_material();
+                rm.ior = 1.0f;
+                rm.dither = 0;
+                rm.transmission = mats[i].transmission;
+                rm.frost = mats[i].frost;
+                rm.refraction = mats[i].refraction;
+                rm.rim_band = mats[i].rim_band;
+                rm.studio_gain = 0.0f;
+                memcpy(rm.tint, mats[i].tint, sizeof rm.tint);
+                umber_ref_placement rp = {
+                    .box = {cmds[i + 2].x, cmds[i + 2].y, cmds[i + 2].w, cmds[i + 2].h},
+                    .radii = {cmds[i + 2].radii[0], cmds[i + 2].radii[1], cmds[i + 2].radii[2], cmds[i + 2].radii[3]},
+                    .opacity = pls[i].opacity,
+                    .viewport = {W, H},
+                    .fold = pls[i].fold,
+                    .waist = pls[i].waist,
+                    .span = pls[i].span,
+                };
+                assert(umber_ref_composite_rgba8(ref_px, W, H, base_px, &rm, NULL, &rp, false) == 1);
+            }
+        }
+
+        uint8_t *out = hide_dual ? punch_px : dual_px;
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, out, bytes));
+        max_vs_ref[hide_dual] = max_rgba_diff(ref_px, out, bytes);
+        assert(max_vs_ref[hide_dual] <= 2);
+
+        uint32_t errors = 0, warnings = 0;
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+    test_hide_dual_src_blend = false;
+    int dual_vs_punch = max_rgba_diff(dual_px, punch_px, bytes);
+    printf("mat_stacked[%s] dual_vs_ref=%d punch_vs_ref=%d dual_vs_punch=%d OK\n", prof, max_vs_ref[0], max_vs_ref[1],
+           dual_vs_punch);
+    assert(dual_vs_punch <= 1);
+
+    free(rec);
+    free(punch_px);
+    free(dual_px);
+    free(ref_px);
+    free(base_px);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -4663,6 +4990,9 @@ int main(int argc, char **argv) {
     test_material_corpus_parity(argv[1]);
     test_material_geometry_and_bulge();
     test_material_transport_and_alpha();
+    test_material_copy_budget();
+    test_material_vivid_precision();
+    test_material_stacked_translucent();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
@@ -4691,6 +5021,9 @@ int main(int argc, char **argv) {
     test_material_corpus_parity(argv[1]);
     test_material_geometry_and_bulge();
     test_material_transport_and_alpha();
+    test_material_copy_budget();
+    test_material_vivid_precision();
+    test_material_stacked_translucent();
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();

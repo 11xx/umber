@@ -188,12 +188,18 @@ umber_backend *umber_webgpu_open(char *why, size_t why_size) {
     w->base.ops = &OPS;
     w->base.split_pipelines = true;
     int lens_side = wg_lenses(w->declined, sizeof w->declined);
-    w->base.no_lenses = lens_side <= 0;
-    if (!w->base.no_lenses) {
-        w->declined[0] = '\0';
-        if (lens_side > 1) {
-            w->base.max_render_width = (uint32_t)lens_side;
-            w->base.max_render_height = (uint32_t)lens_side;
+    w->base.no_lenses = lens_side == 0;
+    w->base.no_blur = lens_side <= 0;
+    if (lens_side != 0) {
+        uint32_t side = (uint32_t)(lens_side > 0 ? lens_side : -lens_side);
+        if (side > 1) {
+            w->base.max_render_width = side;
+            w->base.max_render_height = side;
+        }
+        if (lens_side > 0) {
+            w->declined[0] = '\0';
+        } else if (w->declined[0] == '\0') {
+            snprintf(w->declined, sizeof w->declined, "the lens blur pass was not made");
         }
     } else if (w->declined[0] == '\0') {
         snprintf(w->declined, sizeof w->declined, "the lens passes were not made");
@@ -361,7 +367,7 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
     uint32_t t = 0;
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
         if (o->kind == UMBER_OP_TAKE) {
-            if (w->base.no_lenses || t == UMBER_MAX_LENSES) {
+            if (w->base.no_lenses || (w->base.no_blur && !o->take.copy_only) || t == UMBER_MAX_LENSES) {
                 snprintf(w->error, sizeof w->error, "the plan takes a lens's backdrop, which this backend does not");
                 return 0;
             }

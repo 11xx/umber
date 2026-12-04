@@ -840,6 +840,14 @@ static float take_margin(float w, float h, float refraction, float rim_band, flo
     return (float)total;
 }
 
+static bool take_is_copy_only(const umber_lens *lens, bool legacy_sizing, uint32_t faults) {
+    double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0.0 : lens->deviation;
+    if (!isfinite(deviation) || deviation < 0.0) {
+        deviation = 0.0;
+    }
+    return !legacy_sizing && !(deviation > 0.0);
+}
+
 static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, float bulge, bool legacy_sizing,
                           bool linear_light, uint32_t faults, umber_glass glass, uint32_t max_w, uint32_t max_h,
                           umber_take *t) {
@@ -847,7 +855,7 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, float 
     if (!isfinite(deviation) || deviation < 0.0) {
         deviation = 0.0;
     }
-    bool copy_only = !legacy_sizing && !(deviation > 0.0);
+    bool copy_only = take_is_copy_only(lens, legacy_sizing, faults);
     t->copy_only = copy_only;
     t->linear_light = linear_light;
     t->aliased = (faults & UMBER_FAULT_ALIASED) != 0;
@@ -898,10 +906,11 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, float 
     t->region[3] = (int32_t)rh;
     uint64_t lw = (uint64_t)(rw / f);
     uint64_t lh = (uint64_t)(rh / f);
-    if ((max_w != 0 && lw > max_w) || (max_h != 0 && lh > max_h) || (lw > 0 && lh > UINT64_MAX / 16 / lw)) {
+    uint64_t per_texel = t->copy_only ? 8u : 16u;
+    if ((max_w != 0 && lw > max_w) || (max_h != 0 && lh > max_h) || (lw > 0 && lh > UINT64_MAX / per_texel / lw)) {
         return UINT64_MAX;
     }
-    return lw * lh * 16;
+    return lw * lh * per_texel;
 }
 
 static const umber_lens *lens_of(const umber_frame *frame, const umber_command *c) {
@@ -1356,8 +1365,9 @@ static uint32_t find_planned_take(const planned *lenses, uint32_t k) {
     return lenses != NULL ? l : 0;
 }
 
-static bool glass_unavailable(const umber *g) {
-    return g->glass == UMBER_GLASS_FALLBACK || (g->backend != NULL && g->backend->no_lenses);
+static bool glass_unavailable(const umber *g, bool copy_only) {
+    return g->glass == UMBER_GLASS_FALLBACK ||
+           (g->backend != NULL && (g->backend->no_lenses || (!copy_only && g->backend->no_blur)));
 }
 
 static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
@@ -1366,7 +1376,7 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     if (lens == NULL || !isfinite(lens->opacity) || lens->opacity <= 0.0f) {
         return false;
     }
-    if (!glass_unavailable(g) && !shape_visible_in_clip(c, clip, NULL)) {
+    if (!glass_unavailable(g, false) && !shape_visible_in_clip(c, clip, NULL)) {
         uint32_t end = span_end(k, frame->count, lens->fallbacks);
         if (end > *skip) {
             *skip = end;
@@ -1541,6 +1551,7 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
     }
     bool transmissive = material_transmissive(m);
     bool visible = shape_visible_in_clip(c, clip, transmissive ? NULL : turned);
+    bool copy_only = transmissive && ((g->faults & UMBER_FAULT_UNBLURRED) != 0 || !(san_nonneg(m->frost) > 0.0f));
     if (!transmissive) {
         uint32_t end = span_end(k, frame->count, p->fallbacks);
         if (end > *skip) {
@@ -1549,7 +1560,7 @@ static bool fill_material_instance(umber *g, umber_instance *i, uint32_t k, cons
         if (!visible) {
             return false;
         }
-    } else if (!glass_unavailable(g) && !visible) {
+    } else if (!glass_unavailable(g, copy_only) && !visible) {
         uint32_t end = span_end(k, frame->count, p->fallbacks);
         if (end > *skip) {
             *skip = end;
@@ -1827,14 +1838,15 @@ typedef enum {
 static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command *c, const float clip[4],
                                       const umber_lens *lens, float bulge, bool legacy_sizing, bool linear_light,
                                       umber_record *r, planned *lenses, uint64_t *bytes) {
-    bool no_lenses = g->backend != NULL && g->backend->no_lenses;
+    bool copy_only = take_is_copy_only(lens, legacy_sizing, g->faults);
+    bool no_glass = g->backend != NULL && (g->backend->no_lenses || (!copy_only && g->backend->no_blur));
     uint32_t max_w = g->backend != NULL ? g->backend->max_render_width : 0;
     uint32_t max_h = g->backend != NULL ? g->backend->max_render_height : 0;
     if (!isfinite(lens->opacity) || lens->opacity <= 0.0f) {
         lens_row(r, k, c, UMBER_LENS_UNSEEN, NULL);
         return TAKE_NONE;
     }
-    if (g->glass == UMBER_GLASS_FALLBACK || no_lenses) {
+    if (g->glass == UMBER_GLASS_FALLBACK || no_glass) {
         uint32_t outcome = g->glass == UMBER_GLASS_FALLBACK ? UMBER_LENS_DISABLED : UMBER_LENS_NO_BACKDROPS;
         lens_row(r, k, c, outcome, NULL);
         r->lens_fallbacks++;
@@ -3006,11 +3018,12 @@ static void premul_rgba(uint32_t rgba, float out[4]) {
 }
 
 static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record *r, bool background, bool no_lenses,
-                             bool split, uint32_t max_w, uint32_t max_h) {
+                             bool no_blur, bool split, uint32_t max_w, uint32_t max_h) {
     umber_plan plan = {
         .frame = r->frame,
         .recording = r->recorded,
         .no_lenses = no_lenses,
+        .no_blur = no_blur,
         .split_pipelines = split,
         .max_render_width = max_w,
         .max_render_height = max_h,
@@ -3073,6 +3086,7 @@ static bool replan_live_plan(void *data, umber_plan *out);
 static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan *out) {
     umber *g = st->g;
     bool no_lenses = g->backend->no_lenses;
+    bool no_blur = g->backend->no_blur;
     bool split = g->backend->split_pipelines;
     uint32_t max_w = g->backend->max_render_width;
     uint32_t max_h = g->backend->max_render_height;
@@ -3091,7 +3105,7 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
         st->tallied_vp_h = st->th;
     }
     uint64_t t1 = now_ns();
-    *out = frame_plan(g, &st->cf, st->r, st->target->background != 0, no_lenses, split, max_w, max_h);
+    *out = frame_plan(g, &st->cf, st->r, st->target->background != 0, no_lenses, no_blur, split, max_w, max_h);
     out->replan = replan_live_plan;
     out->replan_data = st;
     uint64_t t2 = now_ns();

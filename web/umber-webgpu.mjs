@@ -83,6 +83,7 @@ export class UmberWebGPU {
     this.memory = null;
     this.opened = null;
     this.declined = null;
+    this.blurDeclined = null;
     this.onError = (e) => this.fail(`the device: ${e.error.message}`);
     this.canvases = [null];
     this.onFailure = null;
@@ -183,14 +184,26 @@ export class UmberWebGPU {
   }
 
   async makeLensPipelines(lens) {
+    this.declined = null;
+    this.blurDeclined = null;
+    this.down = undefined;
+    this.blur = undefined;
     if (lens === null || lens === undefined) {
       this.declined = "no lens shader was given (umber's shaders/wgsl/lens.wgsl)";
       return;
     }
     const d = this.device;
+    let module = null;
+    let layout = null;
+    const pipeline = (entryPoint) => d.createRenderPipelineAsync({
+      layout,
+      vertex: { module, entryPoint: "cover_main" },
+      fragment: { module, entryPoint, targets: [{ format: LENS_FORMAT }] },
+      primitive: { topology: "triangle-list" },
+    });
     d.pushErrorScope("validation");
     try {
-      const module = d.createShaderModule({ code: lens });
+      module = d.createShaderModule({ code: lens });
       const info = await module.getCompilationInfo();
       const wrong = info.messages.filter((m) => m.type === "error");
       if (wrong.length > 0) {
@@ -212,14 +225,8 @@ export class UmberWebGPU {
           },
         ],
       });
-      const layout = d.createPipelineLayout({ bindGroupLayouts: [this.lensLayout] });
-      const pipeline = (entryPoint) => d.createRenderPipelineAsync({
-        layout,
-        vertex: { module, entryPoint: "cover_main" },
-        fragment: { module, entryPoint, targets: [{ format: LENS_FORMAT }] },
-        primitive: { topology: "triangle-list" },
-      });
-      [this.down, this.blur] = await Promise.all([pipeline("down_main"), pipeline("blur_main")]);
+      layout = d.createPipelineLayout({ bindGroupLayouts: [this.lensLayout] });
+      this.down = await pipeline("down_main");
     } catch (e) {
       this.declined = `the lens passes cannot be made on this device: ${e?.message ?? e}`;
     } finally {
@@ -230,6 +237,20 @@ export class UmberWebGPU {
     }
     if (this.declined !== null) {
       this.down = undefined;
+      return;
+    }
+    d.pushErrorScope("validation");
+    try {
+      this.blur = await pipeline("blur_main");
+    } catch (e) {
+      this.blurDeclined = `the lens blur pass cannot be made on this device: ${e?.message ?? e}`;
+    } finally {
+      const e = await d.popErrorScope();
+      if (e !== null && this.blurDeclined === null) {
+        this.blurDeclined = `the lens blur pass cannot be made on this device: ${e.message}`;
+      }
+    }
+    if (this.blurDeclined !== null) {
       this.blur = undefined;
     }
   }
@@ -437,10 +458,11 @@ export class UmberWebGPU {
   openImport(why, whySize, described, describedSize) {
     const info = this.adapterInfo ?? {};
     const name = [info.vendor, info.architecture, info.device, info.description].filter((s) => s).join(" ") || "unnamed";
+    const lensMode = this.declined !== null ? "fallback" : this.blurDeclined !== null ? "clear" : "glass";
     this.write(
       described,
       describedSize,
-      `adapter=${name.replaceAll(" ", "/")} fallback=${info.isFallbackAdapter ? "yes" : "no"} timestamps=${this.timestamps ? "on" : "none"} lenses=${this.declined === null ? "glass" : "fallback"}`,
+      `adapter=${name.replaceAll(" ", "/")} fallback=${info.isFallbackAdapter ? "yes" : "no"} timestamps=${this.timestamps ? "on" : "none"} lenses=${lensMode}`,
     );
     const refused = this.pipelines === undefined
       ? "UmberWebGPU.create was not awaited before the backend opened"
@@ -547,9 +569,16 @@ export class UmberWebGPU {
     return {
       open: (why, whySize, described, describedSize) => g.openImport(why, whySize, described, describedSize),
       lenses: (why, whySize) => {
-        if (g.declined === null) return Math.max(1, Math.min(g.device.limits.maxTextureDimension2D, 0x7fffffff));
-        g.write(why, whySize, g.declined);
-        return 0;
+        const side = Math.max(1, Math.min(g.device.limits.maxTextureDimension2D, 0x7fffffff));
+        if (g.declined !== null) {
+          g.write(why, whySize, g.declined);
+          return 0;
+        }
+        if (g.blurDeclined !== null) {
+          g.write(why, whySize, g.blurDeclined);
+          return -side;
+        }
+        return side;
       },
       destroy: () => g.release(),
       texture: (slot, w, h, rgba) => g.textureImport(slot, w, h, rgba),
@@ -887,8 +916,8 @@ export class UmberWebGPU {
     const f = this.decodeFrame(args);
     const target = this.targets.get(f.id);
     if (target === undefined) return this.failed(`no target ${f.id}`);
-    if (f.takeCount > 0 && this.declined !== null) {
-      return this.failed(`the frame takes a lens's backdrop: ${this.declined}`);
+    if (f.takeCount > 0 && (this.declined !== null || this.down === undefined)) {
+      return this.failed(`the frame takes a lens's backdrop: ${this.declined ?? "the down pass was not made"}`);
     }
     const limits = this.device.limits;
     const uniformCount = f.drawCount + 3 * f.takeCount;
@@ -912,6 +941,10 @@ export class UmberWebGPU {
     const v = this.view();
     for (let t = 0; t < f.takeCount; t++) {
       const at = f.takes + t * LAYOUT.TAKE_BYTES;
+      const copyOnly = (v.getUint32(at + LAYOUT.TAKE_FLAGS, true) & TAKE_COPY_ONLY) !== 0;
+      if (!copyOnly && this.blur === undefined) {
+        return this.failed(`the frame blurs a lens's backdrop: ${this.blurDeclined ?? "the blur pass was not made"}`);
+      }
       const too = this.tooLarge(v.getUint32(at + LAYOUT.TAKE_WIDTH, true), v.getUint32(at + LAYOUT.TAKE_HEIGHT, true));
       if (too !== null) return this.failed(too);
     }

@@ -4511,7 +4511,7 @@ static void test_material_sentinel_lens_row_overflow(void) {
         cmds[i] = (umber_command){.kind = UMBER_LENS, .element = 101, .x = 4, .y = 4, .w = 8, .h = 8};
     }
     cmds[PREFIX] =
-        (umber_command){.kind = UMBER_MATERIAL, .element = 201, .x = 4, .y = 4, .w = 3000, .h = 3000, .clip = 1};
+        (umber_command){.kind = UMBER_MATERIAL, .element = 201, .x = 4, .y = 4, .w = 4200, .h = 4200, .clip = 1};
     cmds[PREFIX + 1] = (umber_command){.kind = UMBER_FILL, .element = 900, .x = 8, .y = 8, .w = 8, .h = 8};
     cmds[PREFIX + 2] =
         (umber_command){.kind = UMBER_MATERIAL, .element = 202, .x = 20, .y = 20, .w = 8, .h = 8, .ref = 1};

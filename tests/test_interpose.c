@@ -412,7 +412,9 @@ VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAlloca
 }
 
 static atomic_uint lens_pipelines;
+static atomic_uint blur_pipe_attempts;
 static atomic_bool fail_blur;
+static atomic_bool fail_blur_always;
 static atomic_uint pipeline_cache_data_calls;
 static atomic_bool track_pipeline_cache_data;
 static atomic_bool fail_pipeline_cache_data_once;
@@ -830,9 +832,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
             }
             if (strcmp(entry, "down_main") == 0 || strcmp(entry, "blur_main") == 0) {
                 lens_pipelines++;
-                if (strcmp(entry, "blur_main") == 0 && atomic_exchange(&fail_blur, false)) {
-                    out[i] = VK_NULL_HANDLE;
-                    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                if (strcmp(entry, "blur_main") == 0) {
+                    blur_pipe_attempts++;
+                    if (atomic_load(&fail_blur_always) || atomic_exchange(&fail_blur, false)) {
+                        out[i] = VK_NULL_HANDLE;
+                        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                    }
                 }
             }
         }
@@ -6905,6 +6910,119 @@ static void test_material_storage_range_recovery(void) {
     active_list = NULL;
 }
 
+static void test_clear_take_without_blur_pipeline(void) {
+    enum { W = 32, H = 32 };
+    const uint32_t compats[2] = {0, UMBER_VULKAN_COMPAT_VK11};
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    for (int ci = 0; ci < 2; ci++) {
+        for (int no_dual = 0; no_dual < 2; no_dual++) {
+            hide_dual_src_blend = no_dual != 0;
+            fail_blur_always = true;
+            fail_blur = false;
+            lens_pipelines = 0;
+            blur_pipe_attempts = 0;
+
+            char why[512] = "";
+            umber_vulkan_options opts = {
+                .frames_in_flight = 1,
+                .cpu = true,
+                .cpu_lenses = true,
+                .validation = true,
+                .compat_flags = compats[ci],
+            };
+            umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+            assert(b != NULL);
+            const char *desc = umber_vulkan_describe(b);
+            assert(strstr(desc, ci == 0 ? "textures=bindless" : "textures=paged") != NULL);
+            assert(strstr(desc, no_dual ? "glass_blend=punch_add" : "glass_blend=dual") != NULL);
+            umber *g = umber_open(b, NULL, 0, why, sizeof why);
+            umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+            assert(g != NULL && t != NULL);
+            umber_recording(g, UMBER_RECORD_LENSES | UMBER_RECORD_PASSES);
+            umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+            umber_material mat = umber_default_material();
+            mat.transmission = 1.0f;
+            mat.frost = 0.0f;
+            umber_material_placement pl = umber_default_placement(0);
+            pl.backdrop = 1;
+            umber_command cmds[2] = {
+                {.kind = UMBER_FILL, .element = 1, .w = W, .h = H, .colour = 0xff285ab4u},
+                {.kind = UMBER_MATERIAL, .element = 2, .x = 4, .y = 4, .w = 24, .h = 24, .ref = 0},
+            };
+            umber_frame fr = {
+                .commands = cmds,
+                .count = 2,
+                .materials = &mat,
+                .material_count = 1,
+                .placements = &pl,
+                .placement_count = 1,
+            };
+
+            /* Clear-only prepare, draw, and device-loss recovery never request blur_main. */
+            assert(umber_prepare(g, &fr));
+            assert(blur_pipe_attempts == 0 && lens_pipelines == 1);
+
+            uint8_t px[W * H * 4];
+            umber_target_capture(t);
+            assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, px, sizeof px));
+            assert(rec->lenses == 1 && rec->lens_fallbacks == 0 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+            assert(blur_pipe_attempts == 0 && lens_pipelines == 1);
+            const uint8_t *mid = &px[(16 * W + 16) * 4];
+            assert(mid[0] == 0xb4 && mid[1] == 0x5a && mid[2] == 0x28 && mid[3] == 0xff);
+
+            assert(umber_draw(g, t, &fr, rec));
+            lose_fence = true;
+            umber_target_capture(t);
+            assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, px, sizeof px));
+            assert(!lose_fence && !umber_backend_lost(b) && rec->recovered_devices == 1);
+            assert(rec->lenses == 1 && rec->lens_fallbacks == 0 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+            assert(blur_pipe_attempts == 0 && lens_pipelines == 2);
+            assert(mid[0] == 0xb4 && mid[1] == 0x5a && mid[2] == 0x28 && mid[3] == 0xff);
+
+            /* A blurred frame still requires blur_main and recovers cleanly from transient OOM via reclaim. */
+            mat.frost = 2.0f;
+            fail_blur_always = false;
+            fail_blur = true;
+            umber_target_capture(t);
+            assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, px, sizeof px));
+            assert(!fail_blur && !umber_backend_lost(b) && rec->recovered_devices == 1 && rec->recovered_memory == 1);
+            assert(blur_pipe_attempts == 2 && rec->lenses == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+
+            uint32_t errors = 0, warnings = 0;
+            umber_vulkan_validation(b, &errors, &warnings);
+            assert(errors == 0 && warnings == 0);
+            umber_forget_record(g, rec);
+            umber_target_close(t);
+            umber_close(g);
+            umber_backend_close(b);
+
+            /* Persistent blur_main failure rejects a blurred frame cleanly without crashing. */
+            fail_blur_always = true;
+            blur_pipe_attempts = 0;
+            b = umber_vulkan_open(&opts, why, sizeof why);
+            assert(b != NULL);
+            g = umber_open(b, NULL, 0, why, sizeof why);
+            t = umber_offscreen_target(b, W, H, why, sizeof why);
+            assert(g != NULL && t != NULL);
+            assert(!umber_draw(g, t, &fr, rec));
+            assert(blur_pipe_attempts > 0);
+            umber_vulkan_validation(b, &errors, &warnings);
+            assert(errors == 0 && warnings == 0);
+            umber_forget_record(g, rec);
+            umber_target_close(t);
+            umber_close(g);
+            umber_backend_close(b);
+        }
+    }
+    fail_blur_always = false;
+    fail_blur = false;
+    hide_dual_src_blend = false;
+    free(rec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -6967,6 +7085,7 @@ int main(int argc, char **argv) {
     test_material_recovery_and_replay();
     test_material_storage_range_limit();
     test_material_storage_range_recovery();
+    test_clear_take_without_blur_pipeline();
     printf("test_interpose OK\n");
     return 0;
 }

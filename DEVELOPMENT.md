@@ -272,15 +272,20 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   by `placement.opacity` and optional dithering. Any `placement.fallbacks` commands following an
   opaque placement with positive opacity are skipped during both take planning and command intake.
 - **Transmissive materials (`transmission > 0`):** plan a backdrop take under the same
-  `UMBER_MAX_LENSES`, 128 MiB budget, device 2D extent limits, and `umber_glass_mode` controls as
-  `UMBER_LENS`, recording distinct `umber_lens_outcome` values (`glass`, `no-backdrops`,
+  `UMBER_MAX_LENSES`, 128 MiB planner budget, device 2D extent limits, and `umber_glass_mode`
+  controls as `UMBER_LENS`, recording distinct `umber_lens_outcome` values (`glass`, `no-backdrops`,
   `too-many`, `past-budget`, `backdrop-after`, `unnamed`, `unseen`, `disabled`). When `frost > 0`,
-  the take allocates two ping-pong `RGBA16F` scratch images and runs the tent downsample plus
-  separable horizontal and vertical Gaussian passes; when `frost == 0`, it plans a 1:1 copy-only
-  take (`factor = 1`, `sigma = 0`, `radius = 0`) that allocates a single `RGBA16F` scratch image
-  and executes only the single downsample/decode pass (skipping both blur passes and recording one
-  backdrop pass instead of three). The backdrop take region adds a closed-form conservative
-  sample margin covering `rim_band > 0` displacement and scatter (`|refraction| + rim_scatter`)
+  the take allocates two ping-pong `RGBA16F` scratch images, charges `16` bytes per low-resolution
+  texel against the 128 MiB frame budget (matching legacy `UMBER_LENS`), and runs the tent
+  downsample plus separable horizontal and vertical Gaussian passes; when `frost == 0`, it plans a
+  1:1 copy-only take (`factor = 1`, `sigma = 0`, `radius = 0`) that allocates a single `RGBA16F`
+  scratch image, charges `8` bytes per texel against the 128 MiB frame budget, requires only the
+  downsample/decode pipeline (`down_main`, never `blur_main`), and executes only that single pass
+  (recording one backdrop pass instead of three). The planner's per-take budget policy (`8` B/texel
+  for copy-only takes, `16` B/texel for blurred and legacy takes) is distinct from the backend's
+  observed live-allocation counter (`umber_memory`), which reports actual live device allocations
+  across targets, textures, buffers, and scratch images. The backdrop take region adds a closed-form
+  conservative sample margin covering `rim_band > 0` displacement and scatter (`|refraction| + rim_scatter`)
   plus the analytic dome slope bound (`8 / (3 * sqrt(3)) * |bulge|` unfolded, plus
   `2 * rho0 * alpha * (16 / (3 * sqrt(3))) * |bulge| / span` when folded, where
   `rho0 = 0.5 * min(w, h)`, `wr = clamp(waist / rho0, 0, 1)`, and `alpha = wr * (2 - wr)`).
@@ -304,7 +309,17 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   (`out = c * S_premul + (1 - c) * D_premul`), using single-pass dual-source blending on Vulkan
   devices that support `dualSrcBlend` (`glass_blend=dual`) and a portable per-instance
   `PUNCH + ADD` pair in painter's order on Vulkan devices without `dualSrcBlend`
-  (`glass_blend=punch_add`) and unconditionally on WebGPU. Universal interleaved-gradient
+  (`glass_blend=punch_add`) and unconditionally on WebGPU. Against the float32 L1 scalar reference,
+  transport precision per pane is bounded by `<= 1` LSB/channel for `UMBER_FROST_EXACT` across all
+  `vivid` values and for `UMBER_FROST_LINEAR` across `vivid` in `[-1.0, 0.5]` (covering Liquid Glass
+  saturation in `[0.0, 1.5]`); under `UMBER_FROST_LINEAR` with extreme saturation gains
+  (`vivid > 0.5` or `vivid < -1.0`), 10-bit `RGBA16F` half-ULP rounding (`2^-12`) amplified by
+  Rec.709 channel cancellation into the `12.92x` sRGB dark toe is bounded by
+  `<= 1 + ceil(1.5 * g)` LSB/channel per pane (`g = vivid` for `vivid > 0.5`, `g = -1.0 - vivid`
+  for `vivid < -1.0`). Because the `<= 1` LSB parity contract applies per pane, `N` stacked
+  partially translucent `RGBA8` composites may accumulate up to `N` LSB against sequential
+  floating-point L1 composition, while Vulkan `glass_blend=dual` and `glass_blend=punch_add` agree
+  within `<= 1` LSB per pane. Universal interleaved-gradient
   screen-pixel dithering (disabled by `UMBER_FAULT_UNDITHERED`) applies across opaque, fallback,
   exact, and linear glass outputs, scaled by output alpha so transparent pixels stay zero;
   `roughness` stays independent from `frost`. `UMBER_LENS` lowers onto a legacy-compatibility
@@ -1004,11 +1019,16 @@ those the Vulkan backend counts for the same plan. Where WebGPU gives the frame 
 - **Texture pages:** a lens's texture takes a binding of its draw's page like an image's, so a
   draw holding many lenses and images splits sooner.
 
-The backend declines lenses (`no_lenses`) where the page gave no lens shader, or where the device
-cannot make what the passes need: the lens shader's module and its two pipelines, and an RGBA16F
-texture drawn into and read, made within an error scope at `create`. Every lens then draws its
-fallbacks, counted in the record's `lens_fallbacks`; `umber_webgpu_describe` says `lenses=fallback`
-(else `lenses=glass`), and `umber_webgpu_declined` gives the reason, WebGPU's own where it gave one.
+The backend declines all lenses (`no_lenses`) where the page gave no lens shader, or where the
+device cannot make the lens shader module, an `RGBA16F` render/sampled texture, or the `down_main`
+pipeline within its validation error scope at `create`; `umber_webgpu_describe` then reports
+`lenses=fallback`. When `down_main` succeeds, `blur_main` is compiled in a separate validation
+error scope: if only `blur_main` fails, the backend keeps `down_main`, sets `no_blur` without
+setting `no_lenses`, reports `lenses=clear` in `umber_webgpu_describe`, and lets copy-only clear
+`UMBER_MATERIAL` placements render glass while blurred placements and `UMBER_LENS` fall back with
+`UMBER_LENS_NO_BACKDROPS`. In either declined mode, `umber_webgpu_declined` gives the reason
+(WebGPU's own where it gave one), and `lenses=glass` indicates both `down_main` and `blur_main`
+are active.
 
 Where the adapter offers `timestamp-query`, each frame's passes write timestamps: each stretch of
 drawing and each lens sub-pass (`lens-down`, `lens-blur-x`, `lens-blur-y`) at its start and end.
