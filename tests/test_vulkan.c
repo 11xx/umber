@@ -3791,26 +3791,32 @@ static void test_material_geometry_and_bulge(void) {
     umber_recording(g, UMBER_RECORD_LENSES | UMBER_RECORD_KINDS);
 
     static const struct {
-        float x, fold, waist, span;
+        float x, y, fold, waist, span;
         float radii[4];
         bool check_occlusion;
         int check_x, check_y;
         uint8_t expect_opaque;
     } fold_cases[] = {
-        {8.0f, 16.0f, 3.0f, 16.0f, {0}, false, -1, -1, 0},
-        {8.0f, 17.0f, 10.0f, 1.6f, {0}, false, -1, -1, 0},
-        {8.0f, 16.5f, 5.0f, 0.1f, {0}, false, -1, -1, 0},
-        {8.0f, 16.5f, 5.0f, 2e-38f, {0}, false, -1, -1, 0},
-        {8.25f, 16.0f, 5.0f, 2.0f, {0}, true, -1, -1, 0},
-        {8.0f, 16.25f, 1000.0f, 4.0f, {0}, false, 15, 19, 0},
-        {8.25f, 16.5f, FLT_MAX, FLT_MAX, {3, 5, 1, 4}, false, 15, 19, 0},
-        {8.25f, 16.5f, 5.0f, FLT_TRUE_MIN, {3, 5, 1, 4}, false, 9, 16, 128},
-        {8.25f, -0x1.6478c6p+5f, 0x1.5a4552p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, 15, 21, 0},
-        {8.25f, -0x1.6478c6p+5f, 0x1.5a4558p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, 18, 22, 111},
-        {8.25f, -0x1.6478c6p+5f, 0x1.5a458p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, -1, -1, 0},
+        {8.0f, 4.0f, 16.0f, 3.0f, 16.0f, {0}, false, -1, -1, 0},
+        {8.0f, 4.0f, 17.0f, 10.0f, 1.6f, {0}, false, -1, -1, 0},
+        {8.0f, 4.0f, 16.5f, 5.0f, 0.1f, {0}, false, -1, -1, 0},
+        {8.0f, 4.0f, 16.5f, 5.0f, 2e-38f, {0}, false, -1, -1, 0},
+        {8.25f, 4.0f, 16.0f, 5.0f, 2.0f, {0}, true, -1, -1, 0},
+        {8.0f, 4.0f, 16.25f, 1000.0f, 4.0f, {0}, false, 15, 19, 0},
+        {8.25f, 4.0f, 16.5f, FLT_MAX, FLT_MAX, {3, 5, 1, 4}, false, 15, 19, 0},
+        {8.25f, 4.0f, 16.5f, 5.0f, FLT_TRUE_MIN, {3, 5, 1, 4}, false, 9, 16, 128},
+        {8.25f, 4.0f, -0x1.6478c6p+5f, 0x1.5a4552p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, 15, 21, 0},
+        {8.25f, 4.0f, -0x1.6478c6p+5f, 0x1.5a4558p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, 18, 22, 111},
+        {8.25f, 4.0f, -0x1.6478c6p+5f, 0x1.5a458p+6f, 0x1.362e68p+6f, {3, 5, 6, 7}, false, -1, -1, 0},
+        {8.25f, 4.0f, 0x1p+24f, 0x1p+46f, 0x1p+24f, {3, 5, 6, 7}, false, 16, 16, 0},
+        {8.25f, 4.0f, 0x1p+28f, 0x1p+54f, 0x1p+28f, {3, 5, 6, 7}, false, 16, 16, 0},
+        {8.25f, 4.0f, 0x1p+50f, 0x1p+98f, 0x1p+50f, {3, 5, 6, 7}, false, 16, 16, 0},
+        {8.25f, 4.0f, 0x1p+51f, 0x1p+100f, 0x1p+51f, {3, 5, 6, 7}, false, 16, 16, 0},
+        {8.25f, 0.0f, 0x1p+24f, 0x1p+47f, 0x1p+24f, {3, 5, 6, 7}, false, 16, 16, 0},
     };
     for (size_t i = 0; i < sizeof fold_cases / sizeof *fold_cases; i++) {
-        umber_command fshape = {.kind = UMBER_MATERIAL, .x = fold_cases[i].x, .y = 4, .w = 16, .h = 24, .element = 2};
+        umber_command fshape = {
+            .kind = UMBER_MATERIAL, .x = fold_cases[i].x, .y = fold_cases[i].y, .w = 16, .h = 24, .element = 2};
         memcpy(fshape.radii, fold_cases[i].radii, sizeof fshape.radii);
         umber_material_placement fpl = umber_default_placement(0);
         fpl.fold = fold_cases[i].fold;

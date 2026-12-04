@@ -557,18 +557,31 @@ bool dd_gt_zero(float2 a) {
 }
 
 bool dd_fold_safe(float y, float4 fold_info) {
-    return max(max(abs(y), abs(fold_info.x)), max(fold_info.y, fold_info.z)) <= 1e15 && fold_info.z >= 1e-15;
+    return max(max(abs(y), abs(fold_info.x)), max(fold_info.y, fold_info.z)) < 1e36 && fold_info.z >= 1e-30;
 }
 
-float2 dd_fold_waist(float y, float4 fold_info) {
+bool dd_fold_eval(float y, float4 fold_info, out float2 out_w, out float2 out_w1, out float2 out_omt2,
+                  out float out_abs_t, out float out_sgn) {
+    out_w = float2(0.0);
+    out_w1 = float2(0.0);
+    out_omt2 = float2(0.0);
+    out_abs_t = 0.0;
+    out_sgn = 1.0;
     float2 df = dd_sub(dd_from(y), dd_from(fold_info.x));
-    float2 adf = df.x < 0.0 || (df.x == 0.0 && df.y < 0.0) ? float2(-df.x, -df.y) : df;
-    if (dd_ge_zero(dd_sub(adf, dd_from(fold_info.z)))) {
-        return float2(0.0);
+    bool neg = df.x < 0.0 || (df.x == 0.0 && df.y < 0.0);
+    float2 adf = neg ? float2(-df.x, -df.y) : df;
+    float2 rem = dd_sub(dd_from(fold_info.z), adf);
+    if (!dd_gt_zero(rem)) {
+        return false;
     }
-    float2 dt = dd_div(df, dd_from(fold_info.z));
-    float2 omt2 = dd_sub(dd_from(1.0), dd_mul(dt, dt));
-    return dd_mul(dd_from(fold_info.y), dd_mul(omt2, omt2));
+    float2 om_t = dd_div(rem, dd_from(fold_info.z));
+    float2 op_t = dd_sub(dd_from(2.0), om_t);
+    out_omt2 = dd_mul(om_t, op_t);
+    out_w1 = dd_mul(dd_from(fold_info.y), out_omt2);
+    out_w = dd_mul(out_w1, out_omt2);
+    out_abs_t = clamp(adf.x / fold_info.z, 0.0, 1.0);
+    out_sgn = neg ? -1.0 : 1.0;
+    return true;
 }
 
 float folded_side_ext_dd(float2 ay_dd, float half_x, float half_y, float r_s, float2 w_dd) {
@@ -594,7 +607,12 @@ float folded_row_dist(float px, float py, float y, float2 centre, float2 half_si
     float ext_r = -1.0;
     bool use_dd = dd_fold_safe(y, fold_info) && max(max(abs(centre.y), half_size.y), half_size.x) <= 1e15;
     if (use_dd) {
-        float2 w_dd = dd_fold_waist(y, fold_info);
+        float2 w_dd;
+        float2 dummy_w1;
+        float2 dummy_omt2;
+        float dummy_abs_t;
+        float dummy_sgn;
+        dd_fold_eval(y, fold_info, w_dd, dummy_w1, dummy_omt2, dummy_abs_t, dummy_sgn);
         float2 ly_dd = dd_sub(dd_from(y), dd_from(centre.y));
         bool neg_ly = ly_dd.x < 0.0 || (ly_dd.x == 0.0 && ly_dd.y < 0.0);
         float2 ay_dd = neg_ly ? float2(-ly_dd.x, -ly_dd.y) : ly_dd;
@@ -611,7 +629,7 @@ float folded_row_dist(float px, float py, float y, float2 centre, float2 half_si
         if (abs(df) < fold_info.z) {
             float dt = df / fold_info.z;
             float omt2 = 1.0 - dt * dt;
-            w = fold_info.y * omt2 * omt2;
+            w = (fold_info.y * omt2) * omt2;
         }
         float ly = y - centre.y;
         float ay = abs(ly);
@@ -656,20 +674,21 @@ float folded_row_dist(float px, float py, float y, float2 centre, float2 half_si
     return dx >= 1e8 ? 1e9 : length(float2(dx, y - py));
 }
 
-// Stationary root t in [1/sqrt(3), 1] where |dw/dy| = 1 in double-float precision.
-float2 folded_peak_t_dd(float span, float waist) {
-    const float2 t_mid = float2(0.577350259, 1.03624167e-8);
+// Stationary root offset s = 1 - t in [0, 1 - 1/sqrt(3)] where |dw/dy| = 1 in double-float precision.
+float2 folded_peak_s_dd(float span, float waist) {
+    const float2 s_max = float2(0.422649741, -1.03624167e-8);
     const float2 g_max = float2(0.384900182, -3.02582981e-9);
-    if (!(max(span, waist) <= 1e15 && min(span, waist) >= 1e-15)) {
-        float target = span / (4.0 * waist);
+    if (!(max(span, waist) < 1e36 && min(span, waist) >= 1e-30)) {
+        float target = (0.25 * span) / waist;
         if (!(target > 0.0 && target < 0.38490018)) {
-            return dd_from(1.0);
+            return dd_from(0.0);
         }
-        float lo = 0.57735027;
-        float hi = 1.0;
-        for (int i = 0; i < 20; i++) {
+        float lo = 0.5 * target;
+        float hi = min(1.125 * target, 0.422649741);
+        for (int i = 0; i < 24; i++) {
             float mid = 0.5 * (lo + hi);
-            if (mid * (1.0 - mid * mid) > target) {
+            float g = mid * (1.0 - mid) * (2.0 - mid);
+            if (g < target) {
                 lo = mid;
             } else {
                 hi = mid;
@@ -677,16 +696,22 @@ float2 folded_peak_t_dd(float span, float waist) {
         }
         return dd_from(0.5 * (lo + hi));
     }
-    float2 target = dd_div(dd_from(span), dd_from(4.0 * waist));
-    if (!dd_gt_zero(target) || !dd_gt_zero(dd_sub(g_max, target))) {
-        return dd_from(1.0);
+    if (!(0.25 * span < 0.38490019 * waist)) {
+        return dd_from(0.0);
     }
-    float2 lo = t_mid;
-    float2 hi = dd_from(1.0);
+    float2 target = dd_div(dd_mul(dd_from(0.25), dd_from(span)), dd_from(waist));
+    if (!dd_gt_zero(target) || !dd_gt_zero(dd_sub(g_max, target))) {
+        return dd_from(0.0);
+    }
+    float2 lo = 0.5 * target;
+    float2 hi = dd_mul(dd_from(1.125), target);
+    if (dd_gt_zero(dd_sub(hi, s_max))) {
+        hi = s_max;
+    }
     for (int i = 0; i < 40; i++) {
         float2 mid = 0.5 * dd_add(lo, hi);
-        float2 g = dd_mul(mid, dd_sub(dd_from(1.0), dd_mul(mid, mid)));
-        if (dd_gt_zero(dd_sub(g, target))) {
+        float2 g = dd_mul(mid, dd_mul(dd_sub(dd_from(1.0), mid), dd_sub(dd_from(2.0), mid)));
+        if (dd_gt_zero(dd_sub(target, g))) {
             lo = mid;
         } else {
             hi = mid;
@@ -741,24 +766,41 @@ void folded_build_crit(float2 p, float lo, float hi, float2 centre, float2 half_
                        out float crit[21]) {
     float min_h = min(half_size.x, half_size.y);
     float4 r = clamp(radii, float4(0.0), float4(min_h));
-    float2 t_peak = folded_peak_t_dd(fold_info.z, fold_info.y);
-    float peak_lo = fold_info.x - fold_info.z * t_peak.x;
-    float peak_hi = fold_info.x + fold_info.z * t_peak.x;
-    if (max(abs(fold_info.x), fold_info.z) <= 1e15 && fold_info.z >= 1e-15) {
-        float2 span_tp = dd_mul(dd_from(fold_info.z), t_peak);
-        peak_lo = dd_sub(dd_from(fold_info.x), span_tp).x;
-        peak_hi = dd_add(dd_from(fold_info.x), span_tp).x;
-    }
-    float t_width = 1.0;
+    float2 s_peak = folded_peak_s_dd(fold_info.z, fold_info.y);
+    float s_width = 0.0;
     if (fold_info.y > half_size.x && half_size.x >= 0.0) {
-        float inner = 1.0 - sqrt(half_size.x / fold_info.y);
-        t_width = inner > 0.0 ? sqrt(inner) : 0.0;
+        float u = sqrt(half_size.x / fold_info.y);
+        s_width = u / (1.0 + sqrt(max(1.0 - u, 0.0)));
     }
-    float t_dx0 = 1.0;
+    float s_dx0 = 0.0;
     float rem_x = half_size.x - abs(p.x - centre.x);
     if (rem_x > 0.0 && rem_x < fold_info.y) {
-        float inner = 1.0 - sqrt(rem_x / fold_info.y);
-        t_dx0 = inner > 0.0 ? sqrt(inner) : 0.0;
+        float u = sqrt(rem_x / fold_info.y);
+        s_dx0 = u / (1.0 + sqrt(max(1.0 - u, 0.0)));
+    }
+    float edge_lo_f = fold_info.x - fold_info.z;
+    float edge_hi_f = fold_info.x + fold_info.z;
+    float peak_lo = edge_lo_f + fold_info.z * s_peak.x;
+    float peak_hi = edge_hi_f - fold_info.z * s_peak.x;
+    float width_lo = edge_lo_f + fold_info.z * s_width;
+    float width_hi = edge_hi_f - fold_info.z * s_width;
+    float dx0_lo = edge_lo_f + fold_info.z * s_dx0;
+    float dx0_hi = edge_hi_f - fold_info.z * s_dx0;
+    if (max(abs(fold_info.x), fold_info.z) < 1e36 && fold_info.z >= 1e-30) {
+        float2 edge_lo = dd_sub(dd_from(fold_info.x), dd_from(fold_info.z));
+        float2 edge_hi = dd_add(dd_from(fold_info.x), dd_from(fold_info.z));
+        float2 span_dd = dd_from(fold_info.z);
+        float2 d_peak = dd_mul(span_dd, s_peak);
+        float2 d_width = dd_mul(span_dd, dd_from(s_width));
+        float2 d_dx0 = dd_mul(span_dd, dd_from(s_dx0));
+        edge_lo_f = edge_lo.x;
+        edge_hi_f = edge_hi.x;
+        peak_lo = dd_add(edge_lo, d_peak).x;
+        peak_hi = dd_sub(edge_hi, d_peak).x;
+        width_lo = dd_add(edge_lo, d_width).x;
+        width_hi = dd_sub(edge_hi, d_width).x;
+        dx0_lo = dd_add(edge_lo, d_dx0).x;
+        dx0_hi = dd_sub(edge_hi, d_dx0).x;
     }
     float sh_y = half_size.y > half_size.x ? half_size.y - half_size.x : 0.0;
     crit[0] = p.y;
@@ -766,16 +808,16 @@ void folded_build_crit(float2 p, float lo, float hi, float2 centre, float2 half_
     crit[2] = centre.y - sh_y;
     crit[3] = centre.y + sh_y;
     crit[4] = fold_info.x;
-    crit[5] = fold_info.x - fold_info.z;
-    crit[6] = fold_info.x + fold_info.z;
+    crit[5] = edge_lo_f;
+    crit[6] = edge_hi_f;
     crit[7] = fold_info.x - fold_info.z * 0.57735027;
     crit[8] = fold_info.x + fold_info.z * 0.57735027;
     crit[9] = peak_lo;
     crit[10] = peak_hi;
-    crit[11] = fold_info.x - fold_info.z * t_width;
-    crit[12] = fold_info.x + fold_info.z * t_width;
-    crit[13] = fold_info.x - fold_info.z * t_dx0;
-    crit[14] = fold_info.x + fold_info.z * t_dx0;
+    crit[11] = width_lo;
+    crit[12] = width_hi;
+    crit[13] = dx0_lo;
+    crit[14] = dx0_hi;
     crit[15] = centre.y - (half_size.y - r.x);
     crit[16] = centre.y - (half_size.y - r.y);
     crit[17] = centre.y + (half_size.y - r.z);
@@ -875,28 +917,47 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
     bool huge_gy = false;
     float huge_sign = 0.0;
     if (has_fold) {
-        float df = p.y - fold_info.x;
-        if (abs(df) < fold_info.z) {
-            float t = df / fold_info.z;
-            float omt2 = 1.0 - t * t;
-            if (dd_fold_safe(p.y, fold_info) && abs(d_box) <= 1e15) {
-                float2 d_fold_dd = dd_add(dd_from(d_box), dd_fold_waist(p.y, fold_info));
-                d_fold = d_fold_dd.x;
-                d_fold_pos = dd_gt_zero(d_fold_dd);
-            } else {
-                d_fold += fold_info.y * omt2 * omt2;
-                d_fold_pos = d_fold > 0.0;
-            }
-            float k = -t * omt2;
-            if (k != 0.0) {
-                float wz = fold_info.z >= 1e18 ? (fold_info.y / fold_info.z) * (4.0 * abs(k)) : 0.0;
-                if (fold_info.z < 1e18 ? (fold_info.y * abs(k) >= 0.25e18 * fold_info.z) : (wz >= 1e18)) {
-                    huge_gy = true;
-                    huge_sign = k > 0.0 ? 1.0 : -1.0;
+        if (dd_fold_safe(p.y, fold_info)) {
+            float2 w;
+            float2 w1;
+            float2 omt2;
+            float abs_t;
+            float sgn;
+            if (dd_fold_eval(p.y, fold_info, w, w1, omt2, abs_t, sgn)) {
+                if (abs(d_box) < 1e36) {
+                    float2 d_fold_dd = dd_add(dd_from(d_box), w);
+                    d_fold = d_fold_dd.x;
+                    d_fold_pos = dd_gt_zero(d_fold_dd);
                 } else {
-                    float dg_y = fold_info.z >= 1e18 ? (fold_info.y / fold_info.z) * (4.0 * k)
-                                                     : (4.0 * (fold_info.y * k)) / fold_info.z;
-                    g.y += dg_y;
+                    d_fold += w.x;
+                    d_fold_pos = d_fold > 0.0;
+                }
+                if (abs_t > 0.0 && w1.x > 0.0) {
+                    float q = (w1.x / fold_info.z) * (4.0 * abs_t);
+                    if (!(q < 1e18)) {
+                        huge_gy = true;
+                        huge_sign = -sgn;
+                    } else {
+                        g.y += (-sgn) * q;
+                    }
+                }
+            }
+        } else {
+            float df = p.y - fold_info.x;
+            if (abs(df) < fold_info.z) {
+                float t = df / fold_info.z;
+                float omt2 = 1.0 - t * t;
+                float w1 = fold_info.y * omt2;
+                d_fold += w1 * omt2;
+                d_fold_pos = d_fold > 0.0;
+                if (t != 0.0 && w1 > 0.0) {
+                    float q = (w1 / fold_info.z) * (4.0 * abs(t));
+                    if (!(q < 1e18)) {
+                        huge_gy = true;
+                        huge_sign = t > 0.0 ? -1.0 : 1.0;
+                    } else {
+                        g.y += (t > 0.0 ? -1.0 : 1.0) * q;
+                    }
                 }
             }
         }
@@ -976,13 +1037,26 @@ float2 eval_dome_disp(float rb, float2 local, float py, float2 half_size, float 
     if (fold_info.y > 0.0 && fold_info.z > 0.0) {
         float wr = clamp(fold_info.y / rho0, 0.0, 1.0);
         float alpha = wr * (2.0 - wr);
-        float df = py - fold_info.x;
-        if (abs(df) < fold_info.z) {
-            float t = df / fold_info.z;
-            float omt2 = 1.0 - t * t;
-            u += alpha * omt2 * omt2;
-            fold_num = alpha * (-4.0 * t * omt2);
-            has_fold_t = true;
+        if (dd_fold_safe(py, fold_info)) {
+            float2 w;
+            float2 w1;
+            float2 omt2;
+            float abs_t;
+            float sgn;
+            if (dd_fold_eval(py, fold_info, w, w1, omt2, abs_t, sgn)) {
+                u += alpha * (omt2.x * omt2.x);
+                fold_num = alpha * (-4.0 * sgn * abs_t * omt2.x);
+                has_fold_t = true;
+            }
+        } else {
+            float df = py - fold_info.x;
+            if (abs(df) < fold_info.z) {
+                float t = df / fold_info.z;
+                float omt2 = 1.0 - t * t;
+                u += alpha * omt2 * omt2;
+                fold_num = alpha * (-4.0 * t * omt2);
+                has_fold_t = true;
+            }
         }
     }
     float dm = max(1.0 - u, 0.0);

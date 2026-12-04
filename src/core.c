@@ -1412,10 +1412,17 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
 static bool folded_row_feasible_f64(double y, double cy, double hx, double hy, const float radii[4], double fold,
                                     double waist, double span) {
     double w = 0.0;
-    double dt = (y - fold) / span;
-    if (fabs(dt) < 1.0) {
-        double omt2 = 1.0 - dt * dt;
-        w = waist * omt2 * omt2;
+    double s = y - fold;
+    double bb = s - y;
+    double e = (y - (s - bb)) - (fold + bb);
+    bool neg = s < 0.0 || (s == 0.0 && e < 0.0);
+    double adf_hi = neg ? -s : s;
+    double adf_lo = neg ? -e : e;
+    double rem = (span - adf_hi) - adf_lo;
+    if (rem > 0.0) {
+        double om_t = rem / span;
+        double omt2 = om_t * (2.0 - om_t);
+        w = (waist * omt2) * omt2;
     }
     double ly = y - cy;
     double ay = fabs(ly);
@@ -1430,19 +1437,19 @@ static bool folded_row_feasible_f64(double y, double cy, double hx, double hy, c
     return ok_l || ok_r;
 }
 
-static double folded_peak_t_f64(double span, double waist) {
-    double target = span / (4.0 * waist);
-    const double t_mid = 0.5773502691896258;
+static double folded_peak_s_f64(double span, double waist) {
+    const double s_max = 0.42264973081037424;
     const double g_max = 0.3849001794597505;
+    double target = (0.25 * span) / waist;
     if (!(target > 0.0 && target < g_max)) {
-        return 1.0;
+        return 0.0;
     }
-    double lo = t_mid;
-    double hi = 1.0;
+    double lo = 0.5 * target;
+    double hi = fmin(1.125 * target, s_max);
     for (int i = 0; i < 52; i++) {
         double mid = 0.5 * (lo + hi);
-        double g = mid * (1.0 - mid * mid);
-        if (g > target) {
+        double g = mid * (1.0 - mid) * (2.0 - mid);
+        if (g < target) {
             lo = mid;
         } else {
             hi = mid;
@@ -1465,13 +1472,15 @@ static bool folded_shape_empty_f64(const umber_command *c, float fold_f, float w
     double y_lo = cy - hy;
     double y_hi = cy + hy;
     double min_h = fmin(hx, hy);
-    double t_peak = folded_peak_t_f64(span, waist);
-    double t_width = 1.0;
+    double s_peak = folded_peak_s_f64(span, waist);
+    double s_width = 0.0;
     if (waist > hx && hx >= 0.0) {
-        double inner = 1.0 - sqrt(hx / waist);
-        t_width = inner > 0.0 ? sqrt(inner) : 0.0;
+        double u = sqrt(hx / waist);
+        s_width = u / (1.0 + sqrt(fmax(1.0 - u, 0.0)));
     }
     double sh_y = hy > hx ? hy - hx : 0.0;
+    double edge_lo = fold - span;
+    double edge_hi = fold + span;
     double crit[18] = {
         cy,
         y_lo,
@@ -1479,12 +1488,12 @@ static bool folded_shape_empty_f64(const umber_command *c, float fold_f, float w
         cy - sh_y,
         cy + sh_y,
         fold,
-        fold - span,
-        fold + span,
-        fold - span * t_peak,
-        fold + span * t_peak,
-        fold - span * t_width,
-        fold + span * t_width,
+        edge_lo,
+        edge_hi,
+        edge_lo + span * s_peak,
+        edge_hi - span * s_peak,
+        edge_lo + span * s_width,
+        edge_hi - span * s_width,
         fold - span * 0.5773502691896258,
         fold + span * 0.5773502691896258,
         cy - (hy - fmin(fmax((double)c->radii[0], 0.0), min_h)),
