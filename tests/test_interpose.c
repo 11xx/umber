@@ -2595,7 +2595,8 @@ static void check_cache_cross_config_race(const char *root) {
 
         assert(umber_draw(ga, ta, &glass_fr, NULL) && umber_finish(ga, NULL));
         size_t size_a = copy_last_cache_data(buf_a, sizeof buf_a);
-        assert(size_a >= 40 && find_cache_entries(dirs[i], base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+        assert(size_a >= 40 &&
+               find_cache_entries(dirs[i], base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
         assert(base_file[0] != '\0' && glass_file[0] == '\0');
 
         assert(umber_draw(gb, tb, &glass_fr, NULL) && umber_finish(gb, NULL));
@@ -2827,8 +2828,7 @@ static void check_cache_excl_fallback(const char *root) {
     g = umber_open(b, NULL, 0, why, sizeof why);
     t = umber_offscreen_target(b, 32, 32, why, sizeof why);
     assert(b != NULL && g != NULL && t != NULL && umber_draw(g, t, &shapes_fr, NULL) && umber_finish(g, NULL));
-    assert(fail_linkat_empty_errno == 0 && linkat_total_calls == 1 && linkat_proc_calls == 0 &&
-           openat_excl_calls == 1);
+    assert(fail_linkat_empty_errno == 0 && linkat_total_calls == 1 && linkat_proc_calls == 0 && openat_excl_calls == 1);
     assert(find_cache_entries(link_exdev, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
     umber_target_close(t);
     umber_close(g);
@@ -2883,8 +2883,7 @@ static void check_cache_excl_fallback(const char *root) {
     g = umber_open(b, NULL, 0, why, sizeof why);
     t = umber_offscreen_target(b, 32, 32, why, sizeof why);
     assert(b != NULL && g != NULL && t != NULL && umber_draw(g, t, &shapes_fr, NULL) && umber_finish(g, NULL));
-    assert(fail_linkat_empty_errno == 0 && linkat_total_calls == 2 && linkat_proc_calls == 1 &&
-           openat_excl_calls == 0);
+    assert(fail_linkat_empty_errno == 0 && linkat_total_calls == 2 && linkat_proc_calls == 1 && openat_excl_calls == 0);
     assert(find_cache_entries(link_einval_proc, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
     umber_target_close(t);
     umber_close(g);
@@ -3002,7 +3001,8 @@ static void check_cache_excl_fallback(const char *root) {
     assert(ga != NULL && gb != NULL && ta != NULL && tb != NULL);
     assert(umber_draw(ga, ta, &shapes_fr, NULL) && umber_finish(ga, NULL));
     size_t size_a = copy_last_cache_data(buf_a, sizeof buf_a);
-    assert(size_a >= 40 && find_cache_entries(race_valid, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(size_a >= 40 &&
+           find_cache_entries(race_valid, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
     assert(stat(base_file, &st_base) == 0);
     open_tmpfile_calls = 0;
     linkat_total_calls = 0;
@@ -4135,7 +4135,8 @@ static void test_pipeline_cache_oom(void) {
     assert(ga != NULL && gb != NULL && ta != NULL && tb != NULL);
     assert(umber_draw(ga, ta, &shapes_fr, NULL) && umber_finish(ga, NULL));
     size_t size_a = copy_last_cache_data(buf_a, sizeof buf_a);
-    assert(size_a >= 40 && find_cache_entries(base_oom, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
+    assert(size_a >= 40 &&
+           find_cache_entries(base_oom, base_file, sizeof base_file, glass_file, sizeof glass_file) == 1);
 
     fail_malloc_eexist_size = size_a;
     arm_malloc_fail_on_eexist = true;
@@ -4673,7 +4674,10 @@ static void test_recovery_target_extent_cpu_retry(void) {
             false,
             2,
             {{.type = VK_PHYSICAL_DEVICE_TYPE_CPU, .api = VK_API_VERSION_1_3, .max_viewport = 16384},
-             {.real = true, .type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, .api = VK_API_VERSION_1_1, .max_viewport = 8192}},
+             {.real = true,
+              .type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+              .api = VK_API_VERSION_1_1,
+              .max_viewport = 8192}},
         };
         active_list = &OPEN_GPU;
         char why[512] = "";
@@ -4946,7 +4950,8 @@ static void test_cpu_recovery_no_gpu_fallback_accounting(void) {
             "small-gpu-and-cpu",
             false,
             2,
-            {{.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096}, REAL_AS(CPU)},
+            {{.type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, .api = VK_API_VERSION_1_3, .max_viewport = 4096},
+             REAL_AS(CPU)},
         };
         active_list = NULL;
         char why[512] = "";
@@ -5110,9 +5115,9 @@ static void test_recovery_extent_replan_pipelines(void) {
         umber_backend_close(b);
     }
 
-    /* 2. Surviving smaller lens alongside an oversized lens validates make_lens (bindless) and make_lens_shape (paged). */
+    /* 2. Surviving smaller lens alongside an oversized lens validates make_lens (bindless) and make_material_glass (paged). */
     const uint32_t compats[2] = {0, UMBER_VULKAN_COMPAT_VK11};
-    const char *fail_entries[2] = {"blur_main", "lens_main"};
+    const char *fail_entries[2] = {"blur_main", "material_glass_main"};
     for (int mode = 0; mode < 2; mode++) {
         active_list = &OPEN_GPU;
         char why[512] = "";
@@ -6270,6 +6275,197 @@ static void test_recovery_replan_sampled_image_changes(void) {
     free(rec);
 }
 
+static void test_material_recovery_and_replay(void) {
+    enum { W = 64, H = 48 };
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    /* 1. Capability loss (GPU glass -> CPU no-backdrops) preserves distinct outcomes and intrinsic vs scoped fallback. */
+    static const list GPU_TO_CPU_START = {
+        "mat-gpu-start",
+        false,
+        2,
+        {REAL_AS(DISCRETE_GPU), NAMED(CPU, VK_API_VERSION_1_3)},
+    };
+    static const list GPU_TO_CPU_AFTER = {
+        "mat-cpu-after",
+        false,
+        1,
+        {REAL_AS(CPU)},
+    };
+    active_list = &GPU_TO_CPU_START;
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1, .cpu_retry = true, .cpu_lenses = false, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+    umber_material mat = umber_default_material();
+    mat.transmission = 1.0f;
+    mat.frost = 2.0f;
+    mat.frost_space = UMBER_FROST_EXACT;
+    mat.tint[0] = 1.0f;
+    mat.tint[1] = 1.0f;
+    mat.tint[2] = 1.0f;
+    mat.tint[3] = 0.85f;
+    mat.fallback_colour[0] = 40.0f / 255.0f;
+    mat.fallback_colour[1] = 180.0f / 255.0f;
+    mat.fallback_colour[2] = 60.0f / 255.0f;
+    mat.fallback_colour[3] = 1.0f;
+
+    umber_material_placement pls[2] = {umber_default_placement(0), umber_default_placement(0)};
+    pls[0].backdrop = 1;
+    pls[0].fallbacks = 0; /* intrinsic fallback */
+    pls[1].backdrop = 1;
+    pls[1].fallbacks = 1; /* scoped fallback */
+    umber_command cmds[4] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = 0xff903020u},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 4, .y = 8, .w = 24, .h = 24, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 3, .x = 36, .y = 8, .w = 24, .h = 24, .ref = 1},
+        {.kind = UMBER_FILL, .element = 3, .x = 36, .y = 8, .w = 24, .h = 24, .colour = 0xff20d0e0u},
+    };
+    umber_frame fr = {.commands = cmds,
+                      .count = 4,
+                      .clear = 0xff101010u,
+                      .materials = &mat,
+                      .material_count = 1,
+                      .placements = pls,
+                      .placement_count = 2};
+    uint8_t px_before[W * H * 4], px_after[W * H * 4];
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, px_before, sizeof px_before));
+    assert(rec->lenses == 2 && rec->lens_fallbacks == 0 && rec->lens_row_count == 2);
+    assert(rec->lens_rows[0].outcome == UMBER_LENS_GLASS && rec->lens_rows[1].outcome == UMBER_LENS_GLASS);
+    assert(umber_draw(g, t, &fr, rec));
+
+    active_list = &GPU_TO_CPU_AFTER;
+    lose_fence = true;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, px_after, sizeof px_after));
+    assert(!lose_fence && !umber_backend_lost(b) && rec->recovered_devices == 1 && rec->recovered_cpu == 1);
+    assert(rec->lenses == 0 && rec->lens_fallbacks == 2 && rec->pass_breaks == 0 && rec->lens_row_count == 2);
+    assert(rec->lens_rows[0].outcome == UMBER_LENS_NO_BACKDROPS &&
+           rec->lens_rows[1].outcome == UMBER_LENS_NO_BACKDROPS);
+    const uint8_t *p0 = &px_after[(20 * W + 16) * 4];
+    const uint8_t *p1 = &px_after[(20 * W + 48) * 4];
+    assert(p0[0] == 40 && p0[1] == 180 && p0[2] == 60 && p0[3] == 255);
+    assert(p1[0] == 0xe0 && p1[1] == 0xd0 && p1[2] == 0x20 && p1[3] == 255);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+
+    /* 2. Extent shrink across recovery produces UMBER_LENS_PAST_BUDGET and renders intrinsic fallback_colour. */
+    static const list GPU_16K = {
+        "mat-16k",
+        false,
+        1,
+        {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 16384, false, "gpu-16k"}}};
+    static const list GPU_4K = {
+        "mat-4k", false, 1, {{true, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, VK_API_VERSION_1_3, 4096, false, "gpu-4k"}}};
+    active_list = &GPU_16K;
+    opts.cpu_retry = false;
+    b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    g = umber_open(b, NULL, 0, why, sizeof why);
+    t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_command big_cmds[2] = {
+        cmds[0],
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 0, .y = 0, .w = 4500, .h = 32, .ref = 0},
+    };
+    umber_frame big_fr = {.commands = big_cmds,
+                          .count = 2,
+                          .clear = 0xff101010u,
+                          .materials = &mat,
+                          .material_count = 1,
+                          .placements = &pls[0],
+                          .placement_count = 1};
+    assert(umber_draw(g, t, &big_fr, rec) && umber_finish(g, rec));
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS);
+    assert(umber_draw(g, t, &big_fr, rec));
+    active_list = &GPU_4K;
+    lose_fence = true;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &big_fr, rec) && umber_finish(g, rec) && umber_target_read(t, px_after, sizeof px_after));
+    assert(!lose_fence && rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_PAST_BUDGET);
+    p0 = &px_after[(16 * W + 16) * 4];
+    assert(p0[0] == 40 && p0[1] == 180 && p0[2] == 60 && p0[3] == 255);
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    active_list = NULL;
+
+    /* 3. Kept-frame replay preserves opaque + glass UMBER_MATERIAL pixels across bindless <-> paged transitions. */
+    for (int dir = 0; dir < 2; dir++) {
+        bool start_paged = dir == 1;
+        hide_bindless = start_paged;
+        umber_vulkan_options ropts = {.frames_in_flight = 1, .cpu = true, .cpu_lenses = true, .validation = true};
+        b = umber_vulkan_open(&ropts, why, sizeof why);
+        assert(b != NULL);
+        assert(strstr(umber_vulkan_describe(b), start_paged ? "textures=paged" : "textures=bindless") != NULL);
+        g = umber_open(b, NULL, 0, why, sizeof why);
+        t = umber_offscreen_target(b, W, H, why, sizeof why);
+        assert(g != NULL && t != NULL);
+        umber_material mats[2] = {umber_default_material(), mat};
+        mats[0].base_colour[0] = 210.0f / 255.0f;
+        mats[0].base_colour[1] = 70.0f / 255.0f;
+        mats[0].base_colour[2] = 50.0f / 255.0f;
+        mats[0].base_colour[3] = 1.0f;
+        umber_material_placement rpls[3] = {
+            umber_default_placement(0),
+            umber_default_placement(1),
+            umber_default_placement(1),
+        };
+        rpls[1].backdrop = 2;
+        rpls[2].backdrop = 2;
+        rpls[2].flags = UMBER_MATERIAL_FLAG_TINT_OVERRIDE; /* explicit {0,0,0,0} tint override */
+        umber_command rcmds[4] = {
+            {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = 0xffd06030u},
+            {.kind = UMBER_MATERIAL, .element = 2, .x = 4, .y = 4, .w = 18, .h = 18, .ref = 0},
+            {.kind = UMBER_MATERIAL, .element = 3, .x = 24, .y = 4, .w = 18, .h = 18, .ref = 1},
+            {.kind = UMBER_MATERIAL, .element = 4, .x = 44, .y = 24, .w = 18, .h = 18, .ref = 2},
+        };
+        umber_frame rfr = {.commands = rcmds,
+                           .count = 4,
+                           .clear = 0xff101820u,
+                           .materials = mats,
+                           .material_count = 2,
+                           .placements = rpls,
+                           .placement_count = 3};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &rfr, NULL) && umber_target_read(t, px_before, sizeof px_before));
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &rfr, NULL));
+        hide_bindless = !start_paged;
+        lose_fence = true;
+        memset(px_after, 0, sizeof px_after);
+        assert(umber_target_read(t, px_after, sizeof px_after) && !lose_fence);
+        assert(strstr(umber_vulkan_describe(b), start_paged ? "textures=bindless" : "textures=paged") != NULL);
+        assert(memcmp(px_after, px_before, sizeof px_before) == 0);
+        umber_vulkan_validation(b, &errors, &warnings);
+        assert(errors == 0 && warnings == 0);
+        hide_bindless = false;
+        umber_target_close(t);
+        umber_close(g);
+        umber_backend_close(b);
+    }
+
+    free(rec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -6329,6 +6525,7 @@ int main(int argc, char **argv) {
     test_recovery_replan_fail_target_alloc_fallback();
     test_recovery_sampled_image_selection();
     test_recovery_replan_sampled_image_changes();
+    test_material_recovery_and_replay();
     printf("test_interpose OK\n");
     return 0;
 }

@@ -71,6 +71,10 @@ typedef struct frame_args {
     const take *takes;
     uint32_t take_count;
     uint32_t record_passes;
+    const umber_gpu_material *materials;
+    uint32_t material_count;
+    const umber_gpu_studio *studio;
+    uint32_t has_materials;
 } frame_args;
 
 /* Verified mechanically against web/umber-webgpu.mjs LAYOUT by scripts/check-style.py. */
@@ -78,6 +82,8 @@ _Static_assert(sizeof(uniform) == UNIFORM_STRIDE, "uniform stride");
 _Static_assert(sizeof(draw) == 76, "draw size");
 _Static_assert(sizeof(take) == 20, "take size");
 _Static_assert(sizeof(lens_pass) == 32, "lens_pass size");
+_Static_assert(UMBER_PIPE_MATERIAL_OPAQUE == 6, "material opaque pipe index");
+_Static_assert(UMBER_PIPE_MATERIAL_GLASS == 7, "material glass pipe index");
 _Static_assert(offsetof(draw, first) == 0, "draw.first");
 _Static_assert(offsetof(draw, count) == 4, "draw.count");
 _Static_assert(offsetof(draw, pipe) == 8, "draw.pipe");
@@ -106,6 +112,10 @@ _Static_assert(offsetof(frame_args, step_count) == 108, "frame_args.step_count")
 _Static_assert(offsetof(frame_args, takes) == 112, "frame_args.takes");
 _Static_assert(offsetof(frame_args, take_count) == 116, "frame_args.take_count");
 _Static_assert(offsetof(frame_args, record_passes) == 120, "frame_args.record_passes");
+_Static_assert(offsetof(frame_args, materials) == 124, "frame_args.materials");
+_Static_assert(offsetof(frame_args, material_count) == 128, "frame_args.material_count");
+_Static_assert(offsetof(frame_args, studio) == 132, "frame_args.studio");
+_Static_assert(offsetof(frame_args, has_materials) == 136, "frame_args.has_materials");
 _Static_assert(sizeof(void *) == 4, "wasm32 pointer size");
 
 IMPORT(open) int wg_open(char *why, size_t why_size, char *described, size_t described_size);
@@ -211,6 +221,7 @@ static int op_image(umber_backend *b, uint32_t slot, int width, int height, cons
 }
 
 static void op_drop_image(umber_backend *b, uint32_t slot) {
+    (void)b;
     wg_drop(slot);
 }
 
@@ -331,14 +342,14 @@ static bool fit(void **items, uint32_t *capacity, uint32_t count, size_t size) {
 }
 
 static uint32_t texture_of(const umber_instance *i) {
-    if (i->meta[0] == UMBER_I_LENS) {
+    if (i->meta[0] == UMBER_I_LENS || (i->meta[0] == UMBER_I_MATERIAL && (i->meta[3] & UMBER_INST_GLASS) != 0)) {
         return LENS_BASE + i->meta[1];
     }
     return i->meta[0] == UMBER_I_IMAGE || i->meta[0] == UMBER_I_GLYPH ? i->meta[1] : NO_SLOT;
 }
 
 static bool needs_page(umber_pipeline pipe) {
-    return pipe == UMBER_PIPE_TEXTURED || pipe == UMBER_PIPE_LENS;
+    return pipe == UMBER_PIPE_TEXTURED || pipe == UMBER_PIPE_LENS || pipe == UMBER_PIPE_MATERIAL_GLASS;
 }
 
 static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps, uint32_t *takes) {
@@ -491,7 +502,12 @@ static uint32_t count_pipeline_binds(const wg *w, uint32_t steps, uint32_t takes
 static uint32_t count_descriptor_binds(const wg *w, uint32_t count, uint32_t takes) {
     uint32_t binds = TAKE_PASSES * takes;
     for (uint32_t k = 0; k < count; k++) {
-        binds += needs_page((umber_pipeline)w->draws[k].pipe) ? 2u : 1u;
+        umber_pipeline p = (umber_pipeline)w->draws[k].pipe;
+        if (p == UMBER_PIPE_MATERIAL_OPAQUE || p == UMBER_PIPE_MATERIAL_GLASS) {
+            binds += 3u;
+        } else {
+            binds += needs_page(p) ? 2u : 1u;
+        }
     }
     return binds;
 }
@@ -529,6 +545,10 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         .takes = w->takes,
         .take_count = takes,
         .record_passes = (plan->recording & UMBER_RECORD_PASSES) != 0 ? 1u : 0u,
+        .materials = plan->materials,
+        .material_count = plan->material_count,
+        .studio = &plan->studio,
+        .has_materials = plan->has_materials ? 1u : 0u,
     };
     memcpy(a.clear, plan->clear, sizeof a.clear);
     memcpy(a.dirty, plan->atlas_dirty, sizeof a.dirty);
@@ -546,9 +566,13 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     uint64_t instance_bytes = (uint64_t)plan->instance_count * sizeof(umber_instance);
     uint64_t glyph_bytes =
         plan->atlas_dirty[2] > 0 ? (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3] : 0;
+    uint64_t material_bytes =
+        plan->has_materials ? (uint64_t)plan->material_count * sizeof(umber_gpu_material) + sizeof(umber_gpu_studio)
+                            : 0;
     rec->instance_bytes = instance_bytes;
     rec->glyph_bytes = glyph_bytes;
-    rec->bytes_uploaded = instance_bytes + glyph_bytes + w->image_bytes;
+    rec->material_bytes = material_bytes;
+    rec->bytes_uploaded = instance_bytes + glyph_bytes + material_bytes + w->image_bytes;
     w->image_bytes = 0;
     rec->draws = count + TAKE_PASSES * takes;
     rec->pass_breaks = count_pass_breaks(w, steps);
@@ -601,6 +625,7 @@ static int op_finished(umber_backend *b, umber_record *rec) {
 }
 
 static int op_prepare(umber_backend *b, const umber_plan *plan) {
+    (void)plan;
     wg *w = (wg *)b;
     char why[384];
     if (!wg_failure(why, sizeof why)) {
@@ -611,15 +636,19 @@ static int op_prepare(umber_backend *b, const umber_plan *plan) {
 }
 
 static int op_apart(umber_backend *b) {
+    (void)b;
     return 0;
 }
 static int op_lost(umber_backend *b) {
+    (void)b;
     return wg_lost();
 }
 static int op_ready(umber_target *t) {
+    (void)t;
     return 1;
 }
 static uint64_t op_memory(umber_backend *b) {
+    (void)b;
     return (uint64_t)wg_memory();
 }
 static const char *op_error(umber_backend *b) {

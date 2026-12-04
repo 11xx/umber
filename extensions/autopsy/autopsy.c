@@ -38,7 +38,7 @@ static const char *const SPAN_NAMES[UMBER_SPANS] = {
     "intake", "batch", "upload", "record", "submit", "present", "wait",
 };
 static const char *const STAT_KIND_NAMES[UMBER_STAT_KINDS] = {
-    "fill", "gradient", "border", "arc", "shadow", "image", "glyph", "lens", "punch",
+    "fill", "gradient", "border", "arc", "shadow", "image", "glyph", "lens", "punch", "material",
 };
 static const char *const PASS_NAMES[UMBER_AUTOPSY_PASS_COUNT] = {
     "upload", "main", "lens-down", "lens-blur-x", "lens-blur-y", "present", "readback", "other",
@@ -220,6 +220,8 @@ const char *umber_autopsy_kind_name(uint16_t kind) {
         return "punch";
     case UMBER_TURN:
         return "turn";
+    case UMBER_MATERIAL:
+        return "material";
     default:
         return "unknown";
     }
@@ -231,6 +233,10 @@ int umber_autopsy_parse_kind(const char *name, uint16_t *out) {
     }
     if (strcmp(name, "glyph") == 0) {
         *out = UMBER_TEXT;
+        return 1;
+    }
+    if (strcmp(name, "material") == 0) {
+        *out = UMBER_MATERIAL;
         return 1;
     }
     for (uint16_t k = UMBER_FILL; k <= UMBER_PUNCH; k++) {
@@ -314,6 +320,8 @@ static umber_stat_kind stat_kind_of_cmd(uint16_t kind) {
         return UMBER_STAT_LENS;
     case UMBER_PUNCH:
         return UMBER_STAT_PUNCH;
+    case UMBER_MATERIAL:
+        return UMBER_STAT_MATERIAL;
     default:
         return UMBER_STAT_FILL;
     }

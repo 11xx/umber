@@ -249,6 +249,76 @@ A punch, as a transparent window's see-through region is cleared, takes away wha
 its rounded box's coverage, colour and alpha alike, through the punch pipeline whose blend keeps
 only what the coverage leaves.
 
+## Materials
+
+`UMBER_MATERIAL` draws a 2D surface whose appearance lives in `umber_frame.materials` and whose
+per-draw geometry, fold, backdrop capture point, opacity, and overrides live in
+`umber_frame.placements` (referenced by `umber_command.ref`). Frame-level lighting and shadow
+geometry live in `umber_frame.studio` (defaulting to `umber_default_studio()` when `NULL`). Use
+`umber_default_material()`, `umber_default_studio()`, and `umber_default_placement(material)` to
+initialize structs with neutral defaults.
+
+Appearance and placement are separated so many placements can share one `umber_material` entry with
+a single GPU material upload. Placements that set `UMBER_MATERIAL_FLAG_TINT_OVERRIDE` or
+`UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE` materialize a derived GPU material row carrying the
+override; an explicit transparent-black `{0, 0, 0, 0}` tint override is distinguished by flag from
+an absent override. Frames with no materials and no active glass lenses upload zero material bytes
+(`umber_record.material_bytes == 0`).
+
+- **Opaque materials (`transmission <= 0`):** render through the dedicated opaque material pipeline
+  inside the main pass with zero backdrop takes, zero pass breaks, zero lens rows, and direct-to-
+  swapchain compatibility. Any `placement.fallbacks` commands following an opaque placement are
+  skipped.
+- **Transmissive materials (`transmission > 0`):** plan a backdrop take under the same
+  `UMBER_MAX_LENSES`, 128 MiB budget, device 2D extent limits, and `umber_glass_mode` controls as
+  `UMBER_LENS`, recording distinct `umber_lens_outcome` values (`glass`, `no-backdrops`,
+  `too-many`, `past-budget`, `backdrop-after`, `unnamed`, `unseen`, `disabled`). `UMBER_LENS`
+  lowers onto an exact-mode transmissive GPU material row while preserving `UMBER_STAT_LENS` and
+  all lens counters.
+- **Fallback contract:** when a transmissive placement draws as glass, any following
+  `placement.fallbacks` commands are skipped. When glass cannot draw:
+  - With `placement.fallbacks == 0`, the material renders through the opaque material pipeline
+    using its opaque `fallback_colour` (zero takes, zero pass breaks).
+  - With `placement.fallbacks > 0`, no material instance is emitted and the following
+    `placement.fallbacks` commands execute in place (kept unturned alongside their transmissive
+    placement under `UMBER_TURN`).
+
+Materials upload into a dedicated read-only GPU storage buffer (`192` bytes per entry) paired with
+a `256`-byte studio uniform block bound only by the dedicated opaque and glass material pipelines
+(set 1 on bindless Vulkan, set 2 on paged Vulkan and WebGPU), keeping `umber_instance` at `160`
+bytes and leaving the standard flat/solid/textured shaders untouched. `umber_record.material_bytes`
+reports the uploaded material and studio bytes and is included in `bytes_uploaded` and
+`umber_record_json`.
+
+### Material property reference
+
+| Group | API field | Scope / default | Explanation `(i)` |
+| --- | --- | --- | --- |
+| Surface | `base_colour[4]` | Material; `(1, 1, 1, 1)` | Intrinsic straight sRGB surface colour (diffuse albedo for dielectrics; specular tint for metals). |
+| Surface | `metallic` | Material; `0` (`0..1`) | Blends dielectric diffuse or transmitted response (`0`) into conductor reflection tinted by `base_colour` (`1`). |
+| Surface | `roughness` | Material; `0.15` (`0..1`) | Angular spread of specular and studio reflections; independent from glass backdrop `frost`. |
+| Surface | `emission[4]`, `emission_glow` | Material; `0` | Unlit self-illumination (straight sRGB RGB and linear strength in `emission[3]`) plus optional additive analytic outer glow diameter in pixels. |
+| Optics | `transmission` | Material; `0` (`0..1`) | Share of light transmitted from the backdrop; `0` skips backdrop capture entirely. |
+| Optics | `frost` | Material; `0` px | Gaussian blur standard deviation applied to the captured backdrop (`0` selects a copy-only clear backdrop take). |
+| Optics | `frost_space` | Material; `UMBER_FROST_LINEAR` | Runs backdrop blur and shading in linear light (`UMBER_FROST_LINEAR`), or preserves encoded-sRGB Liquid Glass brightness and grade order (`UMBER_FROST_EXACT`, also enabled via `UMBER_MATERIAL_FLAG_EXACT`). |
+| Optics | `refraction` | Material; `0` px/slope | Signed backdrop sample displacement per unit height slope: negative pulls outside content inward (Liquid Glass rim pull); positive magnifies inward. |
+| Optics | `ior` | Material; `1.5` | Index of refraction setting Fresnel reflectivity (`F0`); does not rescale refraction displacement. |
+| Optics | `absorption[4]` | Material; `0` | Beer–Lambert optical density per pixel in RGB darkening and tinting transmitted light exponentially with surface thickness. |
+| Rim & Grade | `rim_band` | Material; `0` px | Width of the perimeter bevel inward from the outline. |
+| Rim & Grade | `rim_curve` | Material; `0` (`0..1`) | Blends the rim bevel slope from quadratic (`0`) to a sharper cubic meniscus (`1`). |
+| Rim & Grade | `edge_gain` | Material; `0` (`0..1`) | Smooth displacement taper softening rim pull along straight edges relative to corners. |
+| Rim & Grade | `rim_scatter` | Material; `0` px | Anisotropic inward spread across the rim band softening sharp refracted edges. |
+| Rim & Grade | `vivid` | Material; `0` | Rec.709 saturation boost applied to the transmitted backdrop grade. |
+| Rim & Grade | `tint[4]` | Material (+ placement override); `0` | Milky scattering colour blended over the transmitted backdrop; can lighten dark content. |
+| Highlight | `light_anchor` | Material; `UMBER_ANCHOR_SCREEN` | Anchors studio and rim lighting to the full viewport (`UMBER_ANCHOR_SCREEN`) or each element's box (`UMBER_ANCHOR_ELEMENT`, also via `UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT`). |
+| Highlight | `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_width`, `rim_light_angle`, `rim_light_tail` | Material (+ placement override); width `0`, angle `60` deg | Painted directional specular rim highlight wrapping corners and folds; angle is clockwise degrees (0 right, 90 down) and `tail` is in `[0, 1]`. |
+| Highlight | `studio_gain` | Material; `1` | Scales intensity of the frame's finite angular studio lights (`umber_studio`) on this surface. |
+| Depth | `elevation` | Material; `0` px | Virtual height above the canvas driving elevation shadow offset/softness and baseline absorption thickness. |
+| Depth | `bulge` | Material; `0` | Size-independent dome curvature across the interior: positive bulges outward, zero is flat, negative recesses inward. |
+| Fallback | `fallback_colour[4]` | Material; `(0.9, 0.9, 0.92, 1)` | Opaque straight sRGB appearance substituting for transmission when glass is disabled, unsupported, or past budget and `placement.fallbacks == 0`. |
+| Placement | `fold`, `waist`, `span` | Placement only; `0` | Horizontal pinch applied to the shared outline around row `fold` with depth `waist` and half-span `span` in pixels. |
+| Placement | `backdrop`, `opacity`, `fallbacks`, `flags` | Placement only; `opacity = 1` | Command-stream backdrop capture point, placement opacity in `[0, 1]`, optional scoped fallback command count, and override bitmask. |
+
 ## Targets and lifetimes
 
 A backend is the device; what a frame draws into is a target, made apart from it:

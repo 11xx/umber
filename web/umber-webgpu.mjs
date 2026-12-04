@@ -9,6 +9,10 @@ const LAYOUT = Object.freeze({
   UNIFORM_STRIDE: 256,
   FRAME_UNIFORM_BYTES: 80,
   INSTANCE_BYTES: 160,
+  MATERIAL_BYTES: 192,
+  STUDIO_BYTES: 256,
+  PIPE_MATERIAL_OPAQUE: 6,
+  PIPE_MATERIAL_GLASS: 7,
   DRAW_BYTES: 76,
   DRAW_COUNT: 4,
   DRAW_PIPE: 8,
@@ -42,6 +46,10 @@ const LAYOUT = Object.freeze({
   ARGS_TAKES: 112,
   ARGS_TAKE_COUNT: 116,
   ARGS_RECORD_PASSES: 120,
+  ARGS_MATERIALS: 124,
+  ARGS_MATERIAL_COUNT: 128,
+  ARGS_STUDIO: 132,
+  ARGS_HAS_MATERIALS: 136,
 });
 
 const LENS_FORMAT = "rgba16float";
@@ -93,7 +101,10 @@ export class UmberWebGPU {
     this.bufferBytes = 0;
     this.instances = null;
     this.uniforms = null;
+    this.materials = null;
+    this.studio = null;
     this.frameGroup = null;
+    this.materialGroup = null;
     this.blank = null;
     this.blankView = null;
     this.querySet = null;
@@ -123,8 +134,22 @@ export class UmberWebGPU {
         texture: { sampleType: "float" },
       })),
     });
+    this.emptyLayout = d.createBindGroupLayout({ entries: [] });
+    this.emptyGroup = d.createBindGroup({ layout: this.emptyLayout, entries: [] });
+    this.materialLayout = d.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: LAYOUT.STUDIO_BYTES } },
+      ],
+    });
     const untexturedLayout = d.createPipelineLayout({ bindGroupLayouts: [this.frameLayout] });
     const texturedLayout = d.createPipelineLayout({ bindGroupLayouts: [this.frameLayout, this.pageLayout] });
+    const matOpaqueLayout = d.createPipelineLayout({
+      bindGroupLayouts: [this.frameLayout, this.emptyLayout, this.materialLayout],
+    });
+    const matGlassLayout = d.createPipelineLayout({
+      bindGroupLayouts: [this.frameLayout, this.pageLayout, this.materialLayout],
+    });
     const blend = (src) => ({
       color: { srcFactor: src, dstFactor: "one-minus-src-alpha", operation: "add" },
       alpha: { srcFactor: src, dstFactor: "one-minus-src-alpha", operation: "add" },
@@ -135,13 +160,16 @@ export class UmberWebGPU {
       fragment: { module, entryPoint, targets: [{ format: "rgba8unorm", blend: blend(src) }] },
       primitive: { topology: "triangle-list" },
     });
-    this.pipelines = await Promise.all([
+    const [flat, solid, textured, lens, punch, matOpaque, matGlass] = await Promise.all([
       pipeline(untexturedLayout, "flat_main", "one"),
       pipeline(untexturedLayout, "solid_main", "one"),
       pipeline(texturedLayout, "textured_main", "one"),
       pipeline(texturedLayout, "lens_main", "one"),
       pipeline(untexturedLayout, "flat_main", "zero"),
+      pipeline(matOpaqueLayout, "material_opaque_main", "one"),
+      pipeline(matGlassLayout, "material_glass_main", "one"),
     ]);
+    this.pipelines = [flat, solid, textured, lens, punch, flat, matOpaque, matGlass];
     this.sampler = d.createSampler({
       magFilter: "linear",
       minFilter: "linear",
@@ -326,6 +354,8 @@ export class UmberWebGPU {
     this.blank?.destroy();
     this.instances?.destroy();
     this.uniforms?.destroy();
+    this.materials?.destroy();
+    this.studio?.destroy();
     this.querySet?.destroy();
     this.resolved?.destroy();
     for (const b of this.stamps) b.destroy();
@@ -587,10 +617,14 @@ export class UmberWebGPU {
       takes: u32(LAYOUT.ARGS_TAKES),
       takeCount: u32(LAYOUT.ARGS_TAKE_COUNT),
       recordPasses: u32(LAYOUT.ARGS_RECORD_PASSES) !== 0,
+      materials: u32(LAYOUT.ARGS_MATERIALS),
+      materialCount: u32(LAYOUT.ARGS_MATERIAL_COUNT),
+      studio: u32(LAYOUT.ARGS_STUDIO),
+      hasMaterials: u32(LAYOUT.ARGS_HAS_MATERIALS) !== 0,
     };
   }
 
-  uploadFrame(f, instanceBytes, uniformBytes, uniformCount) {
+  uploadFrame(f, instanceBytes, uniformBytes, uniformCount, materialBytes) {
     const d = this.device;
     const v = this.view();
     const mem = this.memory.buffer;
@@ -601,6 +635,23 @@ export class UmberWebGPU {
     }
     if (uniformCount > 0) {
       d.queue.writeBuffer(this.uniforms, 0, mem, f.uniforms, uniformCount * LAYOUT.UNIFORM_STRIDE);
+    }
+    if (f.hasMaterials) {
+      const matGrew = this.fit("materials", materialBytes, GPUBufferUsage.STORAGE) |
+        this.fit("studio", LAYOUT.STUDIO_BYTES, GPUBufferUsage.UNIFORM);
+      if (f.materialCount > 0) {
+        d.queue.writeBuffer(this.materials, 0, mem, f.materials, f.materialCount * LAYOUT.MATERIAL_BYTES);
+      }
+      d.queue.writeBuffer(this.studio, 0, mem, f.studio, LAYOUT.STUDIO_BYTES);
+      if (matGrew || this.materialGroup === null) {
+        this.materialGroup = d.createBindGroup({
+          layout: this.materialLayout,
+          entries: [
+            { binding: 0, resource: { buffer: this.materials } },
+            { binding: 1, resource: { buffer: this.studio, size: LAYOUT.STUDIO_BYTES } },
+          ],
+        });
+      }
     }
     if (f.dirty[2] > 0 && f.dirty[3] > 0) {
       const side = LAYOUT.ATLAS_SIDE;
@@ -652,6 +703,29 @@ export class UmberWebGPU {
     p.end();
   }
 
+  drawStep(pass, f, step, bound) {
+    const v = this.view();
+    const at = f.draws + step * LAYOUT.DRAW_BYTES;
+    const count = v.getUint32(at + LAYOUT.DRAW_COUNT, true);
+    const pipe = v.getUint32(at + LAYOUT.DRAW_PIPE, true);
+    const wanted = this.pipelines[pipe];
+    if (bound !== wanted) {
+      pass.setPipeline(wanted);
+    }
+    pass.setBindGroup(0, this.frameGroup, [step * LAYOUT.UNIFORM_STRIDE]);
+    if (pipe === 2 || pipe === 3 || pipe === LAYOUT.PIPE_MATERIAL_GLASS) {
+      const slots = Array.from({ length: LAYOUT.PAGE }, (_, k) => v.getUint32(at + LAYOUT.DRAW_PAGES + 4 * k, true));
+      pass.setBindGroup(1, this.page(slots));
+    } else if (pipe === LAYOUT.PIPE_MATERIAL_OPAQUE) {
+      pass.setBindGroup(1, this.emptyGroup);
+    }
+    if (pipe === LAYOUT.PIPE_MATERIAL_OPAQUE || pipe === LAYOUT.PIPE_MATERIAL_GLASS) {
+      pass.setBindGroup(2, this.materialGroup);
+    }
+    pass.draw(6, count);
+    return wanted;
+  }
+
   encodeFrame(f, target, taken, row) {
     const d = this.device;
     const v = this.view();
@@ -700,20 +774,7 @@ export class UmberWebGPU {
         bound = null;
         continue;
       }
-      const at = f.draws + step * LAYOUT.DRAW_BYTES;
-      const count = v.getUint32(at + LAYOUT.DRAW_COUNT, true);
-      const pipe = v.getUint32(at + LAYOUT.DRAW_PIPE, true);
-      const wanted = this.pipelines[pipe];
-      if (bound !== wanted) {
-        pass.setPipeline(wanted);
-        bound = wanted;
-      }
-      pass.setBindGroup(0, this.frameGroup, [step * LAYOUT.UNIFORM_STRIDE]);
-      if (pipe === 2 || pipe === 3) {
-        const slots = Array.from({ length: LAYOUT.PAGE }, (_, k) => v.getUint32(at + LAYOUT.DRAW_PAGES + 4 * k, true));
-        pass.setBindGroup(1, this.page(slots));
-      }
-      pass.draw(6, count);
+      bound = this.drawStep(pass, f, step, bound);
     }
     pass.end();
     if (target.canvas !== null) {
@@ -802,10 +863,14 @@ export class UmberWebGPU {
     const uniformCount = f.drawCount + 3 * f.takeCount;
     const instanceBytes = Math.max(f.instanceCount, 1) * LAYOUT.INSTANCE_BYTES;
     const uniformBytes = Math.max(uniformCount, 1) * LAYOUT.UNIFORM_STRIDE;
+    const materialBytes = f.hasMaterials ? Math.max(f.materialCount, 1) * LAYOUT.MATERIAL_BYTES : 0;
     const row = Math.ceil((f.width * 4) / 256) * 256;
     const maxStorage = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
     if (instanceBytes > maxStorage) {
       return this.failed(`the frame's ${f.instanceCount} instances take ${instanceBytes} bytes, past the device's ${maxStorage}`);
+    }
+    if (materialBytes > maxStorage) {
+      return this.failed(`the frame's ${f.materialCount} materials take ${materialBytes} bytes, past the device's ${maxStorage}`);
     }
     if (uniformBytes > limits.maxBufferSize) {
       return this.failed(`the frame's ${f.drawCount} draws and ${f.takeCount} backdrops take ${uniformBytes} bytes of uniforms, past the device's ${limits.maxBufferSize}`);
@@ -820,7 +885,7 @@ export class UmberWebGPU {
       if (too !== null) return this.failed(too);
     }
     const t0 = performance.now();
-    const taken = this.uploadFrame(f, instanceBytes, uniformBytes, uniformCount);
+    const taken = this.uploadFrame(f, instanceBytes, uniformBytes, uniformCount, materialBytes);
     const t1 = performance.now();
     const { commands, timed, stamps, readback } = this.encodeFrame(f, target, taken, row);
     const t2 = performance.now();

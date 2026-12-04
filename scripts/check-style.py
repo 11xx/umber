@@ -307,6 +307,22 @@ def check_webgpu_layout(errors: list[str]) -> None:
     expected["INSTANCE_BYTES"] = need_match(
         r"_Static_assert\s*\(\s*sizeof\s*\(\s*umber_instance\s*\)\s*==\s*(\d+)", backend_h, "sizeof(umber_instance)"
     )
+    expected["MATERIAL_BYTES"] = need_match(
+        r"_Static_assert\s*\(\s*sizeof\s*\(\s*umber_gpu_material\s*\)\s*==\s*(\d+)",
+        backend_h,
+        "sizeof(umber_gpu_material)",
+    )
+    expected["STUDIO_BYTES"] = need_match(
+        r"_Static_assert\s*\(\s*sizeof\s*\(\s*umber_gpu_studio\s*\)\s*==\s*(\d+)",
+        backend_h,
+        "sizeof(umber_gpu_studio)",
+    )
+    expected["PIPE_MATERIAL_OPAQUE"] = need_match(
+        r"_Static_assert\s*\(\s*UMBER_PIPE_MATERIAL_OPAQUE\s*==\s*(\d+)", webgpu_c, "UMBER_PIPE_MATERIAL_OPAQUE"
+    )
+    expected["PIPE_MATERIAL_GLASS"] = need_match(
+        r"_Static_assert\s*\(\s*UMBER_PIPE_MATERIAL_GLASS\s*==\s*(\d+)", webgpu_c, "UMBER_PIPE_MATERIAL_GLASS"
+    )
     expected["LENS_BASE"] = max_images + 1
     expected["PAGE"] = need_match(r"\bPAGE\s*=\s*(\d+)", webgpu_c, "PAGE")
     expected["UNIFORM_STRIDE"] = need_match(r"\bUNIFORM_STRIDE\s*=\s*(\d+)", webgpu_c, "UNIFORM_STRIDE")
@@ -347,6 +363,10 @@ def check_webgpu_layout(errors: list[str]) -> None:
         ("frame_args", "takes"): "ARGS_TAKES",
         ("frame_args", "take_count"): "ARGS_TAKE_COUNT",
         ("frame_args", "record_passes"): "ARGS_RECORD_PASSES",
+        ("frame_args", "materials"): "ARGS_MATERIALS",
+        ("frame_args", "material_count"): "ARGS_MATERIAL_COUNT",
+        ("frame_args", "studio"): "ARGS_STUDIO",
+        ("frame_args", "has_materials"): "ARGS_HAS_MATERIALS",
     }
     for (struct_name, field_name), key in field_map.items():
         expected[key] = need_match(

@@ -16,8 +16,37 @@ struct Instance {
     uint4 meta;    // kind, texture, element, flags
 };
 
-static const uint FILL = 1, GRADIENT = 2, BORDER = 3, ARC = 4, SHADOW = 5, IMAGE = 6, GLYPH = 7, LENS = 8;
-static const uint COLOUR_GLYPH = 1, TURNED = 4;
+static const uint FILL = 1, GRADIENT = 2, BORDER = 3, ARC = 4, SHADOW = 5, IMAGE = 6, GLYPH = 7, LENS = 8, MATERIAL = 9;
+static const uint COLOUR_GLYPH = 1, TURNED = 4, INST_FORCE_FALLBACK = 8, INST_GLASS = 16;
+
+struct GpuMaterial {
+    float4 base_colour;
+    float4 emission;
+    float4 absorption_glow;
+    float4 tint;
+    float4 rim_light_colour;
+    float4 rim_light_colour2;
+    float4 fallback_tail;
+    float4 surface;
+    float4 optics;
+    float4 grade;
+    float4 depth_rim;
+    uint4 meta;
+};
+
+struct GpuStudioLight {
+    float4 dir_hx;
+    float4 right_hy;
+    float4 radiance;
+};
+
+struct GpuStudio {
+    GpuStudioLight lights[4];
+    float4 ambient_zenith;
+    float4 ambient_horizon;
+    float4 ambient_nadir;
+    uint4 meta;
+};
 
 #if defined(UMBER_WGSL) || defined(UMBER_VK_PAGED)
 // Each textured draw binds a 16-texture page in set 1 and carries its slot table in Frame.pages.
@@ -38,6 +67,8 @@ struct Frame {
 PAGE_TEXTURE(0) PAGE_TEXTURE(1) PAGE_TEXTURE(2) PAGE_TEXTURE(3) PAGE_TEXTURE(4) PAGE_TEXTURE(5) PAGE_TEXTURE(6)
 PAGE_TEXTURE(7) PAGE_TEXTURE(8) PAGE_TEXTURE(9) PAGE_TEXTURE(10) PAGE_TEXTURE(11) PAGE_TEXTURE(12)
 PAGE_TEXTURE(13) PAGE_TEXTURE(14) PAGE_TEXTURE(15)
+[[vk::binding(0, 2)]] StructuredBuffer<GpuMaterial> materials;
+[[vk::binding(1, 2)]] ConstantBuffer<GpuStudio> studio;
 #else
 struct Frame {
     float2 viewport;  // the target's size in pixels
@@ -46,6 +77,8 @@ struct Frame {
 };
 [[vk::push_constant]] ConstantBuffer<Frame> frame;
 [[vk::binding(1, 0)]] Sampler2D textures[];
+[[vk::binding(0, 1)]] StructuredBuffer<GpuMaterial> materials;
+[[vk::binding(1, 1)]] ConstantBuffer<GpuStudio> studio;
 #endif
 [[vk::binding(0, 0)]] StructuredBuffer<Instance> instances;
 
@@ -432,3 +465,128 @@ float4 fragment_main(Out input) : SV_Target {
     return float4(colour.rgb * a, a);
 }
 #endif
+
+// Dedicated opaque/fallback material entry point (zero backdrop bindings).
+[shader("fragment")]
+float4 material_opaque_main(Out input) : SV_Target {
+    Instance i = instances[input.index];
+    GpuMaterial m = materials[i.meta.w >> 8];
+    float2 p = shape_pos(i, input);
+    float2 centre = i.box.xy + 0.5 * i.box.zw;
+    float2 half_size = 0.5 * i.box.zw;
+    float cover;
+    if (i.c0.y > 0.0) {
+        float d = lens_outline(i, p);
+        float2 g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
+                          lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
+        float n = length(g);
+        d = n > 0.0 ? d / n : d;
+        cover = clamp(0.5 - d, 0.0, 1.0);
+    } else {
+        float thick = min(i.box.z, i.box.w);
+        float s = -rounded_box(p - centre, half_size, i.radii);
+        cover = clamp(span_over(min(s, thick * 0.5), 0.0, thick), 0.0, 1.0);
+    }
+    float4 col = (i.meta.w & INST_FORCE_FALLBACK) != 0 ? float4(m.fallback_tail.rgb, 1.0) : m.base_colour;
+    float dither = studio.meta.x == 0xffffffffu ? 0.0 : i.p0.x;
+    float noise = frac(52.9829189 * frac(dot(floor(input.position.xy), float2(0.06711056, 0.00583715))));
+    float3 rgb = clamp(col.rgb + (noise - 0.5) * dither / 255.0, 0.0, 1.0);
+    float a = clamp(col.a, 0.0, 1.0) * cover * clamp(i.c0.w, 0.0, 1.0);
+    return float4(rgb * a, a);
+}
+
+// Dedicated transmissive material entry point (exact Liquid Glass refraction/grade parity).
+[shader("fragment")]
+float4 material_glass_main(Out input) : SV_Target {
+    Instance i = instances[input.index];
+    GpuMaterial m = materials[i.meta.w >> 8];
+    float2 p = input.position.xy;
+    float4 region = i.p1;
+    float reach = -m.optics.y, band = m.optics.z, opacity = i.c0.w;
+    float dither = studio.meta.x == 0xffffffffu ? 0.0 : i.p0.x;
+    float vivid = m.grade.z, scatter = m.grade.y, rim_curve = m.optics.w;
+    float2 centre = i.box.xy + 0.5 * i.box.zw;
+    float2 half_size = 0.5 * i.box.zw;
+    float d;
+    float2 g = float2(0.0);
+    float n = 0.0;
+    bool rim_active = band > 0.0 && (reach != 0.0 || scatter != 0.0);
+    if (i.c0.y > 0.0) {
+        d = lens_outline(i, p);
+        g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
+                   lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
+        n = length(g);
+        d = n > 0.0 ? d / n : d;
+    } else {
+        d = rounded_box(p - centre, half_size, i.radii);
+        if (rim_active && -d < band) {
+            g = float2(rounded_box(p + float2(0.5, 0.0) - centre, half_size, i.radii) - rounded_box(p - float2(0.5, 0.0) - centre, half_size, i.radii),
+                       rounded_box(p + float2(0.0, 0.5) - centre, half_size, i.radii) - rounded_box(p - float2(0.0, 0.5) - centre, half_size, i.radii));
+            n = length(g);
+        }
+    }
+    float2 q = p;
+    float2 smear = float2(0.0);
+    if (rim_active && -d < band) {
+        float k = clamp(1.0 - (-d) / band, 0.0, 1.0);
+        if (n > 0.0 && k > 0.0) {
+            if (rim_curve > 0.0) {
+                float2 local = p - centre;
+                float r_corner = local.x < 0.0 ? (local.y < 0.0 ? i.radii.x : i.radii.w)
+                                               : (local.y < 0.0 ? i.radii.y : i.radii.z);
+                r_corner = min(r_corner, min(half_size.x, half_size.y));
+                float2 inner = max(half_size - r_corner, float2(0.0));
+                float edge_pos = 0.0;
+                if (inner.x >= inner.y) {
+                    if (inner.x > 0.0 && abs(local.x) < inner.x) {
+                        edge_pos = clamp(1.0 - abs(local.x) / max(inner.x, 1.0), 0.0, 1.0);
+                    }
+                } else if (inner.y > 0.0 && abs(local.y) < inner.y) {
+                    edge_pos = clamp(1.0 - abs(local.y) / max(inner.y, 1.0), 0.0, 1.0);
+                }
+                float taper = 1.0 - 0.45 * rim_curve * (edge_pos * edge_pos * (3.0 - 2.0 * edge_pos));
+                float bend_k = lerp(k * k, k * k * k, rim_curve) * taper;
+                float scatter_k = lerp(k, k * k, 0.5 * rim_curve) * taper;
+                q = p + g / n * reach * bend_k;
+                smear = -g / n * scatter * scatter_k;
+            } else {
+                q = p + g / n * reach * k * k;
+                smear = -g / n * scatter * k;
+            }
+        }
+    }
+#ifdef UMBER_VK_PAGED
+    float3 c = page_0.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0).rgb;
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += page_0.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0).rgb;
+        }
+        c /= 8.0;
+    }
+#elif defined(UMBER_WGSL)
+    uint slot = find_page(i.meta.y + frame.lens_base);
+    float3 c = sample_page(slot, (q - region.xy) / region.zw).rgb;
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += sample_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+        }
+        c /= 8.0;
+    }
+#else
+    uint t = i.meta.y + frame.lens_base;
+    float3 c = sample_texture(t, (q - region.xy) / region.zw).rgb;
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+        }
+        c /= 8.0;
+    }
+#endif
+    float grey = dot(c, float3(0.213, 0.715, 0.072));
+    c = clamp(grey + (c - grey) * (1.0 + vivid), 0.0, 1.0);
+    c = lerp(c, m.tint.rgb, m.tint.a);
+    float noise = frac(52.9829189 * frac(dot(floor(p), float2(0.06711056, 0.00583715))));
+    c += (noise - 0.5) * dither / 255.0;
+    float coverage = clamp(0.5 - d, 0.0, 1.0) * opacity;
+    return float4(c * coverage, coverage);
+}

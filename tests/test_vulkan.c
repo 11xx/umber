@@ -2,6 +2,7 @@
  * Usage: test_vulkan FONT.ttf CACHE_DIR */
 #include "interpose.h"
 #include "backend.h"
+#include "corpus/corpus_scenes.h"
 #include "inspector.h"
 #include "shaders.h"
 #include "umber.h"
@@ -1740,10 +1741,15 @@ static void test_lens_extent_limits(void) {
     umber_recording(g, UMBER_RECORD_PASSES | UMBER_RECORD_LENSES);
 
     /* 1. Oversized wide lens (17000x350 -> padded 17012x362, ~94 MiB < 128 MiB but > 16384) falls back cleanly. */
-    umber_lens wide_lens = {
-        .deviation = 1.0f, .opacity = 1.0f, .tint = {1, 1, 1, 0.2f}, .backdrop = 1, .fallbacks = 1};
+    umber_lens wide_lens = {.deviation = 1.0f, .opacity = 1.0f, .tint = {1, 1, 1, 0.2f}, .backdrop = 1, .fallbacks = 1};
     umber_command wide_cmds[3] = {
-        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = RGBA(40, 80, 140, 255)},
+        {.kind = UMBER_FILL,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .colour = RGBA(40, 80, 140, 255)},
         {.kind = UMBER_LENS, .element = 2, .x = 0, .y = 0, .w = 17000, .h = 350, .ref = 0},
         {.kind = UMBER_FILL, .element = 2, .x = 0, .y = 0, .w = 17000, .h = 350, .colour = RGBA(20, 220, 60, 255)},
     };
@@ -2375,6 +2381,461 @@ static void test_vk11_describe_driver_version(void) {
     test_driver_version = 0;
 }
 
+static uint8_t *load_corpus_pam(const char *font_path, const char *filename, int *out_w, int *out_h) {
+    const char *needle = "/fonts/";
+    const char *pos = strstr(font_path, needle);
+    assert(pos != NULL);
+    size_t prefix_len = (size_t)(pos - font_path);
+    char path[512];
+    int wrote = snprintf(path, sizeof path, "%.*s/corpus/%s", (int)prefix_len, font_path, filename);
+    assert(wrote > 0 && (size_t)wrote < sizeof path);
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    assert(fseek(f, 0, SEEK_END) == 0);
+    long sz = ftell(f);
+    assert(sz > 0);
+    assert(fseek(f, 0, SEEK_SET) == 0);
+    uint8_t *raw = malloc((size_t)sz + 1);
+    assert(raw != NULL && fread(raw, 1, (size_t)sz, f) == (size_t)sz);
+    raw[sz] = 0;
+    fclose(f);
+    const char *hdr = (const char *)raw;
+    const char *end = strstr(hdr, "ENDHDR\n");
+    assert(end != NULL);
+    int w = 0, h = 0, d = 0, mv = 0;
+    assert(sscanf(hdr, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH %d\nMAXVAL %d\n", &w, &h, &d, &mv) == 4);
+    assert(w > 0 && h > 0 && d == 4 && mv == 255);
+    size_t off = (size_t)((end + 7) - hdr);
+    size_t px_bytes = (size_t)w * (size_t)h * 4;
+    assert((size_t)sz == off + px_bytes);
+    uint8_t *rgba = malloc(px_bytes);
+    assert(rgba != NULL);
+    memcpy(rgba, raw + off, px_bytes);
+    free(raw);
+    *out_w = w;
+    *out_h = h;
+    return rgba;
+}
+
+static int max_rgba_diff(const uint8_t *a, const uint8_t *b, size_t bytes) {
+    int worst = 0;
+    for (size_t i = 0; i < bytes; i++) {
+        int d = abs((int)a[i] - (int)b[i]);
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    return worst;
+}
+
+static void render_corpus_scene(umber *g, umber_target *t, const corpus_scene *s, bool use_material, uint8_t *out) {
+    umber_command cmds[32];
+    uint32_t n = 0;
+    for (int k = 0; k < s->bg_count; k++) {
+        const corpus_rect *r = &s->bg[k];
+        cmds[n++] = (umber_command){
+            .kind = r->punch ? UMBER_PUNCH : UMBER_FILL,
+            .element = (uint32_t)(k + 1),
+            .x = (float)r->x,
+            .y = (float)r->y,
+            .w = (float)r->w,
+            .h = (float)r->h,
+            .colour = r->colour,
+        };
+    }
+    if (s->turn_fb.enabled) {
+        cmds[n++] = (umber_command){
+            .kind = UMBER_TURN,
+            .element = 50,
+            .x = s->box[0],
+            .y = s->box[1],
+            .w = s->box[2],
+            .h = s->box[3],
+            .p = {s->turn_fb.angle, 0, 0, 0},
+            .ref = 3,
+        };
+    }
+    umber_lens lens = s->lens;
+    umber_material mat = umber_default_material();
+    umber_material_placement pl = umber_default_placement(0);
+    if (use_material) {
+        mat.transmission = 1.0f;
+        mat.frost = lens.deviation;
+        mat.frost_space = UMBER_FROST_EXACT;
+        mat.refraction = -lens.reach;
+        mat.rim_band = lens.band;
+        mat.rim_curve = lens.rim_curve;
+        mat.edge_gain = lens.rim_curve;
+        mat.rim_scatter = lens.scatter;
+        mat.vivid = lens.vivid;
+        memcpy(mat.tint, lens.tint, sizeof mat.tint);
+        mat.studio_gain = 0.0f;
+        pl.backdrop = lens.backdrop;
+        pl.fallbacks = lens.fallbacks;
+        pl.opacity = lens.opacity;
+        pl.fold = lens.fold;
+        pl.waist = lens.waist;
+        pl.span = lens.span;
+    }
+    umber_command shape = {
+        .kind = use_material ? UMBER_MATERIAL : UMBER_LENS,
+        .element = 100,
+        .x = s->box[0],
+        .y = s->box[1],
+        .w = s->box[2],
+        .h = s->box[3],
+        .ref = 0,
+    };
+    memcpy(shape.radii, s->radii, sizeof shape.radii);
+    cmds[n++] = shape;
+    if (s->turn_fb.enabled) {
+        umber_command fb = {
+            .kind = UMBER_FILL,
+            .element = 101,
+            .x = s->box[0],
+            .y = s->box[1],
+            .w = s->box[2],
+            .h = s->box[3],
+            .colour = s->turn_fb.fallback_colour,
+        };
+        memcpy(fb.radii, s->radii, sizeof fb.radii);
+        cmds[n++] = fb;
+        umber_command badge = {
+            .kind = UMBER_FILL,
+            .element = 102,
+            .x = s->turn_fb.badge_box[0],
+            .y = s->turn_fb.badge_box[1],
+            .w = s->turn_fb.badge_box[2],
+            .h = s->turn_fb.badge_box[3],
+            .colour = s->turn_fb.badge_colour,
+        };
+        memcpy(badge.radii, s->turn_fb.badge_radii, sizeof badge.radii);
+        cmds[n++] = badge;
+    }
+    if (s->border.enabled) {
+        umber_command brd = {
+            .kind = UMBER_BORDER,
+            .element = 103,
+            .x = s->box[0],
+            .y = s->box[1],
+            .w = s->box[2],
+            .h = s->box[3],
+            .colour = s->border.colour,
+            .colour2 = s->border.colour2,
+            .p = {s->border.width, s->border.angle, s->border.mode, s->border.tail},
+        };
+        memcpy(brd.radii, s->radii, sizeof brd.radii);
+        cmds[n++] = brd;
+    }
+    umber_frame fr = {
+        .commands = cmds,
+        .count = n,
+        .lenses = use_material ? NULL : &lens,
+        .lens_count = use_material ? 0u : 1u,
+        .clear = s->clear,
+        .materials = use_material ? &mat : NULL,
+        .material_count = use_material ? 1u : 0u,
+        .placements = use_material ? &pl : NULL,
+        .placement_count = use_material ? 1u : 0u,
+    };
+    umber_glass_mode(g, s->glass_mode);
+    umber_target_capture(t);
+    size_t bytes = (size_t)s->width * (size_t)s->height * 4;
+    assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, out, bytes));
+}
+
+static void test_material_corpus_parity(const char *font_path) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    assert(g != NULL);
+    for (int i = 0; i < CORPUS_SCENE_COUNT; i++) {
+        const corpus_scene *s = &CORPUS_SCENES[i];
+        int fw = 0, fh = 0;
+        uint8_t *oracle = load_corpus_pam(font_path, s->filename, &fw, &fh);
+        assert(fw == s->width && fh == s->height);
+        size_t bytes = (size_t)fw * (size_t)fh * 4;
+        uint8_t *lens_px = calloc(bytes, 1);
+        uint8_t *mat_px = calloc(bytes, 1);
+        assert(lens_px != NULL && mat_px != NULL);
+        umber_target *t = umber_offscreen_target(b, fw, fh, why, sizeof why);
+        assert(t != NULL);
+        render_corpus_scene(g, t, s, false, lens_px);
+        render_corpus_scene(g, t, s, true, mat_px);
+        int dl = max_rgba_diff(oracle, lens_px, bytes);
+        int dm = max_rgba_diff(oracle, mat_px, bytes);
+        int dlm = max_rgba_diff(lens_px, mat_px, bytes);
+        assert(dl <= 1 && dm <= 1 && dlm == 0);
+        umber_target_close(t);
+        free(oracle);
+        free(lens_px);
+        free(mat_px);
+    }
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_material_api_and_fallbacks(void) {
+    umber_material dm = umber_default_material();
+    assert(dm.base_colour[0] == 1.0f && dm.base_colour[3] == 1.0f && fabsf(dm.roughness - 0.15f) < 1e-6f &&
+           dm.transmission == 0.0f && dm.frost_space == UMBER_FROST_LINEAR && fabsf(dm.ior - 1.5f) < 1e-6f &&
+           dm.light_anchor == UMBER_ANCHOR_SCREEN && dm.studio_gain == 1.0f);
+    umber_studio ds = umber_default_studio();
+    assert(ds.light_count == 2 && fabsf(ds.shadow_alpha - 0.25f) < 1e-6f && fabsf(ds.shadow_blur_scale - 2.0f) < 1e-6f);
+    umber_material_placement dp = umber_default_placement(3);
+    assert(dp.material == 3 && dp.opacity == 1.0f && dp.flags == 0);
+
+    char why[512] = "";
+    const int W = 128, H = 96;
+    size_t bytes = (size_t)W * (size_t)H * 4;
+    uint8_t *buf = calloc(bytes, 1);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(buf != NULL && rec != NULL);
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_KINDS | UMBER_RECORD_LENSES | UMBER_RECORD_PASSES);
+
+    /* 1. Non-material frame uploads 0 material bytes. */
+    umber_command plain = {
+        .kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 32, .h = 32, .colour = RGBA(10, 20, 30, 255)};
+    umber_frame plain_fr = {.commands = &plain, .count = 1, .clear = RGBA(0, 0, 0, 255)};
+    assert(umber_draw(g, t, &plain_fr, rec) && umber_finish(g, rec));
+    assert(rec->material_bytes == 0 && rec->bytes_uploaded == rec->instance_bytes);
+
+    /* 2. Opaque shared material: 6 placements -> 1 GPU row, 0 pass breaks/takes/lens rows, interleaved with images. */
+    uint8_t img_px[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) {
+        img_px[4 * i + 0] = 20;
+        img_px[4 * i + 1] = 210;
+        img_px[4 * i + 2] = 90;
+        img_px[4 * i + 3] = 255;
+    }
+    assert(umber_image(g, 1, 4, 4, img_px) == 1);
+    umber_material opq = umber_default_material();
+    opq.base_colour[0] = 200.0f / 255.0f;
+    opq.base_colour[1] = 80.0f / 255.0f;
+    opq.base_colour[2] = 40.0f / 255.0f;
+    opq.base_colour[3] = 1.0f;
+    umber_material_placement opq_pl[6];
+    umber_command opq_cmds[10];
+    uint32_t cn = 0;
+    opq_cmds[cn++] = (umber_command){
+        .kind = UMBER_IMAGE, .element = 1, .x = 0, .y = 0, .w = 16, .h = 16, .colour = UINT32_MAX, .ref = 1};
+    for (uint32_t i = 0; i < 6; i++) {
+        opq_pl[i] = umber_default_placement(0);
+        if (i == 0) {
+            opq_pl[i].fallbacks = 1; /* skipped because material is opaque */
+        }
+        opq_cmds[cn++] = (umber_command){
+            .kind = UMBER_MATERIAL,
+            .element = 10 + i,
+            .x = 20.0f + (float)(i % 3) * 32.0f,
+            .y = 8.0f + (float)(i / 3) * 36.0f,
+            .w = 24.0f,
+            .h = 24.0f,
+            .ref = i,
+        };
+        if (i == 0) {
+            opq_cmds[cn++] = (umber_command){
+                .kind = UMBER_FILL, .element = 10, .x = 20, .y = 8, .w = 24, .h = 24, .colour = RGBA(255, 0, 255, 255)};
+        }
+    }
+    opq_cmds[cn++] = (umber_command){
+        .kind = UMBER_IMAGE, .element = 2, .x = 108, .y = 76, .w = 16, .h = 16, .colour = UINT32_MAX, .ref = 1};
+    umber_frame opq_fr = {.commands = opq_cmds,
+                          .count = cn,
+                          .clear = RGBA(10, 12, 16, 255),
+                          .materials = &opq,
+                          .material_count = 1,
+                          .placements = opq_pl,
+                          .placement_count = 6};
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &opq_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    umber_faults(g, 0);
+    assert(rec->pass_breaks == 0 && rec->lenses == 0 && rec->lens_fallbacks == 0 && rec->lens_row_count == 0);
+    assert(rec->kind_instances[UMBER_STAT_MATERIAL] == 6 && rec->kind_pixels[UMBER_STAT_MATERIAL] > 0);
+    assert(rec->material_bytes == sizeof(umber_gpu_material) + sizeof(umber_gpu_studio));
+    assert(memcmp(px(buf, W, 32, 20), (uint8_t[]){200, 80, 40, 255}, 4) == 0);
+    assert(memcmp(px(buf, W, 114, 82), (uint8_t[]){20, 210, 90, 255}, 4) == 0);
+    char json[4096];
+    umber_record_json(rec, json, sizeof json);
+    assert(strstr(json, "\"material_bytes\":448") != NULL && strstr(json, "\"material\":{\"instances\":6,") != NULL);
+
+    /* 3. Explicit TINT_OVERRIDE distinguishes transparent black {0,0,0,0} from absent override. */
+    umber_material tinted = umber_default_material();
+    tinted.transmission = 1.0f;
+    tinted.frost = 1.0f;
+    tinted.frost_space = UMBER_FROST_EXACT;
+    tinted.tint[0] = 1.0f;
+    tinted.tint[1] = 1.0f;
+    tinted.tint[2] = 1.0f;
+    tinted.tint[3] = 0.90f;
+    tinted.fallback_colour[0] = 0.1f;
+    tinted.fallback_colour[1] = 0.6f;
+    tinted.fallback_colour[2] = 0.2f;
+    tinted.fallback_colour[3] = 0.0f; /* alpha ignored on intrinsic fallback: forced opaque */
+    umber_material_placement tpl[2] = {umber_default_placement(0), umber_default_placement(0)};
+    tpl[0].backdrop = 1;
+    tpl[1].backdrop = 1;
+    tpl[1].flags = UMBER_MATERIAL_FLAG_TINT_OVERRIDE; /* explicit {0,0,0,0} override */
+    umber_command tcmds[3] = {
+        {.kind = UMBER_FILL,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .colour = RGBA(20, 40, 180, 255)},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 8, .y = 16, .w = 48, .h = 48, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 3, .x = 72, .y = 16, .w = 48, .h = 48, .ref = 1},
+    };
+    umber_frame tfr = {.commands = tcmds,
+                       .count = 3,
+                       .clear = RGBA(0, 0, 0, 255),
+                       .materials = &tinted,
+                       .material_count = 1,
+                       .placements = tpl,
+                       .placement_count = 2};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &tfr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 2 && rec->lens_fallbacks == 0);
+    assert(rec->material_bytes == 2 * sizeof(umber_gpu_material) + sizeof(umber_gpu_studio));
+    assert(px(buf, W, 32, 40)[0] > 210 && px(buf, W, 96, 40)[0] < 40 && px(buf, W, 96, 40)[2] > 160);
+
+    /* 4. Default intrinsic fallback_colour under DISABLED, BACKDROP_AFTER, PAST_BUDGET, and TOO_MANY. */
+    umber_glass_mode(g, UMBER_GLASS_FALLBACK);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &tfr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 0 && rec->lens_fallbacks == 2 && rec->pass_breaks == 0);
+    assert(rec->lens_row_count == 2 && rec->lens_rows[0].outcome == UMBER_LENS_DISABLED &&
+           rec->lens_rows[1].outcome == UMBER_LENS_DISABLED);
+    assert(abs((int)px(buf, W, 32, 40)[0] - 26) <= 1 && abs((int)px(buf, W, 32, 40)[1] - 153) <= 1 &&
+           abs((int)px(buf, W, 32, 40)[2] - 51) <= 1 && px(buf, W, 32, 40)[3] == 255);
+    umber_glass_mode(g, UMBER_GLASS_FULL);
+
+    umber_material_placement fb_pl[2] = {umber_default_placement(0), umber_default_placement(0)};
+    fb_pl[0].backdrop = 5; /* BACKDROP_AFTER */
+    fb_pl[1].backdrop = 1; /* PAST_BUDGET via 17000px box */
+    umber_command fb_cmds[3] = {
+        tcmds[0],
+        {.kind = UMBER_MATERIAL, .element = 4, .x = 8, .y = 8, .w = 32, .h = 32, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 5, .x = 64, .y = 8, .w = 17000, .h = 32, .ref = 1},
+    };
+    umber_frame fb_fr = {.commands = fb_cmds,
+                         .count = 3,
+                         .clear = RGBA(0, 0, 0, 255),
+                         .materials = &tinted,
+                         .material_count = 1,
+                         .placements = fb_pl,
+                         .placement_count = 2};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fb_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 0 && rec->lens_fallbacks == 2 && rec->pass_breaks == 0);
+    assert(rec->lens_rows[0].outcome == UMBER_LENS_BACKDROP_AFTER &&
+           rec->lens_rows[1].outcome == UMBER_LENS_PAST_BUDGET);
+    assert(abs((int)px(buf, W, 20, 20)[1] - 153) <= 1 && abs((int)px(buf, W, 80, 20)[1] - 153) <= 1);
+
+    umber_material_placement many_pl[UMBER_MAX_LENSES + 1];
+    umber_command many_cmds[UMBER_MAX_LENSES + 2];
+    many_cmds[0] = tcmds[0];
+    for (uint32_t i = 0; i <= UMBER_MAX_LENSES; i++) {
+        many_pl[i] = umber_default_placement(0);
+        many_pl[i].backdrop = 1;
+        many_cmds[i + 1] = (umber_command){
+            .kind = UMBER_MATERIAL,
+            .element = 100 + i,
+            .x = (float)((i % 8) * 14),
+            .y = (float)((i / 8) * 10),
+            .w = 10.0f,
+            .h = 8.0f,
+            .ref = i,
+        };
+    }
+    umber_frame many_fr = {.commands = many_cmds,
+                           .count = UMBER_MAX_LENSES + 2,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = &tinted,
+                           .material_count = 1,
+                           .placements = many_pl,
+                           .placement_count = UMBER_MAX_LENSES + 1};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &many_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == UMBER_MAX_LENSES && rec->lens_fallbacks == 1);
+    assert(rec->lens_rows[UMBER_MAX_LENSES].outcome == UMBER_LENS_TOO_MANY);
+    assert(abs((int)px(buf, W, 4, 84)[1] - 153) <= 1);
+
+    /* 5. Scoped caller-authored fallback inside UMBER_TURN: skipped on glass, executed unturned on fallback. */
+    umber_material_placement sc_pl = umber_default_placement(0);
+    sc_pl.backdrop = 1;
+    sc_pl.fallbacks = 1;
+    umber_command sc_cmds[4] = {
+        tcmds[0],
+        {.kind = UMBER_TURN, .element = 10, .x = 32, .y = 24, .w = 64, .h = 48, .p = {30.0f}, .ref = 2},
+        {.kind = UMBER_MATERIAL, .element = 11, .x = 32, .y = 24, .w = 64, .h = 48, .ref = 0},
+        {.kind = UMBER_FILL, .element = 11, .x = 32, .y = 24, .w = 64, .h = 48, .colour = RGBA(240, 200, 30, 255)},
+    };
+    umber_frame sc_fr = {.commands = sc_cmds,
+                         .count = 4,
+                         .clear = RGBA(0, 0, 0, 255),
+                         .materials = &tinted,
+                         .material_count = 1,
+                         .placements = &sc_pl,
+                         .placement_count = 1};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &sc_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 1 && rec->lens_fallbacks == 0 && px(buf, W, 64, 48)[0] > 210 && px(buf, W, 64, 48)[2] > 210);
+    umber_glass_mode(g, UMBER_GLASS_FALLBACK);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &sc_fr, rec) && umber_finish(g, rec) && umber_target_read(t, buf, bytes));
+    assert(rec->lenses == 0 && rec->lens_fallbacks == 1 && rec->pass_breaks == 0);
+    assert(memcmp(px(buf, W, 64, 48), (uint8_t[]){240, 200, 30, 255}, 4) == 0);
+    assert(memcmp(px(buf, W, 33, 25), (uint8_t[]){240, 200, 30, 255}, 4) == 0); /* unturned corner! */
+    umber_glass_mode(g, UMBER_GLASS_FULL);
+    umber_faults(g, 0);
+
+    /* 6. umber_prepare with mixed opaque + glass UMBER_MATERIAL succeeds with 0 validation errors. */
+    umber_material mix_mats[2] = {opq, tinted};
+    umber_material_placement mix_pl[2] = {umber_default_placement(0), umber_default_placement(1)};
+    mix_pl[1].backdrop = 2;
+    umber_command mix_cmds[3] = {
+        tcmds[0],
+        {.kind = UMBER_MATERIAL, .element = 1, .x = 8, .y = 8, .w = 40, .h = 40, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 64, .y = 8, .w = 40, .h = 40, .ref = 1},
+    };
+    umber_frame mix_fr = {.commands = mix_cmds,
+                          .count = 3,
+                          .clear = RGBA(0, 0, 0, 255),
+                          .materials = mix_mats,
+                          .material_count = 2,
+                          .placements = mix_pl,
+                          .placement_count = 2};
+    assert(umber_prepare(g, &mix_fr) == 1);
+    assert(umber_draw(g, t, &mix_fr, rec) && umber_finish(g, rec));
+    assert(rec->lenses == 1 && rec->kind_instances[UMBER_STAT_MATERIAL] == 2);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(buf);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -2397,6 +2858,8 @@ int main(int argc, char **argv) {
     test_lens_extent_limits();
     test_overdraw_and_shadow_punchout();
     test_neg_bearing_text_lens_coalescing(argv[1]);
+    test_material_corpus_parity(argv[1]);
+    test_material_api_and_fallbacks();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -2419,6 +2882,8 @@ int main(int argc, char **argv) {
     test_lens_extent_limits();
     test_overdraw_and_shadow_punchout();
     test_neg_bearing_text_lens_coalescing(argv[1]);
+    test_material_corpus_parity(argv[1]);
+    test_material_api_and_fallbacks();
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);

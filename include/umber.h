@@ -32,6 +32,7 @@ typedef enum umber_kind {
     UMBER_LENS, /* blurred and bent backdrop from frame.lenses[ref] */
     UMBER_PUNCH, /* clears colour and alpha under the rounded box coverage */
     UMBER_TURN, /* rotates the next ref commands p[0] deg clockwise around box centre */
+    UMBER_MATERIAL, /* material surface from frame.placements[ref] */
 } umber_kind;
 
 enum {
@@ -50,6 +51,96 @@ typedef struct umber_lens {
     float rim_curve; /* 0: uniform k^2 rim; (0..1]: convex meniscus with straight-edge taper */
 } umber_lens;
 
+enum {
+    UMBER_MAX_STUDIO_LIGHTS = 4,
+};
+
+typedef enum umber_frost_space {
+    UMBER_FROST_LINEAR = 0, /* linear-light blur and shading (default) */
+    UMBER_FROST_EXACT = 1, /* encoded-sRGB blur and exact Liquid Glass grade order */
+} umber_frost_space;
+
+typedef enum umber_light_anchor {
+    UMBER_ANCHOR_SCREEN = 0, /* studio and rim lighting anchored to the full viewport */
+    UMBER_ANCHOR_ELEMENT = 1, /* studio and rim lighting anchored to the element box */
+} umber_light_anchor;
+
+typedef enum umber_material_flags {
+    UMBER_MATERIAL_FLAG_EXACT = 1u << 0, /* exact Liquid Glass mode (also via UMBER_FROST_EXACT) */
+    UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT = 1u << 1, /* box-anchored lighting (also via UMBER_ANCHOR_ELEMENT) */
+    UMBER_MATERIAL_FLAG_TINT_OVERRIDE = 1u << 2, /* placement.tint overrides material.tint */
+    UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE = 1u << 3, /* placement rim light overrides material */
+} umber_material_flags;
+
+/* Rectangular studio softbox evaluated by angular extent on the reflection sphere. */
+typedef struct umber_material_light {
+    float dir[3];
+    float right[3];
+    float half_angle_x;
+    float half_angle_y;
+    float radiance[3];
+} umber_material_light;
+
+/* Frame-level studio lighting rig and elevation shadow geometry parameters. */
+typedef struct umber_studio {
+    uint32_t light_count;
+    umber_material_light lights[UMBER_MAX_STUDIO_LIGHTS];
+    float ambient_zenith[3];
+    float ambient_horizon[3];
+    float ambient_nadir[3];
+    float shadow_dir[2];
+    float shadow_blur_scale;
+    float shadow_alpha;
+} umber_studio;
+
+/* Shareable 2D surface material appearance; full property semantics in DEVELOPMENT.md. */
+typedef struct umber_material {
+    float base_colour[4];
+    float metallic;
+    float roughness;
+    float emission[4];
+    float emission_glow;
+    float transmission;
+    float frost;
+    umber_frost_space frost_space;
+    float refraction;
+    float ior;
+    float absorption[4];
+    float rim_band;
+    float rim_curve;
+    float edge_gain;
+    float rim_scatter;
+    float vivid;
+    float tint[4];
+    umber_light_anchor light_anchor;
+    float rim_light_colour[4];
+    float rim_light_colour2[4];
+    float rim_light_width;
+    float rim_light_angle;
+    float rim_light_tail;
+    float studio_gain;
+    float elevation;
+    float bulge;
+    float fallback_colour[4];
+    uint32_t flags;
+} umber_material;
+
+/* Per-draw material placement referenced by UMBER_MATERIAL via command.ref. */
+typedef struct umber_material_placement {
+    uint32_t material;
+    uint32_t backdrop;
+    uint32_t fallbacks;
+    uint32_t flags;
+    float opacity;
+    float fold;
+    float waist;
+    float span;
+    float tint[4];
+    float rim_light_colour[4];
+    float rim_light_colour2[4];
+    float rim_light_angle;
+} umber_material_placement;
+
 /* One drawing command; positions are target pixels, colours straight RGBA (red low). */
 typedef struct umber_command {
     uint16_t kind;
@@ -59,7 +150,7 @@ typedef struct umber_command {
     float radii[4]; /* top-left, top-right, bottom-right, bottom-left */
     uint32_t colour, colour2;
     float p[4]; /* per-kind parameters (see umber_kind) */
-    uint32_t ref; /* image slot, font family, lens index, or turn count */
+    uint32_t ref; /* image slot, font family, lens/placement index, or turn count */
     uint32_t length; /* byte length of text */
     const char *text; /* UTF-8 text; borrowed until umber_draw returns */
 } umber_command;
@@ -73,6 +164,11 @@ typedef struct umber_frame {
     const umber_lens *lenses;
     uint32_t lens_count;
     uint32_t clear; /* straight RGBA clear colour */
+    const umber_material *materials;
+    uint32_t material_count;
+    const umber_material_placement *placements;
+    uint32_t placement_count;
+    const umber_studio *studio;
 } umber_frame;
 
 enum {
@@ -93,7 +189,7 @@ typedef struct umber_face {
 
 enum {
     UMBER_SPANS = 7,
-    UMBER_STAT_KINDS = 9,
+    UMBER_STAT_KINDS = 10,
     UMBER_MAX_PASSES = 320,
     UMBER_MAX_ELEMENTS = 512,
     UMBER_MAX_LENS_ROWS = 128,
@@ -109,6 +205,7 @@ typedef enum umber_stat_kind {
     UMBER_STAT_GLYPH,
     UMBER_STAT_LENS,
     UMBER_STAT_PUNCH,
+    UMBER_STAT_MATERIAL,
 } umber_stat_kind;
 
 typedef enum umber_span {
@@ -188,7 +285,7 @@ typedef struct umber_record {
     int viewport_height; /* submitted physical target height when UMBER_RECORD_VIEWPORT_EXTENT is set */
     uint64_t viewport_kind_pixels[UMBER_STAT_KINDS]; /* viewport-intersected quad area per instance kind */
     uint32_t lenses, lens_fallbacks;
-    uint64_t bytes_uploaded, instance_bytes, glyph_bytes, image_bytes;
+    uint64_t bytes_uploaded, instance_bytes, glyph_bytes, image_bytes, material_bytes;
     uint32_t atlas_hits, atlas_misses, atlas_evictions;
     uint32_t runs_shaped, run_hits, glyphs_shaped, glyphs_drawn;
     uint32_t texts_past_box;
@@ -210,6 +307,13 @@ typedef enum umber_glass {
     UMBER_GLASS_REDUCED, /* shorter Gaussian kernel, with refraction */
     UMBER_GLASS_FALLBACK, /* draw the caller's fallbacks without sampling the backdrop */
 } umber_glass;
+
+/* Returns default opaque white dielectric material (linear light, IOR 1.5, roughness 0.15). */
+umber_material umber_default_material(void);
+/* Returns default two-softbox studio rig and shadow geometry parameters. */
+umber_studio umber_default_studio(void);
+/* Returns default placement referencing MATERIAL with opacity 1.0 and no fold or overrides. */
+umber_material_placement umber_default_placement(uint32_t material);
 
 /* Selects glass quality for subsequent frames. Defaults to FULL. Invalid values are ignored.
  * Backends without glass support always draw the caller's fallbacks. */

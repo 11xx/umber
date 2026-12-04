@@ -40,12 +40,50 @@ enum {
     UMBER_I_IMAGE,
     UMBER_I_GLYPH,
     UMBER_I_LENS,
+    UMBER_I_MATERIAL,
 };
 
 enum {
     UMBER_COLOUR_GLYPH = 1,
     UMBER_TURNED = 4,
+    UMBER_INST_FORCE_FALLBACK = 8,
+    UMBER_INST_GLASS = 16,
 };
+
+/* Packed GPU material row (12 float4/uint4 rows = 192 bytes; matches GpuMaterial in shapes.slang). */
+typedef struct umber_gpu_material {
+    float base_colour[4];
+    float emission[4]; /* rgb + linear strength */
+    float absorption_glow[4]; /* absorption rgb + emission_glow */
+    float tint[4];
+    float rim_light_colour[4];
+    float rim_light_colour2[4];
+    float fallback_tail[4]; /* fallback_colour rgb + rim_light_tail */
+    float surface[4]; /* metallic, roughness, transmission, ior */
+    float optics[4]; /* frost, refraction, rim_band, rim_curve */
+    float grade[4]; /* edge_gain, rim_scatter, vivid, studio_gain */
+    float depth_rim[4]; /* elevation, bulge, rim_light_width, rim_light_angle */
+    uint32_t meta[4]; /* flags, compat_flags, reserved0, reserved1 */
+} umber_gpu_material;
+
+_Static_assert(sizeof(umber_gpu_material) == 192, "umber_gpu_material must match shaders/shapes.slang GpuMaterial");
+
+typedef struct umber_gpu_studio_light {
+    float dir_hx[4]; /* dir.xyz, half_angle_x */
+    float right_hy[4]; /* right.xyz, half_angle_y */
+    float radiance[4]; /* radiance.rgb, lights[0].radiance[3] holds shadow_alpha */
+} umber_gpu_studio_light;
+
+/* Packed GPU studio block (16 float4/uint4 rows = 256 bytes; matches GpuStudio in shapes.slang). */
+typedef struct umber_gpu_studio {
+    umber_gpu_studio_light lights[UMBER_MAX_STUDIO_LIGHTS];
+    float ambient_zenith[4]; /* rgb, shadow_dir[0] */
+    float ambient_horizon[4]; /* rgb, shadow_dir[1] */
+    float ambient_nadir[4]; /* rgb, shadow_blur_scale */
+    uint32_t meta[4]; /* light_count, reserved0, reserved1, reserved2 */
+} umber_gpu_studio;
+
+_Static_assert(sizeof(umber_gpu_studio) == 256, "umber_gpu_studio must match shaders/shapes.slang GpuStudio");
 
 typedef struct umber_take {
     uint32_t lens;
@@ -64,6 +102,8 @@ typedef enum umber_pipeline {
     UMBER_PIPE_LENS, /* UMBER_I_LENS */
     UMBER_PIPE_PUNCH, /* UMBER_PUNCH (UMBER_I_FILL with PUNCH blend) */
     UMBER_PIPE_LIT_BORDER, /* directional/specular UMBER_I_BORDER (p[2] > 0) */
+    UMBER_PIPE_MATERIAL_OPAQUE, /* opaque and fallback UMBER_I_MATERIAL */
+    UMBER_PIPE_MATERIAL_GLASS, /* transmissive UMBER_I_MATERIAL and lowered UMBER_LENS */
     UMBER_PIPE_COUNT,
 } umber_pipeline;
 
@@ -98,6 +138,10 @@ typedef struct umber_plan {
     float fold_cover[2]; /* max [x1, y1] extent covered by instance 0 and its clip */
     const uint8_t *atlas; /* R8, UMBER_ATLAS_SIDE bytes per row */
     int32_t atlas_dirty[4];
+    const umber_gpu_material *materials;
+    uint32_t material_count;
+    umber_gpu_studio studio;
+    bool has_materials;
 } umber_plan;
 
 enum {
