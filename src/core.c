@@ -2178,12 +2178,14 @@ static const turn *frame_turn_at(frame_turns *state, const umber_frame *frame, c
         state->turning = turn_of(c, k, frame->count);
     }
     const turn *t = &state->turning;
-    bool active = k < t->until && k >= state->unturned && turns(c) && (t->sine != 0.0f || t->cosine != 1.0f);
-    uint32_t end = unturned_end(frame, c, k);
-    if (end > state->unturned) {
-        state->unturned = end;
+    bool active = k < t->until && k >= state->unturned && turns(c);
+    uint32_t fallback_end = unturned_end(frame, c, k);
+    if (fallback_end > state->unturned) {
+        state->unturned = fallback_end;
     }
-    return active ? t : NULL;
+    /* Optical owners use the unturned capture path for an identity turn. */
+    bool optical_identity = fallback_end != 0 && t->sine == 0.0f && t->cosine == 1.0f;
+    return active && !optical_identity ? t : NULL;
 }
 
 static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *r, planned *lenses) {

@@ -389,7 +389,7 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
     hardware `ONE, ONE` accumulates in encoded `RGBA8_UNORM` without requiring a backdrop readback.
   - **Light anchors (`light_anchor`):** `UMBER_ANCHOR_SCREEN` (the default) anchors both studio
     softbox parallax `(ax, ay)` and positional rim-light projection to the full viewport (and rotates
-    `grad_normal` into screen space on turned opaque placements), so identical elements placed at
+    `grad_normal` into screen space on turned placements), so identical elements placed at
     different screen coordinates reflect their shared environment consistently; `UMBER_ANCHOR_ELEMENT`
     (or `UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT`) anchors both to the element's local box, so identical
     elements shade identically regardless of screen position.
