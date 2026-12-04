@@ -2941,10 +2941,15 @@ void *__wrap_realloc(void *ptr, size_t size);
 
 static bool fail_ov_table_calloc;
 static bool fail_ov_ids_realloc;
+static bool fail_dup_sentinel_calloc;
 
 void *__wrap_calloc(size_t nmemb, size_t size) {
     if (fail_ov_table_calloc && nmemb == 64 && size == sizeof(uint32_t)) {
         fail_ov_table_calloc = false;
+        return NULL;
+    }
+    if (fail_dup_sentinel_calloc && nmemb == 4 && size == sizeof(uint32_t)) {
+        fail_dup_sentinel_calloc = false;
         return NULL;
     }
     return __real_calloc(nmemb, size);
@@ -3023,6 +3028,50 @@ static void test_overflow_oom_rejection(void) {
         umber_close(g);
         umber_backend_close(&m->base);
     }
+
+    /* Duplicate-sentinel differential probe OOM fails cleanly with zero leaks. */
+    mock_backend *sm = calloc(1, sizeof *sm);
+    assert(sm != NULL);
+    sm->base.ops = &MOCK_OPS;
+    sm->gpu_timed = true;
+    umber *sg = umber_open(&sm->base, NULL, 0, why, sizeof why);
+    umber_target *st = umber_offscreen_target(&sm->base, 64, 64, why, sizeof why);
+    assert(sg != NULL && st != NULL);
+    umber_material smat = umber_default_material();
+    smat.transmission = 0.8f;
+    umber_material_placement spl = umber_default_placement(0);
+    spl.fallbacks = 2;
+    umber_command scmds[4] = {
+        {.kind = UMBER_MATERIAL, .element = 10, .x = 4, .y = 4, .w = 8, .h = 8},
+        {.kind = UMBER_FILL, .element = 900, .x = 4, .y = 4, .w = 8, .h = 8, .colour = RGBA(10, 20, 30, 255)},
+        {.kind = UMBER_FILL, .element = 900, .x = 4, .y = 4, .w = 8, .h = 8, .colour = RGBA(10, 20, 30, 255)},
+        {.kind = UMBER_FILL, .element = 20, .x = 20, .y = 20, .w = 8, .h = 8, .colour = RGBA(40, 50, 60, 255)},
+    };
+    umber_frame sfr = {
+        .commands = scmds,
+        .count = 4,
+        .materials = &smat,
+        .material_count = 1,
+        .placements = &spl,
+        .placement_count = 1,
+    };
+    umber_capture scap = {.width = 64, .height = 64, .frames = &sfr, .frame_count = 1};
+    uint32_t sdrop = 900;
+    umber_autopsy_options sopts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .all_elements = true,
+        .filter = {.without_elements = &sdrop, .without_element_count = 1},
+    };
+    umber_autopsy_report srep = {0};
+    fail_dup_sentinel_calloc = true;
+    assert(umber_autopsy_run(sg, st, &scap, &sopts, &srep, why, sizeof why) == 0);
+    assert(!fail_dup_sentinel_calloc && strstr(why, "out of memory probing sentinels") != NULL);
+    umber_target_close(st);
+    umber_close(sg);
+    umber_backend_close(&sm->base);
     puts("test_overflow_oom_rejection OK");
 }
 #endif
@@ -4436,6 +4485,96 @@ static void test_material_sentinel_element_limit(void) {
     puts("test_material_sentinel_element_limit OK");
 }
 
+static void test_material_sentinel_lens_row_overflow(void) {
+    char why[256] = "";
+    mock_backend *m = calloc(1, sizeof *m);
+    assert(m != NULL);
+    m->base.ops = &MOCK_OPS;
+    m->gpu_timed = true;
+    umber *g = umber_open(&m->base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&m->base, 64, 64, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    umber_material mat = umber_default_material();
+    mat.transmission = 0.8f;
+    umber_material_placement pls[2] = {umber_default_placement(0), umber_default_placement(0)};
+    pls[0].fallbacks = 1;
+    umber_lens zero_lens = {0};
+    enum { PREFIX = UMBER_MAX_LENS_ROWS };
+    umber_command cmds[PREFIX + 3];
+    memset(cmds, 0, sizeof cmds);
+    for (uint32_t i = 0; i < PREFIX; i++) {
+        cmds[i] = (umber_command){.kind = UMBER_LENS, .element = 101, .x = 4, .y = 4, .w = 8, .h = 8};
+    }
+    cmds[PREFIX] =
+        (umber_command){.kind = UMBER_MATERIAL, .element = 201, .x = 4, .y = 4, .w = 3000, .h = 3000, .clip = 1};
+    cmds[PREFIX + 1] = (umber_command){.kind = UMBER_FILL, .element = 900, .x = 8, .y = 8, .w = 8, .h = 8};
+    cmds[PREFIX + 2] =
+        (umber_command){.kind = UMBER_MATERIAL, .element = 202, .x = 20, .y = 20, .w = 8, .h = 8, .ref = 1};
+    int32_t clip[4] = {0, 0, 64, 64};
+    umber_frame fr = {
+        .commands = cmds,
+        .count = PREFIX + 3,
+        .lenses = &zero_lens,
+        .lens_count = 1,
+        .clips = clip,
+        .clip_count = 1,
+        .materials = &mat,
+        .material_count = 1,
+        .placements = pls,
+        .placement_count = 2,
+    };
+    umber_capture cap = {.width = 64, .height = 64, .frames = &fr, .frame_count = 1};
+    uint32_t drop = 900;
+    umber_autopsy_options opts = {
+        .rounds = 1,
+        .warmup = 0,
+        .warmup_disabled = true,
+        .no_primitives = true,
+        .all_elements = true,
+        .glass = UMBER_GLASS_FULL,
+        .filter = {.without_elements = &drop, .without_element_count = 1},
+    };
+
+    /* 1. 128 UNSEEN prefix rows + PAST_BUDGET material (sentinel executes) + later fitting transmissive material. */
+    umber_autopsy_report r = {0};
+    assert(umber_autopsy_run(g, t, &cap, &opts, &r, why, sizeof why) == 1);
+    assert(!r.elements_truncated);
+    assert(r.full.lenses == 1 && r.full.lens_fallbacks == 1);
+    assert(r.full.commands == PREFIX + 2);
+    assert_element_row(&r, 101, PREFIX);
+    assert_element_row(&r, 201, 1);
+    assert_element_row(&r, 202, 1);
+    umber_autopsy_free(&r);
+
+    /* 2. 128 UNSEEN prefix rows + clipped transmissive material on no_lenses backend (NO_BACKDROPS fallback). */
+    cmds[PREFIX].x = 100;
+    cmds[PREFIX].w = 8;
+    cmds[PREFIX].h = 8;
+    m->base.no_lenses = true;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &r, why, sizeof why) == 1);
+    assert(!r.elements_truncated);
+    assert(r.full.lenses == 0 && r.full.lens_fallbacks == 2);
+    assert(r.full.commands == PREFIX + 2);
+    assert_element_row(&r, 201, 1);
+    assert_element_row(&r, 202, 1);
+    umber_autopsy_free(&r);
+
+    /* 3. Same clipped material with backdrops enabled skips its sentinel and still reports commands == 1. */
+    m->base.no_lenses = false;
+    assert(umber_autopsy_run(g, t, &cap, &opts, &r, why, sizeof why) == 1);
+    assert(!r.elements_truncated);
+    assert(r.full.lenses == 1 && r.full.lens_fallbacks == 0);
+    assert_element_row(&r, 201, 1);
+    assert_element_row(&r, 202, 1);
+    umber_autopsy_free(&r);
+
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&m->base);
+    puts("test_material_sentinel_lens_row_overflow OK");
+}
+
 static char *replace_all_substr(const char *src, const char *needle, const char *repl) {
     size_t nlen = strlen(needle), rlen = strlen(repl), slen = strlen(src);
     size_t count = 0;
@@ -4757,6 +4896,7 @@ int main(int argc, char **argv) {
     test_material_ablation_rewrite_and_turns();
     test_material_filter_scope_and_rim_cardinality();
     test_material_sentinel_element_limit();
+    test_material_sentinel_lens_row_overflow();
     test_material_bytes_json_and_vulkan(argv[1]);
     puts("test_autopsy OK");
     return 0;
