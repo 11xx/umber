@@ -56,6 +56,9 @@ struct Frame {
     uint first;       // the first instance of this draw
     uint lens_base;   // the texture a lens's own number counts from
     uint4 pages[PAGE / 4]; // the texture slot each binding of the page holds
+#ifdef UMBER_WGSL
+    float4 page_extents[PAGE / 2]; // logical (w, h) in texels per binding for size-class lens reuse
+#endif
 };
 #ifdef UMBER_WGSL
 [[vk::binding(2, 0)]] ConstantBuffer<Frame> frame;
@@ -147,6 +150,34 @@ float4 sample_page(uint k, float2 uv) {
     default: return float4(0.0);
     }
 }
+
+#ifdef UMBER_WGSL
+float2 page_extent(uint k) {
+    float4 pair = frame.page_extents[k >> 1];
+    return (k & 1u) == 0u ? pair.xy : pair.zw;
+}
+
+float4 sample_lens_page(uint k, float2 uv) {
+    float2 lsize = page_extent(k);
+    uint pw = 1u;
+    uint ph = 1u;
+#define LENS_PAGE_CASE(idx) \
+    case idx: { \
+        page_##idx.GetDimensions(pw, ph); \
+        float2 psize = float2(float(pw), float(ph)); \
+        float2 use = lsize.x > 0.0 && lsize.y > 0.0 ? lsize : psize; \
+        float2 clamped = clamp(uv * use, float2(0.5), use - float2(0.5)) / psize; \
+        return page_##idx.SampleLevel(linear_sampler, clamped, 0.0); \
+    }
+    switch (k) {
+    LENS_PAGE_CASE(0) LENS_PAGE_CASE(1) LENS_PAGE_CASE(2) LENS_PAGE_CASE(3)
+    LENS_PAGE_CASE(4) LENS_PAGE_CASE(5) LENS_PAGE_CASE(6) LENS_PAGE_CASE(7)
+    LENS_PAGE_CASE(8) LENS_PAGE_CASE(9) LENS_PAGE_CASE(10) LENS_PAGE_CASE(11)
+    LENS_PAGE_CASE(12) LENS_PAGE_CASE(13) LENS_PAGE_CASE(14) LENS_PAGE_CASE(15)
+    default: return float4(0.0);
+    }
+}
+#endif
 
 // Texture slot T, from the binding of the draw's page that holds it; nothing where none does.
 float4 sample_texture(uint t, float2 uv) {
@@ -360,10 +391,10 @@ float4 lens_composite(Instance i, float2 p) {
     }
 #elif defined(UMBER_WGSL)
     uint slot = find_page(i.meta.y + frame.lens_base);
-    float3 c = sample_page(slot, (q - region.xy) / region.zw).rgb;
+    float3 c = sample_lens_page(slot, (q - region.xy) / region.zw).rgb;
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += sample_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+            c += sample_lens_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
         }
         c /= 8.0;
     }
@@ -1857,10 +1888,10 @@ float4 sample_material_backdrop(Instance i, float2 q, float2 smear) {
     }
 #elif defined(UMBER_WGSL)
     uint slot = find_page(i.meta.y + frame.lens_base);
-    float4 c = sample_page(slot, (q - region.xy) / region.zw);
+    float4 c = sample_lens_page(slot, (q - region.xy) / region.zw);
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += sample_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw);
+            c += sample_lens_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw);
         }
         c /= 8.0;
     }

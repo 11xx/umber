@@ -167,6 +167,9 @@ struct umber {
     uint32_t opt_disable;
     uint16_t elem_hash[ELEM_HASH_CAP];
     bool elem_hash_used;
+    bool elem_hash_frame_valid;
+    uint64_t elem_hash_frame;
+    uint32_t elem_hash_count;
     uint64_t measure_ns;
     uint64_t frame_placement_ns;
     umber_diagnostics diag[2];
@@ -241,8 +244,18 @@ uint64_t umber_atlas_generation(umber_backend *b) {
     return b->atlas_generation;
 }
 
-const uint8_t *umber_atlas_pixels(umber_backend *b, int32_t dirty[4]) {
-    return b->core != NULL ? umber_text_atlas(b->core->text, dirty) : NULL;
+const uint8_t *umber_atlas_pixels(umber_backend *b, int32_t dirty[4], int32_t rects[UMBER_ATLAS_DIRTY_MAX][4],
+                                  uint32_t *rect_count) {
+    if (b->core == NULL) {
+        if (dirty != NULL) {
+            memset(dirty, 0, 4 * sizeof *dirty);
+        }
+        if (rect_count != NULL) {
+            *rect_count = 0;
+        }
+        return NULL;
+    }
+    return umber_text_atlas(b->core->text, dirty, rects, rect_count);
 }
 
 umber_material umber_default_material(void) {
@@ -637,26 +650,6 @@ static overflow_set *overflow_for_frame(umber *g, uint64_t frame) {
         }
     }
     return NULL;
-}
-
-static umber_element_cost *cost_of(umber_record *r, overflow_set *ov, uint32_t element) {
-    if (!(r->recorded & UMBER_RECORD_ELEMENTS)) {
-        return NULL;
-    }
-    for (uint32_t i = 0; i < r->element_count; i++) {
-        if (r->elements[i].element == element) {
-            return &r->elements[i];
-        }
-    }
-    if (r->element_count == UMBER_MAX_ELEMENTS) {
-        r->flags |= UMBER_RECORD_ELEMENTS_OVERFLOW;
-        overflow_add(ov, element);
-        return NULL;
-    }
-    umber_element_cost *c = &r->elements[r->element_count++];
-    memset(c, 0, sizeof *c);
-    c->element = element;
-    return c;
 }
 
 static umber_element_cost *cost_of_hashed(umber_record *r, overflow_set *ov, uint16_t hash[ELEM_HASH_CAP],
@@ -1569,8 +1562,8 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
     float right = 0;
     bool diag_place = (r->recorded & UMBER_RECORD_DIAGNOSTICS) != 0;
     uint64_t tp0 = diag_place ? now_ns() : 0;
-    int n = umber_text_place(g->text, c->text, c->length, c->p[0], (int)weight, c->ref, box, c->p[2] != 0, &g->placed,
-                             &g->placed_capacity, &right);
+    int n = umber_text_place(g->text, c->text, c->length, c->p[0], (int)weight, c->ref, box, clip, c->p[2] != 0,
+                             &g->placed, &g->placed_capacity, &right);
     if (diag_place) {
         g->frame_placement_ns += now_ns() - tp0;
     }
@@ -1581,7 +1574,6 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
         }
         return INTAKE_FAILED;
     }
-    r->glyphs_drawn += (uint32_t)n;
     if (own) {
         r->texts_past_box += right > c->x + c->w + 0.5f;
     }
@@ -1596,6 +1588,7 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
         if (x1 <= x0 || y1 <= y0) {
             continue;
         }
+        r->glyphs_drawn++;
         umber_instance *i = instance(g);
         if (i == NULL) {
             return starved(g, "glyphs");
@@ -3577,6 +3570,8 @@ static void reset_intake_state(umber *g, umber_record *r, overflow_set *ov, fram
         memset(g->elem_hash, 0, sizeof g->elem_hash);
         g->elem_hash_used = false;
     }
+    g->elem_hash_frame_valid = false;
+    g->elem_hash_count = 0;
     r->instances = 0;
     r->viewport_width = 0;
     r->viewport_height = 0;
@@ -3653,6 +3648,11 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
             return starved(g, "passes");
         }
     }
+    if ((r->recorded & UMBER_RECORD_ELEMENTS) != 0) {
+        g->elem_hash_frame = r->frame;
+        g->elem_hash_count = r->element_count;
+        g->elem_hash_frame_valid = true;
+    }
     return INTAKE_DONE;
 }
 
@@ -3711,7 +3711,7 @@ static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record 
         premul_rgba(cf->deferred_rgba, plan.folded_clear);
     }
     if (!background) {
-        plan.atlas = umber_text_atlas(g->text, plan.atlas_dirty);
+        plan.atlas = umber_text_atlas(g->text, plan.atlas_dirty, plan.atlas_dirty_rects, &plan.atlas_dirty_count);
     }
     return plan;
 }
@@ -3798,9 +3798,13 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
     st->diag.opt_total_ns += pass_diag.opt_total_ns;
     st->diag.instances_before_optimization = pass_diag.instances_before_optimization;
     st->diag.instances_after_optimization = pass_diag.instances_after_optimization;
-    st->atlas_dirty_texels = (out->atlas_dirty[2] > 0 && out->atlas_dirty[3] > 0)
-                                 ? (uint64_t)out->atlas_dirty[2] * (uint64_t)out->atlas_dirty[3]
-                                 : 0u;
+    uint64_t dirty_texels = 0;
+    for (uint32_t di = 0; di < out->atlas_dirty_count; di++) {
+        if (out->atlas_dirty_rects[di][2] > 0 && out->atlas_dirty_rects[di][3] > 0) {
+            dirty_texels += (uint64_t)out->atlas_dirty_rects[di][2] * (uint64_t)out->atlas_dirty_rects[di][3];
+        }
+    }
+    st->atlas_dirty_texels = dirty_texels;
     if (st->over != NULL && first_attempt) {
         st->over->waited_ns = overlay_before_frame(g, st->target, &st->over->polled_ns);
     }
@@ -4082,19 +4086,58 @@ int umber_prepare(umber *g, const umber_frame *frame) {
     return made;
 }
 
+static void build_elem_hash(const umber_record *record, uint32_t elem_count, uint16_t hash[ELEM_HASH_CAP]) {
+    memset(hash, 0, ELEM_HASH_CAP * sizeof *hash);
+    for (uint32_t e = 0; e < elem_count; e++) {
+        uint32_t idx = overflow_hash(record->elements[e].element) & (ELEM_HASH_CAP - 1u);
+        while (hash[idx] != 0u) {
+            idx = (idx + 1u) & (ELEM_HASH_CAP - 1u);
+        }
+        hash[idx] = (uint16_t)(e + 1u);
+    }
+}
+
 static void credit_passes(umber *g, umber_record *record) {
-    overflow_set *ov = record->core_id == g->id ? overflow_for_frame(g, record->frame) : NULL;
-    for (uint32_t e = 0; e < record->element_count; e++) {
+    if (!(record->recorded & UMBER_RECORD_ELEMENTS)) {
+        return;
+    }
+    uint32_t elem_count = record->element_count <= UMBER_MAX_ELEMENTS ? record->element_count : UMBER_MAX_ELEMENTS;
+    for (uint32_t e = 0; e < elem_count; e++) {
         record->elements[e].gpu_ns = 0;
+    }
+    bool has_pass_elem = false;
+    for (uint32_t p = 0; p < record->pass_count; p++) {
+        if (record->passes[p].element != 0) {
+            has_pass_elem = true;
+            break;
+        }
+    }
+    if (!has_pass_elem) {
+        return;
+    }
+    overflow_set *ov = record->core_id == g->id ? overflow_for_frame(g, record->frame) : NULL;
+    uint16_t local_hash[ELEM_HASH_CAP];
+    bool local_used = false;
+    bool reuse_core = g->elem_hash_frame_valid && record->core_id == g->id && record->frame == g->elem_hash_frame &&
+                      elem_count == g->elem_hash_count;
+    uint16_t *hash = g->elem_hash;
+    bool *hash_used = &g->elem_hash_used;
+    if (!reuse_core) {
+        build_elem_hash(record, elem_count, local_hash);
+        hash = local_hash;
+        hash_used = &local_used;
     }
     for (uint32_t p = 0; p < record->pass_count; p++) {
         if (record->passes[p].element == 0) {
             continue;
         }
-        umber_element_cost *c = cost_of(record, ov, record->passes[p].element);
+        umber_element_cost *c = cost_of_hashed(record, ov, hash, hash_used, record->passes[p].element);
         if (c != NULL) {
             c->gpu_ns += record->passes[p].gpu_ns;
         }
+    }
+    if (reuse_core) {
+        g->elem_hash_count = record->element_count;
     }
 }
 

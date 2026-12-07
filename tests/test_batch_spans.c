@@ -24,6 +24,8 @@ typedef struct rec_backend {
     uint32_t op_cap;
     uint32_t material_count;
     bool has_materials;
+    umber_pass_time inject_passes[UMBER_MAX_PASSES];
+    uint32_t inject_pass_count;
 } rec_backend;
 
 typedef struct rec_target {
@@ -154,9 +156,12 @@ static int mock_ready(umber_target *t) {
     return 1;
 }
 
-static int mock_finish(umber_backend *b, umber_record *rec) {
-    (void)b;
-    (void)rec;
+static int mock_finish(umber_backend *base, umber_record *rec) {
+    rec_backend *b = (rec_backend *)base;
+    if (b->inject_pass_count > 0 && (rec->recorded & UMBER_RECORD_PASSES) != 0) {
+        rec->pass_count = b->inject_pass_count;
+        memcpy(rec->passes, b->inject_passes, (size_t)b->inject_pass_count * sizeof *rec->passes);
+    }
     return 1;
 }
 
@@ -1012,6 +1017,107 @@ static void test_span_attribution_and_diagnostics(const char *font_path) {
     puts("test_span_attribution_and_diagnostics OK");
 }
 
+static void test_element_record_hash_scaling_and_passes(void) {
+    rec_backend *b = open_mock_backend();
+    char why[256] = "";
+    umber *g = umber_open(&b->base, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&b->base, 512, 512, why, sizeof why);
+    umber_record *rec1 = calloc(1, sizeof *rec1);
+    umber_record *rec2 = calloc(1, sizeof *rec2);
+    assert(g != NULL && t != NULL && rec1 != NULL && rec2 != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES);
+
+    /* 4,000 commands across 640 distinct element IDs (including 0 and hash-colliding IDs > 512 overflow). */
+    enum { DISTINCT = 640, CMD_COUNT = 4000 };
+    uint32_t ids[DISTINCT];
+    ids[0] = 0u;
+    for (uint32_t i = 1; i < DISTINCT; i++) {
+        ids[i] = 1000u + i * 1024u + (i & 7u);
+    }
+    umber_command *cmds = calloc(CMD_COUNT, sizeof *cmds);
+    assert(cmds != NULL);
+    uint32_t exp_cmds[UMBER_MAX_ELEMENTS] = {0};
+    for (uint32_t k = 0; k < CMD_COUNT; k++) {
+        uint32_t slot = k < DISTINCT ? k : (k * 37u) % DISTINCT;
+        uint32_t eid = ids[slot];
+        cmds[k] = (umber_command){
+            .kind = UMBER_FILL,
+            .element = eid,
+            .x = (float)((k % 128u) * 3u),
+            .y = (float)(((k / 128u) % 64u) * 6u),
+            .w = 2.0f,
+            .h = 4.0f,
+            .colour = RGBA(40 + (k & 127), 80, 160, 200),
+        };
+        if (slot < UMBER_MAX_ELEMENTS) {
+            exp_cmds[slot]++;
+        }
+    }
+    umber_frame fr1 = {.commands = cmds, .count = CMD_COUNT, .clear = RGBA(10, 10, 10, 255)};
+    assert(umber_draw(g, t, &fr1, rec1) == 1);
+    assert(rec1->element_count == UMBER_MAX_ELEMENTS);
+    assert((rec1->flags & UMBER_RECORD_ELEMENTS_OVERFLOW) != 0);
+    for (uint32_t i = 0; i < UMBER_MAX_ELEMENTS; i++) {
+        assert(rec1->elements[i].element == ids[i]);
+        assert(rec1->elements[i].commands == exp_cmds[i]);
+        assert(rec1->elements[i].instances == exp_cmds[i]);
+        assert(rec1->elements[i].pixels == (uint64_t)exp_cmds[i] * 24u);
+    }
+    const uint32_t *ov_ids = NULL;
+    uint32_t ov_count = 0;
+    assert(umber_overflow_elements(g, rec1, &ov_ids, &ov_count) == 1);
+    assert(ov_count == DISTINCT - UMBER_MAX_ELEMENTS);
+    for (uint32_t i = 0; i < ov_count; i++) {
+        assert(ov_ids[i] == ids[UMBER_MAX_ELEMENTS + i]);
+    }
+
+    /* Draw frame 2 before finishing frame 1 so rec1 exercises credit_passes's pipelined local_hash path
+     * and rec2 exercises credit_passes's core elem_hash reuse path (including pass-only element insertion). */
+    umber_command fr2_cmds[3] = {
+        {.kind = UMBER_FILL, .element = 42, .x = 0, .y = 0, .w = 10, .h = 10, .colour = RGBA(20, 30, 40, 255)},
+        {.kind = UMBER_FILL, .element = 99, .x = 20, .y = 0, .w = 10, .h = 10, .colour = RGBA(50, 60, 70, 255)},
+        {.kind = UMBER_FILL, .element = 42, .x = 40, .y = 0, .w = 10, .h = 10, .colour = RGBA(80, 90, 100, 255)},
+    };
+    umber_frame fr2 = {.commands = fr2_cmds, .count = 3, .clear = RGBA(0, 0, 0, 255)};
+    assert(umber_draw(g, t, &fr2, rec2) == 1);
+    assert(rec2->element_count == 2 && rec2->elements[0].element == 42 && rec2->elements[1].element == 99);
+
+    b->inject_pass_count = UMBER_MAX_PASSES;
+    uint64_t exp_gpu[UMBER_MAX_ELEMENTS] = {0};
+    for (uint32_t p = 0; p < UMBER_MAX_PASSES; p++) {
+        uint32_t slot = (p * 13u) % (UMBER_MAX_ELEMENTS - 1u) + 1u; /* non-zero element IDs */
+        uint64_t ns = 1000ull + p * 17ull;
+        b->inject_passes[p] = (umber_pass_time){.element = ids[slot], .gpu_ns = ns};
+        exp_gpu[slot] += ns;
+    }
+    assert(umber_finish(g, rec1) == 1);
+    for (uint32_t i = 0; i < UMBER_MAX_ELEMENTS; i++) {
+        assert(rec1->elements[i].element == ids[i]);
+        assert(rec1->elements[i].gpu_ns == exp_gpu[i]);
+    }
+
+    b->inject_pass_count = 3;
+    b->inject_passes[0] = (umber_pass_time){.element = 99, .gpu_ns = 300};
+    b->inject_passes[1] = (umber_pass_time){.element = 42, .gpu_ns = 700};
+    b->inject_passes[2] = (umber_pass_time){.element = 777, .gpu_ns = 500};
+    assert(umber_finish(g, rec2) == 1);
+    assert(rec2->element_count == 3);
+    assert(rec2->elements[0].element == 42 && rec2->elements[0].gpu_ns == 700);
+    assert(rec2->elements[1].element == 99 && rec2->elements[1].gpu_ns == 300);
+    assert(rec2->elements[2].element == 777 && rec2->elements[2].gpu_ns == 500);
+    b->inject_pass_count = 0;
+
+    free(cmds);
+    umber_forget_record(g, rec1);
+    umber_forget_record(g, rec2);
+    free(rec1);
+    free(rec2);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&b->base);
+    puts("test_element_record_hash_scaling_and_passes OK");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s FONT.ttf\n", argv[0]);
@@ -1020,6 +1126,7 @@ int main(int argc, char **argv) {
     test_bitset_batch_parity();
     test_lens_event_cursor_parity();
     test_span_attribution_and_diagnostics(argv[1]);
+    test_element_record_hash_scaling_and_passes();
     puts("test_batch_spans OK");
     return 0;
 }

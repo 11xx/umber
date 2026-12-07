@@ -13,7 +13,7 @@
 enum {
     PAGE = 16,
     UNIFORM_STRIDE = 256,
-    FRAME_UNIFORM_BYTES = 80,
+    FRAME_UNIFORM_BYTES = 208,
     LENS_BASE = UMBER_IMAGES + 1,
     TAKE_PASSES = 3,
     TIMED_PASSES = 4 * UMBER_MAX_LENSES + 1,
@@ -28,6 +28,7 @@ typedef struct uniform {
     uint32_t first;
     uint32_t lens_base;
     uint32_t pages[PAGE];
+    float page_extents[PAGE * 2];
     uint8_t pad[UNIFORM_STRIDE - FRAME_UNIFORM_BYTES];
 } uniform;
 
@@ -78,10 +79,13 @@ typedef struct frame_args {
     uint32_t material_count;
     const umber_gpu_studio *studio;
     uint32_t has_materials;
+    const int32_t *dirty_rects;
+    uint32_t dirty_count;
 } frame_args;
 
 /* Verified mechanically against web/umber-webgpu.mjs LAYOUT by scripts/check-style.py. */
 _Static_assert(sizeof(uniform) == UNIFORM_STRIDE, "uniform stride");
+_Static_assert(offsetof(uniform, page_extents) == 80, "uniform.page_extents");
 _Static_assert(sizeof(draw) == 76, "draw size");
 _Static_assert(sizeof(take) == 24, "take size");
 _Static_assert(sizeof(lens_pass) == 32, "lens_pass size");
@@ -121,6 +125,8 @@ _Static_assert(offsetof(frame_args, materials) == 124, "frame_args.materials");
 _Static_assert(offsetof(frame_args, material_count) == 128, "frame_args.material_count");
 _Static_assert(offsetof(frame_args, studio) == 132, "frame_args.studio");
 _Static_assert(offsetof(frame_args, has_materials) == 136, "frame_args.has_materials");
+_Static_assert(offsetof(frame_args, dirty_rects) == 140, "frame_args.dirty_rects");
+_Static_assert(offsetof(frame_args, dirty_count) == 144, "frame_args.dirty_count");
 _Static_assert(sizeof(void *) == 4, "wasm32 pointer size");
 
 IMPORT(open) int wg_open(char *why, size_t why_size, char *described, size_t described_size);
@@ -604,6 +610,8 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         .material_count = plan->material_count,
         .studio = &plan->studio,
         .has_materials = plan->has_materials ? 1u : 0u,
+        .dirty_rects = plan->atlas_dirty_count > 0 ? &plan->atlas_dirty_rects[0][0] : NULL,
+        .dirty_count = plan->atlas_dirty_count,
     };
     memcpy(a.clear, plan->clear, sizeof a.clear);
     memcpy(a.dirty, plan->atlas_dirty, sizeof a.dirty);
@@ -619,8 +627,16 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         t->capture = false;
     }
     uint64_t instance_bytes = (uint64_t)plan->instance_count * sizeof(umber_instance);
-    uint64_t glyph_bytes =
-        plan->atlas_dirty[2] > 0 ? (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3] : 0;
+    uint64_t glyph_bytes = 0;
+    if (plan->atlas_dirty_count > 0) {
+        for (uint32_t di = 0; di < plan->atlas_dirty_count && di < UMBER_ATLAS_DIRTY_MAX; di++) {
+            if (plan->atlas_dirty_rects[di][2] > 0 && plan->atlas_dirty_rects[di][3] > 0) {
+                glyph_bytes += (uint64_t)plan->atlas_dirty_rects[di][2] * (uint64_t)plan->atlas_dirty_rects[di][3];
+            }
+        }
+    } else if (plan->atlas_dirty[2] > 0 && plan->atlas_dirty[3] > 0) {
+        glyph_bytes = (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3];
+    }
     uint64_t material_bytes =
         plan->has_materials ? (uint64_t)plan->material_count * sizeof(umber_gpu_material) + sizeof(umber_gpu_studio)
                             : 0;

@@ -360,6 +360,14 @@ typedef struct target {
     char described[512];
 } target;
 
+typedef struct buffer_stamp {
+    uint64_t h0;
+    uint64_t h1;
+    VkDeviceSize bytes;
+    VkBuffer buffer;
+    bool valid;
+} buffer_stamp;
+
 typedef struct slot {
     int lane;
     VkCommandPool pool;
@@ -382,11 +390,14 @@ typedef struct slot {
     uint32_t lens_capacity;
     buffer instances;
     VkBuffer instances_bound;
+    buffer_stamp instances_stamp;
     buffer materials;
     VkBuffer materials_bound;
     VkDeviceSize materials_bound_range;
+    buffer_stamp materials_stamp;
     buffer studio;
     VkBuffer studio_bound;
+    buffer_stamp studio_stamp;
     buffer staging;
     VkQueryPool queries;
     uint32_t query_count;
@@ -5732,17 +5743,35 @@ static int take(vk *v, lane *l) {
     return s;
 }
 
-static bool names(const umber_plan *plan, uint32_t ref) {
+enum { IMAGE_REF_WORDS = (UMBER_IMAGES + 64) / 64 };
+
+typedef struct image_ref_set {
+    uint64_t bits[IMAGE_REF_WORDS];
+    bool built;
+} image_ref_set;
+
+static void build_image_refs(const umber_plan *plan, image_ref_set *set) {
+    if (set->built) {
+        return;
+    }
+    memset(set->bits, 0, sizeof set->bits);
     for (uint32_t i = 0; i < plan->instance_count; i++) {
-        if (plan->instances[i].meta[0] == UMBER_I_IMAGE && plan->instances[i].meta[1] == ref) {
-            return true;
+        const umber_instance *in = &plan->instances[i];
+        uint32_t ref = in->meta[1];
+        if (in->meta[0] == UMBER_I_IMAGE && ref <= UMBER_IMAGES) {
+            set->bits[ref >> 6] |= UINT64_C(1) << (ref & 63u);
         }
     }
-    return false;
+    set->built = true;
+}
+
+static bool image_ref_has(const image_ref_set *set, uint32_t ref) {
+    return ref <= UMBER_IMAGES && (set->bits[ref >> 6] & (UINT64_C(1) << (ref & 63u))) != 0;
 }
 
 /* Takes pending uploads for LANE into *TAKEN and *COUNT; returns false on host OOM. */
-static bool carry(vk *v, int lane_number, const umber_plan *plan, pending **taken, uint32_t *count) {
+static bool carry(vk *v, int lane_number, const umber_plan *plan, image_ref_set *refs, pending **taken,
+                  uint32_t *count) {
     *taken = NULL;
     *count = 0;
     if (lane_number == FRONT) {
@@ -5753,9 +5782,13 @@ static bool carry(vk *v, int lane_number, const umber_plan *plan, pending **take
         v->pending_capacity = 0;
         return true;
     }
+    if (v->pending_count == 0) {
+        return true;
+    }
+    build_image_refs(plan, refs);
     uint32_t n = 0;
     for (uint32_t i = 0; i < v->pending_count; i++) {
-        n += names(plan, v->pending[i].slot);
+        n += image_ref_has(refs, v->pending[i].slot);
     }
     if (n == 0) {
         return true;
@@ -5766,7 +5799,7 @@ static bool carry(vk *v, int lane_number, const umber_plan *plan, pending **take
         return false;
     }
     for (uint32_t i = 0; i < v->pending_count;) {
-        if (!names(plan, v->pending[i].slot)) {
+        if (!image_ref_has(refs, v->pending[i].slot)) {
             i++;
             continue;
         }
@@ -5776,20 +5809,25 @@ static bool carry(vk *v, int lane_number, const umber_plan *plan, pending **take
     return true;
 }
 
-static uint64_t waits_for_back(vk *v, const umber_plan *plan) {
+static uint64_t waits_for_back(vk *v, const umber_plan *plan, image_ref_set *refs) {
     uint64_t after = 0;
     uint64_t done = v->lanes[BACKGROUND].completed;
     if (v->taken_back_latest <= done) {
         return 0;
     }
-    for (uint32_t i = 0; i < plan->instance_count; i++) {
-        const umber_instance *in = &plan->instances[i];
-        if (in->meta[0] != UMBER_I_IMAGE || in->meta[1] > UMBER_IMAGES) {
-            continue;
-        }
-        uint64_t taken = v->taken_back[in->meta[1]];
-        if (taken > done && taken > after) {
-            after = taken;
+    build_image_refs(plan, refs);
+    for (uint32_t w = 0; w < IMAGE_REF_WORDS; w++) {
+        uint64_t word = refs->bits[w];
+        while (word != 0) {
+            uint32_t bit = umber_base_ctz64(word);
+            uint32_t ref = (w << 6) | bit;
+            word &= word - 1u;
+            if (ref <= UMBER_IMAGES) {
+                uint64_t taken = v->taken_back[ref];
+                if (taken > done && taken > after) {
+                    after = taken;
+                }
+            }
         }
     }
     return after;
@@ -5893,6 +5931,61 @@ static bool fit_readback(vk *v, target *t, bool capture_presented) {
     return !v->abandoned_device && fit_buffer(v, &t->readback, read_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 }
 
+typedef struct buf_fp {
+    uint64_t h0;
+    uint64_t h1;
+} buf_fp;
+
+static uint64_t mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static buf_fp fingerprint_bytes(const void *data, size_t bytes) {
+    const uint8_t *p = data;
+    uint64_t a = UINT64_C(0x243f6a8885a308d3) ^ (uint64_t)bytes;
+    uint64_t b = UINT64_C(0x13198a2e03707344) ^ ((uint64_t)bytes * UINT64_C(0x9e3779b97f4a7c15));
+    size_t i = 0;
+    for (; i + 16 <= bytes; i += 16) {
+        uint64_t w0 = 0, w1 = 0;
+        memcpy(&w0, p + i, 8);
+        memcpy(&w1, p + i + 8, 8);
+        a = (a ^ w0) * UINT64_C(0x9e3779b97f4a7c15);
+        a = (a << 27) | (a >> 37);
+        a += b;
+        b = (b ^ w1) * UINT64_C(0xbf58476d1ce4e5b9);
+        b = (b << 31) | (b >> 33);
+        b += a;
+    }
+    if (i < bytes) {
+        uint8_t tail[16] = {0};
+        size_t rem = bytes - i;
+        for (size_t k = 0; k < rem && k < sizeof tail; k++) {
+            tail[k] = p[i + k];
+        }
+        uint64_t t0 = 0, t1 = 0;
+        memcpy(&t0, tail, 8);
+        memcpy(&t1, tail + 8, 8);
+        a = (a ^ t0) * UINT64_C(0x9e3779b97f4a7c15);
+        b = (b ^ t1) * UINT64_C(0xbf58476d1ce4e5b9);
+    }
+    uint64_t h0 = mix64(a ^ (b >> 17));
+    uint64_t h1 = mix64(b ^ (a >> 23) ^ UINT64_C(0xa0761d6478bd642f));
+    return (buf_fp){h0, h1};
+}
+
+static bool stamp_matches(const buffer_stamp *st, VkBuffer buf, VkDeviceSize bytes, buf_fp fp) {
+    return st->valid && buf != VK_NULL_HANDLE && st->buffer == buf && st->bytes == bytes && st->h0 == fp.h0 &&
+           st->h1 == fp.h1;
+}
+
+static void stamp_set(buffer_stamp *st, VkBuffer buf, VkDeviceSize bytes, buf_fp fp) {
+    *st = (buffer_stamp){.h0 = fp.h0, .h1 = fp.h1, .bytes = bytes, .buffer = buf, .valid = buf != VK_NULL_HANDLE};
+}
+
 static bool prepare_material_uploads(vk *v, slot *r, const umber_plan *plan, VkDeviceSize *mbytes_out) {
     if (!plan->has_materials) {
         *mbytes_out = 0;
@@ -5908,18 +6001,33 @@ static bool prepare_material_uploads(vk *v, slot *r, const umber_plan *plan, VkD
     if (r->materials.size < alloc_m) {
         r->materials_bound = VK_NULL_HANDLE;
         r->materials_bound_range = 0;
+        r->materials_stamp.valid = false;
     }
     if (r->studio.size < sbytes) {
         r->studio_bound = VK_NULL_HANDLE;
+        r->studio_stamp.valid = false;
     }
     if (!fit_buffer(v, &r->materials, alloc_m, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
         !fit_buffer(v, &r->studio, sbytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
         return false;
     }
-    if (mbytes > 0) {
+    buf_fp mat_fp = mbytes > 0 ? fingerprint_bytes(plan->materials, (size_t)mbytes) : (buf_fp){0, 0};
+    buf_fp studio_fp = fingerprint_bytes(&plan->studio, (size_t)sbytes);
+    bool mat_same = mbytes == 0 || stamp_matches(&r->materials_stamp, r->materials.buffer, mbytes, mat_fp);
+    bool studio_same = stamp_matches(&r->studio_stamp, r->studio.buffer, sbytes, studio_fp);
+    VkDeviceSize uploaded = 0;
+    if (!mat_same) {
         memcpy(r->materials.mapped, plan->materials, mbytes);
+        stamp_set(&r->materials_stamp, r->materials.buffer, mbytes, mat_fp);
+        uploaded += mbytes;
+        memcpy(r->studio.mapped, &plan->studio, sbytes);
+        stamp_set(&r->studio_stamp, r->studio.buffer, sbytes, studio_fp);
+        uploaded += sbytes;
+    } else if (!studio_same) {
+        memcpy(r->studio.mapped, &plan->studio, sbytes);
+        stamp_set(&r->studio_stamp, r->studio.buffer, sbytes, studio_fp);
+        uploaded += sbytes;
     }
-    memcpy(r->studio.mapped, &plan->studio, sbytes);
     VkDeviceSize bound_range =
         v->max_storage_range > 0 && r->materials.size > v->max_storage_range ? v->max_storage_range : r->materials.size;
     if (r->materials_bound != r->materials.buffer || r->materials_bound_range != bound_range ||
@@ -5937,22 +6045,95 @@ static bool prepare_material_uploads(vk *v, slot *r, const umber_plan *plan, VkD
         r->materials_bound_range = bound_range;
         r->studio_bound = r->studio.buffer;
     }
-    *mbytes_out = mbytes + sbytes;
+    *mbytes_out = uploaded;
     return true;
 }
 
-static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan, bool back, bool *atlas_whole_out,
-                                  int32_t dirty_out[4], VkDeviceSize *ibytes_out, VkDeviceSize *abytes_out,
-                                  VkDeviceSize *mbytes_out) {
+typedef struct atlas_upload {
+    int32_t rects[UMBER_ATLAS_DIRTY_MAX][4];
+    VkDeviceSize offsets[UMBER_ATLAS_DIRTY_MAX];
+    uint32_t count;
+    bool whole;
+} atlas_upload;
+
+static bool collect_atlas_dirty(vk *v, const umber_plan *plan, bool back, atlas_upload *out, VkDeviceSize *abytes_out,
+                                VkDeviceSize *staging_out) {
+    memset(out, 0, sizeof *out);
+    *abytes_out = 0;
+    *staging_out = 0;
+    if (!back && v->atlas_whole && plan->atlas != NULL) {
+        out->whole = true;
+        out->count = 1;
+        out->rects[0][2] = UMBER_ATLAS_SIDE;
+        out->rects[0][3] = UMBER_ATLAS_SIDE;
+        out->offsets[0] = 0;
+        VkDeviceSize full = (VkDeviceSize)UMBER_ATLAS_SIDE * (VkDeviceSize)UMBER_ATLAS_SIDE;
+        *abytes_out = full;
+        *staging_out = full;
+        return true;
+    }
+    uint32_t src_count = plan->atlas_dirty_count;
+    const int32_t (*src_rects)[4] = plan->atlas_dirty_rects;
+    if (src_count == 0 && (plan->atlas_dirty[2] != 0 || plan->atlas_dirty[3] != 0)) {
+        src_count = 1;
+        src_rects = &plan->atlas_dirty;
+    }
+    if (src_count > UMBER_ATLAS_DIRTY_MAX) {
+        src_count = UMBER_ATLAS_DIRTY_MAX;
+    }
+    VkDeviceSize abytes = 0;
+    VkDeviceSize staging = 0;
+    for (uint32_t i = 0; i < src_count; i++) {
+        int32_t x = src_rects[i][0], y = src_rects[i][1];
+        int32_t w = src_rects[i][2], h = src_rects[i][3];
+        if (w < 0 || h < 0) {
+            return starve(v, "a device buffer");
+        }
+        if (w == 0 || h == 0) {
+            continue;
+        }
+        uint64_t rbytes = 0, aligned = 0, next_staging = 0, next_abytes = 0;
+        if (!umber_base_mul_u64((uint64_t)w, (uint64_t)h, &rbytes) ||
+            !umber_base_add_u64((uint64_t)staging, 3u, &aligned)) {
+            return starve(v, "a device buffer");
+        }
+        aligned &= ~UINT64_C(3);
+        if (!umber_base_add_u64(aligned, rbytes, &next_staging) ||
+            !umber_base_add_u64((uint64_t)abytes, rbytes, &next_abytes)) {
+            return starve(v, "a device buffer");
+        }
+        uint32_t dst = out->count++;
+        out->rects[dst][0] = x;
+        out->rects[dst][1] = y;
+        out->rects[dst][2] = w;
+        out->rects[dst][3] = h;
+        out->offsets[dst] = (VkDeviceSize)aligned;
+        abytes = (VkDeviceSize)next_abytes;
+        staging = (VkDeviceSize)next_staging;
+    }
+    *abytes_out = abytes;
+    *staging_out = staging;
+    return true;
+}
+
+static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan, bool back, atlas_upload *atlas_up,
+                                  VkDeviceSize *ibytes_out, VkDeviceSize *abytes_out, VkDeviceSize *mbytes_out) {
     VkDeviceSize ibytes = (VkDeviceSize)plan->instance_count * sizeof(umber_instance);
     if (r->instances.size < ibytes + 1) {
         r->instances_bound = VK_NULL_HANDLE;
+        r->instances_stamp.valid = false;
     }
     if (!fit_buffer(v, &r->instances, ibytes + 1, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         return false;
     }
+    VkDeviceSize inst_uploaded = 0;
     if (ibytes != 0) {
-        memcpy(r->instances.mapped, plan->instances, ibytes);
+        buf_fp inst_fp = fingerprint_bytes(plan->instances, (size_t)ibytes);
+        if (!stamp_matches(&r->instances_stamp, r->instances.buffer, ibytes, inst_fp)) {
+            memcpy(r->instances.mapped, plan->instances, ibytes);
+            stamp_set(&r->instances_stamp, r->instances.buffer, ibytes, inst_fp);
+            inst_uploaded = ibytes;
+        }
     }
     if (r->instances_bound != r->instances.buffer) {
         VkDescriptorBufferInfo bi = {r->instances.buffer, 0, VK_WHOLE_SIZE};
@@ -5970,24 +6151,24 @@ static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan,
     if (!prepare_material_uploads(v, r, plan, mbytes_out)) {
         return false;
     }
-    bool atlas_whole = !back && v->atlas_whole && plan->atlas != NULL;
-    if (atlas_whole) {
-        dirty_out[0] = 0;
-        dirty_out[1] = 0;
-        dirty_out[2] = UMBER_ATLAS_SIDE;
-        dirty_out[3] = UMBER_ATLAS_SIDE;
-    } else {
-        memcpy(dirty_out, plan->atlas_dirty, 4 * sizeof *dirty_out);
+    VkDeviceSize abytes = 0;
+    VkDeviceSize staging_bytes = 0;
+    if (!collect_atlas_dirty(v, plan, back, atlas_up, &abytes, &staging_bytes)) {
+        return false;
     }
-    VkDeviceSize abytes = (VkDeviceSize)dirty_out[2] * dirty_out[3];
-    if (abytes > 0) {
-        if (!fit_buffer(v, &r->staging, abytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+    if (staging_bytes > 0) {
+        if (!fit_buffer(v, &r->staging, staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
             return false;
         }
-        for (int y = 0; y < dirty_out[3]; y++) {
-            memcpy((uint8_t *)r->staging.mapped + (size_t)y * (size_t)dirty_out[2],
-                   plan->atlas + (size_t)(dirty_out[1] + y) * UMBER_ATLAS_SIDE + (size_t)dirty_out[0],
-                   (size_t)dirty_out[2]);
+        if (plan->atlas != NULL) {
+            for (uint32_t k = 0; k < atlas_up->count; k++) {
+                const int32_t *d = atlas_up->rects[k];
+                uint8_t *dst = (uint8_t *)r->staging.mapped + atlas_up->offsets[k];
+                for (int y = 0; y < d[3]; y++) {
+                    memcpy(dst + (size_t)y * (size_t)d[2],
+                           plan->atlas + (size_t)(d[1] + y) * UMBER_ATLAS_SIDE + (size_t)d[0], (size_t)d[2]);
+                }
+            }
         }
     }
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
@@ -5996,8 +6177,7 @@ static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan,
             return false;
         }
     }
-    *atlas_whole_out = atlas_whole;
-    *ibytes_out = ibytes;
+    *ibytes_out = inst_uploaded;
     *abytes_out = abytes;
     return true;
 }
@@ -6020,7 +6200,7 @@ static uint32_t query_budget(const umber_plan *plan, bool passes, bool tail_pass
 }
 
 static void record_frame_uploads(vk *v, lane *l, slot *r, bool back, bool passes, uint32_t queries, pending *carried,
-                                 uint32_t carried_count, const int32_t d[4], VkDeviceSize abytes) {
+                                 uint32_t carried_count, const atlas_upload *atlas_up, VkDeviceSize abytes) {
     r->query_limit = queries;
     if (v->reset_queries) {
         v->reset_queries(v->device, r->queries, 0, queries);
@@ -6069,13 +6249,19 @@ static void record_frame_uploads(vk *v, lane *l, slot *r, bool back, bool passes
              first ? VK_ACCESS_2_TRANSFER_WRITE_BIT
                    : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
              VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VkBufferImageCopy c = {
-            .bufferRowLength = (uint32_t)d[2],
-            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .imageOffset = {d[0], d[1], 0},
-            .imageExtent = {(uint32_t)d[2], (uint32_t)d[3], 1},
-        };
-        vkCmdCopyBufferToImage(r->cmd, r->staging.buffer, atlas->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        VkBufferImageCopy copies[UMBER_ATLAS_DIRTY_MAX];
+        for (uint32_t k = 0; k < atlas_up->count; k++) {
+            const int32_t *d = atlas_up->rects[k];
+            copies[k] = (VkBufferImageCopy){
+                .bufferOffset = atlas_up->offsets[k],
+                .bufferRowLength = (uint32_t)d[2],
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .imageOffset = {d[0], d[1], 0},
+                .imageExtent = {(uint32_t)d[2], (uint32_t)d[3], 1},
+            };
+        }
+        vkCmdCopyBufferToImage(r->cmd, r->staging.buffer, atlas->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               atlas_up->count, copies);
         VkPipelineStageFlags2 written = VK_PIPELINE_STAGE_2_COPY_BIT | (first ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0);
         move(v, r->cmd, atlas, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, written, VK_ACCESS_2_TRANSFER_WRITE_BIT,
              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -6664,8 +6850,8 @@ static bool record_frame_present_and_capture(vk *v, target *t, slot *r, const um
     return check(v, vkEndCommandBuffer(r->cmd), "vkEndCommandBuffer");
 }
 
-static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_plan *plan, bool back, bool window,
-                         bool direct, uint32_t swap, bool atlas_whole, bool did_capture) {
+static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_plan *plan, image_ref_set *refs,
+                         bool back, bool window, bool direct, uint32_t swap, bool atlas_whole, bool did_capture) {
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = r->cmd};
     VkSemaphoreSubmitInfo waits[2];
     VkSemaphoreSubmitInfo signals[2];
@@ -6678,7 +6864,7 @@ static bool submit_frame(vk *v, lane *l, target *t, slot *r, int s, const umber_
             .stageMask = direct ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT,
         };
     }
-    uint64_t after = back ? v->lanes[FRONT].submitted : waits_for_back(v, plan);
+    uint64_t after = back ? v->lanes[FRONT].submitted : waits_for_back(v, plan, refs);
     if (after > 0) {
         waits[wait_count++] = (VkSemaphoreSubmitInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -6832,11 +7018,10 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     }
     slot *r = &v->slots[s];
     uint64_t t1 = now_ns();
-    bool capture_presented = t->capture_presented && window, atlas_whole = false;
-    int32_t d[4] = {0};
+    bool capture_presented = t->capture_presented && window;
+    atlas_upload atlas_up = {0};
     VkDeviceSize ibytes = 0, abytes = 0, mbytes = 0;
-    if (!prepare_frame_uploads(v, r, s, plan, back, &atlas_whole, d, &ibytes, &abytes, &mbytes) ||
-        !begin_frame_cmd(v, r)) {
+    if (!prepare_frame_uploads(v, r, s, plan, back, &atlas_up, &ibytes, &abytes, &mbytes) || !begin_frame_cmd(v, r)) {
         return 0;
     }
     uint32_t swap = 0;
@@ -6867,9 +7052,10 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     if (v->bindless) {
         refresh_slot(v, s);
     }
+    image_ref_set refs = {0};
     pending *carried = NULL;
     uint32_t carried_count = 0;
-    if (!carry(v, t->lane, plan, &carried, &carried_count)) {
+    if (!carry(v, t->lane, plan, &refs, &carried, &carried_count)) {
         return unsubmit(v, l, t, r, &undo, window, swap);
     }
     rec->instance_bytes = ibytes;
@@ -6882,14 +7068,14 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
          did_capture = false;
     record_frame_uploads(v, l, r, back, passes,
                          query_budget(plan, passes, (!direct && window) || t->capture || capture_presented), carried,
-                         carried_count, d, abytes);
+                         carried_count, &atlas_up, abytes);
     if (!record_frame_passes(v, t, r, s, plan, rec, passes, direct, swap) ||
         !record_frame_present_and_capture(v, t, r, plan, passes, window, direct, swap, capture_presented,
                                           &did_capture)) {
         return v->abandoned_device ? 0 : unsubmit(v, l, t, r, &undo, window, swap);
     }
     uint64_t t3 = now_ns();
-    if (!submit_frame(v, l, t, r, s, plan, back, window, direct, swap, atlas_whole, did_capture)) {
+    if (!submit_frame(v, l, t, r, s, plan, &refs, back, window, direct, swap, atlas_up.whole, did_capture)) {
         return v->lost ? 0 : unsubmit(v, l, t, r, &undo, window, swap);
     }
     t->base.submitted_width = t->w;
@@ -7130,7 +7316,8 @@ static bool redraw(vk *v, target *t) {
         }
         umber_plan plan = kept_plan_of(t);
         if (t->kept.draws_glyphs) {
-            plan.atlas = umber_atlas_pixels(&v->base, plan.atlas_dirty);
+            plan.atlas =
+                umber_atlas_pixels(&v->base, plan.atlas_dirty, plan.atlas_dirty_rects, &plan.atlas_dirty_count);
         }
         bool capture = t->capture;
         bool capture_presented = t->capture_presented;

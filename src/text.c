@@ -41,6 +41,7 @@ enum {
     TILE_COUNT,
     BOLD = 600,
     PAD = 1, /* clear pixels around each glyph in the atlas */
+    DIRTY_MERGE_OVERHEAD = 512,
 };
 
 static const uint64_t GOLDEN_64 = 0x9E3779B97F4A7C15ULL;
@@ -100,6 +101,8 @@ typedef struct shaped {
     double extent_left;
     double extent_right;
     float extent_ratio;
+    float min_y;
+    float max_y;
     uint32_t whole_family;
     int whole_weight;
     bool whole_valid;
@@ -110,6 +113,7 @@ typedef struct run_glyph {
     uint32_t id;
     float x, y;
     int16_t left, width;
+    int16_t top, height;
 } run_glyph;
 
 typedef struct run_gen {
@@ -130,6 +134,11 @@ typedef struct shaped_ref {
     run_gen *gen;
     shaped *entry;
 } shaped_ref;
+
+typedef struct placed_run {
+    sized *s;
+    shaped_ref ref;
+} placed_run;
 
 typedef struct measure_key {
     uint64_t generation;
@@ -196,7 +205,8 @@ struct umber_text {
     uint64_t atlas_generation;
     bool placing_frame, frame_full;
     int retry_tile; /* one-based, zero for none */
-    int32_t dirty[4]; /* x0, y0, x1, y1; x1 <= x0 for none */
+    int32_t dirty_rects[UMBER_ATLAS_DIRTY_MAX][4]; /* x0, y0, x1, y1 */
+    uint32_t dirty_count;
     run_gen run_nursery;
     run_gen run_hot[2];
     int hot_active;
@@ -206,6 +216,8 @@ struct umber_text {
     uint32_t measure_scratch[MEASURE_MAX_ENTRY_BREAKS];
     struct run *split;
     int split_capacity;
+    placed_run *place_runs;
+    int place_runs_capacity;
     hb_buffer_t *buffer;
     char error[256];
     bool measuring;
@@ -398,6 +410,7 @@ void umber_text_close(umber_text *t) {
     measure_gen_free(&t->measure_hot[0]);
     measure_gen_free(&t->measure_hot[1]);
     free(t->split);
+    free(t->place_runs);
     free(t);
 }
 
@@ -799,19 +812,29 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
     FT_GlyphSlot slot = s->ft->glyph;
     FT_Pos l = slot->bitmap_left;
     FT_Pos w = slot->bitmap.width;
-    if (l == 0 && w == 0 && slot->bitmap_top == 0 && slot->bitmap.rows == 0) {
-        l = slot->metrics.horiBearingX >> 6;
-        w = ((slot->metrics.horiBearingX + slot->metrics.width + 63) >> 6) - l;
+    FT_Pos top = slot->bitmap_top;
+    FT_Pos h = slot->bitmap.rows;
+    if (l == 0 && w == 0 && top == 0 && h == 0) {
+        l = (FT_Pos)floor((double)slot->metrics.horiBearingX / 64.0);
+        FT_Pos right = (FT_Pos)ceil((double)(slot->metrics.horiBearingX + slot->metrics.width) / 64.0);
+        w = right > l ? right - l : 0;
+        top = (FT_Pos)ceil((double)slot->metrics.horiBearingY / 64.0);
+        h = slot->metrics.height > 0 ? (FT_Pos)ceil((double)slot->metrics.height / 64.0) + 1 : 0;
     }
     float ratio = layout_scale(s);
     float left = roundf((float)l * ratio);
     float width = roundf((float)w * ratio) + s->bold;
-    if (!(left >= INT16_MIN && left <= INT16_MAX && width >= INT16_MIN && width <= INT16_MAX)) {
+    float top_s = roundf((float)top * ratio);
+    float height_s = roundf((float)h * ratio);
+    if (!(left >= INT16_MIN && left <= INT16_MAX && width >= INT16_MIN && width <= INT16_MAX && top_s >= INT16_MIN &&
+          top_s <= INT16_MAX && height_s >= 0 && height_s <= INT16_MAX)) {
         snprintf(t->error, sizeof t->error, "glyph ink exceeds the supported range");
         return false;
     }
     g->left = (int16_t)left;
     g->width = (int16_t)width;
+    g->top = (int16_t)top_s;
+    g->height = (int16_t)height_s;
     return true;
 }
 
@@ -1021,6 +1044,8 @@ static shaped_ref shape(umber_text *t, sized *s, const run *r) {
     float pen = 0;
     extent re = {0, 0};
     bool re_ok = !s->smooth;
+    float min_y = 0;
+    float max_y = 0;
     for (unsigned g = 0; g < n; g++) {
         run_glyph *rg = &gen->pool[gen->pool_used + g];
         *rg = (run_glyph){
@@ -1030,6 +1055,14 @@ static shaped_ref shape(umber_text *t, sized *s, const run *r) {
         };
         if (!ink_of(t, s, rg->id, rg)) {
             return (shaped_ref){NULL, NULL};
+        }
+        float y_top = rg->y - (float)rg->top;
+        float y_bot = y_top + (float)rg->height;
+        if (g == 0 || y_top < min_y) {
+            min_y = y_top;
+        }
+        if (g == 0 || y_bot > max_y) {
+            max_y = y_bot;
         }
         if (re_ok && !reach_values(&re, floorf(rg->x), rg->left, rg->width)) {
             re_ok = false;
@@ -1050,6 +1083,8 @@ static shaped_ref shape(umber_text *t, sized *s, const run *r) {
         .extent_left = re_ok ? re.left : 0,
         .extent_right = re_ok ? re.right : 0,
         .extent_ratio = re_ok ? 1.0f : 0.0f,
+        .min_y = min_y,
+        .max_y = max_y,
         .extent_valid = re_ok,
     };
     gen->key_used += r->length;
@@ -1064,26 +1099,106 @@ static shaped_ref shape(umber_text *t, sized *s, const run *r) {
     return (shaped_ref){gen, k};
 }
 
+static int64_t dirty_area(const int32_t r[4]) {
+    return (int64_t)(r[2] - r[0]) * (int64_t)(r[3] - r[1]);
+}
+
+static bool dirty_overlap(const int32_t a[4], const int32_t b[4]) {
+    return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+}
+
+static void dirty_union(const int32_t a[4], const int32_t b[4], int32_t out[4]) {
+    out[0] = a[0] < b[0] ? a[0] : b[0];
+    out[1] = a[1] < b[1] ? a[1] : b[1];
+    out[2] = a[2] > b[2] ? a[2] : b[2];
+    out[3] = a[3] > b[3] ? a[3] : b[3];
+}
+
+static int64_t dirty_waste(const int32_t a[4], const int32_t b[4], int32_t u[4]) {
+    dirty_union(a, b, u);
+    return dirty_area(u) - dirty_area(a) - dirty_area(b);
+}
+
+static void dirty_compact(umber_text *t) {
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        for (uint32_t i = 0; i < t->dirty_count && !merged; i++) {
+            for (uint32_t j = i + 1; j < t->dirty_count; j++) {
+                int32_t u[4];
+                int64_t waste = dirty_waste(t->dirty_rects[i], t->dirty_rects[j], u);
+                if (dirty_overlap(t->dirty_rects[i], t->dirty_rects[j]) || waste <= DIRTY_MERGE_OVERHEAD) {
+                    memcpy(t->dirty_rects[i], u, sizeof u);
+                    t->dirty_count--;
+                    if (j < t->dirty_count) {
+                        memcpy(t->dirty_rects[j], t->dirty_rects[t->dirty_count], sizeof u);
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void dirty_evict_merge(umber_text *t, const int32_t r[4]) {
+    uint32_t best_i = 0;
+    uint32_t best_j = UMBER_ATLAS_DIRTY_MAX;
+    int32_t best_u[4];
+    int64_t best_waste = INT64_MAX;
+    for (uint32_t i = 0; i < t->dirty_count; i++) {
+        int32_t u[4];
+        int64_t w = dirty_waste(t->dirty_rects[i], r, u);
+        if (w < best_waste) {
+            best_waste = w;
+            best_i = i;
+            best_j = UMBER_ATLAS_DIRTY_MAX;
+            memcpy(best_u, u, sizeof u);
+        }
+        for (uint32_t j = i + 1; j < t->dirty_count; j++) {
+            w = dirty_waste(t->dirty_rects[i], t->dirty_rects[j], u);
+            if (w < best_waste) {
+                best_waste = w;
+                best_i = i;
+                best_j = j;
+                memcpy(best_u, u, sizeof u);
+            }
+        }
+    }
+    memcpy(t->dirty_rects[best_i], best_u, sizeof best_u);
+    if (best_j < t->dirty_count) {
+        memcpy(t->dirty_rects[best_j], r, 4 * sizeof *r);
+    }
+    dirty_compact(t);
+}
+
 static void mark(umber_text *t, int x, int y, int w, int h) {
-    if (t->dirty[2] <= t->dirty[0]) {
-        t->dirty[0] = x;
-        t->dirty[1] = y;
-        t->dirty[2] = x + w;
-        t->dirty[3] = y + h;
+    if (w <= 0 || h <= 0) {
         return;
     }
-    if (x < t->dirty[0]) {
-        t->dirty[0] = x;
+    int32_t r[4] = {x, y, x + w, y + h};
+    int best = -1;
+    int32_t best_u[4];
+    int64_t best_waste = INT64_MAX;
+    for (uint32_t i = 0; i < t->dirty_count; i++) {
+        int32_t u[4];
+        int64_t waste = dirty_waste(t->dirty_rects[i], r, u);
+        if ((dirty_overlap(t->dirty_rects[i], r) || waste <= DIRTY_MERGE_OVERHEAD) && waste < best_waste) {
+            best_waste = waste;
+            best = (int)i;
+            memcpy(best_u, u, sizeof u);
+        }
     }
-    if (y < t->dirty[1]) {
-        t->dirty[1] = y;
+    if (best >= 0) {
+        memcpy(t->dirty_rects[best], best_u, sizeof best_u);
+        dirty_compact(t);
+        return;
     }
-    if (x + w > t->dirty[2]) {
-        t->dirty[2] = x + w;
+    if (t->dirty_count < UMBER_ATLAS_DIRTY_MAX) {
+        memcpy(t->dirty_rects[t->dirty_count++], r, sizeof r);
+        return;
     }
-    if (y + h > t->dirty[3]) {
-        t->dirty[3] = y + h;
-    }
+    dirty_evict_merge(t, r);
 }
 
 static uint32_t glyph_slot(uint64_t key) {
@@ -1916,16 +2031,53 @@ static umber_placed place_glyph(const glyph *g, float gx, float gy, float ratio,
     };
 }
 
-static bool place_run(umber_text *t, sized *s, shaped_ref ref, text_scale scale, float x, float baseline, float *pen,
-                      extent *e, umber_placed **out, int *capacity, int *placed) {
+static float glyph_margin(text_scale scale, const sized *s, float ratio) {
+    float rs = s->raster_scale > 1e-4f ? s->raster_scale : 1e-4f;
+    float pad_bound = scale.smooth ? (2.0f / rs + 2.0f) * ratio : 0.0f;
+    return 4.0f * ratio + pad_bound + 2.0f;
+}
+
+static bool run_clipped_out(const shaped *k, float ratio, float x, float baseline, double shift, float pen,
+                            const float clip[4], float margin) {
+    if (clip == NULL) {
+        return false;
+    }
+    if (clip[2] <= clip[0] || clip[3] <= clip[1] || k->count == 0) {
+        return true;
+    }
+    if (baseline + k->max_y * ratio + margin <= clip[1] || baseline + k->min_y * ratio - margin >= clip[3]) {
+        return true;
+    }
+    if (k->extent_valid && k->extent_ratio == ratio) {
+        float x0 = x + pen + (float)(k->extent_left + shift) - margin - 1.0f;
+        float x1 = x + pen + (float)(k->extent_right + shift) + margin + 1.0f;
+        if (x1 <= clip[0] || x0 >= clip[2]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool place_run(umber_text *t, sized *s, shaped_ref ref, text_scale scale, float x, float baseline, double shift,
+                      const float clip[4], float *pen, umber_placed **out, int *capacity, int *placed) {
     const shaped *k = ref.entry;
     float ratio = display_scale(scale, s);
+    float margin = clip != NULL ? glyph_margin(scale, s, ratio) : 0.0f;
+    if (run_clipped_out(k, ratio, x, baseline, shift, *pen, clip, margin)) {
+        *pen += k->advance * ratio;
+        return true;
+    }
     for (uint32_t gi = 0; gi < k->count; gi++) {
         const run_glyph *rg = &ref.gen->pool[k->first + gi];
         float pen_x = *pen + rg->x * ratio;
         float at = scale.smooth ? pen_x : floorf(pen_x);
-        if (!reach(t, e, at, rg->left * (double)ratio, rg->width * (double)ratio)) {
-            return false;
+        if (clip != NULL) {
+            float gx_est = x + (at + (float)rg->left * ratio) + (float)shift;
+            float gy_est = baseline + ((scale.smooth ? rg->y : roundf(rg->y)) - (float)rg->top) * ratio;
+            if (gx_est + (float)rg->width * ratio + margin <= clip[0] || gx_est - margin >= clip[2] ||
+                gy_est + (float)rg->height * ratio + margin <= clip[1] || gy_est - margin >= clip[3]) {
+                continue;
+            }
         }
         const glyph *g = glyph_of(t, s, rg->id);
         if (g == NULL && (t->error[0] != '\0' || t->retry_tile != 0)) {
@@ -1951,14 +2103,95 @@ static bool place_run(umber_text *t, sized *s, shaped_ref ref, text_scale scale,
         }
         float gx = x + (at + g->left * ratio);
         float gy = baseline + ((scale.smooth ? rg->y : roundf(rg->y)) - g->top) * ratio;
-        (*out)[(*placed)++] = place_glyph(g, gx, gy, ratio, scale.smooth);
+        umber_placed p = place_glyph(g, gx, gy, ratio, scale.smooth);
+        if (shift != 0) {
+            p.quad[0] += (float)shift;
+            p.quad[2] += (float)shift;
+        }
+        (*out)[(*placed)++] = p;
     }
     *pen += k->advance * ratio;
     return true;
 }
 
+static bool ensure_place_runs(umber_text *t, int n) {
+    if (n <= t->place_runs_capacity) {
+        return true;
+    }
+    uint32_t next = 0;
+    size_t bytes = 0;
+    if (!umber_base_grow_cap_u32((uint32_t)t->place_runs_capacity, (uint32_t)n, 64u, (uint32_t)INT_MAX, &next) ||
+        !umber_base_mul_size((size_t)next, sizeof *t->place_runs, &bytes)) {
+        snprintf(t->error, sizeof t->error, "no memory for placing a text's %d runs", n);
+        return false;
+    }
+    placed_run *grown = realloc(t->place_runs, bytes);
+    if (grown == NULL) {
+        snprintf(t->error, sizeof t->error, "no memory for placing a text's %d runs", n);
+        return false;
+    }
+    t->place_runs = grown;
+    t->place_runs_capacity = (int)next;
+    return true;
+}
+
+static bool place_multi_runs(umber_text *t, int n, int primary, sized *line, uint32_t family, int weight,
+                             text_scale scale, float x, float baseline, const float clip[4], bool pen_on_edge,
+                             umber_placed **out, int *capacity, int *placed, float *right) {
+    if (!ensure_place_runs(t, n)) {
+        return false;
+    }
+    const run *runs = t->split;
+    uint64_t epoch = t->stats.run_nursery_resets + t->stats.run_hot_rotations;
+    extent e = {0, 0};
+    float pen = 0;
+    for (int r = 0; r < n; r++) {
+        int fi = face_for(t, runs[r].family, weight);
+        sized *s = fi >= 0 ? (r == 0 && fi == primary ? line : sized_for(t, fi, scale.px, weight, scale.smooth)) : NULL;
+        if (s == NULL && t->error[0] != '\0') {
+            return false;
+        }
+        t->place_runs[r] = (placed_run){.s = s};
+        if (s == NULL) {
+            continue;
+        }
+        shaped_ref ref = shape(t, s, &runs[r]);
+        if (ref.entry == NULL || !extent_of_run(t, s, ref, scale, &pen, &e)) {
+            return false;
+        }
+        if (n == 1 && runs[0].family == (int)family && s == line) {
+            ref.entry->whole_family = family;
+            ref.entry->whole_weight = weight;
+            ref.entry->whole_valid = true;
+        }
+        t->place_runs[r].ref = ref;
+    }
+    if (!reach(t, &e, scale.smooth ? pen : floorf(pen), 0, 0)) {
+        return false;
+    }
+    double shift = pen_on_edge ? 0 : -e.left;
+    *right = x + (float)(e.right + shift);
+    if (clip != NULL && (clip[2] <= clip[0] || clip[3] <= clip[1])) {
+        return true;
+    }
+    bool refs_valid = (t->stats.run_nursery_resets + t->stats.run_hot_rotations) == epoch;
+    pen = 0;
+    for (int r = 0; r < n; r++) {
+        sized *s = t->place_runs[r].s;
+        if (s == NULL) {
+            continue;
+        }
+        shaped_ref ref = refs_valid ? t->place_runs[r].ref : shape(t, s, &runs[r]);
+        if (ref.entry == NULL || !place_run(t, s, ref, scale, x, baseline, shift, clip, &pen, out, capacity, placed)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int umber_text_place(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
-                     const float box[4], bool pen_on_edge, umber_placed **out, int *capacity, float *right) {
+                     const float box[4], const float clip[4], bool pen_on_edge, umber_placed **out, int *capacity,
+                     float *right) {
     if (t->error[0] != '\0') {
         return -1;
     }
@@ -1978,53 +2211,28 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
     if (!scale.smooth) {
         baseline = floorf(baseline + 0.5f);
     }
-    extent e = {0, 0};
-    float pen = 0;
     int placed = 0;
     shaped_ref whole =
         primary >= 0 ? find_whole_shaped(t, line->serial, text, length, family, weight) : (shaped_ref){NULL, NULL};
     if (whole.entry != NULL) {
-        if (!place_run(t, line, whole, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
+        extent e = {0, 0};
+        float pen = 0;
+        if (!extent_of_run(t, line, whole, scale, &pen, &e) || !reach(t, &e, scale.smooth ? pen : floorf(pen), 0, 0)) {
             return -1;
         }
-    } else {
-        int n = runs_of(t, text, length, family, weight);
-        if (n < 0) {
+        double shift = pen_on_edge ? 0 : -e.left;
+        *right = x + (float)(e.right + shift);
+        pen = 0;
+        if (!place_run(t, line, whole, scale, x, baseline, shift, clip, &pen, out, capacity, &placed)) {
             return -1;
         }
-        const run *runs = t->split;
-        for (int r = 0; r < n; r++) {
-            int fi = face_for(t, runs[r].family, weight);
-            sized *s =
-                fi >= 0 ? (r == 0 && fi == primary ? line : sized_for(t, fi, scale.px, weight, scale.smooth)) : NULL;
-            if (s == NULL && t->error[0] != '\0') {
-                return -1;
-            }
-            if (s == NULL) {
-                continue;
-            }
-            shaped_ref ref = shape(t, s, &runs[r]);
-            if (ref.entry == NULL || !place_run(t, s, ref, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
-                return -1;
-            }
-            if (n == 1 && runs[0].family == (int)family && s == line) {
-                ref.entry->whole_family = family;
-                ref.entry->whole_weight = weight;
-                ref.entry->whole_valid = true;
-            }
-        }
+        return placed;
     }
-    if (!reach(t, &e, scale.smooth ? pen : floorf(pen), 0, 0)) {
+    int n = runs_of(t, text, length, family, weight);
+    if (n < 0 || !place_multi_runs(t, n, primary, line, family, weight, scale, x, baseline, clip, pen_on_edge, out,
+                                   capacity, &placed, right)) {
         return -1;
     }
-    double shift = pen_on_edge ? 0 : -e.left;
-    if (shift != 0) {
-        for (int q = 0; q < placed; q++) {
-            (*out)[q].quad[0] += (float)shift;
-            (*out)[q].quad[2] += (float)shift;
-        }
-    }
-    *right = x + (float)(e.right + shift);
     return placed;
 }
 
@@ -2036,26 +2244,41 @@ uint64_t umber_text_atlas_generation(const umber_text *t) {
     return t->atlas_generation;
 }
 
-const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4]) {
-    if (t->dirty[2] > t->dirty[0]) {
-        dirty[0] = t->dirty[0];
-        dirty[1] = t->dirty[1];
-        dirty[2] = t->dirty[2] - t->dirty[0];
-        dirty[3] = t->dirty[3] - t->dirty[1];
-    } else {
-        dirty[0] = 0;
-        dirty[1] = 0;
-        dirty[2] = 0;
-        dirty[3] = 0;
+const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4], int32_t rects[UMBER_ATLAS_DIRTY_MAX][4],
+                                uint32_t *rect_count) {
+    if (rect_count != NULL) {
+        *rect_count = t->dirty_count;
+    }
+    int32_t bounds[4] = {0, 0, 0, 0};
+    for (uint32_t i = 0; i < t->dirty_count; i++) {
+        const int32_t *r = t->dirty_rects[i];
+        if (rects != NULL) {
+            rects[i][0] = r[0];
+            rects[i][1] = r[1];
+            rects[i][2] = r[2] - r[0];
+            rects[i][3] = r[3] - r[1];
+        }
+        if (i == 0) {
+            memcpy(bounds, r, sizeof bounds);
+        } else {
+            dirty_union(bounds, r, bounds);
+        }
+    }
+    if (dirty != NULL) {
+        if (t->dirty_count > 0) {
+            dirty[0] = bounds[0];
+            dirty[1] = bounds[1];
+            dirty[2] = bounds[2] - bounds[0];
+            dirty[3] = bounds[3] - bounds[1];
+        } else {
+            memset(dirty, 0, 4 * sizeof *dirty);
+        }
     }
     return t->atlas;
 }
 
 void umber_text_uploaded(umber_text *t) {
-    t->dirty[0] = 0;
-    t->dirty[1] = 0;
-    t->dirty[2] = 0;
-    t->dirty[3] = 0;
+    t->dirty_count = 0;
 }
 
 void umber_text_take(umber_text *t, umber_record *r) {

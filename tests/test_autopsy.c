@@ -4814,16 +4814,24 @@ static void test_material_bytes_json_and_vulkan(const char *font_path) {
         {.kind = UMBER_FILL, .element = 3, .x = 96, .y = 12, .w = 88, .h = 64, .colour = RGBA(40, 52, 74, 220)},
     };
     umber_capture_name names[3] = {{1, "bg"}, {2, "mat-opaque"}, {3, "mat-glass"}};
-    umber_frame fr = {
-        .commands = cmds,
-        .count = 4,
-        .clear = RGBA(10, 14, 22, 255),
-        .materials = mats,
-        .material_count = 2,
-        .placements = pls,
-        .placement_count = 2,
-        .studio = &studio,
-    };
+    umber_material mats_seq[3][2];
+    umber_frame frs[3];
+    for (int f = 0; f < 3; f++) {
+        mats_seq[f][0] = mats[0];
+        mats_seq[f][1] = mats[1];
+        mats_seq[f][0].metallic = 0.7f + 0.02f * (float)f;
+        mats_seq[f][1].metallic = 0.7f + 0.02f * (float)f;
+        frs[f] = (umber_frame){
+            .commands = cmds,
+            .count = 4,
+            .clear = RGBA(10, 14, 22, 255),
+            .materials = mats_seq[f],
+            .material_count = 2,
+            .placements = pls,
+            .placement_count = 2,
+            .studio = &studio,
+        };
+    }
     umber_face face = {.path = font_path, .weight = 400};
     umber_capture cap = {
         .width = 200,
@@ -4832,8 +4840,8 @@ static void test_material_bytes_json_and_vulkan(const char *font_path) {
         .face_count = 1,
         .names = names,
         .name_count = 3,
-        .frames = &fr,
-        .frame_count = 1,
+        .frames = frs,
+        .frame_count = 3,
     };
 
     /* 1. Full Vulkan autopsy: UMBER_MATERIAL primitive/element ablation + material_bytes accounting. */
@@ -4960,17 +4968,20 @@ static void test_material_bytes_json_and_vulkan(const char *font_path) {
         {.kind = UMBER_MATERIAL, .element = 10, .x = 12, .y = 12, .w = 64, .h = 48, .ref = 0},
         {.kind = UMBER_MATERIAL, .element = 20, .x = 96, .y = 12, .w = 64, .h = 48, .ref = 1},
     };
-    umber_frame rim_fr = {
-        .commands = rim_cmds,
-        .count = 2,
-        .clear = RGBA(10, 14, 22, 255),
-        .materials = mats,
-        .material_count = 2,
-        .placements = rim_pls,
-        .placement_count = 2,
-        .studio = &studio,
-    };
-    umber_capture rim_cap = {.width = 200, .height = 140, .frames = &rim_fr, .frame_count = 1};
+    umber_frame rim_frs[3];
+    for (int f = 0; f < 3; f++) {
+        rim_frs[f] = (umber_frame){
+            .commands = rim_cmds,
+            .count = 2,
+            .clear = RGBA(10, 14, 22, 255),
+            .materials = mats_seq[f],
+            .material_count = 2,
+            .placements = rim_pls,
+            .placement_count = 2,
+            .studio = &studio,
+        };
+    }
+    umber_capture rim_cap = {.width = 200, .height = 140, .frames = rim_frs, .frame_count = 3};
     umber_autopsy_options vk_base_opts = {
         .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_primitives = true, .no_elements = true};
     umber_autopsy_options vk_norim_opts = vk_base_opts;
@@ -5161,17 +5172,25 @@ static void test_optimizer_ablation_and_pixel_parity(const char *font_path) {
     cmds[n++] = (umber_command){
         .kind = UMBER_LENS, .element = 32, .x = 110, .y = 104, .w = 72, .h = 28, .radii = {8, 8, 8, 8}, .ref = 1};
 
-    umber_frame fr = {
-        .commands = cmds,
-        .count = n,
-        .lenses = lenses,
-        .lens_count = 2,
-        .clear = RGBA(12, 16, 24, 255),
-        .materials = mats,
-        .material_count = 2,
-        .placements = pls,
-        .placement_count = 2,
-    };
+    umber_material opt_mats_seq[3][2];
+    umber_frame opt_frs[3];
+    for (int f = 0; f < 3; f++) {
+        opt_mats_seq[f][0] = mats[0];
+        opt_mats_seq[f][1] = mats[1];
+        opt_mats_seq[f][0].base_colour[0] = 0.25f + 0.05f * (float)f;
+        opt_mats_seq[f][1].base_colour[0] = 0.75f - 0.05f * (float)f;
+        opt_frs[f] = (umber_frame){
+            .commands = cmds,
+            .count = n,
+            .lenses = lenses,
+            .lens_count = 2,
+            .clear = RGBA(12, 16, 24, 255),
+            .materials = opt_mats_seq[f],
+            .material_count = 2,
+            .placements = pls,
+            .placement_count = 2,
+        };
+    }
     umber_capture cap = {
         .width = 200,
         .height = 140,
@@ -5179,8 +5198,8 @@ static void test_optimizer_ablation_and_pixel_parity(const char *font_path) {
         .face_count = 1,
         .images = &img,
         .image_count = 1,
-        .frames = &fr,
-        .frame_count = 1,
+        .frames = opt_frs,
+        .frame_count = 3,
     };
 
     /* Unknown optimizer_disable bit must be rejected cleanly. */

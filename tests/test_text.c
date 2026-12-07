@@ -62,6 +62,9 @@ typedef struct mock_backend {
     float first_quad[4];
     float first_uv[4];
     uint32_t first_flags;
+    int32_t last_dirty_bounds[4];
+    int32_t last_dirty_rects[UMBER_ATLAS_DIRTY_MAX][4];
+    uint32_t last_dirty_count;
 } mock_backend;
 
 static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) { return 1; }
@@ -90,7 +93,21 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
         memcpy(m->first_uv, plan->instances[0].p1, sizeof m->first_uv);
         m->first_flags = plan->instances[0].meta[3];
     }
-    rec->glyph_bytes = (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3];
+    uint64_t gbytes = 0;
+    if (plan->atlas_dirty_count > 0) {
+        for (uint32_t di = 0; di < plan->atlas_dirty_count; di++) {
+            gbytes += (uint64_t)plan->atlas_dirty_rects[di][2] * (uint64_t)plan->atlas_dirty_rects[di][3];
+        }
+    } else {
+        gbytes = (uint64_t)plan->atlas_dirty[2] * (uint64_t)plan->atlas_dirty[3];
+    }
+    rec->glyph_bytes = gbytes;
+    memcpy(m->last_dirty_bounds, plan->atlas_dirty, sizeof m->last_dirty_bounds);
+    m->last_dirty_count = plan->atlas_dirty_count;
+    if (plan->atlas_dirty_count > 0) {
+        memcpy(m->last_dirty_rects, plan->atlas_dirty_rects,
+               (size_t)plan->atlas_dirty_count * sizeof m->last_dirty_rects[0]);
+    }
     m->last_ops = plan->op_count;
     m->last_takes = 0;
     for (uint32_t i = 0; i < plan->op_count; i++) {
@@ -1467,8 +1484,8 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
                 assert(extents_bitwise_equal(ext, hot_expected[i]));
             }
             if (hot_wraps[i] == 0.0f) {
-                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, false, &placed, &placed_cap,
-                                        &right) >= 0);
+                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, NULL, false, &placed,
+                                        &placed_cap, &right) >= 0);
             }
         }
         umber_text_end(t);
@@ -1490,8 +1507,8 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
                 assert(umber_text_measure(t, transient, (uint32_t)n, 16.0f, 400, 0, 150.0f, NULL, 0, &te));
                 assert(te.lines >= 2);
             } else {
-                assert(umber_text_place(t, transient, (uint32_t)n, 16.0f, 400, 0, box, false, &placed, &placed_cap,
-                                        &right) >= 0);
+                assert(umber_text_place(t, transient, (uint32_t)n, 16.0f, 400, 0, box, NULL, false, &placed,
+                                        &placed_cap, &right) >= 0);
             }
         }
 
@@ -1508,8 +1525,8 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
                 assert(memcmp(b, hot_breaks[i], (size_t)ext.breaks * sizeof *b) == 0);
             }
             if (hot_wraps[i] == 0.0f) {
-                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, false, &placed, &placed_cap,
-                                        &right) >= 0);
+                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, NULL, false, &placed,
+                                        &placed_cap, &right) >= 0);
             }
         }
         oneshot_hot_us[r] = monotonic_us() - t0;
@@ -1539,7 +1556,7 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
             assert(n > 0 && (size_t)n < sizeof transient);
             umber_extent te = {0};
             assert(umber_text_measure(t, transient, (uint32_t)n, 16.0f, 400, 0, 0.0f, NULL, 0, &te));
-            assert(umber_text_place(t, transient, (uint32_t)n, 16.0f, 400, 0, box, false, &placed, &placed_cap,
+            assert(umber_text_place(t, transient, (uint32_t)n, 16.0f, 400, 0, box, NULL, false, &placed, &placed_cap,
                                     &right) >= 0);
         }
 
@@ -1553,8 +1570,8 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
             assert(umber_text_measure(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, hot_wraps[i], b, 16, &ext));
             assert(extents_bitwise_equal(ext, hot_expected[i]));
             if (hot_wraps[i] == 0.0f) {
-                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, false, &placed, &placed_cap,
-                                        &right) >= 0);
+                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, NULL, false, &placed,
+                                        &placed_cap, &right) >= 0);
             }
         }
         rotate_hot_us[r] = monotonic_us() - t0;
@@ -1580,29 +1597,32 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
     uint32_t rsent_len = (uint32_t)strlen(rsent);
     float rsent_right = 0.0f, rsent_got_right = 0.0f;
     umber_text_begin(rt, true);
-    int rsent_n = umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, false, &placed, &placed_cap, &rsent_right);
+    int rsent_n =
+        umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, NULL, false, &placed, &placed_cap, &rsent_right);
     assert(rsent_n > 0);
-    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, false, &placed, &placed_cap, &rsent_got_right) ==
-           rsent_n);
+    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, NULL, false, &placed, &placed_cap,
+                            &rsent_got_right) == rsent_n);
     assert(rsent_got_right == rsent_right);
     for (int i = 0; i < 4095; i++) {
         char rkey[32];
         int n = snprintf(rkey, sizeof rkey, "rh-%04d", i);
-        assert(umber_text_place(rt, rkey, (uint32_t)n, 16.0f, 400, 0, box, false, &placed, &placed_cap, &right) > 0);
-        assert(umber_text_place(rt, rkey, (uint32_t)n, 16.0f, 400, 0, box, false, &placed, &placed_cap, &right) > 0);
+        assert(umber_text_place(rt, rkey, (uint32_t)n, 16.0f, 400, 0, box, NULL, false, &placed, &placed_cap, &right) >
+               0);
+        assert(umber_text_place(rt, rkey, (uint32_t)n, 16.0f, 400, 0, box, NULL, false, &placed, &placed_cap, &right) >
+               0);
     }
     umber_text_stats rst0, rst1;
     umber_text_stats_get(rt, &rst0);
     hb_shape_calls = 0;
-    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, false, &placed, &placed_cap, &rsent_got_right) ==
-           rsent_n);
+    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, NULL, false, &placed, &placed_cap,
+                            &rsent_got_right) == rsent_n);
     umber_text_stats_get(rt, &rst1);
     assert(hb_shape_calls == 0 && rsent_got_right == rsent_right);
     assert(rst1.run_hot_rotations == rst0.run_hot_rotations + 1);
     assert(rst1.run_evictions > rst0.run_evictions && rst1.run_cache_resets == 0);
     hb_shape_calls = 0;
-    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, false, &placed, &placed_cap, &rsent_got_right) ==
-           rsent_n);
+    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, NULL, false, &placed, &placed_cap,
+                            &rsent_got_right) == rsent_n);
     assert(hb_shape_calls == 0 && rsent_got_right == rsent_right);
     umber_text_end(rt);
     umber_text_close(rt);
@@ -1731,6 +1751,119 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
     umber_text_close(t);
 }
 
+static void test_sparse_atlas_dirty_and_clip_cull(const char *regular, const char *fallback) {
+    /* 1. Multi-rect sparse atlas dirty bounds: distant small tile (0,0) + large tile (y>=1024) in one frame. */
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face faces[2] = {{.path = regular, .family = 0, .weight = 400},
+                           {.path = fallback, .family = 1, .weight = 400}};
+    umber *g = umber_open(&mb.base, faces, 2, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 1200, 1200, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_recording(g, UMBER_RECORD_DIAGNOSTICS);
+
+    umber_command sparse_cmds[2] = {
+        {.kind = UMBER_TEXT, .x = 4, .y = 4, .w = 64, .h = 32, .colour = 0xffffffffu,
+         .text = "A", .length = 1, .p = {16.0f, 400.0f}},
+        {.kind = UMBER_TEXT, .x = 4, .y = 40, .w = 900, .h = 900, .colour = 0xffffffffu,
+         .text = "|", .length = 1, .p = {700.0f, 400.0f}},
+    };
+    umber_frame sparse_fr = {.commands = sparse_cmds, .count = 2};
+    assert(umber_draw(g, t, &sparse_fr, rec) == 1);
+    assert(mb.last_dirty_count == 2);
+    for (uint32_t i = 0; i < mb.last_dirty_count; i++) {
+        const int32_t *a = mb.last_dirty_rects[i];
+        assert(a[2] > 0 && a[3] > 0);
+        for (uint32_t j = i + 1; j < mb.last_dirty_count; j++) {
+            const int32_t *b = mb.last_dirty_rects[j];
+            assert(!(a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]));
+        }
+    }
+    uint64_t bbox_bytes = (uint64_t)mb.last_dirty_bounds[2] * (uint64_t)mb.last_dirty_bounds[3];
+    umber_diagnostics diag = {0};
+    assert(umber_frame_diagnostics(g, rec, &diag) == 1);
+    assert(diag.atlas_dirty_texels == rec->glyph_bytes);
+    assert(bbox_bytes > 100000u && rec->glyph_bytes * 2u < bbox_bytes);
+    printf("witness sparse_atlas_dirty: rects=%u multi_bytes=%llu bbox_bytes=%llu\n", mb.last_dirty_count,
+           (unsigned long long)rec->glyph_bytes, (unsigned long long)bbox_bytes);
+
+    /* Capacity stress: > UMBER_ATLAS_DIRTY_MAX distant shelf writes stay bounded and pairwise disjoint. */
+    umber_command cap_cmds[24];
+    const char *cap_glyphs[24] = {".", ",", ":", ";", "'", "`", "-", "_", "!", "|", "i", "l",
+                                  "I", "1", "j", "t", "r", "f", "c", "e", "o", "a", "s", "z"};
+    /* Warm wide glyphs first, then trigger distant shelf wraps in one frame to exceed UMBER_ATLAS_DIRTY_MAX. */
+    umber_command warm_cmd = {.kind = UMBER_TEXT, .x = 0, .y = 0, .w = 4000, .h = 200, .colour = 0xffffffffu,
+                              .text = "WWWWWWWWWWWWWWWWWWWW", .length = 20, .p = {110.0f, 400.0f}};
+    umber_frame warm_fr = {.commands = &warm_cmd, .count = 1};
+    assert(umber_draw(g, t, &warm_fr, rec) == 1);
+    for (int i = 0; i < 24; i++) {
+        cap_cmds[i] = (umber_command){
+            .kind = UMBER_TEXT, .x = 0, .y = 0, .w = 200, .h = 200, .colour = 0xffffffffu,
+            .text = cap_glyphs[i], .length = 1, .p = {(float)(80 + i * 2), 400.0f}};
+    }
+    umber_frame cap_fr = {.commands = cap_cmds, .count = 24};
+    assert(umber_draw(g, t, &cap_fr, rec) == 1);
+    assert(mb.last_dirty_count > 1 && mb.last_dirty_count <= UMBER_ATLAS_DIRTY_MAX);
+    for (uint32_t i = 0; i < mb.last_dirty_count; i++) {
+        const int32_t *a = mb.last_dirty_rects[i];
+        assert(a[2] > 0 && a[3] > 0);
+        for (uint32_t j = i + 1; j < mb.last_dirty_count; j++) {
+            const int32_t *b = mb.last_dirty_rects[j];
+            assert(!(a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]));
+        }
+    }
+
+    /* 2. Clip-before-rasterize invisible glyphs: 0 atlas misses/insertions while preserving measured extents. */
+    umber_target_close(t);
+    umber_close(g);
+    g = umber_open(&mb.base, faces, 2, why, sizeof why);
+    t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    int32_t clips[2][4] = {
+        {100, 100, 80, 32},
+        {100, 100, 0, 32},
+    };
+    const char *long_str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const char *short_str = "ab";
+    umber_command culled_cmds[6] = {
+        {.kind = UMBER_TEXT, .x = -300, .y = 100, .w = 10, .h = 32, .clip = 1, .colour = 0xffffffffu,
+         .text = long_str, .length = (uint32_t)strlen(long_str), .p = {16.0f, 400.0f}},
+        {.kind = UMBER_TEXT, .x = 400, .y = 100, .w = 400, .h = 32, .clip = 1, .colour = 0xffffffffu,
+         .text = short_str, .length = (uint32_t)strlen(short_str), .p = {17.5f, 400.0f, 1.0f}},
+        {.kind = UMBER_TEXT, .x = 100, .y = -80, .w = 300, .h = 32, .clip = 1, .colour = 0xffffffffu,
+         .text = "Hello\xe2\x80\xa3World", .length = 13, .p = {18.0f, 400.0f}},
+        {.kind = UMBER_TEXT, .x = 100, .y = 400, .w = 300, .h = 32, .clip = 1, .colour = 0xffffffffu,
+         .text = "pqrstuvwxyz", .length = 11, .p = {20.0f, 400.0f}},
+        {.kind = UMBER_TEXT, .x = 100, .y = 100, .w = 5, .h = 32, .clip = 2, .colour = 0xffffffffu,
+         .text = "EmptyClip", .length = 9, .p = {16.0f, 400.0f}},
+        {.kind = UMBER_TEXT, .x = 100, .y = 0, .w = 500, .h = 24, .clip = 1, .colour = 0xffffffffu,
+         .text = "FractionalAbove", .length = 15, .p = {14.25f, 400.0f}},
+    };
+    umber_frame culled_fr = {.commands = culled_cmds, .count = 6, .clips = &clips[0][0], .clip_count = 2};
+    assert(umber_draw(g, t, &culled_fr, rec) == 1);
+    assert(rec->atlas_misses == 0 && rec->atlas_hits == 0 && rec->glyph_bytes == 0);
+    assert(rec->glyphs_drawn == 0 && mb.last_instances == 0);
+    assert(rec->texts_past_box == 2);
+
+    /* Partially visible line: only glyphs near/inside clip rasterize; distant suffix stays unrasterized. */
+    const char *partial = "abcdeFGHIJKLMNOPQRSTUVWXYZ";
+    int32_t left_clip[4] = {0, 0, 26, 40};
+    umber_command part_cmd = {.kind = UMBER_TEXT, .x = 0, .y = 0, .w = 400, .h = 32, .clip = 1,
+                              .colour = 0xffffffffu, .text = partial, .length = (uint32_t)strlen(partial),
+                              .p = {16.0f, 400.0f}};
+    umber_frame part_fr = {.commands = &part_cmd, .count = 1, .clips = left_clip, .clip_count = 1};
+    assert(umber_draw(g, t, &part_fr, rec) == 1);
+    assert(rec->glyphs_drawn >= 2 && rec->glyphs_drawn <= 4);
+    assert(rec->atlas_misses >= rec->glyphs_drawn && rec->atlas_misses <= 6);
+    printf("witness clip_before_rasterize: offscreen_misses=0 partial_drawn=%u partial_misses=%u/%zu\n",
+           rec->glyphs_drawn, rec->atlas_misses, strlen(partial));
+
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -1750,6 +1883,7 @@ int main(int argc, char **argv) {
     test_run_keys(argv[1]);
     test_run_cache_fallback_weight(argv[1], argv[3]);
     test_measure_cache_parity_and_truncation(argv[1], argv[2], argv[3]);
+    test_sparse_atlas_dirty_and_clip_cull(argv[1], argv[3]);
     test_generational_cache_pressure_and_benchmark(argv[1], argv[3]);
     test_clear_fill_culling_linear();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");

@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -617,6 +618,9 @@ def main() -> int:
     check_symbol_hygiene()
     run([sys.executable, str(ROOT / "tests/test_pinned.py")])
     run([sys.executable, "-B", str(ROOT / "tests/test_runner.py")])
+    node = shutil.which("node")
+    if node is not None:
+        run([node, str(ROOT / "tests/test_webgpu_lens.mjs")])
 
     libs = shlex.split(subprocess.check_output(["make", "-s", "-C", str(ROOT), "libs"], text=True))
     san_libs = shlex.split(subprocess.check_output(["make", "-s", "-C", str(ROOT), "sanitized-libs"], text=True))

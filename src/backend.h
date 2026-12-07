@@ -13,6 +13,7 @@ enum {
     UMBER_IMAGES = UMBER_MAX_IMAGES,
     UMBER_MAX_LENSES = 64,
     UMBER_ATLAS_SIDE = 2048,
+    UMBER_ATLAS_DIRTY_MAX = 16,
 };
 
 typedef struct umber_instance {
@@ -144,6 +145,8 @@ typedef struct umber_plan {
     float fold_cover[2]; /* max [x1, y1] extent covered by instance 0 and its clip */
     const uint8_t *atlas; /* R8, UMBER_ATLAS_SIDE bytes per row */
     int32_t atlas_dirty[4];
+    int32_t atlas_dirty_rects[UMBER_ATLAS_DIRTY_MAX][4];
+    uint32_t atlas_dirty_count;
     const umber_gpu_material *materials;
     uint32_t material_count;
     umber_gpu_studio studio;
@@ -198,7 +201,8 @@ struct umber_backend {
 };
 
 uint64_t umber_atlas_generation(umber_backend *b);
-const uint8_t *umber_atlas_pixels(umber_backend *b, int32_t dirty[4]);
+const uint8_t *umber_atlas_pixels(umber_backend *b, int32_t dirty[4], int32_t rects[UMBER_ATLAS_DIRTY_MAX][4],
+                                  uint32_t *rect_count);
 
 struct umber_target {
     umber_backend *backend;

@@ -128,8 +128,9 @@ Each region packs glyphs in shelves. On pressure, the atlas reclaims the least r
 eligible region that the current placement pass has yet to reference. If every fitting region is
 in use, placement can restart after reclaiming one region that contains glyphs from earlier
 frames. Each region can trigger at most one restart per frame. Only written rectangles and their
-padding become dirty. The backend uploads one bounding rectangle, which spans all four planes
-when a colour glyph changes. When the shared glyph index fills, any cold region can release index
+padding become dirty. Dirty tracking maintains up to 16 pairwise-disjoint rectangles merged by
+transfer cost, so distant regions and colour glyph planes upload their tight changed sub-rectangles
+rather than a full bounding box. When the shared glyph index fills, any cold region can release index
 entries, independently of the region receiving the next glyph. The frame's atlas eviction count
 is the number of indexed bitmaps reclaimed. The core keeps up to 256 opened sized faces.
 Opening a face at capacity closes the least recently used face that the frame has yet to use.

@@ -7,7 +7,8 @@ const LAYOUT = Object.freeze({
   PAGE: 16,
   NO_SLOT: 0xffffffff,
   UNIFORM_STRIDE: 256,
-  FRAME_UNIFORM_BYTES: 80,
+  FRAME_UNIFORM_BYTES: 208,
+  UNIFORM_EXTENTS: 80,
   INSTANCE_BYTES: 160,
   MATERIAL_BYTES: 192,
   STUDIO_BYTES: 256,
@@ -52,6 +53,8 @@ const LAYOUT = Object.freeze({
   ARGS_MATERIAL_COUNT: 128,
   ARGS_STUDIO: 132,
   ARGS_HAS_MATERIALS: 136,
+  ARGS_DIRTY_RECTS: 140,
+  ARGS_DIRTY_COUNT: 144,
 });
 
 const LENS_FORMAT = "rgba16float";
@@ -105,6 +108,7 @@ export class UmberWebGPU {
     this.bufferBytes = 0;
     this.instances = null;
     this.uniforms = null;
+    this.uniformScratch = null;
     this.materials = null;
     this.studio = null;
     this.frameGroup = null;
@@ -397,15 +401,22 @@ export class UmberWebGPU {
 
   page(slots) {
     const key = slots.join(",");
-    let group = this.pages.get(key);
-    if (group === undefined) {
-      group = this.device.createBindGroup({
+    let entry = this.pages.get(key);
+    if (entry === undefined) {
+      const group = this.device.createBindGroup({
         layout: this.pageLayout,
         entries: slots.map((slot, k) => ({ binding: k, resource: this.viewOf(slot) })),
       });
-      this.pages.set(key, group);
+      entry = { slots: slots.slice(), group };
+      this.pages.set(key, entry);
     }
-    return group;
+    return entry.group;
+  }
+
+  invalidatePages(slot) {
+    for (const [key, entry] of this.pages) {
+      if (entry.slots.includes(slot)) this.pages.delete(key);
+    }
   }
 
   viewOf(slot) {
@@ -414,14 +425,30 @@ export class UmberWebGPU {
     return this.textures.get(slot)?.view ?? this.blankView;
   }
 
+  lensBucket(n) {
+    const maxSide = this.device.limits.maxTextureDimension2D;
+    const step = n <= 256 ? 64 : n <= 1024 ? 128 : 256;
+    return Math.min(maxSide, Math.max(64, Math.ceil(n / step) * step));
+  }
+
   fitLens(l, w, h, copyOnly) {
     const held = this.lenses[l];
-    const make = () => this.device.createTexture({
-      size: [w, h],
+    const wantW = this.lensBucket(w);
+    const wantH = this.lensBucket(h);
+    const make = (aw, ah) => this.device.createTexture({
+      size: [aw, ah],
       format: LENS_FORMAT,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-    if (held !== undefined && held.w === w && held.h === h) {
+    if (
+      held !== undefined &&
+      w <= held.allocW &&
+      h <= held.allocH &&
+      held.allocW <= 2 * wantW &&
+      held.allocH <= 2 * wantH
+    ) {
+      held.w = w;
+      held.h = h;
       if (copyOnly) {
         if (held.other !== null) {
           held.other.destroy();
@@ -431,16 +458,25 @@ export class UmberWebGPU {
         return held;
       }
       if (held.other !== null) return held;
-      held.other = make();
+      held.other = make(held.allocW, held.allocH);
       held.otherView = held.other.createView();
       return held;
     }
     held?.low?.destroy();
     held?.other?.destroy();
-    const low = make();
-    const other = copyOnly ? null : make();
-    this.lenses[l] = { low, other, lowView: low.createView(), otherView: other ? other.createView() : null, w, h };
-    this.pages.clear();
+    const low = make(wantW, wantH);
+    const other = copyOnly ? null : make(wantW, wantH);
+    this.lenses[l] = {
+      low,
+      other,
+      lowView: low.createView(),
+      otherView: other ? other.createView() : null,
+      w,
+      h,
+      allocW: wantW,
+      allocH: wantH,
+    };
+    this.invalidatePages(LAYOUT.LENS_BASE + l);
     return this.lenses[l];
   }
 
@@ -497,7 +533,7 @@ export class UmberWebGPU {
           [w, h],
         );
         this.textures.set(slot, { texture, view: texture.createView(), bytes: w * h * 4 });
-        this.pages.clear();
+        this.invalidatePages(slot);
         return 1;
       });
     } catch (e) {
@@ -562,7 +598,10 @@ export class UmberWebGPU {
   memoryImport() {
     const tex = [...this.textures.values()].reduce((n, t) => n + t.bytes, 0);
     const tgt = [...this.targets.values()].reduce((n, t) => n + t.w * t.h * 4, 0);
-    const lns = this.lenses.reduce((n, l) => n + (l ? (l.other !== null ? 2 : 1) * l.w * l.h * 8 : 0), 0);
+    const lns = this.lenses.reduce(
+      (n, l) => n + (l ? (l.other !== null ? 2 : 1) * l.allocW * l.allocH * 8 : 0),
+      0,
+    );
     return tex + tgt + lns + this.bufferBytes;
   }
 
@@ -587,7 +626,7 @@ export class UmberWebGPU {
       drop: (slot) => {
         g.textures.get(slot)?.texture.destroy();
         g.textures.delete(slot);
-        g.pages.clear();
+        g.invalidatePages(slot);
       },
       target: (id, w, h) => g.targetImport(id, w, h),
       present: (id, canvas) => {
@@ -669,7 +708,82 @@ export class UmberWebGPU {
       materialCount: u32(LAYOUT.ARGS_MATERIAL_COUNT),
       studio: u32(LAYOUT.ARGS_STUDIO),
       hasMaterials: u32(LAYOUT.ARGS_HAS_MATERIALS) !== 0,
+      dirtyRects: u32(LAYOUT.ARGS_DIRTY_RECTS),
+      dirtyCount: u32(LAYOUT.ARGS_DIRTY_COUNT),
     };
+  }
+
+  uploadUniforms(f, taken, uniformCount) {
+    if (uniformCount === 0) return;
+    const d = this.device;
+    const mem = this.memory.buffer;
+    const bytes = uniformCount * LAYOUT.UNIFORM_STRIDE;
+    if (taken.length === 0) {
+      d.queue.writeBuffer(this.uniforms, 0, mem, f.uniforms, bytes);
+      return;
+    }
+    if (this.uniformScratch === null || this.uniformScratch.byteLength < bytes) {
+      this.uniformScratch = new Uint8Array(bytes);
+    }
+    this.uniformScratch.set(new Uint8Array(mem, f.uniforms, bytes));
+    const uv = new DataView(this.uniformScratch.buffer, 0, bytes);
+    for (const t of taken) {
+      if (t.copyOnly) continue;
+      const uMax = t.lens.w / t.lens.allocW;
+      const vMax = t.lens.h / t.lens.allocH;
+      const b1 = (t.uniform + 1) * LAYOUT.UNIFORM_STRIDE;
+      uv.setFloat32(b1 + 8, uMax, true);
+      uv.setFloat32(b1 + 12, vMax, true);
+      uv.setFloat32(b1 + 16, 1 / t.lens.allocW, true);
+      uv.setFloat32(b1 + 20, 0, true);
+      const b2 = (t.uniform + 2) * LAYOUT.UNIFORM_STRIDE;
+      uv.setFloat32(b2 + 8, uMax, true);
+      uv.setFloat32(b2 + 12, vMax, true);
+      uv.setFloat32(b2 + 16, 0, true);
+      uv.setFloat32(b2 + 20, 1 / t.lens.allocH, true);
+    }
+    const v = this.view();
+    for (let k = 0; k < f.drawCount; k++) {
+      const at = f.draws + k * LAYOUT.DRAW_BYTES;
+      const pipe = v.getUint32(at + LAYOUT.DRAW_PIPE, true);
+      if (pipe !== 3 && pipe !== LAYOUT.PIPE_MATERIAL_GLASS) continue;
+      const base = k * LAYOUT.UNIFORM_STRIDE + LAYOUT.UNIFORM_EXTENTS;
+      for (let j = 0; j < LAYOUT.PAGE; j++) {
+        const slot = v.getUint32(at + LAYOUT.DRAW_PAGES + 4 * j, true);
+        if (slot === LAYOUT.NO_SLOT || slot < LAYOUT.LENS_BASE) continue;
+        const lens = this.lenses[slot - LAYOUT.LENS_BASE];
+        if (lens !== undefined) {
+          uv.setFloat32(base + 8 * j, lens.w, true);
+          uv.setFloat32(base + 8 * j + 4, lens.h, true);
+        }
+      }
+    }
+    d.queue.writeBuffer(this.uniforms, 0, this.uniformScratch, 0, bytes);
+  }
+
+  uploadAtlas(f) {
+    const atlas = this.textures.get(0)?.texture;
+    if (atlas === undefined) return;
+    const mem = this.memory.buffer;
+    const side = LAYOUT.ATLAS_SIDE;
+    const writeRect = (x, y, w, h) => {
+      if (w <= 0 || h <= 0) return;
+      this.device.queue.writeTexture(
+        { texture: atlas, origin: [x, y] },
+        mem,
+        { offset: f.atlas + y * side + x, bytesPerRow: side, rowsPerImage: h },
+        [w, h],
+      );
+    };
+    if (f.dirtyCount > 0 && f.dirtyRects !== 0) {
+      const v = this.view();
+      for (let k = 0; k < f.dirtyCount; k++) {
+        const at = f.dirtyRects + 16 * k;
+        writeRect(v.getInt32(at, true), v.getInt32(at + 4, true), v.getInt32(at + 8, true), v.getInt32(at + 12, true));
+      }
+    } else if (f.dirty[2] > 0 && f.dirty[3] > 0) {
+      writeRect(f.dirty[0], f.dirty[1], f.dirty[2], f.dirty[3]);
+    }
   }
 
   uploadFrame(f, instanceBytes, uniformBytes, uniformCount, materialBytes) {
@@ -681,9 +795,20 @@ export class UmberWebGPU {
     if (f.instanceCount > 0) {
       d.queue.writeBuffer(this.instances, 0, mem, f.instances, f.instanceCount * LAYOUT.INSTANCE_BYTES);
     }
-    if (uniformCount > 0) {
-      d.queue.writeBuffer(this.uniforms, 0, mem, f.uniforms, uniformCount * LAYOUT.UNIFORM_STRIDE);
-    }
+    const taken = Array.from({ length: f.takeCount }, (_, t) => {
+      const at = f.takes + t * LAYOUT.TAKE_BYTES;
+      const lens = v.getUint32(at + LAYOUT.TAKE_LENS, true);
+      const w = v.getUint32(at + LAYOUT.TAKE_WIDTH, true);
+      const h = v.getUint32(at + LAYOUT.TAKE_HEIGHT, true);
+      const copyOnly = (v.getUint32(at + LAYOUT.TAKE_FLAGS, true) & TAKE_COPY_ONLY) !== 0;
+      return {
+        lens: this.fitLens(lens, w, h, copyOnly),
+        uniform: v.getUint32(at + LAYOUT.TAKE_UNIFORM, true),
+        element: v.getUint32(at + LAYOUT.TAKE_ELEMENT, true),
+        copyOnly,
+      };
+    });
+    this.uploadUniforms(f, taken, uniformCount);
     if (f.hasMaterials) {
       const matGrew = this.fit("materials", materialBytes, GPUBufferUsage.STORAGE) |
         this.fit("studio", LAYOUT.STUDIO_BYTES, GPUBufferUsage.UNIFORM);
@@ -701,15 +826,7 @@ export class UmberWebGPU {
         });
       }
     }
-    if (f.dirty[2] > 0 && f.dirty[3] > 0) {
-      const side = LAYOUT.ATLAS_SIDE;
-      d.queue.writeTexture(
-        { texture: this.textures.get(0).texture, origin: [f.dirty[0], f.dirty[1]] },
-        mem,
-        { offset: f.atlas + f.dirty[1] * side + f.dirty[0], bytesPerRow: side, rowsPerImage: f.dirty[3] },
-        [f.dirty[2], f.dirty[3]],
-      );
-    }
+    this.uploadAtlas(f);
     if (grew || this.frameGroup === null) {
       this.frameGroup = d.createBindGroup({
         layout: this.frameLayout,
@@ -720,26 +837,16 @@ export class UmberWebGPU {
         ],
       });
     }
-    return Array.from({ length: f.takeCount }, (_, t) => {
-      const at = f.takes + t * LAYOUT.TAKE_BYTES;
-      const lens = v.getUint32(at + LAYOUT.TAKE_LENS, true);
-      const w = v.getUint32(at + LAYOUT.TAKE_WIDTH, true);
-      const h = v.getUint32(at + LAYOUT.TAKE_HEIGHT, true);
-      const copyOnly = (v.getUint32(at + LAYOUT.TAKE_FLAGS, true) & TAKE_COPY_ONLY) !== 0;
-      return {
-        lens: this.fitLens(lens, w, h, copyOnly),
-        uniform: v.getUint32(at + LAYOUT.TAKE_UNIFORM, true),
-        element: v.getUint32(at + LAYOUT.TAKE_ELEMENT, true),
-        copyOnly,
-      };
-    });
+    return taken;
   }
 
-  lensPass(encoder, pipeline, source, into, block, written) {
+  lensPass(encoder, pipeline, source, into, block, w, h, written) {
     const p = encoder.beginRenderPass({
       colorAttachments: [{ view: into, loadOp: "clear", clearValue: [0, 0, 0, 0], storeOp: "store" }],
       ...written,
     });
+    p.setViewport(0, 0, w, h, 0, 1);
+    p.setScissorRect(0, 0, w, h);
     p.setPipeline(pipeline);
     p.setBindGroup(0, this.device.createBindGroup({
       layout: this.lensLayout,
@@ -818,12 +925,12 @@ export class UmberWebGPU {
           takesLeft--;
           const { lens, uniform, element, copyOnly } = taken[step - LAYOUT.TAKE_STEP];
           const k0 = timing(element);
-          this.lensPass(encoder, this.down, target.view, lens.lowView, uniform, writes(k0, k0 === null ? null : k0 + 1));
+          this.lensPass(encoder, this.down, target.view, lens.lowView, uniform, lens.w, lens.h, writes(k0, k0 === null ? null : k0 + 1));
           if (!copyOnly) {
             const k1 = timing(element + 0x100000000);
-            this.lensPass(encoder, this.blur, lens.lowView, lens.otherView, uniform + 1, writes(k1, k1 === null ? null : k1 + 1));
+            this.lensPass(encoder, this.blur, lens.lowView, lens.otherView, uniform + 1, lens.w, lens.h, writes(k1, k1 === null ? null : k1 + 1));
             const k2 = timing(element + 0x200000000);
-            this.lensPass(encoder, this.blur, lens.otherView, lens.lowView, uniform + 2, writes(k2, k2 === null ? null : k2 + 1));
+            this.lensPass(encoder, this.blur, lens.otherView, lens.lowView, uniform + 2, lens.w, lens.h, writes(k2, k2 === null ? null : k2 + 1));
           }
           if (s + 1 < f.stepCount && v.getUint32(f.steps + 4 * (s + 1), true) >= LAYOUT.TAKE_STEP) {
             s++;

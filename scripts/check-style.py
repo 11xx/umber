@@ -341,6 +341,7 @@ def check_webgpu_layout(errors: list[str]) -> None:
     expected["PASS_BYTES"] = need_match(r"sizeof\s*\(\s*lens_pass\s*\)\s*==\s*(\d+)", webgpu_c, "sizeof(lens_pass)")
 
     field_map = {
+        ("uniform", "page_extents"): "UNIFORM_EXTENTS",
         ("draw", "count"): "DRAW_COUNT",
         ("draw", "pipe"): "DRAW_PIPE",
         ("draw", "pages"): "DRAW_PAGES",
@@ -373,6 +374,8 @@ def check_webgpu_layout(errors: list[str]) -> None:
         ("frame_args", "material_count"): "ARGS_MATERIAL_COUNT",
         ("frame_args", "studio"): "ARGS_STUDIO",
         ("frame_args", "has_materials"): "ARGS_HAS_MATERIALS",
+        ("frame_args", "dirty_rects"): "ARGS_DIRTY_RECTS",
+        ("frame_args", "dirty_count"): "ARGS_DIRTY_COUNT",
     }
     for (struct_name, field_name), key in field_map.items():
         expected[key] = need_match(

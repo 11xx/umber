@@ -1,0 +1,304 @@
+// Regression witness for WebGPU size-class lens reuse, scoped bind-group invalidation,
+// logical UV extent / viewport patching, and multi-rect sparse atlas upload.
+import assert from "node:assert/strict";
+import { UmberWebGPU } from "../web/umber-webgpu.mjs";
+
+// Minimal WebGPU constants needed outside a browser.
+globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 };
+globalThis.GPUTextureUsage = { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 };
+globalThis.GPUBufferUsage = { MAP_READ: 1, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128, QUERY_RESOLVE: 512 };
+
+function makeMockDevice(maxTextureDimension2D = 4096) {
+  const stats = {
+    texturesCreated: 0,
+    texturesDestroyed: 0,
+    bindGroupsCreated: 0,
+    bufferWrites: [],
+    textureWrites: [],
+    viewports: [],
+    scissors: [],
+    lastTextures: [],
+  };
+
+  const device = {
+    limits: {
+      maxTextureDimension2D,
+      maxStorageBufferBindingSize: 128 << 20,
+      maxBufferSize: 256 << 20,
+    },
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    removeEventListener() {},
+    pushErrorScope() {},
+    async popErrorScope() { return null; },
+    createShaderModule() {
+      return { async getCompilationInfo() { return { messages: [] }; } };
+    },
+    createBindGroupLayout(desc) { return { desc }; },
+    createPipelineLayout(desc) { return { desc }; },
+    async createRenderPipelineAsync(desc) { return { desc }; },
+    createSampler(desc) { return { desc }; },
+    createTexture(desc) {
+      stats.texturesCreated++;
+      const tex = {
+        id: stats.texturesCreated,
+        size: desc.size.slice(),
+        format: desc.format,
+        destroyed: false,
+        createView() { return { texId: tex.id, size: tex.size.slice() }; },
+        destroy() {
+          if (!tex.destroyed) {
+            tex.destroyed = true;
+            stats.texturesDestroyed++;
+          }
+        },
+      };
+      stats.lastTextures.push(tex);
+      return tex;
+    },
+    createBuffer(desc) {
+      return {
+        size: desc.size,
+        usage: desc.usage,
+        data: new Uint8Array(desc.size),
+        destroy() {},
+      };
+    },
+    createBindGroup(desc) {
+      stats.bindGroupsCreated++;
+      return { id: stats.bindGroupsCreated, desc };
+    },
+    createCommandEncoder() {
+      return {
+        beginRenderPass() {
+          return {
+            setViewport(x, y, w, h, minD, maxD) { stats.viewports.push([x, y, w, h, minD, maxD]); },
+            setScissorRect(x, y, w, h) { stats.scissors.push([x, y, w, h]); },
+            setPipeline() {},
+            setBindGroup() {},
+            draw() {},
+            end() {},
+          };
+        },
+        finish() { return { kind: "cmd" }; },
+      };
+    },
+    queue: {
+      writeBuffer(buf, dstOffset, src, srcOffset = 0, byteLength = undefined) {
+        const view = ArrayBuffer.isView(src)
+          ? new Uint8Array(src.buffer, src.byteOffset + srcOffset, byteLength ?? (src.byteLength - srcOffset))
+          : new Uint8Array(src, srcOffset, byteLength ?? (src.byteLength - srcOffset));
+        const copy = view.slice();
+        buf.data.set(copy, dstOffset);
+        stats.bufferWrites.push({ buf, dstOffset, bytes: copy.byteLength, copy });
+      },
+      writeTexture(dst, src, layout, size) {
+        stats.textureWrites.push({
+          origin: dst.origin ? dst.origin.slice() : [0, 0],
+          offset: layout.offset,
+          bytesPerRow: layout.bytesPerRow,
+          rowsPerImage: layout.rowsPerImage,
+          size: size.slice(),
+        });
+      },
+      submit() {},
+      async onSubmittedWorkDone() {},
+    },
+  };
+  return { device, stats };
+}
+
+const { device, stats } = makeMockDevice(4096);
+const gpu = await UmberWebGPU.create(device, "// shapes", { lens: "// lens" });
+const mem = new WebAssembly.Memory({ initial: 80 }); // 5 MiB for atlas + frame args
+gpu.bind({ exports: { memory: mem } });
+const imp = gpu.imports();
+
+assert.equal(imp.open(0, 64, 64, 128), 1);
+assert.equal(imp.target(1, 400, 300), 1);
+
+// Upload two images (slots 1 and 2) so we can verify scoped bind-group invalidation.
+const imgPtr = 1024;
+assert.equal(imp.texture(1, 4, 4, imgPtr), 1);
+assert.equal(imp.texture(2, 4, 4, imgPtr), 1);
+
+const NO_SLOT = 0xffffffff;
+const LENS_BASE = 2049;
+const makePageSlots = (first) => Array.from({ length: 16 }, (_, k) => (k === 0 ? first : NO_SLOT));
+
+// 1. Size-class lens reuse & scoped page bind-group stability across small resize jitters.
+const lens0 = gpu.fitLens(0, 180, 110, false);
+assert.equal(lens0.allocW, 192);
+assert.equal(lens0.allocH, 128);
+assert.equal(lens0.w, 180);
+assert.equal(lens0.h, 110);
+
+const lens1 = gpu.fitLens(1, 100, 100, false);
+assert.equal(lens1.allocW, 128);
+assert.equal(lens1.allocH, 128);
+
+// Populate three cached texture-page bind groups: image 1, lens 0, lens 1.
+const pgImg = gpu.page(makePageSlots(1));
+const pgLens0 = gpu.page(makePageSlots(LENS_BASE + 0));
+const pgLens1 = gpu.page(makePageSlots(LENS_BASE + 1));
+assert.equal(gpu.pages.size, 3);
+
+const texBeforeJitter = stats.texturesCreated;
+const destBeforeJitter = stats.texturesDestroyed;
+const bgBeforeJitter = stats.bindGroupsCreated;
+
+// Jitter lens 0 dimensions inside the 192x128 size class -> 0 recreations, 0 bind-group invalidations!
+for (const [w, h] of [[184, 114], [176, 108], [192, 128], [130, 90], [188, 120]]) {
+  const reused = gpu.fitLens(0, w, h, false);
+  assert.equal(reused.low, lens0.low);
+  assert.equal(reused.other, lens0.other);
+  assert.equal(reused.w, w);
+  assert.equal(reused.h, h);
+  assert.equal(reused.allocW, 192);
+  assert.equal(reused.allocH, 128);
+  assert.equal(gpu.page(makePageSlots(LENS_BASE + 0)), pgLens0);
+  assert.equal(gpu.page(makePageSlots(1)), pgImg);
+  assert.equal(gpu.page(makePageSlots(LENS_BASE + 1)), pgLens1);
+}
+assert.equal(stats.texturesCreated, texBeforeJitter);
+assert.equal(stats.texturesDestroyed, destBeforeJitter);
+assert.equal(stats.bindGroupsCreated, bgBeforeJitter);
+
+// Grow across bucket boundary (192x128 -> 256x192): invalidates ONLY lens 0's page bind group.
+const grown = gpu.fitLens(0, 200, 130, false);
+assert.equal(grown.allocW, 256);
+assert.equal(grown.allocH, 192);
+assert.equal(gpu.pages.size, 2); // pgImg and pgLens1 survived!
+assert.equal(gpu.page(makePageSlots(1)), pgImg);
+assert.equal(gpu.page(makePageSlots(LENS_BASE + 1)), pgLens1);
+const pgLens0New = gpu.page(makePageSlots(LENS_BASE + 0));
+assert.notEqual(pgLens0New, pgLens0);
+
+// Shrink slightly back across the 192/128 boundary (hysteresis keeps 256x192 -> 0 thrashing!).
+const texBeforeHyst = stats.texturesCreated;
+const hyst = gpu.fitLens(0, 190, 120, false);
+assert.equal(hyst.low, grown.low);
+assert.equal(hyst.allocW, 256);
+assert.equal(hyst.allocH, 192);
+assert.equal(stats.texturesCreated, texBeforeHyst);
+assert.equal(gpu.page(makePageSlots(LENS_BASE + 0)), pgLens0New);
+
+// Shrink drastically (256x192 -> 40x30, bucket 64x64): reclaims VRAM and scopes invalidation to lens 0 only.
+const shrunk = gpu.fitLens(0, 40, 30, false);
+assert.equal(shrunk.allocW, 64);
+assert.equal(shrunk.allocH, 64);
+assert.equal(gpu.page(makePageSlots(1)), pgImg);
+assert.equal(gpu.page(makePageSlots(LENS_BASE + 1)), pgLens1);
+
+// Dropping image 1 invalidates ONLY image 1's page, keeping lens 1's page intact.
+const pgLens0Shrunk = gpu.page(makePageSlots(LENS_BASE + 0));
+imp.drop(1);
+assert.equal(gpu.pages.size, 2);
+assert.equal(gpu.page(makePageSlots(LENS_BASE + 0)), pgLens0Shrunk);
+assert.equal(gpu.page(makePageSlots(LENS_BASE + 1)), pgLens1);
+
+// 2. End-to-end frame() check: logical UV extents, blur texel/UV patching, viewport/scissor, multi-rect atlas.
+const dv = new DataView(mem.buffer);
+const atlasPtr = 1 << 20; // 1 MiB offset (4 MiB atlas fits in 5 MiB memory)
+const instPtr = 4096;
+const drawsPtr = 8192;
+const uniformsPtr = 12288;
+const stepsPtr = 16384;
+const takesPtr = 16640;
+const dirtyRectsPtr = 16896;
+const argsPtr = 17408;
+
+// One take (lens 0, logical 180x110 -> bucket 192x128, uniform block 1) followed by one lens draw (draw 0).
+dv.setUint32(takesPtr + 0, 0, true); // lens = 0
+dv.setUint32(takesPtr + 4, 180, true); // width = 180
+dv.setUint32(takesPtr + 8, 110, true); // height = 110
+dv.setUint32(takesPtr + 12, 1, true); // uniform = 1 (down=1, blurX=2, blurY=3)
+dv.setUint32(takesPtr + 16, 42, true); // element = 42
+dv.setUint32(takesPtr + 20, 0, true); // flags = 0 (blurred)
+
+// Draw 0: pipe=3 (UMBER_PIPE_LENS), count=1, pages[0]=LENS_BASE+0, rest NO_SLOT.
+dv.setUint32(drawsPtr + 0, 0, true); // first
+dv.setUint32(drawsPtr + 4, 1, true); // count
+dv.setUint32(drawsPtr + 8, 3, true); // pipe = LENS
+for (let k = 0; k < 16; k++) {
+  dv.setUint32(drawsPtr + 12 + 4 * k, k === 0 ? LENS_BASE + 0 : NO_SLOT, true);
+}
+
+// Uniform blocks 0..3 (stride 256): seed blurX/blurY factor=3.5, radius=6.0.
+new Uint8Array(mem.buffer, uniformsPtr, 4 * 256).fill(0);
+dv.setFloat32(uniformsPtr + 0, 400, true);
+dv.setFloat32(uniformsPtr + 4, 300, true);
+dv.setUint32(uniformsPtr + 12, LENS_BASE, true);
+for (let k = 0; k < 16; k++) {
+  dv.setUint32(uniformsPtr + 16 + 4 * k, k === 0 ? LENS_BASE + 0 : NO_SLOT, true);
+}
+for (const block of [2, 3]) {
+  const b = uniformsPtr + block * 256;
+  dv.setFloat32(b + 24, 3.5, true); // factor (sigma)
+  dv.setFloat32(b + 28, 6.0, true); // radius
+}
+
+// Steps: TAKE_STEP|0, then draw 0.
+dv.setUint32(stepsPtr + 0, 0x80000000, true);
+dv.setUint32(stepsPtr + 4, 0, true);
+
+// Two disjoint sparse atlas dirty rects: (0, 0, 20, 20) and (1536, 1536, 18, 18).
+const dirtyRects = [0, 0, 20, 20, 1536, 1536, 18, 18];
+dirtyRects.forEach((val, idx) => dv.setInt32(dirtyRectsPtr + 4 * idx, val, true));
+
+// Populate frame_args matching src/webgpu.c offsets.
+dv.setUint32(argsPtr + 0, 1, true); // target
+dv.setUint32(argsPtr + 4, 400, true); // width
+dv.setUint32(argsPtr + 8, 300, true); // height
+dv.setUint32(argsPtr + 12, instPtr, true); // instances
+dv.setUint32(argsPtr + 16, 1, true); // instance_count
+dv.setUint32(argsPtr + 20, drawsPtr, true); // draws
+dv.setUint32(argsPtr + 24, uniformsPtr, true); // uniforms
+dv.setUint32(argsPtr + 28, 1, true); // draw_count
+dv.setUint32(argsPtr + 48, atlasPtr, true); // atlas
+dv.setUint32(argsPtr + 104, stepsPtr, true); // steps
+dv.setUint32(argsPtr + 108, 2, true); // step_count
+dv.setUint32(argsPtr + 112, takesPtr, true); // takes
+dv.setUint32(argsPtr + 116, 1, true); // take_count
+dv.setUint32(argsPtr + 140, dirtyRectsPtr, true); // dirty_rects
+dv.setUint32(argsPtr + 144, 2, true); // dirty_count
+
+stats.textureWrites.length = 0;
+stats.viewports.length = 0;
+stats.scissors.length = 0;
+assert.equal(imp.frame(argsPtr), 1);
+
+// Verify uniforms uploaded: draw 0 has page_extents[0] = (180, 110); blurX/blurY have logical UV & physical texel.
+const uView = new DataView(gpu.uniforms.data.buffer);
+assert.equal(uView.getFloat32(80, true), 180);
+assert.equal(uView.getFloat32(84, true), 110);
+assert.ok(Math.abs(uView.getFloat32(2 * 256 + 8, true) - 180 / 192) < 1e-6);
+assert.ok(Math.abs(uView.getFloat32(2 * 256 + 12, true) - 110 / 128) < 1e-6);
+assert.ok(Math.abs(uView.getFloat32(2 * 256 + 16, true) - 1 / 192) < 1e-6);
+assert.equal(uView.getFloat32(2 * 256 + 20, true), 0);
+assert.equal(uView.getFloat32(2 * 256 + 24, true), 3.5);
+assert.equal(uView.getFloat32(2 * 256 + 28, true), 6.0);
+assert.ok(Math.abs(uView.getFloat32(3 * 256 + 8, true) - 180 / 192) < 1e-6);
+assert.ok(Math.abs(uView.getFloat32(3 * 256 + 12, true) - 110 / 128) < 1e-6);
+assert.equal(uView.getFloat32(3 * 256 + 16, true), 0);
+assert.ok(Math.abs(uView.getFloat32(3 * 256 + 20, true) - 1 / 128) < 1e-6);
+
+// Verify all 3 lens passes set logical viewport and scissor [0, 0, 180, 110].
+assert.equal(stats.viewports.length, 3);
+assert.equal(stats.scissors.length, 3);
+for (let i = 0; i < 3; i++) {
+  assert.deepEqual(stats.viewports[i], [0, 0, 180, 110, 0, 1]);
+  assert.deepEqual(stats.scissors[i], [0, 0, 180, 110]);
+}
+
+// Verify multi-rect sparse atlas uploaded 2 tight rects (724 bytes total, not a 2.4 MiB bbox).
+assert.equal(stats.textureWrites.length, 2);
+assert.deepEqual(stats.textureWrites[0].origin, [0, 0]);
+assert.deepEqual(stats.textureWrites[0].size, [20, 20]);
+assert.equal(stats.textureWrites[0].offset, atlasPtr);
+assert.deepEqual(stats.textureWrites[1].origin, [1536, 1536]);
+assert.deepEqual(stats.textureWrites[1].size, [18, 18]);
+assert.equal(stats.textureWrites[1].offset, atlasPtr + 1536 * 2048 + 1536);
+
+imp.destroy();
+console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 atlas_writes=2 (724B) OK");

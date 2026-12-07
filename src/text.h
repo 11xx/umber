@@ -21,9 +21,10 @@ void umber_text_begin(umber_text *t, bool reset_counters);
 bool umber_text_retry(umber_text *t);
 void umber_text_end(umber_text *t);
 
-/* Grows OUT as needed and returns the number of placed glyphs, or -1 on failure. */
+/* Grows OUT as needed, skips glyphs provably outside CLIP (if non-NULL), and returns count or -1. */
 int umber_text_place(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
-                     const float box[4], bool pen_on_edge, umber_placed **out, int *capacity, float *right);
+                     const float box[4], const float clip[4], bool pen_on_edge, umber_placed **out, int *capacity,
+                     float *right);
 
 /* Returns the first sticky text error, or NULL if none. */
 const char *umber_text_error(const umber_text *t);
@@ -34,8 +35,9 @@ bool umber_text_measure(umber_text *t, const char *text, uint32_t length, float 
                         float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out);
 
 uint64_t umber_text_atlas_generation(const umber_text *t);
-/* Returns atlas R8 texels and writes the changed rectangle (x, y, w, h) into DIRTY. */
-const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4]);
+/* Returns atlas R8 texels, writes bounding DIRTY (x, y, w, h) and disjoint RECTS (x, y, w, h). */
+const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4], int32_t rects[UMBER_ATLAS_DIRTY_MAX][4],
+                                uint32_t *rect_count);
 void umber_text_uploaded(umber_text *t);
 
 typedef struct umber_text_stats {
