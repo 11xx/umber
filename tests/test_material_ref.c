@@ -2185,6 +2185,168 @@ static void test_dome_optical_transport(void) {
     printf("dome_optical_transport OK\n");
 }
 
+static void fill_vivid_stripe_bg(uint8_t *dst, int w, int h, int period, bool vertical) {
+    int mid = (vertical ? w : h) / 2;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int coord = vertical ? x : y;
+            bool on = ((abs(coord - mid) / period) & 1) == 0;
+            uint8_t *p = &dst[(size_t)(y * w + x) * 4];
+            p[0] = on ? 240u : 20u;
+            p[1] = on ? 30u : 210u;
+            p[2] = on ? 220u : 40u;
+            p[3] = 255u;
+        }
+    }
+}
+
+static int span_contrast_r(const uint8_t *img, int w, int x0, int y0, int x1, int y1) {
+    int lo = 255, hi = 0;
+    for (int y = y0; y <= y1; y++) {
+        for (int x = x0; x <= x1; x++) {
+            int r = img[(size_t)(y * w + x) * 4];
+            if (r < lo) {
+                lo = r;
+            }
+            if (r > hi) {
+                hi = r;
+            }
+        }
+    }
+    return hi - lo;
+}
+
+static void test_rim_softness(void) {
+    const int W = 192, H = 192;
+    size_t sz = (size_t)W * (size_t)H * 4;
+    uint8_t *bg = malloc(sz);
+    uint8_t *px0 = malloc(sz);
+    uint8_t *px16 = malloc(sz);
+    uint8_t *px48 = malloc(sz);
+    uint8_t *px_f0 = malloc(sz);
+    uint8_t *px_f32 = malloc(sz);
+    assert(bg && px0 && px16 && px48 && px_f0 && px_f32);
+
+    umber_ref_placement pl = {
+        .box = {40.0f, 40.0f, 112.0f, 112.0f},
+        .radii = {24.0f, 24.0f, 24.0f, 24.0f},
+        .opacity = 1.0f,
+        .viewport = {(float)W, (float)H},
+    };
+    umber_ref_material mat = umber_ref_default_material();
+    mat.transmission = 1.0f;
+    mat.frost = 0.0f;
+    mat.refraction = -12.0f;
+    mat.rim_band = 24.0f;
+    mat.rim_curve = 0.5f;
+    mat.studio_gain = 0.0f;
+    mat.ior = 1.0f;
+    mat.dither = 0.0f;
+
+    /* 1. Margin grows by 3.5 * rim_softness when rim_band > 0, unchanged otherwise. */
+    float m0 = umber_ref_take_margin(&mat, &pl);
+    mat.rim_softness = 16.0f;
+    float m16 = umber_ref_take_margin(&mat, &pl);
+    assert(m16 >= m0 + 56.0f - 1.0f);
+    mat.rim_softness = -10.0f;
+    assert(umber_ref_take_margin(&mat, &pl) == m0);
+    mat.rim_softness = NAN;
+    assert(umber_ref_take_margin(&mat, &pl) == m0);
+    mat.rim_band = 0.0f;
+    mat.rim_softness = 32.0f;
+    assert(umber_ref_take_margin(&mat, &pl) == 0.0f);
+    mat.rim_band = 24.0f;
+    mat.rim_softness = 0.0f;
+
+    /* 2. 2D isotropic softening (both horizontal and vertical stripes) with sharp frost==0 interior. */
+    for (int axis = 0; axis < 2; axis++) {
+        fill_vivid_stripe_bg(bg, W, H, 24, axis == 0);
+        memcpy(px0, bg, sz);
+        memcpy(px16, bg, sz);
+        memcpy(px48, bg, sz);
+        mat.frost = 0.0f;
+        mat.rim_softness = 0.0f;
+        assert(umber_ref_composite_rgba8(px0, W, H, NULL, &mat, NULL, &pl, false) == 1);
+        mat.rim_softness = 16.0f;
+        assert(umber_ref_composite_rgba8(px16, W, H, NULL, &mat, NULL, &pl, false) == 1);
+        mat.rim_softness = 48.0f;
+        assert(umber_ref_composite_rgba8(px48, W, H, NULL, &mat, NULL, &pl, false) == 1);
+
+        /* Interior stays bit-exact sharp across rim_softness = 0, 16, 48 when frost == 0. */
+        for (int y = 72; y < 120; y++) {
+            for (int x = 72; x < 120; x++) {
+                size_t off = (size_t)(y * W + x) * 4;
+                assert(memcmp(&px0[off], &px16[off], 4) == 0);
+                assert(memcmp(&px0[off], &px48[off], 4) == 0);
+            }
+        }
+        /* Outer rim strip softens monotonically in both X (top edge) and Y (left edge). */
+        int c0 = axis == 0 ? span_contrast_r(px0, W, 68, 42, 124, 46) : span_contrast_r(px0, W, 42, 68, 46, 124);
+        int c16 = axis == 0 ? span_contrast_r(px16, W, 68, 42, 124, 46) : span_contrast_r(px16, W, 42, 68, 46, 124);
+        int c48 = axis == 0 ? span_contrast_r(px48, W, 68, 42, 124, 46) : span_contrast_r(px48, W, 42, 68, 46, 124);
+        assert(c0 > 180 && c16 > 10 && c16 < c0 / 2 && c48 < c16 / 2);
+    }
+
+    /* 3. Frost independence: frost=8 keeps interior identical while rim softens further at rim_softness=32. */
+    fill_vivid_stripe_bg(bg, W, H, 16, true);
+    memcpy(px_f0, bg, sz);
+    memcpy(px_f32, bg, sz);
+    mat.frost = 8.0f;
+    mat.rim_softness = 0.0f;
+    assert(umber_ref_composite_rgba8(px_f0, W, H, NULL, &mat, NULL, &pl, false) == 1);
+    mat.rim_softness = 32.0f;
+    assert(umber_ref_composite_rgba8(px_f32, W, H, NULL, &mat, NULL, &pl, false) == 1);
+    for (int y = 72; y < 120; y++) {
+        for (int x = 72; x < 120; x++) {
+            size_t off = (size_t)(y * W + x) * 4;
+            assert(memcmp(&px_f0[off], &px_f32[off], 4) == 0);
+        }
+    }
+    int cf0 = span_contrast_r(px_f0, W, 68, 42, 124, 46);
+    int cf32 = span_contrast_r(px_f32, W, 68, 42, 124, 46);
+    assert(cf0 > 40 && cf32 < cf0 / 2);
+
+    /* 4. Rotated (turned), folded, mitred, and rim_scatter combinations all composite cleanly and soften the rim. */
+    mat.frost = 0.0f;
+    mat.rim_scatter = 6.0f;
+    umber_ref_placement variants[3] = {pl, pl, pl};
+    variants[0].turned = true;
+    variants[0].turn_angle = 30.0f;
+    variants[0].turn_pivot[0] = 96.0f;
+    variants[0].turn_pivot[1] = 96.0f;
+    variants[1].fold = 96.0f;
+    variants[1].waist = 10.0f;
+    variants[1].span = 24.0f;
+    variants[2].radii[0] = variants[2].radii[1] = variants[2].radii[2] = variants[2].radii[3] = 4.0f;
+    for (int vi = 0; vi < 3; vi++) {
+        mat.mitred_corners = (vi == 2);
+        memcpy(px0, bg, sz);
+        memcpy(px48, bg, sz);
+        mat.rim_softness = 0.0f;
+        assert(umber_ref_composite_rgba8(px0, W, H, NULL, &mat, NULL, &variants[vi], false) == 1);
+        mat.rim_softness = 32.0f;
+        assert(umber_ref_composite_rgba8(px48, W, H, NULL, &mat, NULL, &variants[vi], false) == 1);
+        int changed = 0;
+        for (size_t i = 0; i < sz; i += 4) {
+            if (px0[i] != px48[i] || px0[i + 1] != px48[i + 1] || px0[i + 2] != px48[i + 2]) {
+                changed++;
+            }
+        }
+        assert(changed > 200);
+        /* Centre pixel stays unaffected by rim_softness when frost == 0. */
+        size_t mid = (size_t)(96 * W + 96) * 4;
+        assert(memcmp(&px0[mid], &px48[mid], 4) == 0);
+    }
+
+    free(bg);
+    free(px0);
+    free(px16);
+    free(px48);
+    free(px_f0);
+    free(px_f32);
+    printf("rim_softness OK\n");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s CORPUS_DIR\n", argv[0]);
@@ -2208,6 +2370,7 @@ int main(int argc, char **argv) {
     test_turned_rim_light_anchors();
     test_emission_glow_premul_and_fold();
     test_dome_optical_transport();
+    test_rim_softness();
     printf("test_material_ref OK\n");
     return 0;
 }

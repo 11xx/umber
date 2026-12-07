@@ -9,7 +9,7 @@ struct Instance {
     float4 radii;  // top left, top right, bottom right, bottom left
     float4 clip;   // x0, y0, x1, y1 clip bounds applied to quad on CPU
     float4 c0;     // colour, straight; a lens's fold: its row, waist and span
-    float4 c1;     // a gradient's or specular border's second colour; a lens's tint
+    float4 c1;     // a gradient's or specular border's second colour; a lens's tint; a material's rim region
     float4 p0;     // by kind
     float4 p1;     // an image's or glyph's texture rectangle; a specular border's tail; a lens's blurred region
     float4 p2;     // a lens's saturation, scatter and rim curve; a turned instance's cosine, sine and centre
@@ -17,7 +17,9 @@ struct Instance {
 };
 
 static const uint FILL = 1, GRADIENT = 2, BORDER = 3, ARC = 4, SHADOW = 5, IMAGE = 6, GLYPH = 7, LENS = 8, MATERIAL = 9;
-static const uint COLOUR_GLYPH = 1, TURNED = 4, INST_FORCE_FALLBACK = 8, INST_GLASS = 16, INST_FOLD_EMPTY = 32;
+static const uint COLOUR_GLYPH = 1, INST_RIM_SOFT = 2, TURNED = 4, INST_FORCE_FALLBACK = 8, INST_GLASS = 16,
+                  INST_FOLD_EMPTY = 32;
+static const uint MAX_LENSES = 64u;
 
 struct GpuMaterial {
     float4 base_colour;
@@ -1430,6 +1432,7 @@ float eval_dome_height_terms(float bulge, float dm, float rho0) {
 static const uint MAT_FLAG_EXACT = 1;
 static const uint MAT_FLAG_ANCHOR_ELEMENT = 2;
 static const uint MAT_FLAG_MITRED_CORNERS = 16;
+static const uint MAT_FLAG_LEGACY = 1u << 16;
 
 // Unified C^2 super-ellipse (Lp, p = 4 - 2u) smooth box guide for tight corners.
 void smooth_box_grad(float2 local, float2 half_size, float4 r_true, float4 r_opt, float band_eff, bool mitred,
@@ -1556,11 +1559,12 @@ float rim_h_prof(float k, float c, float b) {
 // Corrected rim normal gradient, displacement gradient, inward scatter, and bevel height on the optical outline.
 void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, float2 half_size, float rho0,
                        float4 r_true, float4 fold_info, bool folded, float d_true, out float2 grad_rim,
-                       out float2 disp_rim, out float2 smear, out float out_h_rim) {
+                       out float2 disp_rim, out float2 smear, out float out_h_rim, out float out_k) {
     grad_rim = float2(0.0);
     disp_rim = float2(0.0);
     smear = float2(0.0);
     out_h_rim = 0.0;
+    out_k = 0.0;
     float band_eff = min(max(m.optics.z, 0.0), rho0);
     if (band_eff <= 1e-18) {
         return;
@@ -1605,6 +1609,7 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
         k_cap = 1.0 + (cwx * cwy) * (k_corner - 1.0);
     }
     float k = clamp(1.0 - s_rim / band_eff, 0.0, k_cap);
+    out_k = k;
     out_h_rim = in_smooth_corner ? rim_h_prof(k, c, band_eff) : (s_rim >= 0.0 ? rim_h_prof(k, c, band_eff) : s_rim);
     if (has_grad <= 0.0 || k <= 0.0) {
         return;
@@ -1800,7 +1805,7 @@ float4 shade_material_surface(GpuMaterial m, Instance i, Out input, float2 p, fl
 // Positional specular rim highlight composited OVER the material surface.
 float4 eval_rim_light(GpuMaterial m, Instance i, Out input, float2 p, float2 centre, float d_true) {
     float op = clamp(i.c0.w, 0.0, 1.0);
-    if (m.meta.y != 0 || m.depth_rim.z <= 0.0 || op <= 0.0 ||
+    if ((m.meta.x & MAT_FLAG_LEGACY) != 0 || m.depth_rim.z <= 0.0 || op <= 0.0 ||
         (m.rim_light_colour.a <= 0.0 && m.rim_light_colour2.a <= 0.0)) {
         return float4(0.0);
     }
@@ -1891,7 +1896,7 @@ float4 material_opaque_main(Out input) : SV_Target {
     float d_true;
     float cover;
     if (folded) {
-        if (m.meta.y != 0) {
+        if ((m.meta.x & MAT_FLAG_LEGACY) != 0) {
             d_true = lens_outline(i, p);
             float2 g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
                               lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
@@ -1922,15 +1927,16 @@ float4 material_opaque_main(Out input) : SV_Target {
     float em_str = max(m.emission.w, 0.0);
     bool has_absorption = m.absorption_glow.x > 0.0 || m.absorption_glow.y > 0.0 || m.absorption_glow.z > 0.0;
     float4 surface_premul;
-    if (m.meta.y == 0 && (has_studio || metal > 0.0 || em_str > 0.0 || (force_fallback && has_absorption))) {
+    if ((m.meta.x & MAT_FLAG_LEGACY) == 0 && (has_studio || metal > 0.0 || em_str > 0.0 || (force_fallback && has_absorption))) {
         float2 local = p - centre;
         float2 grad_rim = float2(0.0);
         float2 dummy_disp;
         float2 dummy_smear;
         float h_rim = 0.0;
+        float dummy_k = 0.0;
         if (m.optics.z > 0.0 && (has_studio || (force_fallback && has_absorption))) {
             eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, folded, d_true, grad_rim, dummy_disp,
-                              dummy_smear, h_rim);
+                              dummy_smear, h_rim, dummy_k);
         }
         bool need_dome = m.depth_rim.y != 0.0 && (has_studio || (force_fallback && has_absorption));
         float2 dome_n = float2(0.0);
@@ -2057,6 +2063,39 @@ float4 sample_material_backdrop(Instance i, float2 q, float2 smear) {
     return c;
 }
 
+// Sample a transmissive material's softened rim backdrop with optional 8-tap inward scatter.
+float4 sample_material_rim_backdrop(Instance i, float2 q, float2 smear) {
+    float4 region = i.c1;
+#ifdef UMBER_VK_PAGED
+    float4 c = page_1.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0);
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += page_1.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0);
+        }
+        c /= 8.0;
+    }
+#elif defined(UMBER_WGSL)
+    uint slot = find_page(i.meta.y + frame.lens_base + MAX_LENSES);
+    float4 c = sample_lens_page(slot, (q - region.xy) / region.zw);
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += sample_lens_page(slot, (q + smear * (float(s) / 7.0) - region.xy) / region.zw);
+        }
+        c /= 8.0;
+    }
+#else
+    uint t = i.meta.y + frame.lens_base + MAX_LENSES;
+    float4 c = sample_texture(t, (q - region.xy) / region.zw);
+    if (dot(smear, smear) > 0.0) {
+        for (int s = 1; s < 8; s++) {
+            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw);
+        }
+        c /= 8.0;
+    }
+#endif
+    return c;
+}
+
 float2 glass_screen_vector(Instance i, float2 v) {
     return float2(i.p2.x * v.x - i.p2.y * v.y, i.p2.y * v.x + i.p2.x * v.y);
 }
@@ -2072,7 +2111,7 @@ float eval_material_glass_cover(Out input) {
         return 0.0;
     }
     float d;
-    if (m.meta.y != 0) {
+    if ((m.meta.x & MAT_FLAG_LEGACY) != 0) {
         if (i.c0.y > 0.0) {
             d = lens_outline(i, p);
             float2 g = float2(lens_outline(i, p + float2(0.5, 0.0)) - lens_outline(i, p - float2(0.5, 0.0)),
@@ -2117,7 +2156,7 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
         out_cover = 0.0;
         return;
     }
-    if (m.meta.y != 0) {
+    if ((m.meta.x & MAT_FLAG_LEGACY) != 0) {
         float reach = -m.optics.y, band = m.optics.z, scatter = m.grade.y, rim_curve = m.optics.w;
         float d;
         float2 g = float2(0.0);
@@ -2213,9 +2252,12 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
     float2 disp_rim = float2(0.0);
     float2 smear = float2(0.0);
     float h_rim = 0.0;
-    if (m.optics.z > 0.0 && (m.optics.y != 0.0 || m.grade.y > 0.0 || has_studio || has_absorption)) {
+    float rim_k = 0.0;
+    float rim_soft = asfloat(m.meta.y);
+    bool rim_soft_active = (i.meta.w & INST_RIM_SOFT) != 0 && rim_soft > 0.0;
+    if (m.optics.z > 0.0 && (m.optics.y != 0.0 || m.grade.y > 0.0 || has_studio || has_absorption || rim_soft_active)) {
         eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, folded, d, grad_rim, disp_rim, smear,
-                          h_rim);
+                          h_rim, rim_k);
     }
     float dome_rb = asfloat(m.meta.z);
     bool need_dome = dome_rb != 0.0 || (m.depth_rim.y != 0.0 && (has_studio || has_absorption));
@@ -2232,7 +2274,19 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
         q = input.position.xy + glass_screen_vector(i, m.optics.y * disp_rim + disp_dome);
         smear = glass_screen_vector(i, smear);
     }
-    float4 sample = sample_material_backdrop(i, q, smear);
+    float4 sample;
+    if (rim_soft_active && rim_k > 0.0) {
+        float soft_w = smoothstep01(2.0 * rim_k) * clamp(rim_soft * 2.0, 0.0, 1.0);
+        if (soft_w >= 1.0) {
+            sample = sample_material_rim_backdrop(i, q, smear);
+        } else if (soft_w > 0.0) {
+            sample = lerp(sample_material_backdrop(i, q, smear), sample_material_rim_backdrop(i, q, smear), soft_w);
+        } else {
+            sample = sample_material_backdrop(i, q, smear);
+        }
+    } else {
+        sample = sample_material_backdrop(i, q, smear);
+    }
     float tra = clamp(sample.a, 0.0, 1.0);
     float3 tint_premul = clamp(m.tint.rgb, 0.0, 1.0);
     float ta = clamp(m.tint.a, 0.0, 1.0);

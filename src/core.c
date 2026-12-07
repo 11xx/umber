@@ -26,7 +26,6 @@ enum {
     CLEAR_SURV_LIMIT = 256,
     OCCLUDER_LIMIT = 32,
     MAX_GPU_MATERIALS = 1u << 24,
-    COMPAT_LEGACY_940F6864 = 0x1Fu,
     UMBER_INST_FOLD_EMPTY = 32u,
     UMBER_OPT_ALL_DISABLE = UMBER_OPT_NO_BATCH | UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_COALESCE |
         UMBER_OPT_NO_MATERIAL_COMPACT,
@@ -36,8 +35,9 @@ _Static_assert(BATCH_NODES % 64 == 0 && BATCH_WORDS == 4, "BATCH_NODES must be 2
 _Static_assert(ELEM_HASH_CAP >= UMBER_MAX_ELEMENTS * 2 && (ELEM_HASH_CAP & (ELEM_HASH_CAP - 1)) == 0,
                "ELEM_HASH_CAP must be a power of two >= 2 * UMBER_MAX_ELEMENTS");
 
-_Static_assert((UMBER_INST_FOLD_EMPTY & (UMBER_COLOUR_GLYPH | UMBER_TURNED | UMBER_INST_FORCE_FALLBACK |
-                                         UMBER_INST_GLASS | UMBER_INST_GLOW | UMBER_INST_SHADOW)) == 0 &&
+_Static_assert((UMBER_INST_FOLD_EMPTY &
+                (UMBER_COLOUR_GLYPH | UMBER_INST_RIM_SOFT | UMBER_TURNED | UMBER_INST_FORCE_FALLBACK |
+                 UMBER_INST_GLASS | UMBER_INST_GLOW | UMBER_INST_SHADOW)) == 0 &&
                    UMBER_INST_FOLD_EMPTY < (1u << 8),
                "UMBER_INST_FOLD_EMPTY must occupy an unused low flag bit in meta[3]");
 
@@ -928,9 +928,9 @@ static float legacy_rim_reads(const umber_lens *lens, float thick) {
     return ceilf(most);
 }
 
-/* Closed-form conservative backdrop sample margin covering rim, scatter, and unfolded/folded dome. */
+/* Closed-form conservative backdrop sample margin covering rim, scatter, softness, and dome. */
 static float take_margin(float w, float h, const float radii[4], float refraction, float rim_band, float rim_scatter,
-                         float bulge, float waist, float span, bool mitred) {
+                         float rim_softness, float bulge, float waist, float span, bool mitred) {
     if (!(w > 0.0f && h > 0.0f)) {
         return 0.0f;
     }
@@ -948,8 +948,11 @@ static float take_margin(float w, float h, const float radii[4], float refractio
     }
     double abs_ref = fabs((double)refraction);
     double pos_scat = fmax((double)rim_scatter, 0.0);
+    double pos_soft = isfinite(rim_softness) && rim_softness > 0.0f ? (double)rim_softness : 0.0;
     double rim_disp =
-        rim_band > 0.0f ? (has_tight_corner ? (1.70 * abs_ref + 1.35 * pos_scat) : (abs_ref + pos_scat)) : 0.0;
+        rim_band > 0.0f
+            ? ((has_tight_corner ? (1.70 * abs_ref + 1.35 * pos_scat) : (abs_ref + pos_scat)) + 3.5 * pos_soft)
+            : 0.0;
     double dome_disp = 0.0;
     if (abs_ref > 0.0 && bulge != 0.0f && rho0 > 0.0) {
         double prod = (double)refraction * (double)bulge;
@@ -979,49 +982,20 @@ static bool take_is_copy_only(const umber_lens *lens, bool legacy_sizing, uint32
     return !legacy_sizing && !(deviation > 0.0);
 }
 
-static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, const turn *turned, float bulge,
-                          bool legacy_sizing, bool linear_light, bool mitred, uint32_t faults, umber_glass glass,
-                          uint32_t max_w, uint32_t max_h, umber_take *t) {
-    double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0.0 : lens->deviation;
-    if (!isfinite(deviation) || deviation < 0.0) {
-        deviation = 0.0;
-    }
-    bool copy_only = take_is_copy_only(lens, legacy_sizing, faults);
-    t->copy_only = copy_only;
-    t->linear_light = linear_light;
-    t->aliased = (faults & UMBER_FAULT_ALIASED) != 0;
-    int f = 1;
-    if (copy_only) {
-        t->factor = 1;
-        t->sigma = 0.0f;
-        t->radius = 0.0f;
-    } else {
-        while (f * 2 <= LARGEST_FACTOR && f * 2 <= deviation / 2.5) {
-            f *= 2;
-        }
-        if (faults & UMBER_FAULT_COARSE) {
-            f *= 4;
-        }
-        /* tent downsample and linear reconstruction each contribute f^2 / 6 variance */
-        double left = deviation * deviation / ((double)f * f) - (f > 1 ? 1.0 / 3.0 : 0.0);
-        t->factor = f;
-        t->sigma = (float)sqrt(fmax(left, 0.25));
-        t->radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2.0f : 3.5f) * t->sigma);
-    }
-    float rim_m = legacy_sizing ? legacy_rim_reads(lens, fminf(c->w, c->h))
-                                : take_margin(c->w, c->h, c->radii, -lens->reach, lens->band, lens->scatter, bulge,
-                                              lens->waist, lens->span, mitred);
-    if (legacy_sizing && turned != NULL && lens->band > 0.0f) {
-        rim_m = fabsf(lens->reach) + fabsf(lens->scatter);
-    }
-    float margin = rim_m + (t->radius + 2.0f) * (float)f;
-    if (!isfinite(margin) || !isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || c->w < 0.0f ||
-        c->h < 0.0f) {
+static bool take_has_rim_blur(const umber_lens *lens, float rim_softness, bool legacy_sizing, uint32_t faults) {
+    return !legacy_sizing && (faults & UMBER_FAULT_UNBLURRED) == 0 && lens->band > 0.0f && isfinite(rim_softness) &&
+           rim_softness > 0.0f;
+}
+
+static bool take_needs_blur(const umber_lens *lens, float rim_softness, bool legacy_sizing, uint32_t faults) {
+    return !take_is_copy_only(lens, legacy_sizing, faults) ||
+           take_has_rim_blur(lens, rim_softness, legacy_sizing, faults);
+}
+
+static uint64_t snap_take_region(const double bounds[4], float margin, int f, uint64_t per_texel, uint32_t max_w,
+                                 uint32_t max_h, int32_t out_region[4]) {
+    if (!isfinite(margin)) {
         return UINT64_MAX;
-    }
-    double bounds[] = {c->x, c->y, (double)c->x + c->w, (double)c->y + c->h};
-    if (turned != NULL) {
-        turned_bounds_f64(turned, bounds[0], bounds[1], bounds[2], bounds[3], bounds);
     }
     double fx0 = floor((bounds[0] - margin) / f);
     double fy0 = floor((bounds[1] - margin) / f);
@@ -1041,17 +1015,97 @@ static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, const 
     if (x0 < INT32_MIN || y0 < INT32_MIN || x0 > INT32_MAX || y0 > INT32_MAX || rw > INT32_MAX || rh > INT32_MAX) {
         return UINT64_MAX;
     }
-    t->region[0] = (int32_t)x0;
-    t->region[1] = (int32_t)y0;
-    t->region[2] = (int32_t)rw;
-    t->region[3] = (int32_t)rh;
+    out_region[0] = (int32_t)x0;
+    out_region[1] = (int32_t)y0;
+    out_region[2] = (int32_t)rw;
+    out_region[3] = (int32_t)rh;
     uint64_t lw = (uint64_t)(rw / f);
     uint64_t lh = (uint64_t)(rh / f);
-    uint64_t per_texel = t->copy_only ? 8u : 16u;
     if ((max_w != 0 && lw > max_w) || (max_h != 0 && lh > max_h) || (lw > 0 && lh > UINT64_MAX / per_texel / lw)) {
         return UINT64_MAX;
     }
     return lw * lh * per_texel;
+}
+
+static void blur_kernel_params(double deviation, uint32_t faults, umber_glass glass, int *out_f, float *out_sigma,
+                               float *out_radius) {
+    int f = 1;
+    while (f * 2 <= LARGEST_FACTOR && f * 2 <= deviation / 2.5) {
+        f *= 2;
+    }
+    if (faults & UMBER_FAULT_COARSE) {
+        f *= 4;
+    }
+    /* tent downsample and linear reconstruction each contribute f^2 / 6 variance */
+    double left = deviation * deviation / ((double)f * f) - (f > 1 ? 1.0 / 3.0 : 0.0);
+    *out_f = f;
+    *out_sigma = (float)sqrt(fmax(left, 0.25));
+    *out_radius = ceilf((glass == UMBER_GLASS_REDUCED ? 2.0f : 3.5f) * (*out_sigma));
+}
+
+static uint64_t plan_lens(const umber_command *c, const umber_lens *lens, const turn *turned, float bulge,
+                          float rim_softness, bool legacy_sizing, bool linear_light, bool mitred, uint32_t faults,
+                          umber_glass glass, uint32_t max_w, uint32_t max_h, umber_take *t) {
+    double deviation = (faults & UMBER_FAULT_UNBLURRED) ? 0.0 : lens->deviation;
+    if (!isfinite(deviation) || deviation < 0.0) {
+        deviation = 0.0;
+    }
+    bool copy_only = take_is_copy_only(lens, legacy_sizing, faults);
+    t->copy_only = copy_only;
+    t->linear_light = linear_light;
+    t->aliased = (faults & UMBER_FAULT_ALIASED) != 0;
+    t->has_rim = false;
+    memset(t->rim_region, 0, sizeof t->rim_region);
+    t->rim_factor = 0;
+    t->rim_sigma = 0.0f;
+    t->rim_radius = 0.0f;
+    int f = 1;
+    if (copy_only) {
+        t->factor = 1;
+        t->sigma = 0.0f;
+        t->radius = 0.0f;
+    } else {
+        blur_kernel_params(deviation, faults, glass, &f, &t->sigma, &t->radius);
+        t->factor = f;
+    }
+    float disp_m = legacy_sizing ? legacy_rim_reads(lens, fminf(c->w, c->h))
+                                 : take_margin(c->w, c->h, c->radii, -lens->reach, lens->band, lens->scatter, 0.0f,
+                                               bulge, lens->waist, lens->span, mitred);
+    if (legacy_sizing && turned != NULL && lens->band > 0.0f) {
+        disp_m = fabsf(lens->reach) + fabsf(lens->scatter);
+    }
+    if (!isfinite(disp_m) || !isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || c->w < 0.0f ||
+        c->h < 0.0f) {
+        return UINT64_MAX;
+    }
+    double bounds[] = {c->x, c->y, (double)c->x + c->w, (double)c->y + c->h};
+    if (turned != NULL) {
+        turned_bounds_f64(turned, bounds[0], bounds[1], bounds[2], bounds[3], bounds);
+    }
+    float margin = disp_m + (t->radius + 2.0f) * (float)f;
+    uint64_t cost = snap_take_region(bounds, margin, f, t->copy_only ? 8u : 16u, max_w, max_h, t->region);
+    if (cost == UINT64_MAX || !take_has_rim_blur(lens, rim_softness, legacy_sizing, faults)) {
+        return cost;
+    }
+    double rim_dev = hypot(deviation, (double)rim_softness);
+    if (!isfinite(rim_dev)) {
+        return UINT64_MAX;
+    }
+    int rf = 1;
+    blur_kernel_params(rim_dev, faults, glass, &rf, &t->rim_sigma, &t->rim_radius);
+    t->rim_factor = rf;
+    float rim_margin = disp_m + (t->rim_radius + 2.0f) * (float)rf;
+    if (glass != UMBER_GLASS_REDUCED) {
+        float full_m = take_margin(c->w, c->h, c->radii, -lens->reach, lens->band, lens->scatter, rim_softness, bulge,
+                                   lens->waist, lens->span, mitred);
+        rim_margin = fmaxf(rim_margin, full_m);
+    }
+    uint64_t rim_cost = snap_take_region(bounds, rim_margin, rf, 16u, max_w, max_h, t->rim_region);
+    if (rim_cost == UINT64_MAX || rim_cost > UINT64_MAX - cost) {
+        return UINT64_MAX;
+    }
+    t->has_rim = true;
+    return cost + rim_cost;
 }
 
 static const umber_lens *lens_of(const umber_frame *frame, const umber_command *c) {
@@ -1259,7 +1313,8 @@ static void pack_material(const umber_material *m, const umber_material_placemen
     dst->base_colour[3] = base_srgb[3];
     dst->tint[3] = tint_srgb[3];
     dst->meta[0] = flags;
-    dst->meta[1] = 0u;
+    float rim_soft = san_nonneg(m->rim_softness);
+    memcpy(&dst->meta[1], &rim_soft, sizeof rim_soft);
     double dome_rb = (double)dst->optics[1] * (double)dst->depth_rim[1];
     float rb_f = (isfinite(dome_rb) && fabs(dome_rb) <= (double)FLT_MAX && dome_rb != 0.0) ? (float)dome_rb : 0.0f;
     float inv_rough_norm = 1.0f / (1.0f + 2.5f * rough2);
@@ -1458,6 +1513,25 @@ typedef struct planned {
     umber_take takes[UMBER_MAX_LENSES];
 } planned;
 
+static void take_region_union(const umber_take *t, int32_t out[4]) {
+    if (!t->has_rim) {
+        memcpy(out, t->region, 4 * sizeof *out);
+        return;
+    }
+    int64_t x0 = t->region[0] < t->rim_region[0] ? t->region[0] : t->rim_region[0];
+    int64_t y0 = t->region[1] < t->rim_region[1] ? t->region[1] : t->rim_region[1];
+    int64_t bx1 = (int64_t)t->region[0] + t->region[2];
+    int64_t rx1 = (int64_t)t->rim_region[0] + t->rim_region[2];
+    int64_t by1 = (int64_t)t->region[1] + t->region[3];
+    int64_t ry1 = (int64_t)t->rim_region[1] + t->rim_region[3];
+    int64_t x1 = bx1 > rx1 ? bx1 : rx1;
+    int64_t y1 = by1 > ry1 ? by1 : ry1;
+    out[0] = (int32_t)x0;
+    out[1] = (int32_t)y0;
+    out[2] = (int32_t)(x1 - x0);
+    out[3] = (int32_t)(y1 - y0);
+}
+
 static void lens_row(umber_record *r, uint32_t k, const umber_command *c, uint32_t outcome, const umber_take *t) {
     if (!(r->recorded & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_LENSES)) || r->lens_row_count == UMBER_MAX_LENS_ROWS) {
         return;
@@ -1465,7 +1539,7 @@ static void lens_row(umber_record *r, uint32_t k, const umber_command *c, uint32
     umber_lens_row *row = &r->lens_rows[r->lens_row_count++];
     *row = (umber_lens_row){.element = c->element, .command = k, .outcome = outcome, .box = {c->x, c->y, c->w, c->h}};
     if (t != NULL) {
-        memcpy(row->region, t->region, sizeof row->region);
+        take_region_union(t, row->region);
     }
 }
 
@@ -1676,8 +1750,8 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     row.grade[0] = curve;
     row.grade[1] = rim ? lens->scatter : 0.0f;
     row.grade[2] = lens->vivid;
-    row.meta[0] = UMBER_MATERIAL_FLAG_EXACT;
-    row.meta[1] = COMPAT_LEGACY_940F6864;
+    row.meta[0] = UMBER_MATERIAL_FLAG_EXACT | UMBER_GPU_MAT_FLAG_LEGACY;
+    row.meta[1] = 0u;
     float inv_rn = 1.0f / (1.0f + 2.5f * 0.15f * 0.15f);
     memcpy(&row.meta[3], &inv_rn, sizeof inv_rn);
     uint32_t mat_idx = 0;
@@ -1811,8 +1885,7 @@ static bool folded_shape_empty_f64(const umber_command *c, float fold_f, float w
 static intake_status emit_material_instance(umber *g, const umber_command *c, const float clip[4], umber_record *r,
                                             bool own, const turn *turned, const float q[4], uint32_t mat_idx,
                                             uint32_t meta1, uint32_t flags, bool folded,
-                                            const umber_material_placement *p, float opacity,
-                                            const int32_t *take_region) {
+                                            const umber_material_placement *p, float opacity, const umber_take *take) {
     umber_instance *i = instance(g);
     if (i == NULL) {
         return starved(g, "instances");
@@ -1833,11 +1906,18 @@ static intake_status emit_material_instance(umber *g, const umber_command *c, co
     i->c0[2] = folded ? fmaxf(p->span, 1e-35f) : 1.0f;
     i->c0[3] = opacity;
     i->p0[0] = (g->faults & UMBER_FAULT_UNDITHERED) ? 0.0f : 1.0f;
-    if (take_region != NULL) {
-        i->p1[0] = (float)take_region[0];
-        i->p1[1] = (float)take_region[1];
-        i->p1[2] = (float)take_region[2];
-        i->p1[3] = (float)take_region[3];
+    if (take != NULL) {
+        i->p1[0] = (float)take->region[0];
+        i->p1[1] = (float)take->region[1];
+        i->p1[2] = (float)take->region[2];
+        i->p1[3] = (float)take->region[3];
+        if (take->has_rim) {
+            i->c1[0] = (float)take->rim_region[0];
+            i->c1[1] = (float)take->rim_region[1];
+            i->c1[2] = (float)take->rim_region[2];
+            i->c1[3] = (float)take->rim_region[3];
+            i->meta[3] |= UMBER_INST_RIM_SOFT;
+        }
     }
     if (turned != NULL) {
         i->p2[0] = turned->cosine;
@@ -1975,7 +2055,10 @@ static intake_status take_in_material(umber *g, uint32_t k, const umber_command 
     float surface_q[4], glow_q[4];
     bool visible = has_area && clip_bounds_f64(c, clip, turned, 1.0, surface_q);
     bool glow_visible = has_area && g_grow > 0.0 && clip_bounds_f64(c, clip, turned, g_grow, glow_q);
-    bool copy_only = transmissive && ((g->faults & UMBER_FAULT_UNBLURRED) != 0 || !(san_nonneg(m->frost) > 0.0f));
+    bool copy_only =
+        transmissive &&
+        ((g->faults & UMBER_FAULT_UNBLURRED) != 0 ||
+         (!(san_nonneg(m->frost) > 0.0f) && !(san_nonneg(m->rim_band) > 0.0f && san_nonneg(m->rim_softness) > 0.0f)));
     bool has_take = false;
     bool force_fallback = false;
     uint32_t l = 0;
@@ -2042,9 +2125,9 @@ static intake_status take_in_material(umber *g, uint32_t k, const umber_command 
     }
     uint32_t sflags =
         (has_take ? UMBER_INST_GLASS : 0u) | (force_fallback ? UMBER_INST_FORCE_FALLBACK : 0u) | empty_flag;
-    const int32_t *region = has_take ? lenses->takes[l].region : NULL;
+    const umber_take *take = has_take ? &lenses->takes[l] : NULL;
     return emit_material_instance(g, c, clip, r, own, turned, surface_q, mat_idx, has_take ? l : 0u, sflags, folded, p,
-                                  opacity, region);
+                                  opacity, take);
 }
 
 static bool fill_shape_instance(umber *g, umber_instance *i, uint32_t k, const umber_command *c, const float clip[4],
@@ -2271,11 +2354,11 @@ typedef enum {
 } take_plan_result;
 
 static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command *c, const float clip[4],
-                                      const umber_lens *lens, const turn *turned, float bulge, bool legacy_sizing,
-                                      bool linear_light, bool mitred, umber_record *r, planned *lenses,
-                                      uint64_t *bytes) {
-    bool copy_only = take_is_copy_only(lens, legacy_sizing, g->faults);
-    bool no_glass = g->backend != NULL && (g->backend->no_lenses || (!copy_only && g->backend->no_blur));
+                                      const umber_lens *lens, const turn *turned, float bulge, float rim_softness,
+                                      bool legacy_sizing, bool linear_light, bool mitred, umber_record *r,
+                                      planned *lenses, uint64_t *bytes) {
+    bool needs_blur = take_needs_blur(lens, rim_softness, legacy_sizing, g->faults);
+    bool no_glass = g->backend != NULL && (g->backend->no_lenses || (needs_blur && g->backend->no_blur));
     uint32_t max_w = g->backend != NULL ? g->backend->max_render_width : 0;
     uint32_t max_h = g->backend != NULL ? g->backend->max_render_height : 0;
     if (!isfinite(lens->opacity) || lens->opacity <= 0.0f) {
@@ -2293,8 +2376,8 @@ static take_plan_result plan_one_take(umber *g, uint32_t k, const umber_command 
         return TAKE_UNSEEN_SKIP;
     }
     umber_take t = {.lens = lenses->count, .element = c->element};
-    uint64_t cost =
-        plan_lens(c, lens, turned, bulge, legacy_sizing, linear_light, mitred, g->faults, g->glass, max_w, max_h, &t);
+    uint64_t cost = plan_lens(c, lens, turned, bulge, rim_softness, legacy_sizing, linear_light, mitred, g->faults,
+                              g->glass, max_w, max_h, &t);
     uint32_t outcome = lenses->count == UMBER_MAX_LENSES                   ? UMBER_LENS_TOO_MANY
                        : cost > LENS_BUDGET || *bytes > LENS_BUDGET - cost ? UMBER_LENS_PAST_BUDGET
                        : lens->backdrop > k                                ? UMBER_LENS_BACKDROP_AFTER
@@ -2367,7 +2450,8 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             }
             float clip[4];
             clip_of(frame->clips, frame->clip_count, c->clip, clip);
-            if (plan_one_take(g, k, c, clip, lens, turned, 0.0f, true, false, false, r, lenses, &bytes) != TAKE_NONE) {
+            if (plan_one_take(g, k, c, clip, lens, turned, 0.0f, 0.0f, true, false, false, r, lenses, &bytes) !=
+                TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, lens->fallbacks);
                 if (end > skip) {
                     skip = end;
@@ -2394,10 +2478,11 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             clip_of(frame->clips, frame->clip_count, c->clip, clip);
             umber_lens view = material_lens_view(m, p, opacity);
             float bulge = san_finite(m->bulge, 0.0f);
+            float rim_soft = san_nonneg(m->rim_softness);
             bool linear_light = m->frost_space != UMBER_FROST_EXACT && (m->flags & UMBER_MATERIAL_FLAG_EXACT) == 0;
             bool mitred = (m->flags & UMBER_MATERIAL_FLAG_MITRED_CORNERS) != 0;
-            if (plan_one_take(g, k, c, clip, &view, turned, bulge, false, linear_light, mitred, r, lenses, &bytes) !=
-                TAKE_NONE) {
+            if (plan_one_take(g, k, c, clip, &view, turned, bulge, rim_soft, false, linear_light, mitred, r, lenses,
+                              &bytes) != TAKE_NONE) {
                 uint32_t end = span_end(k, frame->count, p->fallbacks);
                 if (end > skip) {
                     skip = end;
@@ -3377,7 +3462,8 @@ static void coalesce_lens_takes(umber *g) {
         if (g->ops[q].kind != UMBER_OP_TAKE) {
             continue;
         }
-        const int32_t *tr = g->ops[q].take.region;
+        int32_t tr[4];
+        take_region_union(&g->ops[q].take, tr);
         uint32_t dest = q;
         bool blocked = false;
         for (uint32_t i = q; i > 0 && !blocked; i--) {

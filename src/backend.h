@@ -46,11 +46,16 @@ enum {
 
 enum {
     UMBER_COLOUR_GLYPH = 1,
+    UMBER_INST_RIM_SOFT = 2,
     UMBER_TURNED = 4,
     UMBER_INST_FORCE_FALLBACK = 8,
     UMBER_INST_GLASS = 16,
     UMBER_INST_GLOW = 64,
     UMBER_INST_SHADOW = 128,
+};
+
+enum {
+    UMBER_GPU_MAT_FLAG_LEGACY = 1u << 16,
 };
 
 /* Packed GPU material row (12 float4/uint4 rows = 192 bytes; matches GpuMaterial in shapes.slang). */
@@ -66,7 +71,7 @@ typedef struct umber_gpu_material {
     float optics[4]; /* f0_d (normal-incidence dielectric Fresnel), refraction, rim_band, rim_curve */
     float grade[4]; /* edge_gain, rim_scatter, vivid, studio_gain */
     float depth_rim[4]; /* elevation, bulge, rim_light_width, rim_light_angle */
-    uint32_t meta[4]; /* flags, compat_flags, dome_rb bits, inv_rough_norm bits */
+    uint32_t meta[4]; /* flags (+ UMBER_GPU_MAT_FLAG_LEGACY), rim_softness bits, dome_rb bits, inv_rough_norm bits */
 } umber_gpu_material;
 
 _Static_assert(sizeof(umber_gpu_material) == 192, "umber_gpu_material must match shaders/shapes.slang GpuMaterial");
@@ -98,6 +103,11 @@ typedef struct umber_take {
     bool aliased;
     bool copy_only;
     bool linear_light;
+    bool has_rim;
+    int32_t rim_region[4];
+    int rim_factor;
+    float rim_sigma;
+    float rim_radius;
 } umber_take;
 
 typedef enum umber_pipeline {

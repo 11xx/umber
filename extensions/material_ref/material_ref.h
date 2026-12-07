@@ -81,6 +81,7 @@ typedef struct umber_ref_material {
     float rim_curve;
     float edge_gain;
     float rim_scatter;
+    float rim_softness; /* 2D isotropic rim reflection blur sigma in px */
     float vivid;
     float tint[4];
     umber_ref_light_anchor light_anchor;
@@ -130,6 +131,14 @@ typedef struct umber_ref_take {
     bool copy_only; /* true when frost == 0 skipped both blur passes */
     bool linear_light; /* true when texels hold premultiplied linear-light RGBA */
     float *rgba; /* width * height * 4 premultiplied float RGBA texels */
+    int32_t rim_region[4]; /* softened rim region in target pixels (valid when has_rim) */
+    int rim_width; /* softened rim texture width in texels */
+    int rim_height; /* softened rim texture height in texels */
+    int rim_factor; /* power-of-two downsample factor for rim blur (1..16) */
+    float rim_sigma; /* post-downsample rim Gaussian sigma in texels */
+    float rim_radius; /* rim Gaussian tap radius in texels */
+    bool has_rim; /* true when rim_band > 0 and rim_softness > 0 */
+    float *rim_rgba; /* rim_width * rim_height * 4 premultiplied float RGBA texels */
 } umber_ref_take;
 
 /* Analytic heightfield, gradient, rim taper and dome Jacobian diagnostic at one pixel centre. */
@@ -137,6 +146,7 @@ typedef struct umber_ref_height_sample {
     float sdf; /* signed distance to the true shape outline (< 0 inside) */
     float coverage; /* antialiased shape coverage in [0, 1] */
     float s_rim; /* inward depth from the optical guide outline */
+    float rim_k; /* rim ramp in [0, k_cap] (0 outside the rim) */
     float h_rim; /* rim bevel height in px */
     float grad_rim[2]; /* rim height gradient without edge_gain (for normals) */
     float disp_rim[2]; /* rim height gradient with edge_gain (for refraction) */

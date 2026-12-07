@@ -111,6 +111,7 @@ typedef struct umber_material {
     float rim_curve;
     float edge_gain;
     float rim_scatter;
+    float rim_softness;
     float vivid;
     float tint[4];
     umber_light_anchor light_anchor;

@@ -722,6 +722,7 @@ static void eval_rim(const umber_ref_material *mat, const umber_ref_placement *p
         k_cap = 1.0f + (cwx * cwy) * (k_corner - 1.0f);
     }
     float k = clampf(1.0f - s_rim / band_eff, 0.0f, k_cap);
+    out->rim_k = k;
     float w = lerpf(k * k, k * k * k, c);
     out->h_rim = in_smooth_corner ? rim_h_prof(k, c, band_eff) : (s_rim >= 0.0f ? rim_h_prof(k, c, band_eff) : s_rim);
     if (has_grad <= 0.0f || k <= 0.0f) {
@@ -762,6 +763,7 @@ umber_ref_material umber_ref_default_material(void) {
         .rim_curve = 0.0f,
         .edge_gain = 0.0f,
         .rim_scatter = 0.0f,
+        .rim_softness = 0.0f,
         .vivid = 0.0f,
         .tint = {0.0f, 0.0f, 0.0f, 0.0f},
         .light_anchor = UMBER_REF_ANCHOR_SCREEN,
@@ -873,7 +875,8 @@ static float legacy_rim_reads(const umber_ref_material *mat, const umber_ref_pla
     return ceilf(most);
 }
 
-float umber_ref_take_margin(const umber_ref_material *mat, const umber_ref_placement *place) {
+static float take_margin_with_softness(const umber_ref_material *mat, const umber_ref_placement *place,
+                                       float rim_softness) {
     if (mat == NULL || place == NULL || place->box[2] <= 0.0f || place->box[3] <= 0.0f) {
         return 0.0f;
     }
@@ -892,8 +895,11 @@ float umber_ref_take_margin(const umber_ref_material *mat, const umber_ref_place
     }
     double abs_ref = fabs((double)mat->refraction);
     double pos_scat = fmax((double)mat->rim_scatter, 0.0);
+    double pos_soft = isfinite(rim_softness) && rim_softness > 0.0f ? (double)rim_softness : 0.0;
     double rim_disp =
-        mat->rim_band > 0.0f ? (has_tight_corner ? (1.70 * abs_ref + 1.35 * pos_scat) : (abs_ref + pos_scat)) : 0.0;
+        mat->rim_band > 0.0f
+            ? ((has_tight_corner ? (1.70 * abs_ref + 1.35 * pos_scat) : (abs_ref + pos_scat)) + 3.5 * pos_soft)
+            : 0.0;
     double dome_slope = 0.0;
     if (mat->bulge != 0.0f && rho0 > 0.0) {
         double ab = fabs((double)mat->bulge);
@@ -905,6 +911,10 @@ float umber_ref_take_margin(const umber_ref_material *mat, const umber_ref_place
         }
     }
     return (float)ceil(rim_disp + abs_ref * dome_slope);
+}
+
+float umber_ref_take_margin(const umber_ref_material *mat, const umber_ref_placement *place) {
+    return take_margin_with_softness(mat, place, mat != NULL ? mat->rim_softness : 0.0f);
 }
 
 static void sample_f4(const float *buf, int w, int h, float u, float v, float out[4]) {
@@ -1069,6 +1079,52 @@ static void decode_target_rgba(const uint8_t *src, int w, int h, bool linear, fl
     }
 }
 
+static void blur_kernel_params_ref(double dev, bool reduced_blur, int *out_f, float *out_sigma, float *out_radius) {
+    int f = 1;
+    while (f * 2 <= REF_MAX_FACTOR && f * 2 <= dev / 2.5) {
+        f *= 2;
+    }
+    double left = dev * dev / ((double)f * f) - (f > 1 ? 1.0 / 3.0 : 0.0);
+    *out_f = f;
+    *out_sigma = (float)sqrt(fmax(left, 0.25));
+    *out_radius = ceilf((reduced_blur ? 2.0f : 3.5f) * (*out_sigma));
+}
+
+static float *filter_region_take(const float *src, int target_w, int target_h, const float bounds[4], float margin,
+                                 int f, float sigma, float radius, bool copy_only, int32_t out_region[4], int *out_w,
+                                 int *out_h) {
+    if (!isfinite(margin)) {
+        return NULL;
+    }
+    int32_t x0 = (int32_t)floor(((double)bounds[0] - (double)margin) / (double)f) * f;
+    int32_t y0 = (int32_t)floor(((double)bounds[1] - (double)margin) / (double)f) * f;
+    int32_t x1 = (int32_t)ceil(((double)bounds[2] + (double)margin) / (double)f) * f;
+    int32_t y1 = (int32_t)ceil(((double)bounds[3] + (double)margin) / (double)f) * f;
+    int lw = (x1 - x0) / f;
+    int lh = (y1 - y0) / f;
+    if (lw <= 0 || lh <= 0) {
+        return NULL;
+    }
+    float *low = calloc((size_t)lw * (size_t)lh * 4, sizeof *low);
+    float *other = copy_only ? NULL : calloc((size_t)lw * (size_t)lh * 4, sizeof *other);
+    if (low == NULL || (!copy_only && other == NULL)) {
+        free(low);
+        free(other);
+        return NULL;
+    }
+    int32_t region[4] = {x0, y0, x1 - x0, y1 - y0};
+    downsample_pass(src, target_w, target_h, region, f, low, lw, lh);
+    if (!copy_only) {
+        blur_pass(low, other, lw, lh, 1.0f / (float)lw, 0.0f, sigma, radius);
+        blur_pass(other, low, lw, lh, 0.0f, 1.0f / (float)lh, sigma, radius);
+    }
+    free(other);
+    memcpy(out_region, region, sizeof region);
+    *out_w = lw;
+    *out_h = lh;
+    return low;
+}
+
 int umber_ref_take_filter(const uint8_t *target_rgba, int target_w, int target_h, const umber_ref_material *mat,
                           const umber_ref_placement *place, bool reduced_blur, umber_ref_take *out_take) {
     if (out_take == NULL) {
@@ -1079,53 +1135,56 @@ int umber_ref_take_filter(const uint8_t *target_rgba, int target_w, int target_h
         place->box[2] <= 0.0f || place->box[3] <= 0.0f) {
         return 0;
     }
-    bool copy_only = !(mat->frost > 0.0f);
+    double frost_dev = isfinite(mat->frost) && mat->frost > 0.0f ? (double)mat->frost : 0.0;
+    bool copy_only = !(frost_dev > 0.0);
     int f = 1;
     float sigma = 0.0f;
     float radius = 0.0f;
     if (!copy_only) {
-        double dev = (double)mat->frost;
-        while (f * 2 <= REF_MAX_FACTOR && f * 2 <= dev / 2.5) {
-            f *= 2;
-        }
-        double left = dev * dev / ((double)f * f) - (f > 1 ? 1.0 / 3.0 : 0.0);
-        sigma = (float)sqrt(fmax(left, 0.25));
-        radius = ceilf((reduced_blur ? 2.0f : 3.5f) * sigma);
+        blur_kernel_params_ref(frost_dev, reduced_blur, &f, &sigma, &radius);
     }
     bool use_legacy_margin =
         (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_BAND) != 0 && mat->bulge == 0.0f && !placement_is_turned(place);
-    float rim_m = use_legacy_margin ? legacy_rim_reads(mat, place) : umber_ref_take_margin(mat, place);
-    float margin = rim_m + (radius + 2.0f) * (float)f;
+    float disp_m = use_legacy_margin ? legacy_rim_reads(mat, place) : take_margin_with_softness(mat, place, 0.0f);
+    float margin = disp_m + (radius + 2.0f) * (float)f;
     float bounds[4];
     placement_screen_bounds(place, bounds);
-    int32_t x0 = (int32_t)floor(((double)bounds[0] - (double)margin) / (double)f) * f;
-    int32_t y0 = (int32_t)floor(((double)bounds[1] - (double)margin) / (double)f) * f;
-    int32_t x1 = (int32_t)ceil(((double)bounds[2] + (double)margin) / (double)f) * f;
-    int32_t y1 = (int32_t)ceil(((double)bounds[3] + (double)margin) / (double)f) * f;
-    int lw = (x1 - x0) / f;
-    int lh = (y1 - y0) / f;
-    if (lw <= 0 || lh <= 0) {
-        return 0;
-    }
     bool linear = mat->frost_space == UMBER_REF_FROST_LINEAR;
     float *src = calloc((size_t)target_w * (size_t)target_h * 4, sizeof *src);
-    float *low = calloc((size_t)lw * (size_t)lh * 4, sizeof *low);
-    float *other = copy_only ? NULL : calloc((size_t)lw * (size_t)lh * 4, sizeof *other);
-    if (src == NULL || low == NULL || (!copy_only && other == NULL)) {
-        free(src);
-        free(low);
-        free(other);
+    if (src == NULL) {
         return 0;
     }
     decode_target_rgba(target_rgba, target_w, target_h, linear, src);
-    int32_t region[4] = {x0, y0, x1 - x0, y1 - y0};
-    downsample_pass(src, target_w, target_h, region, f, low, lw, lh);
-    if (!copy_only) {
-        blur_pass(low, other, lw, lh, 1.0f / (float)lw, 0.0f, sigma, radius);
-        blur_pass(other, low, lw, lh, 0.0f, 1.0f / (float)lh, sigma, radius);
+    int32_t region[4] = {0};
+    int lw = 0, lh = 0;
+    float *low =
+        filter_region_take(src, target_w, target_h, bounds, margin, f, sigma, radius, copy_only, region, &lw, &lh);
+    if (low == NULL) {
+        free(src);
+        return 0;
+    }
+    bool has_rim = !use_legacy_margin && isfinite(mat->rim_band) && mat->rim_band > 0.0f &&
+                   isfinite(mat->rim_softness) && mat->rim_softness > 0.0f;
+    int32_t rim_region[4] = {0};
+    int rlw = 0, rlh = 0, rf = 0;
+    float rim_sigma = 0.0f, rim_radius = 0.0f;
+    float *rim_low = NULL;
+    if (has_rim) {
+        double rim_dev = hypot(frost_dev, (double)mat->rim_softness);
+        blur_kernel_params_ref(rim_dev, reduced_blur, &rf, &rim_sigma, &rim_radius);
+        float rim_margin = disp_m + (rim_radius + 2.0f) * (float)rf;
+        if (!reduced_blur) {
+            rim_margin = fmaxf(rim_margin, umber_ref_take_margin(mat, place));
+        }
+        rim_low = filter_region_take(src, target_w, target_h, bounds, rim_margin, rf, rim_sigma, rim_radius, false,
+                                     rim_region, &rlw, &rlh);
+        if (rim_low == NULL) {
+            free(src);
+            free(low);
+            return 0;
+        }
     }
     free(src);
-    free(other);
     memcpy(out_take->region, region, sizeof region);
     out_take->width = lw;
     out_take->height = lh;
@@ -1135,6 +1194,16 @@ int umber_ref_take_filter(const uint8_t *target_rgba, int target_w, int target_h
     out_take->copy_only = copy_only;
     out_take->linear_light = linear;
     out_take->rgba = low;
+    if (has_rim) {
+        memcpy(out_take->rim_region, rim_region, sizeof rim_region);
+        out_take->rim_width = rlw;
+        out_take->rim_height = rlh;
+        out_take->rim_factor = rf;
+        out_take->rim_sigma = rim_sigma;
+        out_take->rim_radius = rim_radius;
+        out_take->has_rim = true;
+        out_take->rim_rgba = rim_low;
+    }
     return 1;
 }
 
@@ -1143,6 +1212,7 @@ void umber_ref_take_free(umber_ref_take *take) {
         return;
     }
     free(take->rgba);
+    free(take->rim_rgba);
     memset(take, 0, sizeof *take);
 }
 
@@ -1314,19 +1384,18 @@ void umber_ref_eval_studio(const umber_ref_material *mat, const umber_ref_studio
     }
 }
 
-static void sample_backdrop_with_smear(const umber_ref_take *take, const float q[2], const float smear[2],
-                                       float out[4]) {
-    float rx = (float)take->region[0];
-    float ry = (float)take->region[1];
-    float rw = (float)take->region[2];
-    float rh = (float)take->region[3];
-    sample_f4(take->rgba, take->width, take->height, (q[0] - rx) / rw, (q[1] - ry) / rh, out);
+static void sample_region_with_smear(const float *rgba, int w, int h, const int32_t region[4], const float q[2],
+                                     const float smear[2], float out[4]) {
+    float rx = (float)region[0];
+    float ry = (float)region[1];
+    float rw = (float)region[2];
+    float rh = (float)region[3];
+    sample_f4(rgba, w, h, (q[0] - rx) / rw, (q[1] - ry) / rh, out);
     if (smear[0] * smear[0] + smear[1] * smear[1] > 0.0f) {
         for (int s = 1; s < 8; s++) {
             float t = (float)s / 7.0f;
             float tap[4];
-            sample_f4(take->rgba, take->width, take->height, (q[0] + smear[0] * t - rx) / rw,
-                      (q[1] + smear[1] * t - ry) / rh, tap);
+            sample_f4(rgba, w, h, (q[0] + smear[0] * t - rx) / rw, (q[1] + smear[1] * t - ry) / rh, tap);
             for (int c = 0; c < 4; c++) {
                 out[c] += tap[c];
             }
@@ -1335,6 +1404,11 @@ static void sample_backdrop_with_smear(const umber_ref_take *take, const float q
             out[c] /= 8.0f;
         }
     }
+}
+
+static void sample_backdrop_with_smear(const umber_ref_take *take, const float q[2], const float smear[2],
+                                       float out[4]) {
+    sample_region_with_smear(take->rgba, take->width, take->height, take->region, q, smear, out);
 }
 
 static float ig_dither_noise(float px, float py) {
@@ -1384,7 +1458,7 @@ static bool is_legacy_glass_fastpath(const umber_ref_material *mat, const umber_
     return mat->frost_space == UMBER_REF_FROST_EXACT && (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_OVER) != 0 &&
            mat->transmission >= 1.0f && !place->force_fallback && mat->studio_gain <= 0.0f && mat->metallic <= 0.0f &&
            mat->ior <= 1.0f && mat->emission[3] <= 0.0f && mat->absorption[0] <= 0.0f && mat->absorption[1] <= 0.0f &&
-           mat->absorption[2] <= 0.0f;
+           mat->absorption[2] <= 0.0f && !(mat->rim_softness > 0.0f);
 }
 
 static void eval_legacy_lens_pixel(const umber_ref_material *mat, const umber_ref_placement *place,
@@ -1426,7 +1500,26 @@ static void eval_transmitted_term(const umber_ref_material *mat, const umber_ref
     local_vec_to_screen(place, mat->refraction * hs->grad_disp[0], mat->refraction * hs->grad_disp[1], disp);
     local_vec_to_screen(place, hs->smear_dir[0], hs->smear_dir[1], smear);
     float q[2] = {px + disp[0], py + disp[1]};
-    sample_backdrop_with_smear(take, q, smear, sample);
+    float soft_px = isfinite(mat->rim_softness) && mat->rim_softness > 0.0f ? mat->rim_softness : 0.0f;
+    if (take->has_rim && take->rim_rgba != NULL && soft_px > 0.0f && hs->rim_k > 0.0f) {
+        float soft_w = smoothstep01(2.0f * hs->rim_k) * clampf(soft_px * 2.0f, 0.0f, 1.0f);
+        if (soft_w >= 1.0f) {
+            sample_region_with_smear(take->rim_rgba, take->rim_width, take->rim_height, take->rim_region, q, smear,
+                                     sample);
+        } else if (soft_w > 0.0f) {
+            float rim_s[4];
+            sample_backdrop_with_smear(take, q, smear, sample);
+            sample_region_with_smear(take->rim_rgba, take->rim_width, take->rim_height, take->rim_region, q, smear,
+                                     rim_s);
+            for (int k = 0; k < 4; k++) {
+                sample[k] = lerpf(sample[k], rim_s[k], soft_w);
+            }
+        } else {
+            sample_backdrop_with_smear(take, q, smear, sample);
+        }
+    } else {
+        sample_backdrop_with_smear(take, q, smear, sample);
+    }
     float tra = clampf(sample[3], 0.0f, 1.0f);
     float ta = clampf(tint[3], 0.0f, 1.0f);
     if (mat->frost_space == UMBER_REF_FROST_EXACT) {

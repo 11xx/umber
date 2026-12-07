@@ -31,7 +31,8 @@ enum {
     MAX_TEXT_POOL = 64u << 20,
     MAX_JSON_ELEMS = 65536,
     V3_META_FIXED_BYTES = 36,
-    V3_MATERIAL_RECORD_BYTES = 196,
+    V3_MATERIAL_RECORD_BYTES_BASE = 196,
+    V3_MATERIAL_RECORD_BYTES = 200,
     V3_PLACEMENT_RECORD_BYTES = 84,
     V3_STUDIO_RECORD_BYTES = 232,
     VALID_MATERIAL_FLAGS = UMBER_MATERIAL_FLAG_EXACT | UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT |
@@ -676,8 +677,8 @@ static bool validate_one_material(const umber_material *m) {
                   all_finite_arr(m->emission, 4) && isfinite(m->emission_glow) && isfinite(m->transmission) &&
                   isfinite(m->frost) && isfinite(m->refraction) && isfinite(m->ior) &&
                   all_finite_arr(m->absorption, 4) && isfinite(m->rim_band) && isfinite(m->rim_curve) &&
-                  isfinite(m->edge_gain) && isfinite(m->rim_scatter) && isfinite(m->vivid) &&
-                  all_finite_arr(m->tint, 4) && all_finite_arr(m->rim_light_colour, 4) &&
+                  isfinite(m->edge_gain) && isfinite(m->rim_scatter) && isfinite(m->rim_softness) &&
+                  isfinite(m->vivid) && all_finite_arr(m->tint, 4) && all_finite_arr(m->rim_light_colour, 4) &&
                   all_finite_arr(m->rim_light_colour2, 4) && isfinite(m->rim_light_width) &&
                   isfinite(m->rim_light_angle) && isfinite(m->rim_light_tail) && isfinite(m->studio_gain) &&
                   isfinite(m->elevation) && isfinite(m->bulge) && all_finite_arr(m->fallback_colour, 4);
@@ -689,9 +690,9 @@ static bool validate_one_material(const umber_material *m) {
         fabsf(m->refraction) > 4096.0f || m->ior < 0.0f || m->ior > 16.0f || m->absorption[0] < 0.0f ||
         m->absorption[1] < 0.0f || m->absorption[2] < 0.0f || m->rim_band < 0.0f || m->rim_band > 4096.0f ||
         m->rim_curve < 0.0f || m->rim_curve > 1.0f || m->edge_gain < 0.0f || m->edge_gain > 1.0f ||
-        m->rim_scatter < 0.0f || m->rim_scatter > 4096.0f || m->rim_light_width < 0.0f ||
-        m->rim_light_width > 4096.0f || m->rim_light_tail < 0.0f || m->rim_light_tail > 1.0f || m->studio_gain < 0.0f ||
-        m->elevation < 0.0f || m->elevation > 4096.0f) {
+        m->rim_scatter < 0.0f || m->rim_scatter > 4096.0f || m->rim_softness < 0.0f || m->rim_softness > 4096.0f ||
+        m->rim_light_width < 0.0f || m->rim_light_width > 4096.0f || m->rim_light_tail < 0.0f ||
+        m->rim_light_tail > 1.0f || m->studio_gain < 0.0f || m->elevation < 0.0f || m->elevation > 4096.0f) {
         return false;
     }
     return true;
@@ -863,6 +864,18 @@ static bool validate_capture_resources(const umber_capture *cap, bool has_image[
     return true;
 }
 
+static uint32_t capture_v3_mat_record_bytes(const umber_capture *cap) {
+    for (uint32_t f = 0; f < cap->frame_count; f++) {
+        const umber_frame *fr = &cap->frames[f];
+        for (uint32_t m = 0; m < fr->material_count; m++) {
+            if (fr->materials[m].rim_softness > 0.0f) {
+                return V3_MATERIAL_RECORD_BYTES;
+            }
+        }
+    }
+    return V3_MATERIAL_RECORD_BYTES_BASE;
+}
+
 static bool validate_capture(const umber_capture *cap, bool enforce_file_limit, uint32_t *version_out, char *why,
                              size_t why_size) {
     if (cap == NULL || cap->width < 1 || cap->height < 1 || cap->width > MAX_SIDE || cap->height > MAX_SIDE ||
@@ -879,12 +892,18 @@ static bool validate_capture(const umber_capture *cap, bool enforce_file_limit, 
         return false;
     }
     bool uses_v2 = false, uses_v3 = false;
-    uint64_t total_lenses = 0, v3_mat_bytes = 0;
+    uint32_t mat_rec_bytes = V3_MATERIAL_RECORD_BYTES_BASE;
+    uint64_t total_lenses = 0, v3_mat_bytes = 0, total_mats = 0;
     for (uint32_t f = 0; f < cap->frame_count; f++) {
         const umber_frame *fr = &cap->frames[f];
         if (!validate_frame_clips_and_lenses(fr, f, &uses_v2, why, why_size) ||
             !validate_frame_materials(fr, f, &uses_v3, why, why_size)) {
             return false;
+        }
+        for (uint32_t m = 0; m < fr->material_count; m++) {
+            if (fr->materials[m].rim_softness > 0.0f) {
+                mat_rec_bytes = V3_MATERIAL_RECORD_BYTES;
+            }
         }
         uint64_t pool = 0;
         for (uint32_t k = 0; k < fr->count; k++) {
@@ -898,14 +917,16 @@ static bool validate_capture(const umber_capture *cap, bool enforce_file_limit, 
             }
         }
         total_lenses = sat_add_u64(total_lenses, fr->lens_count);
+        total_mats = sat_add_u64(total_mats, fr->material_count);
         uint64_t frame_bytes =
             20u + (uint64_t)fr->clip_count * 16u + (uint64_t)fr->lens_count * 60u + (uint64_t)fr->count * 76u + pool;
         total = sat_add_u64(total, frame_bytes);
-        uint64_t mat_sec = 16u + (uint64_t)fr->material_count * V3_MATERIAL_RECORD_BYTES +
-                           (uint64_t)fr->placement_count * V3_PLACEMENT_RECORD_BYTES +
+        uint64_t mat_sec = 16u + (uint64_t)fr->placement_count * V3_PLACEMENT_RECORD_BYTES +
                            (fr->studio != NULL ? V3_STUDIO_RECORD_BYTES : 0u);
         v3_mat_bytes = sat_add_u64(v3_mat_bytes, mat_sec);
     }
+    uint64_t mat_payload = total_mats > UINT64_MAX / mat_rec_bytes ? UINT64_MAX : total_mats * mat_rec_bytes;
+    v3_mat_bytes = sat_add_u64(v3_mat_bytes, mat_payload);
     uint32_t ver = uses_v3 ? UMBER_CAPTURE_VERSION_V3 : (uses_v2 ? UMBER_CAPTURE_VERSION_V2 : UMBER_CAPTURE_VERSION);
     if (ver >= UMBER_CAPTURE_VERSION_V2) {
         total = sat_add_u64(total, total_lenses > UINT64_MAX / 4u ? UINT64_MAX : total_lenses * 4u);
@@ -1065,7 +1086,7 @@ static bool collect_capture_refs(const umber_capture *cap, uint32_t **fams_out, 
     return true;
 }
 
-static bool write_v3_meta(byte_buf *b, const umber_capture *cap, char *why, size_t why_size) {
+static bool write_v3_meta(byte_buf *b, const umber_capture *cap, uint32_t mat_rec_bytes, char *why, size_t why_size) {
     uint32_t *fams = NULL, *imgs = NULL;
     uint32_t fam_n = 0, img_n = 0;
     if (!collect_capture_refs(cap, &fams, &fam_n, &imgs, &img_n)) {
@@ -1085,7 +1106,7 @@ static bool write_v3_meta(byte_buf *b, const umber_capture *cap, char *why, size
     buf_u32(b, UMBER_VERSION_MINOR);
     buf_u32(b, UMBER_VERSION_PATCH);
     buf_u32(b, UMBER_VERSION_TWEAK);
-    buf_u32(b, V3_MATERIAL_RECORD_BYTES);
+    buf_u32(b, mat_rec_bytes);
     buf_u32(b, V3_PLACEMENT_RECORD_BYTES);
     buf_u32(b, V3_STUDIO_RECORD_BYTES);
     buf_u32(b, fam_n);
@@ -1101,7 +1122,7 @@ static bool write_v3_meta(byte_buf *b, const umber_capture *cap, char *why, size
     return fail_buf_state(b, "v3 metadata", why, why_size);
 }
 
-static void write_material_record(byte_buf *b, const umber_material *m) {
+static void write_material_record(byte_buf *b, const umber_material *m, uint32_t mat_rec_bytes) {
     buf_f32_arr(b, m->base_colour, 4);
     buf_f32(b, m->metallic);
     buf_f32(b, m->roughness);
@@ -1130,6 +1151,9 @@ static void write_material_record(byte_buf *b, const umber_material *m) {
     buf_f32(b, m->bulge);
     buf_f32_arr(b, m->fallback_colour, 4);
     buf_u32(b, m->flags);
+    if (mat_rec_bytes == V3_MATERIAL_RECORD_BYTES) {
+        buf_f32(b, m->rim_softness);
+    }
 }
 
 static void write_placement_record(byte_buf *b, const umber_material_placement *p) {
@@ -1164,9 +1188,10 @@ static void write_studio_record(byte_buf *b, const umber_studio *st) {
     buf_f32(b, st->shadow_alpha);
 }
 
-static bool write_frame_materials(byte_buf *b, const umber_frame *fr, char *why, size_t why_size) {
+static bool write_frame_materials(byte_buf *b, const umber_frame *fr, uint32_t mat_rec_bytes, char *why,
+                                  size_t why_size) {
     uint32_t has_studio = fr->studio != NULL ? 1u : 0u;
-    uint64_t sec_bytes = 12u + (uint64_t)fr->material_count * V3_MATERIAL_RECORD_BYTES +
+    uint64_t sec_bytes = 12u + (uint64_t)fr->material_count * mat_rec_bytes +
                          (uint64_t)fr->placement_count * V3_PLACEMENT_RECORD_BYTES +
                          (has_studio ? V3_STUDIO_RECORD_BYTES : 0u);
     if (sec_bytes > UINT32_MAX || sec_bytes + 4u > b->limit || !buf_reserve(b, (size_t)(sec_bytes + 4u))) {
@@ -1178,7 +1203,7 @@ static bool write_frame_materials(byte_buf *b, const umber_frame *fr, char *why,
     buf_u32(b, fr->placement_count);
     buf_u32(b, has_studio);
     for (uint32_t m = 0; m < fr->material_count; m++) {
-        write_material_record(b, &fr->materials[m]);
+        write_material_record(b, &fr->materials[m], mat_rec_bytes);
     }
     for (uint32_t p = 0; p < fr->placement_count; p++) {
         write_placement_record(b, &fr->placements[p]);
@@ -1189,8 +1214,8 @@ static bool write_frame_materials(byte_buf *b, const umber_frame *fr, char *why,
     return fail_buf_state(b, "materials", why, why_size);
 }
 
-static bool write_one_frame(byte_buf *b, const umber_frame *fr, uint32_t idx, uint32_t ver, char *why,
-                            size_t why_size) {
+static bool write_one_frame(byte_buf *b, const umber_frame *fr, uint32_t idx, uint32_t ver, uint32_t mat_rec_bytes,
+                            char *why, size_t why_size) {
     bool has_v2 = ver >= UMBER_CAPTURE_VERSION_V2;
     uint32_t pool_total = 0;
     for (uint32_t k = 0; k < fr->count; k++) {
@@ -1264,7 +1289,7 @@ static bool write_one_frame(byte_buf *b, const umber_frame *fr, uint32_t idx, ui
         return false;
     }
     if (ver == UMBER_CAPTURE_VERSION_V3) {
-        return write_frame_materials(b, fr, why, why_size);
+        return write_frame_materials(b, fr, mat_rec_bytes, why, why_size);
     }
     return true;
 }
@@ -1289,13 +1314,14 @@ int umber_capture_write(const char *path, const umber_capture *cap, char *why, s
     buf_u32(&b, cap->frame_count);
     buf_u32(&b, 0);
     buf_u64(&b, 0);
+    uint32_t mat_rec_bytes = ver == UMBER_CAPTURE_VERSION_V3 ? capture_v3_mat_record_bytes(cap) : 0u;
     bool ok = fail_buf_state(&b, "header", why, why_size);
     if (ok && ver == UMBER_CAPTURE_VERSION_V3) {
-        ok = write_v3_meta(&b, cap, why, why_size);
+        ok = write_v3_meta(&b, cap, mat_rec_bytes, why, why_size);
     }
     ok = ok && write_faces(&b, cap, why, why_size) && write_images_and_names(&b, cap, why, why_size);
     for (uint32_t f = 0; ok && f < cap->frame_count; f++) {
-        ok = write_one_frame(&b, &cap->frames[f], f, ver, why, why_size);
+        ok = write_one_frame(&b, &cap->frames[f], f, ver, mat_rec_bytes, why, why_size);
     }
     if (!ok) {
         free(b.data);
@@ -1386,6 +1412,7 @@ typedef struct v3_meta {
     uint32_t api_minor;
     uint32_t api_patch;
     uint32_t api_tweak;
+    uint32_t mat_record_bytes;
     uint32_t *ref_families;
     uint32_t ref_family_count;
     uint32_t *ref_images;
@@ -1435,11 +1462,12 @@ static bool read_v3_meta(byte_cur *c, uint32_t header_images, v3_meta *m, char *
         set_why(why, why_size, "truncated v3 metadata fields");
         return false;
     }
-    if (mat_sz != V3_MATERIAL_RECORD_BYTES || place_sz != V3_PLACEMENT_RECORD_BYTES ||
-        studio_sz != V3_STUDIO_RECORD_BYTES) {
+    if ((mat_sz != V3_MATERIAL_RECORD_BYTES_BASE && mat_sz != V3_MATERIAL_RECORD_BYTES) ||
+        place_sz != V3_PLACEMENT_RECORD_BYTES || studio_sz != V3_STUDIO_RECORD_BYTES) {
         set_why(why, why_size, "unsupported v3 record sizes (%u/%u/%u)", mat_sz, place_sz, studio_sz);
         return false;
     }
+    m->mat_record_bytes = mat_sz;
     if (!cur_u32(c, &fam_n) || (uint64_t)fam_n * 4u > (uint64_t)meta_bytes - V3_META_FIXED_BYTES) {
         set_why(why, why_size, "corrupt v3 ref_family_count");
         return false;
@@ -1635,7 +1663,7 @@ static bool read_lenses_and_clips(byte_cur *c, capture_arena *a, uint32_t f, uin
     return true;
 }
 
-static bool read_material_record(byte_cur *c, umber_material *m) {
+static bool read_material_record(byte_cur *c, uint32_t mat_rec_bytes, umber_material *m) {
     uint32_t frost_space = 0, light_anchor = 0;
     bool ok = cur_f32_arr(c, m->base_colour, 4) && cur_f32(c, &m->metallic) && cur_f32(c, &m->roughness) &&
               cur_f32_arr(c, m->emission, 4) && cur_f32(c, &m->emission_glow) && cur_f32(c, &m->transmission) &&
@@ -1647,6 +1675,11 @@ static bool read_material_record(byte_cur *c, umber_material *m) {
               cur_f32(c, &m->rim_light_angle) && cur_f32(c, &m->rim_light_tail) && cur_f32(c, &m->studio_gain) &&
               cur_f32(c, &m->elevation) && cur_f32(c, &m->bulge) && cur_f32_arr(c, m->fallback_colour, 4) &&
               cur_u32(c, &m->flags);
+    if (ok && mat_rec_bytes == V3_MATERIAL_RECORD_BYTES) {
+        ok = cur_f32(c, &m->rim_softness);
+    } else {
+        m->rim_softness = 0.0f;
+    }
     if (!ok || (frost_space != UMBER_FROST_LINEAR && frost_space != UMBER_FROST_EXACT) ||
         (light_anchor != UMBER_ANCHOR_SCREEN && light_anchor != UMBER_ANCHOR_ELEMENT)) {
         return false;
@@ -1679,8 +1712,8 @@ static bool read_studio_record(byte_cur *c, umber_studio *st) {
            cur_f32(c, &st->shadow_blur_scale) && cur_f32(c, &st->shadow_alpha);
 }
 
-static bool read_frame_materials(byte_cur *c, capture_arena *a, uint32_t f, uint32_t *mat_count_out,
-                                 uint32_t *place_count_out, char *why, size_t why_size) {
+static bool read_frame_materials(byte_cur *c, capture_arena *a, uint32_t f, uint32_t mat_rec_bytes,
+                                 uint32_t *mat_count_out, uint32_t *place_count_out, char *why, size_t why_size) {
     uint32_t sec_bytes = 0, mat_n = 0, place_n = 0, has_studio = 0;
     if (!cur_u32(c, &sec_bytes) || sec_bytes < 12u || sec_bytes > c->len - c->pos) {
         set_why(why, why_size, "corrupt or truncated material section header in frame %u", f);
@@ -1692,7 +1725,7 @@ static bool read_frame_materials(byte_cur *c, capture_arena *a, uint32_t f, uint
         set_why(why, why_size, "invalid material section counts in frame %u", f);
         return false;
     }
-    uint64_t expect = 12u + (uint64_t)mat_n * V3_MATERIAL_RECORD_BYTES + (uint64_t)place_n * V3_PLACEMENT_RECORD_BYTES +
+    uint64_t expect = 12u + (uint64_t)mat_n * mat_rec_bytes + (uint64_t)place_n * V3_PLACEMENT_RECORD_BYTES +
                       (has_studio ? V3_STUDIO_RECORD_BYTES : 0u);
     if (expect != (uint64_t)sec_bytes) {
         set_why(why, why_size, "material section byte length mismatch in frame %u", f);
@@ -1705,7 +1738,7 @@ static bool read_frame_materials(byte_cur *c, capture_arena *a, uint32_t f, uint
             return false;
         }
         for (uint32_t m = 0; m < mat_n; m++) {
-            if (!read_material_record(c, &a->frame_materials[f][m])) {
+            if (!read_material_record(c, mat_rec_bytes, &a->frame_materials[f][m])) {
                 set_why(why, why_size, "corrupt material %u in frame %u", m, f);
                 return false;
             }
@@ -1740,7 +1773,8 @@ static bool read_frame_materials(byte_cur *c, capture_arena *a, uint32_t f, uint
     return true;
 }
 
-static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, uint32_t ver, char *why, size_t why_size) {
+static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, uint32_t ver, uint32_t mat_rec_bytes, char *why,
+                           size_t why_size) {
     bool has_v2 = ver >= UMBER_CAPTURE_VERSION_V2;
     uint32_t clear = 0, cmd_count = 0, clip_count = 0, lens_count = 0, pool_bytes = 0;
     if (!cur_u32(c, &clear) || !cur_u32(c, &cmd_count) || !cur_u32(c, &clip_count) || !cur_u32(c, &lens_count) ||
@@ -1811,7 +1845,8 @@ static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, uint32_t v
     }
     free(offsets);
     uint32_t mat_count = 0, place_count = 0;
-    if (ver == UMBER_CAPTURE_VERSION_V3 && !read_frame_materials(c, a, f, &mat_count, &place_count, why, why_size)) {
+    if (ver == UMBER_CAPTURE_VERSION_V3 &&
+        !read_frame_materials(c, a, f, mat_rec_bytes, &mat_count, &place_count, why, why_size)) {
         return false;
     }
     a->frames[f] = (umber_frame){
@@ -1831,8 +1866,8 @@ static bool read_one_frame(byte_cur *c, capture_arena *a, uint32_t f, uint32_t v
     return true;
 }
 
-static bool read_frames_section(byte_cur *c, capture_arena *a, uint32_t count, uint32_t ver, char *why,
-                                size_t why_size) {
+static bool read_frames_section(byte_cur *c, capture_arena *a, uint32_t count, uint32_t ver, uint32_t mat_rec_bytes,
+                                char *why, size_t why_size) {
     uint64_t min_frame = ver == UMBER_CAPTURE_VERSION_V3 ? 36u : 20u;
     if ((uint64_t)count * min_frame > c->len - c->pos) {
         set_why(why, why_size, "truncated frames section");
@@ -1854,7 +1889,7 @@ static bool read_frames_section(byte_cur *c, capture_arena *a, uint32_t count, u
     }
     a->frame_count = count;
     for (uint32_t f = 0; f < count; f++) {
-        if (!read_one_frame(c, a, f, ver, why, why_size)) {
+        if (!read_one_frame(c, a, f, ver, mat_rec_bytes, why, why_size)) {
             return false;
         }
     }
@@ -1908,7 +1943,8 @@ int umber_capture_read(const char *path, umber_capture *out, char *why, size_t w
     v3_meta meta = {0};
     bool ok = ver != UMBER_CAPTURE_VERSION_V3 || read_v3_meta(&cur, ic, &meta, why, why_size);
     ok = ok && read_faces_section(&cur, a, fc, why, why_size) && read_images_section(&cur, a, ic, why, why_size) &&
-         read_names_section(&cur, a, nc, why, why_size) && read_frames_section(&cur, a, frc, ver, why, why_size);
+         read_names_section(&cur, a, nc, why, why_size) &&
+         read_frames_section(&cur, a, frc, ver, meta.mat_record_bytes, why, why_size);
     if (ok && cur.pos != cur.len) {
         set_why(why, why_size, "%s: unexpected trailing bytes (%zu left)", path, cur.len - cur.pos);
         ok = false;

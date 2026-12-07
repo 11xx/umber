@@ -15,6 +15,7 @@ enum {
     UNIFORM_STRIDE = 256,
     FRAME_UNIFORM_BYTES = 208,
     LENS_BASE = UMBER_IMAGES + 1,
+    RIM_BASE = LENS_BASE + UMBER_MAX_LENSES,
     TAKE_PASSES = 3,
     TIMED_PASSES = 4 * UMBER_MAX_LENSES + 1,
 };
@@ -23,6 +24,8 @@ static const uint32_t NO_SLOT = 0xffffffffu;
 static const uint32_t TAKE_STEP = 0x80000000u;
 static const uint32_t TAKE_COPY_ONLY = 1u;
 static const uint32_t TAKE_SEPARABLE = 2u;
+static const uint32_t TAKE_HAS_RIM = 4u;
+static const uint32_t TAKE_RIM_SEPARABLE = 8u;
 
 typedef struct uniform {
     float viewport[2];
@@ -54,6 +57,8 @@ typedef struct take {
     uint32_t uniform;
     uint32_t element;
     uint32_t flags;
+    uint32_t rim_width;
+    uint32_t rim_height;
 } take;
 
 typedef struct frame_args {
@@ -88,7 +93,7 @@ typedef struct frame_args {
 _Static_assert(sizeof(uniform) == UNIFORM_STRIDE, "uniform stride");
 _Static_assert(offsetof(uniform, page_extents) == 80, "uniform.page_extents");
 _Static_assert(sizeof(draw) == 76, "draw size");
-_Static_assert(sizeof(take) == 24, "take size");
+_Static_assert(sizeof(take) == 32, "take size");
 _Static_assert(sizeof(lens_pass) == 32, "lens_pass size");
 _Static_assert(UMBER_PIPE_MATERIAL_OPAQUE == 6, "material opaque pipe index");
 _Static_assert(UMBER_PIPE_MATERIAL_GLASS == 7, "material glass pipe index");
@@ -103,6 +108,8 @@ _Static_assert(offsetof(take, height) == 8, "take.height");
 _Static_assert(offsetof(take, uniform) == 12, "take.uniform");
 _Static_assert(offsetof(take, element) == 16, "take.element");
 _Static_assert(offsetof(take, flags) == 20, "take.flags");
+_Static_assert(offsetof(take, rim_width) == 24, "take.rim_width");
+_Static_assert(offsetof(take, rim_height) == 28, "take.rim_height");
 _Static_assert(offsetof(frame_args, target) == 0, "frame_args.target");
 _Static_assert(offsetof(frame_args, width) == 4, "frame_args.width");
 _Static_assert(offsetof(frame_args, height) == 8, "frame_args.height");
@@ -376,12 +383,55 @@ static uint32_t texture_of(const umber_instance *i) {
     return i->meta[0] == UMBER_I_IMAGE || i->meta[0] == UMBER_I_GLYPH ? i->meta[1] : NO_SLOT;
 }
 
+static uint32_t rim_texture_of(const umber_instance *i) {
+    if (i->meta[0] == UMBER_I_MATERIAL &&
+        (i->meta[3] & (UMBER_INST_GLASS | UMBER_INST_RIM_SOFT)) == (UMBER_INST_GLASS | UMBER_INST_RIM_SOFT)) {
+        return RIM_BASE + i->meta[1];
+    }
+    return NO_SLOT;
+}
+
+static bool page_has_slot(const uint32_t pages[PAGE], int held, uint32_t slot) {
+    for (int k = 0; k < held; k++) {
+        if (pages[k] == slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool add_instance_slots(const umber_instance *inst, uint32_t pages[PAGE], int *held) {
+    uint32_t s0 = texture_of(inst);
+    uint32_t s1 = rim_texture_of(inst);
+    bool add0 = s0 != NO_SLOT && !page_has_slot(pages, *held, s0);
+    bool add1 = s1 != NO_SLOT && s1 != s0 && !page_has_slot(pages, *held, s1);
+    int need = (add0 ? 1 : 0) + (add1 ? 1 : 0);
+    if (*held + need > PAGE) {
+        return false;
+    }
+    if (add0) {
+        pages[(*held)++] = s0;
+    }
+    if (add1) {
+        pages[(*held)++] = s1;
+    }
+    return true;
+}
+
 static bool needs_page(umber_pipeline pipe) {
     return pipe == UMBER_PIPE_TEXTURED || pipe == UMBER_PIPE_LENS || pipe == UMBER_PIPE_MATERIAL_GLASS;
 }
 
+static bool factor_uses_separable(bool aliased, bool linear_light, int factor) {
+    return !aliased && factor > 1 && (linear_light || factor >= 8);
+}
+
 static bool take_uses_separable(const umber_take *t) {
-    return !t->aliased && t->factor > 1 && (t->linear_light || t->factor >= 8);
+    return factor_uses_separable(t->aliased, t->linear_light, t->factor);
+}
+
+static bool rim_uses_separable(const umber_take *t) {
+    return t->has_rim && factor_uses_separable(t->aliased, t->linear_light, t->rim_factor);
 }
 
 static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps, uint32_t *takes) {
@@ -390,7 +440,8 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
     uint32_t t = 0;
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
         if (o->kind == UMBER_OP_TAKE) {
-            if (w->base.no_lenses || (w->base.no_blur && !o->take.copy_only) || t == UMBER_MAX_LENSES) {
+            if (w->base.no_lenses || (w->base.no_blur && (!o->take.copy_only || o->take.has_rim)) ||
+                t == UMBER_MAX_LENSES) {
                 snprintf(w->error, sizeof w->error, "the plan takes a lens's backdrop, which this backend does not");
                 return 0;
             }
@@ -403,7 +454,8 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
             w->steps[s++] = TAKE_STEP | t;
             w->takes[t].lens = o->take.lens;
             w->takes[t].flags =
-                (o->take.copy_only ? TAKE_COPY_ONLY : 0u) | (take_uses_separable(&o->take) ? TAKE_SEPARABLE : 0u);
+                (o->take.copy_only ? TAKE_COPY_ONLY : 0u) | (take_uses_separable(&o->take) ? TAKE_SEPARABLE : 0u) |
+                (o->take.has_rim ? TAKE_HAS_RIM : 0u) | (rim_uses_separable(&o->take) ? TAKE_RIM_SEPARABLE : 0u);
             t++;
             continue;
         }
@@ -433,21 +485,9 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
             int held = 0;
             uint32_t i = start;
             for (; i < end; i++) {
-                uint32_t slot = texture_of(&plan->instances[i]);
-                if (slot == NO_SLOT) {
-                    continue;
-                }
-                int k = 0;
-                while (k < held && d->pages[k] != slot) {
-                    k++;
-                }
-                if (k < held) {
-                    continue;
-                }
-                if (held == PAGE) {
+                if (!add_instance_slots(&plan->instances[i], d->pages, &held)) {
                     break;
                 }
-                d->pages[held++] = slot;
             }
             for (int k = 1; o->pipe == UMBER_PIPE_TEXTURED && k < held; k++) {
                 if (d->pages[k] == UMBER_ATLAS) {
@@ -466,10 +506,10 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
     return 1;
 }
 
-static void take_down_mid_span(const umber_take *t, int target_h, int *py_lo_out, int *mid_h_out) {
-    int64_t half_f = (int64_t)t->factor / 2;
-    int64_t raw_lo = (int64_t)t->region[1] - half_f;
-    int64_t raw_hi = (int64_t)t->region[1] + (int64_t)t->region[3] + half_f - 1;
+static void region_down_mid_span(const int32_t region[4], int factor, int target_h, int *py_lo_out, int *mid_h_out) {
+    int64_t half_f = (int64_t)factor / 2;
+    int64_t raw_lo = (int64_t)region[1] - half_f;
+    int64_t raw_hi = (int64_t)region[1] + (int64_t)region[3] + half_f - 1;
     int64_t max_y = target_h > 0 ? (int64_t)target_h - 1 : 0;
     int64_t py_lo = raw_lo < 0 ? 0 : (raw_lo > max_y ? max_y : raw_lo);
     int64_t py_hi = raw_hi < 0 ? 0 : (raw_hi > max_y ? max_y : raw_hi);
@@ -480,39 +520,47 @@ static void take_down_mid_span(const umber_take *t, int target_h, int *py_lo_out
     *mid_h_out = (int)(py_hi - py_lo + 1);
 }
 
-static uint32_t take_passes(const umber_take *take, int width, int height, int low_w, int low_h, lens_pass p[4]) {
+static uint32_t build_pass_group(const int32_t r[4], int factor, float sigma, float radius, bool linear_light,
+                                 bool aliased, bool separable, int width, int height, int low_w, int low_h,
+                                 lens_pass p[4]) {
     float W = (float)width;
     float H = (float)height;
-    const int32_t *r = take->region;
     uint32_t n = 0;
-    if (take_uses_separable(take)) {
+    if (separable) {
         int py_lo = 0, mid_h = 0;
-        take_down_mid_span(take, height, &py_lo, &mid_h);
+        region_down_mid_span(r, factor, height, &py_lo, &mid_h);
         p[n++] = (lens_pass){
             {(float)r[0] / W, (float)py_lo / H, (float)(r[0] + r[2]) / W, (float)(py_lo + mid_h) / H},
             {1.0f / W, 0.0f},
-            (float)take->factor,
-            take->linear_light ? 1.0f : 0.0f,
+            (float)factor,
+            linear_light ? 1.0f : 0.0f,
         };
         /* JS uploadUniforms scales uv/texel by the bucketed downMid allocation extents. */
         p[n++] = (lens_pass){
             {0.0f, (float)((int64_t)r[1] - (int64_t)py_lo), (float)low_w,
              (float)((int64_t)r[1] + (int64_t)r[3] - (int64_t)py_lo)},
             {0.0f, 1.0f},
-            (float)take->factor,
+            (float)factor,
             (float)mid_h,
         };
     } else {
         p[n++] = (lens_pass){
             {(float)r[0] / W, (float)r[1] / H, (float)(r[0] + r[2]) / W, (float)(r[1] + r[3]) / H},
             {1.0f / W, 1.0f / H},
-            take->aliased ? 1.0f : (float)take->factor,
-            take->linear_light ? 1.0f : 0.0f,
+            aliased ? 1.0f : (float)factor,
+            linear_light ? 1.0f : 0.0f,
         };
     }
-    p[n++] = (lens_pass){{0, 0, 1, 1}, {1.0f / (float)low_w, 0}, take->sigma, take->radius};
-    p[n++] = (lens_pass){{0, 0, 1, 1}, {0, 1.0f / (float)low_h}, take->sigma, take->radius};
+    p[n++] = (lens_pass){{0, 0, 1, 1}, {1.0f / (float)low_w, 0}, sigma, radius};
+    p[n++] = (lens_pass){{0, 0, 1, 1}, {0, 1.0f / (float)low_h}, sigma, radius};
     return n;
+}
+
+static void write_pass_uniforms(wg *w, uint32_t at, const lens_pass *p, uint32_t np) {
+    for (uint32_t q = 0; q < np; q++) {
+        memset(&w->uniforms[at + q], 0, sizeof w->uniforms[0]);
+        memcpy(&w->uniforms[at + q], &p[q], sizeof p[q]);
+    }
 }
 
 static void fill_uniforms(wg *w, const target *t, const umber_plan *plan, uint32_t draw_count) {
@@ -533,18 +581,31 @@ static void fill_uniforms(wg *w, const target *t, const umber_plan *plan, uint32
         }
         take *k = &w->takes[taken];
         bool sep = take_uses_separable(&o->take);
+        bool rsep = rim_uses_separable(&o->take);
         k->width = (uint32_t)(o->take.region[2] / o->take.factor);
         k->height = (uint32_t)(o->take.region[3] / o->take.factor);
         k->uniform = cursor;
         k->element = o->take.element;
-        k->flags = (o->take.copy_only ? TAKE_COPY_ONLY : 0u) | (sep ? TAKE_SEPARABLE : 0u);
+        k->flags = (o->take.copy_only ? TAKE_COPY_ONLY : 0u) | (sep ? TAKE_SEPARABLE : 0u) |
+                   (o->take.has_rim ? TAKE_HAS_RIM : 0u) | (rsep ? TAKE_RIM_SEPARABLE : 0u);
         lens_pass p[4];
-        uint32_t np = take_passes(&o->take, t->width, t->height, (int)k->width, (int)k->height, p);
-        for (uint32_t q = 0; q < np; q++) {
-            memset(&w->uniforms[k->uniform + q], 0, sizeof w->uniforms[0]);
-            memcpy(&w->uniforms[k->uniform + q], &p[q], sizeof p[q]);
-        }
+        uint32_t np =
+            build_pass_group(o->take.region, o->take.factor, o->take.sigma, o->take.radius, o->take.linear_light,
+                             o->take.aliased, sep, t->width, t->height, (int)k->width, (int)k->height, p);
+        write_pass_uniforms(w, cursor, p, np);
         cursor += np;
+        if (o->take.has_rim) {
+            k->rim_width = (uint32_t)(o->take.rim_region[2] / o->take.rim_factor);
+            k->rim_height = (uint32_t)(o->take.rim_region[3] / o->take.rim_factor);
+            uint32_t rnp = build_pass_group(o->take.rim_region, o->take.rim_factor, o->take.rim_sigma,
+                                            o->take.rim_radius, o->take.linear_light, o->take.aliased, rsep, t->width,
+                                            t->height, (int)k->rim_width, (int)k->rim_height, p);
+            write_pass_uniforms(w, cursor, p, rnp);
+            cursor += rnp;
+        } else {
+            k->rim_width = 0;
+            k->rim_height = 0;
+        }
         taken++;
     }
 }
@@ -554,6 +615,9 @@ static uint32_t count_take_passes(const wg *w, uint32_t takes) {
     for (uint32_t i = 0; i < takes; i++) {
         uint32_t fl = w->takes[i].flags;
         total += (fl & TAKE_COPY_ONLY) != 0 ? 1u : ((fl & TAKE_SEPARABLE) != 0 ? 4u : 3u);
+        if ((fl & TAKE_HAS_RIM) != 0) {
+            total += (fl & TAKE_RIM_SEPARABLE) != 0 ? 4u : 3u;
+        }
     }
     return total;
 }
@@ -627,7 +691,11 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     }
     uint32_t take_uniforms = 0;
     for (uint32_t i = 0; i < takes; i++) {
-        uint32_t add = (w->takes[i].flags & TAKE_SEPARABLE) != 0 ? 4u : 3u;
+        uint32_t fl = w->takes[i].flags;
+        uint32_t add = (fl & TAKE_SEPARABLE) != 0 ? 4u : 3u;
+        if ((fl & TAKE_HAS_RIM) != 0) {
+            add += (fl & TAKE_RIM_SEPARABLE) != 0 ? 4u : 3u;
+        }
         if (!umber_base_add_u32(take_uniforms, add, &take_uniforms)) {
             snprintf(w->error, sizeof w->error, "the frame's uniforms: no memory");
             return 0;

@@ -20,15 +20,21 @@ structs in either physically accurate linear mode or exact Liquid Glass compatib
 `umber_ref_take_filter` captures and filters the conservative backdrop rectangle around a
 transmissive placement:
 
-- **Conservative margin (`umber_ref_take_margin`):** combines the rim displacement and scatter
-  bound (`|refraction| + max(rim_scatter, 0)` when `rim_band > 0`) with the closed-form dome
+- **Conservative margin (`umber_ref_take_margin`):** combines the rim displacement, scatter, and
+  softness bound (`1.70 * |refraction| + 1.35 * max(rim_scatter, 0)` on tight smooth corners or
+  `|refraction| + max(rim_scatter, 0)` on wide/mitred corners, plus `3.5 * max(rim_softness, 0)`,
+  when `rim_band > 0`) with the closed-form dome
   slope bound `(8 / (3 * sqrt(3))) * |bulge|`, plus `2 * rho0 * alpha * (16 / (3 * sqrt(3))) *
   |bulge| / span` when horizontally folded, where `rho0 = min(half_w, half_h)`,
   `w_r = clamp(waist / rho0, 0, 1)`, and `alpha = w_r * (2 - w_r)`.
 - **Downsampling and blur:** selects the largest power-of-two factor `f` in `1..16` with
   `f <= frost / 2.5`, applies the tent downsample kernel and separable Gaussian blur across and
   along matching `shaders/lens.slang` (`3.5 * sigma` full or `2.0 * sigma` reduced), and preserves
-  premultiplied RGBA throughout.
+  premultiplied RGBA throughout. When `rim_band > 0` and `rim_softness > 0`, it also filters a
+  dedicated 2D isotropic rim backdrop (`has_rim = true`, `rim_rgba`) at effective sigma
+  `hypot(frost, rim_softness)` and blends it into the rim read with weight
+  `smoothstep(0, 1, 2 * rim_k) * clamp(2 * rim_softness, 0, 1)` while preserving `refraction` and
+  `rim_scatter`.
 - **Colour space:** `UMBER_REF_FROST_LINEAR` (default) decodes premultiplied sRGB target pixels
   into premultiplied linear light before filtering; `UMBER_REF_FROST_EXACT` filters encoded sRGB
   directly.

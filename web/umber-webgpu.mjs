@@ -22,13 +22,15 @@ const LAYOUT = Object.freeze({
   LENS_BASE: 2049,
   MAX_LENSES: 64,
   TAKE_STEP: 0x80000000,
-  TAKE_BYTES: 24,
+  TAKE_BYTES: 32,
   TAKE_LENS: 0,
   TAKE_WIDTH: 4,
   TAKE_HEIGHT: 8,
   TAKE_UNIFORM: 12,
   TAKE_ELEMENT: 16,
   TAKE_FLAGS: 20,
+  TAKE_RIM_WIDTH: 24,
+  TAKE_RIM_HEIGHT: 28,
   PASS_BYTES: 32,
   ARGS_TARGET: 0,
   ARGS_WIDTH: 4,
@@ -60,6 +62,9 @@ const LAYOUT = Object.freeze({
 const LENS_FORMAT = "rgba16float";
 const TAKE_COPY_ONLY = 1;
 const TAKE_SEPARABLE = 2;
+const TAKE_HAS_RIM = 4;
+const TAKE_RIM_SEPARABLE = 8;
+const RIM_BASE = LAYOUT.LENS_BASE + LAYOUT.MAX_LENSES;
 const QUERIES = 2 * (4 * LAYOUT.MAX_LENSES + 1);
 
 /** Requests a WebGPU adapter and device, enabling timestamp-query when available. */
@@ -102,6 +107,7 @@ export class UmberWebGPU {
     this.textures = new Map();
     this.targets = new Map();
     this.lenses = [];
+    this.rimLenses = [];
     this.downMid = null;
     this.pages = new Map();
     this.times = new Map();
@@ -384,6 +390,10 @@ export class UmberWebGPU {
       l?.low?.destroy();
       l?.other?.destroy();
     }
+    for (const l of this.rimLenses) {
+      l?.low?.destroy();
+      l?.other?.destroy();
+    }
     this.downMid?.texture.destroy();
     this.blank?.destroy();
     this.instances?.destroy();
@@ -424,6 +434,7 @@ export class UmberWebGPU {
 
   viewOf(slot) {
     if (slot === LAYOUT.NO_SLOT) return this.blankView;
+    if (slot >= RIM_BASE) return this.rimLenses[slot - RIM_BASE]?.lowView ?? this.blankView;
     if (slot >= LAYOUT.LENS_BASE) return this.lenses[slot - LAYOUT.LENS_BASE]?.lowView ?? this.blankView;
     return this.textures.get(slot)?.view ?? this.blankView;
   }
@@ -434,8 +445,8 @@ export class UmberWebGPU {
     return Math.min(maxSide, Math.max(64, Math.ceil(n / step) * step));
   }
 
-  fitLens(l, w, h, copyOnly) {
-    const held = this.lenses[l];
+  fitLensPool(pool, slotBase, l, w, h, copyOnly) {
+    const held = pool[l];
     const wantW = this.lensBucket(w);
     const wantH = this.lensBucket(h);
     const make = (aw, ah) => this.device.createTexture({
@@ -469,7 +480,7 @@ export class UmberWebGPU {
     held?.other?.destroy();
     const low = make(wantW, wantH);
     const other = copyOnly ? null : make(wantW, wantH);
-    this.lenses[l] = {
+    pool[l] = {
       low,
       other,
       lowView: low.createView(),
@@ -479,8 +490,25 @@ export class UmberWebGPU {
       allocW: wantW,
       allocH: wantH,
     };
-    this.invalidatePages(LAYOUT.LENS_BASE + l);
-    return this.lenses[l];
+    this.invalidatePages(slotBase + l);
+    return pool[l];
+  }
+
+  fitLens(l, w, h, copyOnly) {
+    return this.fitLensPool(this.lenses, LAYOUT.LENS_BASE, l, w, h, copyOnly);
+  }
+
+  fitRimLens(l, w, h) {
+    return this.fitLensPool(this.rimLenses, RIM_BASE, l, w, h, false);
+  }
+
+  dropRimLens(l) {
+    const held = this.rimLenses[l];
+    if (held === undefined) return;
+    held.low?.destroy();
+    held.other?.destroy();
+    this.rimLenses[l] = undefined;
+    this.invalidatePages(RIM_BASE + l);
   }
 
   fitDownMid(w, h) {
@@ -624,10 +652,12 @@ export class UmberWebGPU {
   memoryImport() {
     const tex = [...this.textures.values()].reduce((n, t) => n + t.bytes, 0);
     const tgt = [...this.targets.values()].reduce((n, t) => n + t.w * t.h * 4, 0);
-    const lns = this.lenses.reduce(
+    const poolBytes = (pool) => pool.reduce(
       (n, l) => n + (l ? (l.other !== null ? 2 : 1) * l.allocW * l.allocH * 8 : 0),
       0,
-    ) + (this.downMid !== null ? this.downMid.allocW * this.downMid.allocH * 8 : 0);
+    );
+    const lns = poolBytes(this.lenses) + poolBytes(this.rimLenses) +
+      (this.downMid !== null ? this.downMid.allocW * this.downMid.allocH * 8 : 0);
     return tex + tgt + lns + this.bufferBytes;
   }
 
@@ -739,6 +769,34 @@ export class UmberWebGPU {
     };
   }
 
+  patchTakeUniforms(uv, base, lens, copyOnly, separable) {
+    if (separable) {
+      const b1 = (base + 1) * LAYOUT.UNIFORM_STRIDE;
+      const rawY0 = uv.getFloat32(b1 + 4, true);
+      const rawY1 = uv.getFloat32(b1 + 12, true);
+      uv.setFloat32(b1 + 0, 0, true);
+      uv.setFloat32(b1 + 4, rawY0 / this.downMid.allocH, true);
+      uv.setFloat32(b1 + 8, lens.w / this.downMid.allocW, true);
+      uv.setFloat32(b1 + 12, rawY1 / this.downMid.allocH, true);
+      uv.setFloat32(b1 + 16, 0, true);
+      uv.setFloat32(b1 + 20, 1 / this.downMid.allocH, true);
+    }
+    if (copyOnly) return;
+    const blurBase = base + (separable ? 2 : 1);
+    const uMax = lens.w / lens.allocW;
+    const vMax = lens.h / lens.allocH;
+    const bx = blurBase * LAYOUT.UNIFORM_STRIDE;
+    uv.setFloat32(bx + 8, uMax, true);
+    uv.setFloat32(bx + 12, vMax, true);
+    uv.setFloat32(bx + 16, 1 / lens.allocW, true);
+    uv.setFloat32(bx + 20, 0, true);
+    const by = (blurBase + 1) * LAYOUT.UNIFORM_STRIDE;
+    uv.setFloat32(by + 8, uMax, true);
+    uv.setFloat32(by + 12, vMax, true);
+    uv.setFloat32(by + 16, 0, true);
+    uv.setFloat32(by + 20, 1 / lens.allocH, true);
+  }
+
   uploadUniforms(f, taken, uniformCount) {
     if (uniformCount === 0) return;
     const d = this.device;
@@ -754,31 +812,10 @@ export class UmberWebGPU {
     this.uniformScratch.set(new Uint8Array(mem, f.uniforms, bytes));
     const uv = new DataView(this.uniformScratch.buffer, 0, bytes);
     for (const t of taken) {
-      if (t.separable) {
-        const b1 = (t.uniform + 1) * LAYOUT.UNIFORM_STRIDE;
-        const rawY0 = uv.getFloat32(b1 + 4, true);
-        const rawY1 = uv.getFloat32(b1 + 12, true);
-        uv.setFloat32(b1 + 0, 0, true);
-        uv.setFloat32(b1 + 4, rawY0 / this.downMid.allocH, true);
-        uv.setFloat32(b1 + 8, t.lens.w / this.downMid.allocW, true);
-        uv.setFloat32(b1 + 12, rawY1 / this.downMid.allocH, true);
-        uv.setFloat32(b1 + 16, 0, true);
-        uv.setFloat32(b1 + 20, 1 / this.downMid.allocH, true);
+      this.patchTakeUniforms(uv, t.uniform, t.lens, t.copyOnly, t.separable);
+      if (t.hasRim) {
+        this.patchTakeUniforms(uv, t.rimUniform, t.rimLens, false, t.rimSeparable);
       }
-      if (t.copyOnly) continue;
-      const blurBase = t.uniform + (t.separable ? 2 : 1);
-      const uMax = t.lens.w / t.lens.allocW;
-      const vMax = t.lens.h / t.lens.allocH;
-      const bx = blurBase * LAYOUT.UNIFORM_STRIDE;
-      uv.setFloat32(bx + 8, uMax, true);
-      uv.setFloat32(bx + 12, vMax, true);
-      uv.setFloat32(bx + 16, 1 / t.lens.allocW, true);
-      uv.setFloat32(bx + 20, 0, true);
-      const by = (blurBase + 1) * LAYOUT.UNIFORM_STRIDE;
-      uv.setFloat32(by + 8, uMax, true);
-      uv.setFloat32(by + 12, vMax, true);
-      uv.setFloat32(by + 16, 0, true);
-      uv.setFloat32(by + 20, 1 / t.lens.allocH, true);
     }
     const v = this.view();
     for (let k = 0; k < f.drawCount; k++) {
@@ -789,7 +826,7 @@ export class UmberWebGPU {
       for (let j = 0; j < LAYOUT.PAGE; j++) {
         const slot = v.getUint32(at + LAYOUT.DRAW_PAGES + 4 * j, true);
         if (slot === LAYOUT.NO_SLOT || slot < LAYOUT.LENS_BASE) continue;
-        const lens = this.lenses[slot - LAYOUT.LENS_BASE];
+        const lens = slot >= RIM_BASE ? this.rimLenses[slot - RIM_BASE] : this.lenses[slot - LAYOUT.LENS_BASE];
         if (lens !== undefined) {
           uv.setFloat32(base + 8 * j, lens.w, true);
           uv.setFloat32(base + 8 * j + 4, lens.h, true);
@@ -844,18 +881,36 @@ export class UmberWebGPU {
       const flags = v.getUint32(at + LAYOUT.TAKE_FLAGS, true);
       const copyOnly = (flags & TAKE_COPY_ONLY) !== 0;
       const separable = (flags & TAKE_SEPARABLE) !== 0;
+      const hasRim = (flags & TAKE_HAS_RIM) !== 0;
+      const rimSeparable = hasRim && (flags & TAKE_RIM_SEPARABLE) !== 0;
+      const rimW = hasRim ? v.getUint32(at + LAYOUT.TAKE_RIM_WIDTH, true) : 0;
+      const rimH = hasRim ? v.getUint32(at + LAYOUT.TAKE_RIM_HEIGHT, true) : 0;
+      const rimUniform = uniform + (separable ? 4 : 3);
       const midH = separable ? Math.round(v.getFloat32(f.uniforms + (uniform + 1) * LAYOUT.UNIFORM_STRIDE + 28, true)) : 0;
+      const rimMidH = rimSeparable
+        ? Math.round(v.getFloat32(f.uniforms + (rimUniform + 1) * LAYOUT.UNIFORM_STRIDE + 28, true))
+        : 0;
       if (separable) {
         if (w > maxMidW) maxMidW = w;
         if (midH > maxMidH) maxMidH = midH;
       }
+      if (rimSeparable) {
+        if (rimW > maxMidW) maxMidW = rimW;
+        if (rimMidH > maxMidH) maxMidH = rimMidH;
+      }
+      const rimLens = hasRim ? this.fitRimLens(lens, rimW, rimH) : (this.dropRimLens(lens), null);
       return {
         lens: this.fitLens(lens, w, h, copyOnly),
+        rimLens,
         uniform,
+        rimUniform,
         element: v.getUint32(at + LAYOUT.TAKE_ELEMENT, true),
         copyOnly,
         separable,
+        hasRim,
+        rimSeparable,
         midH,
+        rimMidH,
       };
     });
     if (maxMidW > 0) this.fitDownMid(maxMidW, maxMidH);
@@ -944,21 +999,43 @@ export class UmberWebGPU {
     return wanted;
   }
 
-  encodeTake(encoder, target, take, timing, writes) {
-    const { lens, uniform, element, copyOnly, separable, midH } = take;
-    const k0 = timing(element);
+  encodeDown(encoder, target, lens, uniform, separable, midH, beginStamp, endStamp, writes) {
     if (separable) {
-      this.lensPass(encoder, this.down, target.view, this.downMid.view, uniform, lens.w, midH, writes(k0, null));
-      this.lensPass(encoder, this.down, this.downMid.view, lens.lowView, uniform + 1, lens.w, lens.h, writes(null, k0 === null ? null : k0 + 1));
+      this.lensPass(encoder, this.down, target.view, this.downMid.view, uniform, lens.w, midH, writes(beginStamp, null));
+      this.lensPass(encoder, this.down, this.downMid.view, lens.lowView, uniform + 1, lens.w, lens.h, writes(null, endStamp));
     } else {
-      this.lensPass(encoder, this.down, target.view, lens.lowView, uniform, lens.w, lens.h, writes(k0, k0 === null ? null : k0 + 1));
+      this.lensPass(encoder, this.down, target.view, lens.lowView, uniform, lens.w, lens.h, writes(beginStamp, endStamp));
     }
+  }
+
+  encodeTake(encoder, target, take, timing, writes) {
+    const { lens, rimLens, uniform, rimUniform, element, copyOnly, separable, hasRim, rimSeparable, midH, rimMidH } = take;
+    const k0 = timing(element);
+    const k0End = k0 === null ? null : k0 + 1;
+    this.encodeDown(encoder, target, lens, uniform, separable, midH, k0, hasRim ? null : k0End, writes);
+    if (hasRim) {
+      this.encodeDown(encoder, target, rimLens, rimUniform, rimSeparable, rimMidH, null, k0End, writes);
+    }
+    if (copyOnly && !hasRim) return;
+    const blurBase = uniform + (separable ? 2 : 1);
+    const rimBlurBase = rimUniform + (rimSeparable ? 2 : 1);
+    const k1 = timing(element + 0x100000000);
+    const k1End = k1 === null ? null : k1 + 1;
     if (!copyOnly) {
-      const blurBase = uniform + (separable ? 2 : 1);
-      const k1 = timing(element + 0x100000000);
-      this.lensPass(encoder, this.blur, lens.lowView, lens.otherView, blurBase, lens.w, lens.h, writes(k1, k1 === null ? null : k1 + 1));
-      const k2 = timing(element + 0x200000000);
-      this.lensPass(encoder, this.blur, lens.otherView, lens.lowView, blurBase + 1, lens.w, lens.h, writes(k2, k2 === null ? null : k2 + 1));
+      this.lensPass(encoder, this.blur, lens.lowView, lens.otherView, blurBase, lens.w, lens.h, writes(k1, hasRim ? null : k1End));
+    }
+    if (hasRim) {
+      this.lensPass(encoder, this.blur, rimLens.lowView, rimLens.otherView, rimBlurBase, rimLens.w, rimLens.h,
+        writes(copyOnly ? k1 : null, k1End));
+    }
+    const k2 = timing(element + 0x200000000);
+    const k2End = k2 === null ? null : k2 + 1;
+    if (!copyOnly) {
+      this.lensPass(encoder, this.blur, lens.otherView, lens.lowView, blurBase + 1, lens.w, lens.h, writes(k2, hasRim ? null : k2End));
+    }
+    if (hasRim) {
+      this.lensPass(encoder, this.blur, rimLens.otherView, rimLens.lowView, rimBlurBase + 1, rimLens.w, rimLens.h,
+        writes(copyOnly ? k2 : null, k2End));
     }
   }
 
@@ -1082,6 +1159,46 @@ export class UmberWebGPU {
     }
   }
 
+  validateTakes(f) {
+    const v = this.view();
+    let takeUniforms = 0;
+    for (let t = 0; t < f.takeCount; t++) {
+      const at = f.takes + t * LAYOUT.TAKE_BYTES;
+      const flags = v.getUint32(at + LAYOUT.TAKE_FLAGS, true);
+      const copyOnly = (flags & TAKE_COPY_ONLY) !== 0;
+      const separable = (flags & TAKE_SEPARABLE) !== 0;
+      const hasRim = (flags & TAKE_HAS_RIM) !== 0;
+      const rimSeparable = hasRim && (flags & TAKE_RIM_SEPARABLE) !== 0;
+      takeUniforms += (separable ? 4 : 3) + (hasRim ? (rimSeparable ? 4 : 3) : 0);
+      if ((!copyOnly || hasRim) && this.blur === undefined) {
+        return { error: `the frame blurs a lens's backdrop: ${this.blurDeclined ?? "the blur pass was not made"}` };
+      }
+      const tw = v.getUint32(at + LAYOUT.TAKE_WIDTH, true);
+      const th = v.getUint32(at + LAYOUT.TAKE_HEIGHT, true);
+      const too = this.tooLarge(tw, th);
+      if (too !== null) return { error: too };
+      const u = v.getUint32(at + LAYOUT.TAKE_UNIFORM, true);
+      if (separable) {
+        const midH = Math.round(v.getFloat32(f.uniforms + (u + 1) * LAYOUT.UNIFORM_STRIDE + 28, true));
+        const tooMid = this.tooLarge(tw, midH);
+        if (tooMid !== null) return { error: tooMid };
+      }
+      if (hasRim) {
+        const rw = v.getUint32(at + LAYOUT.TAKE_RIM_WIDTH, true);
+        const rh = v.getUint32(at + LAYOUT.TAKE_RIM_HEIGHT, true);
+        const tooRim = this.tooLarge(rw, rh);
+        if (tooRim !== null) return { error: tooRim };
+        if (rimSeparable) {
+          const ru = u + (separable ? 4 : 3);
+          const rimMidH = Math.round(v.getFloat32(f.uniforms + (ru + 1) * LAYOUT.UNIFORM_STRIDE + 28, true));
+          const tooRimMid = this.tooLarge(rw, rimMidH);
+          if (tooRimMid !== null) return { error: tooRimMid };
+        }
+      }
+    }
+    return { error: null, takeUniforms };
+  }
+
   frame(args) {
     const f = this.decodeFrame(args);
     const target = this.targets.get(f.id);
@@ -1090,27 +1207,9 @@ export class UmberWebGPU {
       return this.failed(`the frame takes a lens's backdrop: ${this.declined ?? "the down pass was not made"}`);
     }
     const v = this.view();
-    let takeUniforms = 0;
-    for (let t = 0; t < f.takeCount; t++) {
-      const at = f.takes + t * LAYOUT.TAKE_BYTES;
-      const flags = v.getUint32(at + LAYOUT.TAKE_FLAGS, true);
-      const copyOnly = (flags & TAKE_COPY_ONLY) !== 0;
-      const separable = (flags & TAKE_SEPARABLE) !== 0;
-      takeUniforms += separable ? 4 : 3;
-      if (!copyOnly && this.blur === undefined) {
-        return this.failed(`the frame blurs a lens's backdrop: ${this.blurDeclined ?? "the blur pass was not made"}`);
-      }
-      const tw = v.getUint32(at + LAYOUT.TAKE_WIDTH, true);
-      const th = v.getUint32(at + LAYOUT.TAKE_HEIGHT, true);
-      const too = this.tooLarge(tw, th);
-      if (too !== null) return this.failed(too);
-      if (separable) {
-        const u = v.getUint32(at + LAYOUT.TAKE_UNIFORM, true);
-        const midH = Math.round(v.getFloat32(f.uniforms + (u + 1) * LAYOUT.UNIFORM_STRIDE + 28, true));
-        const tooMid = this.tooLarge(tw, midH);
-        if (tooMid !== null) return this.failed(tooMid);
-      }
-    }
+    const checked = this.validateTakes(f);
+    if (checked.error !== null) return this.failed(checked.error);
+    const takeUniforms = checked.takeUniforms;
     const limits = this.device.limits;
     const uniformCount = f.drawCount + takeUniforms;
     const instanceBytes = Math.max(f.instanceCount, 1) * LAYOUT.INSTANCE_BYTES;

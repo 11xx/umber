@@ -26,7 +26,7 @@ Each part shows or not (`umber_inspector_show`):
 | --- | --- | --- |
 | `boxes` | each element's box, its commands' boxes cut to their clips together, outlined, and its tag on a tab at its top left corner, with the application's name for it (`umber_inspector_names`) where the box is wide enough | this frame's element rows |
 | `heat` | each element's box tinted by its cost, the largest boxes first, and a legend up to the frame's highest cost in milliseconds | CPU: this frame's time taking its commands in; GPU: the finished frame's passes of its own, and its share of the main passes by the pixels it covers |
-| `lenses` | each lens command's box, its backdrop's region, and `glass` or why it fell back | this frame's lens rows |
+| `lenses` | each lens command's box, its backdrop's region, `glass` or why it fell back, and `soft <N>px` when `rim_softness > 0` | this frame's lens rows |
 | `totals` | CPU in all and by span, GPU in all and by pass, commands, instances, draws, pass breaks, lenses drawn and fallen back, bytes uploaded, glyphs, the atlas's misses and evictions, device memory, and the overlay's own cost | the finished frame's record |
 | `events` | what the backend recovered from since it opened, each lens that fell back and why, and the application's marks (`umber_inspector_marks`), outlined, those saying the same once with how many | the finished frame's record, this frame's lens rows, the marks |
 
@@ -38,8 +38,8 @@ measured.
 
 `umber_inspector_json` gives what it drew over the last frame as one line of JSON: the frame and
 the finished frame, the parts and the heat's measure and highest value, each element's box, label,
-whether the label fitted, CPU time, GPU time of its own and share, and heat, each lens row, the
-marks, and the totals as it labelled them.
+whether the label fitted, CPU time, GPU time of its own and share, and heat, each lens row
+(including `rim_softness`), the marks, and the totals as it labelled them.
 
 ## Its look
 

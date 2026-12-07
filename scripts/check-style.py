@@ -351,6 +351,8 @@ def check_webgpu_layout(errors: list[str]) -> None:
         ("take", "uniform"): "TAKE_UNIFORM",
         ("take", "element"): "TAKE_ELEMENT",
         ("take", "flags"): "TAKE_FLAGS",
+        ("take", "rim_width"): "TAKE_RIM_WIDTH",
+        ("take", "rim_height"): "TAKE_RIM_HEIGHT",
         ("frame_args", "target"): "ARGS_TARGET",
         ("frame_args", "width"): "ARGS_WIDTH",
         ("frame_args", "height"): "ARGS_HEIGHT",

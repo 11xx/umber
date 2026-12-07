@@ -28,7 +28,7 @@ enum {
     SLOTS = RING + BACK,
     LENS_SLOTS = UMBER_IMAGES + 1,
     TEXTURE_PAGE = 16,
-    TEXTURES = LENS_SLOTS + RING * UMBER_MAX_LENSES,
+    TEXTURES = LENS_SLOTS + RING * 2 * UMBER_MAX_LENSES,
     QUERIES = 2 * UMBER_MAX_PASSES + 4,
     MAX_SWAP = 8,
     PAGE = 4 << 20, /* staging page size unless a single upload needs more */
@@ -454,6 +454,8 @@ typedef struct slot {
     uint32_t pass_count;
     image low[UMBER_MAX_LENSES];
     image other[UMBER_MAX_LENSES];
+    image rim_low[UMBER_MAX_LENSES];
+    image rim_other[UMBER_MAX_LENSES];
     image down_mid;
     pending *done;
     uint32_t done_count;
@@ -2939,7 +2941,7 @@ static bool create_paged_layouts(vk *v, const VkPushConstantRange *shapes_push) 
     VkDescriptorSetLayoutCreateInfo page_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                                  .bindingCount = TEXTURE_PAGE, .pBindings = images};
     VkDescriptorSetLayoutCreateInfo lens_im_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                                    .bindingCount = 1, .pBindings = images};
+                                                    .bindingCount = 2, .pBindings = images};
     if (!check(v, vkCreateDescriptorSetLayout(v->device, &page_info, NULL, &v->page_layout), "texture page layout") ||
         !check(v, vkCreateDescriptorSetLayout(v->device, &lens_im_info, NULL, &v->lens_image_layout),
                "lens image layout")) {
@@ -3621,7 +3623,7 @@ static bool takes_backdrops(const umber_op *ops, uint32_t count) {
 
 static bool takes_blur(const umber_op *ops, uint32_t count) {
     for (uint32_t i = 0; i < count; i++) {
-        if (ops[i].kind == UMBER_OP_TAKE && !ops[i].take.copy_only) {
+        if (ops[i].kind == UMBER_OP_TAKE && (!ops[i].take.copy_only || ops[i].take.has_rim)) {
             return true;
         }
     }
@@ -3634,7 +3636,18 @@ static bool take_fits_lens(const vk *v, const umber_take *t) {
     }
     uint32_t w = (uint32_t)(t->region[2] / t->factor);
     uint32_t h = (uint32_t)(t->region[3] / t->factor);
-    return w <= v->max_render_w && h <= v->max_render_h;
+    if (w > v->max_render_w || h > v->max_render_h) {
+        return false;
+    }
+    if (!t->has_rim) {
+        return true;
+    }
+    if (t->rim_factor <= 0 || t->rim_region[2] < t->rim_factor || t->rim_region[3] < t->rim_factor) {
+        return false;
+    }
+    uint32_t rw = (uint32_t)(t->rim_region[2] / t->rim_factor);
+    uint32_t rh = (uint32_t)(t->rim_region[3] / t->rim_factor);
+    return rw <= v->max_render_w && rh <= v->max_render_h;
 }
 
 static bool takes_fit_lenses(const vk *v, const umber_op *ops, uint32_t count) {
@@ -4272,14 +4285,30 @@ static bool lens_pass(vk *v, slot *r, VkPipeline p, image *source, image *into, 
     return true;
 }
 
-static bool take_uses_separable(const umber_take *t) {
-    return !t->aliased && t->factor > 1 && (t->linear_light || t->factor >= 8);
+static bool factor_uses_separable(bool aliased, bool linear_light, int factor) {
+    return !aliased && factor > 1 && (linear_light || factor >= 8);
 }
 
-static void take_down_mid_span(const umber_take *t, int target_h, int *py_lo_out, int *mid_h_out) {
-    int64_t half_f = (int64_t)t->factor / 2;
-    int64_t raw_lo = (int64_t)t->region[1] - half_f;
-    int64_t raw_hi = (int64_t)t->region[1] + (int64_t)t->region[3] + half_f - 1;
+static bool take_uses_separable(const umber_take *t) {
+    return factor_uses_separable(t->aliased, t->linear_light, t->factor);
+}
+
+static bool rim_uses_separable(const umber_take *t) {
+    return t->has_rim && factor_uses_separable(t->aliased, t->linear_light, t->rim_factor);
+}
+
+static uint32_t take_pass_steps(const umber_take *t) {
+    uint32_t steps = t->copy_only ? 1u : (take_uses_separable(t) ? 4u : 3u);
+    if (t->has_rim) {
+        steps += rim_uses_separable(t) ? 4u : 3u;
+    }
+    return steps;
+}
+
+static void region_down_mid_span(const int32_t region[4], int factor, int target_h, int *py_lo_out, int *mid_h_out) {
+    int64_t half_f = (int64_t)factor / 2;
+    int64_t raw_lo = (int64_t)region[1] - half_f;
+    int64_t raw_hi = (int64_t)region[1] + (int64_t)region[3] + half_f - 1;
     int64_t max_y = target_h > 0 ? (int64_t)target_h - 1 : 0;
     int64_t py_lo = raw_lo < 0 ? 0 : (raw_lo > max_y ? max_y : raw_lo);
     int64_t py_hi = raw_hi < 0 ? 0 : (raw_hi > max_y ? max_y : raw_hi);
@@ -4325,87 +4354,111 @@ static bool fit_down_mid(vk *v, int s, int w, int h) {
 static bool fit_frame_down_mid(vk *v, int s, const umber_plan *plan, int target_h) {
     int max_w = 0, max_h = 0;
     for (uint32_t i = 0; i < plan->op_count; i++) {
-        if (plan->ops[i].kind != UMBER_OP_TAKE || !take_uses_separable(&plan->ops[i].take)) {
+        if (plan->ops[i].kind != UMBER_OP_TAKE) {
             continue;
         }
         const umber_take *t = &plan->ops[i].take;
-        int lw = t->region[2] / t->factor;
-        int py_lo = 0, mid_h = 0;
-        take_down_mid_span(t, target_h, &py_lo, &mid_h);
-        if (lw > max_w) {
-            max_w = lw;
+        if (take_uses_separable(t)) {
+            int lw = t->region[2] / t->factor;
+            int py_lo = 0, mid_h = 0;
+            region_down_mid_span(t->region, t->factor, target_h, &py_lo, &mid_h);
+            max_w = lw > max_w ? lw : max_w;
+            max_h = mid_h > max_h ? mid_h : max_h;
         }
-        if (mid_h > max_h) {
-            max_h = mid_h;
+        if (rim_uses_separable(t)) {
+            int lw = t->rim_region[2] / t->rim_factor;
+            int py_lo = 0, mid_h = 0;
+            region_down_mid_span(t->rim_region, t->rim_factor, target_h, &py_lo, &mid_h);
+            max_w = lw > max_w ? lw : max_w;
+            max_h = mid_h > max_h ? mid_h : max_h;
         }
     }
     return max_w == 0 || fit_down_mid(v, s, max_w, max_h);
 }
 
 static uint32_t lens_base(int s) {
-    return LENS_SLOTS + (uint32_t)(s < RING ? s : 0) * UMBER_MAX_LENSES;
+    return LENS_SLOTS + (uint32_t)(s < RING ? s : 0) * (2u * UMBER_MAX_LENSES);
 }
 
-static bool fit_lens(vk *v, int s, uint32_t l, int w, int h, bool copy_only) {
-    slot *r = &v->slots[s];
+static bool fit_lens_pair(vk *v, int s, image *low, image *other, uint32_t tex_slot, int w, int h, bool copy_only) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (r->low[l].image != VK_NULL_HANDLE && r->low[l].w == w && r->low[l].h == h) {
+    if (low->image != VK_NULL_HANDLE && low->w == w && low->h == h) {
         if (copy_only) {
-            free_image(v, &r->other[l]);
+            free_image(v, other);
             return true;
         }
-        if (r->other[l].image != VK_NULL_HANDLE && r->other[l].w == w && r->other[l].h == h) {
+        if (other->image != VK_NULL_HANDLE && other->w == w && other->h == h) {
             return true;
         }
-        free_image(v, &r->other[l]);
+        free_image(v, other);
         int outer = v->fitting;
         v->fitting = s;
-        bool made = make_image(v, &r->other[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
+        bool made = make_image(v, other, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
         v->fitting = outer;
         return made;
     }
     if (!render_target_fits(v, w, h)) {
         return false;
     }
-    free_image(v, &r->low[l]);
-    free_image(v, &r->other[l]);
+    free_image(v, low);
+    free_image(v, other);
     int outer = v->fitting;
     v->fitting = s;
-    bool made = make_image(v, &r->low[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage) &&
-                (copy_only || make_image(v, &r->other[l], w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage));
+    bool made = make_image(v, low, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage) &&
+                (copy_only || make_image(v, other, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage));
     v->fitting = outer;
     if (!made) {
         return false;
     }
-    write_texture(v, lens_base(s) + l, &r->low[l], s);
+    write_texture(v, tex_slot, low, s);
     return true;
 }
 
-static bool take_down_pass(vk *v, target *into, slot *r, const umber_take *t, image *low) {
-    int f = t->factor;
+static bool fit_lens(vk *v, int s, const umber_take *t) {
+    slot *r = &v->slots[s];
+    uint32_t l = t->lens;
+    if (!fit_lens_pair(v, s, &r->low[l], &r->other[l], lens_base(s) + l, t->region[2] / t->factor,
+                       t->region[3] / t->factor, t->copy_only)) {
+        return false;
+    }
+    uint32_t rim_slot = lens_base(s) + UMBER_MAX_LENSES + l;
+    if (!t->has_rim) {
+        if (r->rim_low[l].image != VK_NULL_HANDLE) {
+            write_texture(v, rim_slot, &v->textures[UMBER_ATLAS], s);
+            free_image(v, &r->rim_low[l]);
+        }
+        free_image(v, &r->rim_other[l]);
+        return true;
+    }
+    return fit_lens_pair(v, s, &r->rim_low[l], &r->rim_other[l], rim_slot, t->rim_region[2] / t->rim_factor,
+                         t->rim_region[3] / t->rim_factor, false);
+}
+
+static bool take_down_pass(vk *v, target *into, slot *r, const int32_t region[4], int f, bool linear_light,
+                           bool aliased, image *low) {
     float W = (float)into->w;
     float H = (float)into->h;
-    if (take_uses_separable(t)) {
+    if (factor_uses_separable(aliased, linear_light, f)) {
         int py_lo = 0, mid_h = 0;
-        take_down_mid_span(t, into->h, &py_lo, &mid_h);
+        region_down_mid_span(region, f, into->h, &py_lo, &mid_h);
         image *mid = &r->down_mid;
         float mw = (float)mid->w;
         float mh = (float)mid->h;
         float down_h[8] = {
-            (float)t->region[0] / W,
+            (float)region[0] / W,
             (float)py_lo / H,
-            (float)(t->region[0] + t->region[2]) / W,
+            (float)(region[0] + region[2]) / W,
             (float)(py_lo + mid_h) / H,
             1.0f / W,
             0.0f,
             (float)f,
-            t->linear_light ? 1.0f : 0.0f,
+            linear_light ? 1.0f : 0.0f,
         };
         float down_v[8] = {
             0.0f,
-            (float)((int64_t)t->region[1] - (int64_t)py_lo) / mh,
+            (float)((int64_t)region[1] - (int64_t)py_lo) / mh,
             (float)low->w / mw,
-            (float)((int64_t)t->region[1] + (int64_t)t->region[3] - (int64_t)py_lo) / mh,
+            (float)((int64_t)region[1] + (int64_t)region[3] - (int64_t)py_lo) / mh,
             0.0f,
             1.0f / mh,
             (float)f,
@@ -4415,14 +4468,14 @@ static bool take_down_pass(vk *v, target *into, slot *r, const umber_take *t, im
                lens_pass(v, r, v->down, mid, low, low->w, low->h, down_v);
     }
     float down[8] = {
-        (float)t->region[0] / W,
-        (float)t->region[1] / H,
-        (float)(t->region[0] + t->region[2]) / W,
-        (float)(t->region[1] + t->region[3]) / H,
+        (float)region[0] / W,
+        (float)region[1] / H,
+        (float)(region[0] + region[2]) / W,
+        (float)(region[1] + region[3]) / H,
         1.0f / W,
         1.0f / H,
-        t->aliased ? 1.0f : (float)f,
-        t->linear_light ? 1.0f : 0.0f,
+        aliased ? 1.0f : (float)f,
+        linear_light ? 1.0f : 0.0f,
     };
     return lens_pass(v, r, v->down, &into->image, low, low->w, low->h, down);
 }
@@ -4433,24 +4486,51 @@ static bool take_backdrop(vk *v, target *into, slot *r, const umber_take *t, boo
     if (passes) {
         stamp(v, r, "lens-down", t->element);
     }
-    if (!take_down_pass(v, into, r, t, low)) {
+    if (!take_down_pass(v, into, r, t->region, t->factor, t->linear_light, t->aliased, low)) {
         return false;
     }
-    if (t->copy_only) {
+    if (t->has_rim &&
+        !take_down_pass(v, into, r, t->rim_region, t->rim_factor, t->linear_light, t->aliased, &r->rim_low[t->lens])) {
+        return false;
+    }
+    if (t->copy_only && !t->has_rim) {
         return true;
     }
-    float across[8] = {0, 0, 1, 1, 1.0f / (float)low->w, 0, t->sigma, t->radius};
-    float along[8] = {0, 0, 1, 1, 0, 1.0f / (float)low->h, t->sigma, t->radius};
     if (passes) {
         stamp(v, r, "lens-blur-x", t->element);
     }
-    if (!lens_pass(v, r, v->blur, low, other, other->w, other->h, across)) {
-        return false;
+    if (!t->copy_only) {
+        float across[8] = {0, 0, 1, 1, 1.0f / (float)low->w, 0, t->sigma, t->radius};
+        if (!lens_pass(v, r, v->blur, low, other, other->w, other->h, across)) {
+            return false;
+        }
+    }
+    if (t->has_rim) {
+        image *rlow = &r->rim_low[t->lens];
+        image *rother = &r->rim_other[t->lens];
+        float across[8] = {0, 0, 1, 1, 1.0f / (float)rlow->w, 0, t->rim_sigma, t->rim_radius};
+        if (!lens_pass(v, r, v->blur, rlow, rother, rother->w, rother->h, across)) {
+            return false;
+        }
     }
     if (passes) {
         stamp(v, r, "lens-blur-y", t->element);
     }
-    return lens_pass(v, r, v->blur, other, low, low->w, low->h, along);
+    if (!t->copy_only) {
+        float along[8] = {0, 0, 1, 1, 0, 1.0f / (float)low->h, t->sigma, t->radius};
+        if (!lens_pass(v, r, v->blur, other, low, low->w, low->h, along)) {
+            return false;
+        }
+    }
+    if (t->has_rim) {
+        image *rlow = &r->rim_low[t->lens];
+        image *rother = &r->rim_other[t->lens];
+        float along[8] = {0, 0, 1, 1, 0, 1.0f / (float)rlow->h, t->rim_sigma, t->rim_radius};
+        if (!lens_pass(v, r, v->blur, rother, rlow, rlow->w, rlow->h, along)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static const char CACHE_MAGIC[16] = {'u', 'm', 'b', 'e', 'r', ' ', 'p', 'i', 'p', 'e', 'l', 'i', 'n', 'e', 's', '\n'};
@@ -5625,9 +5705,10 @@ static bool surviving_pipelines(vk *v, const umber_plan *plan, bool allow_unders
     for (uint32_t i = 0; i < plan->op_count; i++) {
         const umber_op *o = &plan->ops[i];
         if (o->kind == UMBER_OP_TAKE) {
-            if (!v->base.no_lenses && !(v->base.no_blur && !o->take.copy_only) && take_fits_lens(v, &o->take)) {
+            if (!v->base.no_lenses && !(v->base.no_blur && (!o->take.copy_only || o->take.has_rim)) &&
+                take_fits_lens(v, &o->take)) {
                 need_down = true;
-                if (!o->take.copy_only) {
+                if (!o->take.copy_only || o->take.has_rim) {
                     need_blur = true;
                 }
                 if (o->take.lens < UMBER_MAX_LENSES) {
@@ -5788,6 +5869,8 @@ typedef struct unsubmitted {
     VkImageLayout atlas;
     VkImageLayout low[UMBER_MAX_LENSES];
     VkImageLayout other[UMBER_MAX_LENSES];
+    VkImageLayout rim_low[UMBER_MAX_LENSES];
+    VkImageLayout rim_other[UMBER_MAX_LENSES];
     VkImageLayout down_mid;
     uint64_t taken_back_latest;
 } unsubmitted;
@@ -5799,6 +5882,8 @@ static unsubmitted before_recording(vk *v, const slot *r) {
     for (int k = 0; k < UMBER_MAX_LENSES; k++) {
         u.low[k] = r->low[k].layout;
         u.other[k] = r->other[k].layout;
+        u.rim_low[k] = r->rim_low[k].layout;
+        u.rim_other[k] = r->rim_other[k].layout;
     }
     return u;
 }
@@ -5890,6 +5975,8 @@ static int unsubmit(vk *v, lane *l, target *t, slot *r, const unsubmitted *u, bo
     for (int k = 0; k < UMBER_MAX_LENSES; k++) {
         r->low[k].layout = u->low[k];
         r->other[k].layout = u->other[k];
+        r->rim_low[k].layout = u->rim_low[k];
+        r->rim_other[k].layout = u->rim_other[k];
     }
     r->down_mid.layout = u->down_mid;
     v->taken_back_latest = u->taken_back_latest;
@@ -6783,8 +6870,7 @@ static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan,
         }
     }
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
-        if (o->kind == UMBER_OP_TAKE && !fit_lens(v, s, o->take.lens, o->take.region[2] / o->take.factor,
-                                                  o->take.region[3] / o->take.factor, o->take.copy_only)) {
+        if (o->kind == UMBER_OP_TAKE && !fit_lens(v, s, &o->take)) {
             return false;
         }
     }
@@ -6802,7 +6888,7 @@ static uint32_t query_budget(const umber_plan *plan, bool passes, bool tail_pass
         if (plan->ops[i].kind != UMBER_OP_TAKE) {
             continue;
         }
-        n += plan->ops[i].take.copy_only ? 1u : 3u;
+        n += (!plan->ops[i].take.copy_only || plan->ops[i].take.has_rim) ? 3u : 1u;
         if (i + 1 == plan->op_count || plan->ops[i + 1].kind != UMBER_OP_TAKE) {
             n += 1;
         }
@@ -7021,7 +7107,7 @@ static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
         const umber_op *op = &plan->ops[i];
         if (op->kind == UMBER_OP_TAKE) {
             if (!v->push_descriptor) {
-                lenses += op->take.copy_only ? 1u : (take_uses_separable(&op->take) ? 4u : 3u);
+                lenses += take_pass_steps(&op->take);
             }
             st.page_bound = false;
             st.page_used = 0;
@@ -7064,11 +7150,12 @@ static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
     lens_images = lens_images > r->lens_image_capacity ? lens_images : r->lens_image_capacity;
     lenses = lenses > r->lens_capacity ? lenses : r->lens_capacity;
     uint32_t page_imgs = 0;
+    uint32_t lens_imgs = 0;
     uint32_t sampled_count = 0;
     uint32_t base_sets = 0;
     uint32_t max_sets = 0;
-    if (!umber_base_mul_u32(pages, TEXTURE_PAGE, &page_imgs) ||
-        !umber_base_add_u32(page_imgs, lens_images, &sampled_count) ||
+    if (!umber_base_mul_u32(pages, TEXTURE_PAGE, &page_imgs) || !umber_base_mul_u32(lens_images, 2u, &lens_imgs) ||
+        !umber_base_add_u32(page_imgs, lens_imgs, &sampled_count) ||
         !umber_base_add_u32(pages, lens_images, &base_sets) || !umber_base_add_u32(base_sets, lenses, &max_sets)) {
         return fail_error(v, "too many frame descriptors");
     }
@@ -7108,6 +7195,10 @@ static bool bind_page(vk *v, slot *r, const shape_constants *c) {
         } else if (index >= c->lens_base && index - c->lens_base < UMBER_MAX_LENSES &&
                    r->low[index - c->lens_base].view) {
             im = &r->low[index - c->lens_base];
+        } else if (index >= c->lens_base + UMBER_MAX_LENSES &&
+                   index - c->lens_base - UMBER_MAX_LENSES < UMBER_MAX_LENSES &&
+                   r->rim_low[index - c->lens_base - UMBER_MAX_LENSES].view) {
+            im = &r->rim_low[index - c->lens_base - UMBER_MAX_LENSES];
         }
         images[i] =
             (VkDescriptorImageInfo){.imageView = im->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -7127,9 +7218,14 @@ static bool bind_lens_image(vk *v, slot *r, VkPipelineLayout layout, uint32_t le
         return false;
     }
     const image *im = (lens_slot < UMBER_MAX_LENSES && r->low[lens_slot].view) ? &r->low[lens_slot] : &v->dummy;
-    VkDescriptorImageInfo info = {.imageView = im->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1,
-                                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &info};
+    const image *rim =
+        (lens_slot < UMBER_MAX_LENSES && r->rim_low[lens_slot].view) ? &r->rim_low[lens_slot] : &v->dummy;
+    VkDescriptorImageInfo infos[2] = {
+        {.imageView = im->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {.imageView = rim->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+    };
+    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 2,
+                                  .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = infos};
     vkUpdateDescriptorSets(v->device, 1, &write, 0, NULL);
     vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &set, 0, NULL);
     return true;
@@ -7453,8 +7549,7 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
             if (!take_backdrop(v, t, r, &plan->ops[op_i].take, passes)) {
                 return false;
             }
-            uint32_t take_steps =
-                plan->ops[op_i].take.copy_only ? 1u : (take_uses_separable(&plan->ops[op_i].take) ? 4u : 3u);
+            uint32_t take_steps = take_pass_steps(&plan->ops[op_i].take);
             rec->draws += take_steps;
             rec->pipeline_binds += take_steps;
             rec->descriptor_binds += take_steps;
@@ -8431,6 +8526,16 @@ static void op_drop_image(umber_backend *b, uint32_t slot_number) {
     v->taken_back[slot_number] = 0;
 }
 
+static void free_slot_lenses(vk *v, slot *r) {
+    for (int l = 0; l < UMBER_MAX_LENSES; l++) {
+        free_image(v, &r->low[l]);
+        free_image(v, &r->other[l]);
+        free_image(v, &r->rim_low[l]);
+        free_image(v, &r->rim_other[l]);
+    }
+    free_image(v, &r->down_mid);
+}
+
 static bool reclaim(vk *v) {
     if (v->reclaiming || v->device == VK_NULL_HANDLE) {
         return false;
@@ -8481,11 +8586,7 @@ static bool reclaim(vk *v) {
         }
         for (int s = 0; s < SLOTS; s++) {
             if (s != v->drawing && s != v->fitting) {
-                for (int l = 0; l < UMBER_MAX_LENSES; l++) {
-                    free_image(v, &v->slots[s].low[l]);
-                    free_image(v, &v->slots[s].other[l]);
-                }
-                free_image(v, &v->slots[s].down_mid);
+                free_slot_lenses(v, &v->slots[s]);
             }
         }
     }
@@ -8526,11 +8627,11 @@ static int op_prepare(umber_backend *b, const umber_plan *plan) {
         int mid_w = 0, mid_h = 0;
         for (const umber_op *o = plan->ops; prep_lenses && o < plan->ops + plan->op_count; o++) {
             if (o->kind == UMBER_OP_TAKE) {
-                if (!fit_lens(v, s, o->take.lens, o->take.region[2] / o->take.factor,
-                              o->take.region[3] / o->take.factor, o->take.copy_only)) {
+                if (!fit_lens(v, s, &o->take)) {
                     return 0;
                 }
-                if (take_uses_separable(&o->take) && v->slots[0].down_mid.image != VK_NULL_HANDLE) {
+                if ((take_uses_separable(&o->take) || rim_uses_separable(&o->take)) &&
+                    v->slots[0].down_mid.image != VK_NULL_HANDLE) {
                     mid_w = v->slots[0].down_mid.w;
                     mid_h = v->slots[0].down_mid.h;
                 }
@@ -8659,11 +8760,7 @@ static void destroy_device_objects(vk *v) {
     for (int s = 0; s < SLOTS; s++) {
         slot *r = &v->slots[s];
         free(r->done);
-        for (int l = 0; l < UMBER_MAX_LENSES; l++) {
-            free_image(v, &r->low[l]);
-            free_image(v, &r->other[l]);
-        }
-        free_image(v, &r->down_mid);
+        free_slot_lenses(v, r);
         free_buffer(v, &r->instances);
         free_buffer(v, &r->compact);
         free_buffer(v, &r->materials);

@@ -296,10 +296,10 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   for copy-only takes, `16` B/texel for blurred and legacy takes) is distinct from the backend's
   observed live-allocation counter (`umber_memory`), which reports actual live device allocations
   across targets, textures, buffers, and scratch images. The backdrop take region adds a closed-form
-  conservative sample margin covering `rim_band > 0` displacement and scatter
+  conservative sample margin covering `rim_band > 0` displacement, scatter, and rim softness
   (`1.70 * |refraction| + 1.35 * rim_scatter` for smooth corner bevels with any corner
   `r_i < band_eff`, and `|refraction| + rim_scatter` when `UMBER_MATERIAL_FLAG_MITRED_CORNERS`
-  is set or all four corners satisfy `r_i >= band_eff`) plus the analytic dome slope bound
+  is set or all four corners satisfy `r_i >= band_eff`, plus `3.5 * rim_softness`) plus the analytic dome slope bound
   (`8 / (3 * sqrt(3)) * |bulge|` unfolded, plus
   `2 * rho0 * alpha * (16 / (3 * sqrt(3))) * |bulge| / span` when folded, where
   `rho0 = 0.5 * min(w, h)`, `wr = clamp(waist / rho0, 0, 1)`, and `alpha = wr * (2 - wr)`).
@@ -328,6 +328,14 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   linear `RGBA16F`, applies Rec.709 `vivid` without upper clamp, blends linear `tint` and partial
   `transmission` (`base_colour`), and encodes once to sRGB; setting `UMBER_FROST_EXACT` or
   `UMBER_MATERIAL_FLAG_EXACT` keeps encoded-sRGB downsampling, blurring, and clamped grading.
+  When `rim_band > 0` and `rim_softness > 0`, the take additionally plans a dedicated 2D isotropic
+  separable Gaussian rim backdrop at effective sigma `hypot(frost, rim_softness)` (charging `16`
+  bytes per rim texel against the 128 MiB budget and requiring the blur pipeline even when
+  `frost == 0`), while keeping the body take untouched so clear glass (`frost == 0`) stays sharp in
+  the interior. In the fragment shader, rim reads blend smoothly from the body backdrop to the
+  softened rim backdrop over `smoothstep(0, 1, 2 * k) * clamp(2 * rim_softness, 0, 1)` while
+  preserving `refraction` and inward `rim_scatter`. When `rim_softness == 0`, no rim take is
+  planned and rendering takes the unmodified body path.
   Transmissive materials preserve destination alpha by coverage-weighted replacement
   (`out = c * S_premul + (1 - c) * D_premul`), using single-pass dual-source blending on Vulkan
   devices that support `dualSrcBlend` (`glass_blend=dual`) and a portable per-instance
@@ -434,7 +442,7 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   - Clamped to `[0, 1]` with non-finite mapped to `0.15`: `roughness`.
   - Positive finite with non-positive or non-finite mapped to `1.5`: `ior`.
   - Non-negative finite with negative or non-finite mapped to `0`: `frost`, `rim_band`,
-    `rim_scatter`, `studio_gain`, `elevation`, `emission[3]`, `emission_glow`, `absorption[0..2]`,
+    `rim_scatter`, `rim_softness`, `studio_gain`, `elevation`, `emission[3]`, `emission_glow`, `absorption[0..2]`,
     `rim_light_width`, studio `half_angle_x`/`half_angle_y`, `radiance`, `ambient_*`, and
     `shadow_blur_scale`.
   - Signed finite with non-finite mapped to `0`: `refraction`, `vivid`, `bulge`, `rim_light_angle`,
@@ -453,7 +461,7 @@ and studio bytes and is included in `bytes_uploaded` and `umber_record_json`.
 ### Material property reference
 
 Core planning and command intake use `transmission` to select the opaque or glass pipeline, `frost`,
-`refraction`, `rim_band`, `rim_scatter`, `bulge`, and fold parameters to size backdrop takes,
+`refraction`, `rim_band`, `rim_scatter`, `rim_softness`, `bulge`, and fold parameters to size backdrop takes,
 `emission` and `emission_glow` to size and schedule additive outer glow instances, and
 placement `backdrop` and `fallbacks` to schedule backdrop capture and fallback spans. Both the
 opaque and transmissive material shaders evaluate shape coverage (including placement `fold`,
@@ -463,7 +471,7 @@ Fresnel studio softbox and ambient lighting (`metallic`, `studio_gain`, `roughne
 `light_anchor`, and `umber_studio`), self-emission (`emission`), positional rim light
 (`rim_light_*` and placement rim-light overrides), placement `opacity`, and dithering; the
 transmissive glass shader additionally evaluates rim displacement (`refraction`, `edge_gain`), rim
-scatter (`rim_scatter`), and colour grading (`vivid`, `tint`, and placement `tint` override). The
+scatter (`rim_scatter`), 2D isotropic rim reflection softness (`rim_softness`), and colour grading (`vivid`, `tint`, and placement `tint` override). The
 `umber_studio` elevation shadow fields (`shadow_dir`, `shadow_blur_scale`, `shadow_alpha`) control
 a premultiplied black shadow for positive elevation. The direction times elevation offsets the
 shadow in screen space, and the blur diameter is at least one pixel. Placement opacity multiplies
@@ -496,6 +504,7 @@ Both paths blend over the target and are excluded from opaque occlusion.
 | Rim & Grade | `rim_curve` | Material; `0` (`0..1`) | Blends the rim bevel slope from quadratic (`0`) to a sharper cubic meniscus (`1`). |
 | Rim & Grade | `edge_gain` | Material; `0` (`0..1`) | Continuous whole-side displacement taper in `[0, 1]` that softens rim pull and scatter along straight edges between optical corner tangency points (does not attenuate `grad_normal`). |
 | Rim & Grade | `rim_scatter` | Material; `0` px | Non-negative anisotropic inward spread across the rim band softening sharp refracted edges. |
+| Rim & Grade | `rim_softness` | Material; `0` px | Non-negative 2D isotropic Gaussian softness sigma in pixels for the rim's reflected backdrop read, independent of interior `frost` (`0` disables the dedicated rim blur take). |
 | Rim & Grade | `vivid` | Material; `0` | Signed finite Rec.709 saturation adjustment applied to the transmitted backdrop grade. |
 | Rim & Grade | `tint[4]` | Material (+ placement override); `0` | Straight sRGB RGBA scattering colour in `[0, 1]` blended over the transmitted backdrop. |
 | Highlight | `light_anchor` | Material; `UMBER_ANCHOR_SCREEN` | Light anchor enum (`UMBER_ANCHOR_SCREEN` anchors studio parallax and rim light to the viewport; `UMBER_ANCHOR_ELEMENT` or `UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT` anchors both to the element box). |

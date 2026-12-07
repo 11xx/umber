@@ -70,6 +70,7 @@ struct umber_inspector {
     double heat_max_ms;
     uint32_t lens_count;
     umber_lens_row lens_rows[UMBER_MAX_LENS_ROWS];
+    float lens_rim_softness[UMBER_MAX_LENS_ROWS];
     bool has_finished;
     umber_record finished;
     line lines[PANEL_LINES];
@@ -460,6 +461,23 @@ static void events(umber_inspector *ins) {
     }
 }
 
+static float lens_rim_softness_for(const umber_frame *frame, uint32_t command) {
+    if (frame == NULL || frame->commands == NULL || command >= frame->count) {
+        return 0.0f;
+    }
+    const umber_command *cmd = &frame->commands[command];
+    if (cmd->kind != UMBER_MATERIAL || frame->placements == NULL || cmd->ref >= frame->placement_count ||
+        frame->materials == NULL) {
+        return 0.0f;
+    }
+    uint32_t mat = frame->placements[cmd->ref].material;
+    if (mat >= frame->material_count) {
+        return 0.0f;
+    }
+    float s = frame->materials[mat].rim_softness;
+    return isfinite(s) && s > 0.0f ? s : 0.0f;
+}
+
 static void take(umber_inspector *ins, const umber_overlay_view *view) {
     const umber_record *r = view->record;
     ins->frame = r->frame;
@@ -469,6 +487,9 @@ static void take(umber_inspector *ins, const umber_overlay_view *view) {
     memcpy(ins->rows, r->elements, r->element_count * sizeof *r->elements);
     ins->lens_count = r->lens_row_count;
     memcpy(ins->lens_rows, r->lens_rows, r->lens_row_count * sizeof *r->lens_rows);
+    for (uint32_t k = 0; k < ins->lens_count; k++) {
+        ins->lens_rim_softness[k] = lens_rim_softness_for(view->frame, ins->lens_rows[k].command);
+    }
     ins->has_finished = view->finished != NULL;
     if (ins->has_finished) {
         memcpy(&ins->finished, view->finished, sizeof ins->finished);
@@ -640,8 +661,13 @@ static void draw_lenses(pen *p, bool labels_only) {
         const umber_lens_row *w = &ins->lens_rows[k];
         uint32_t colour = w->outcome == UMBER_LENS_GLASS ? GLASS : FELL;
         if (labels_only) {
-            char said[64];
-            snprintf(said, sizeof said, "lens #%u %s", w->element, outcome_name(w->outcome));
+            char said[80];
+            if (ins->lens_rim_softness[k] > 0.0f) {
+                snprintf(said, sizeof said, "lens #%u %s soft %.1fpx", w->element, outcome_name(w->outcome),
+                         ins->lens_rim_softness[k]);
+            } else {
+                snprintf(said, sizeof said, "lens #%u %s", w->element, outcome_name(w->outcome));
+            }
             float y = w->box[1] + w->box[3] - label_h - 2 * p->unit;
             pill(p, w->box[0] + 2 * p->unit, y > w->box[1] ? y : w->box[1], said, colour);
             continue;
@@ -821,9 +847,10 @@ size_t umber_inspector_json(const umber_inspector *ins, char *out, size_t capaci
         const umber_lens_row *w = &ins->lens_rows[k];
         n = json_appendf(out, capacity, n,
                          "%s{\"element\":%u,\"command\":%u,\"outcome\":\"%s\",\"box\":[%g,%g,%g,%g],"
-                         "\"region\":[%d,%d,%d,%d]}",
+                         "\"region\":[%d,%d,%d,%d],\"rim_softness\":%g}",
                          k ? "," : "", w->element, w->command, outcome_name(w->outcome), w->box[0], w->box[1],
-                         w->box[2], w->box[3], w->region[0], w->region[1], w->region[2], w->region[3]);
+                         w->box[2], w->box[3], w->region[0], w->region[1], w->region[2], w->region[3],
+                         ins->lens_rim_softness[k]);
     }
     n = json_appendf(out, capacity, n, "],\"marks\":[");
     for (uint32_t m = 0; m < ins->mark_count; m++) {

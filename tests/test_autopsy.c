@@ -3427,7 +3427,7 @@ static bool material_eq_exact(const umber_material *a, const umber_material *b) 
            a->frost_space == b->frost_space && a->refraction == b->refraction && a->ior == b->ior &&
            memcmp(a->absorption, b->absorption, sizeof a->absorption) == 0 && a->rim_band == b->rim_band &&
            a->rim_curve == b->rim_curve && a->edge_gain == b->edge_gain && a->rim_scatter == b->rim_scatter &&
-           a->vivid == b->vivid && memcmp(a->tint, b->tint, sizeof a->tint) == 0 &&
+           a->rim_softness == b->rim_softness && a->vivid == b->vivid && memcmp(a->tint, b->tint, sizeof a->tint) == 0 &&
            a->light_anchor == b->light_anchor &&
            memcmp(a->rim_light_colour, b->rim_light_colour, sizeof a->rim_light_colour) == 0 &&
            memcmp(a->rim_light_colour2, b->rim_light_colour2, sizeof a->rim_light_colour2) == 0 &&
@@ -3724,10 +3724,15 @@ static void test_v3_capture_roundtrip_and_negative(const char *font_path, const 
     /* Wrong material/placement/studio record byte lengths. */
     for (int off = 68; off <= 76; off += 4) {
         memcpy(mut, raw, (size_t)sz);
-        put_le32(mut + off, get_le32(mut + off) + 4u);
+        put_le32(mut + off, get_le32(mut + off) + 8u);
         write_rehashed_umbf(bad_path, mut, (size_t)sz);
         assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "record sizes") != NULL);
     }
+    /* Declaring 200-byte material records over a 196-byte payload fails material section sizing. */
+    memcpy(mut, raw, (size_t)sz);
+    put_le32(mut + 68, 200u);
+    write_rehashed_umbf(bad_path, mut, (size_t)sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "material section") != NULL);
     /* Unsorted and duplicate ref_families (offsets 84, 88) and ref_images (offsets 96, 100). */
     memcpy(mut, raw, (size_t)sz);
     put_le32(mut + 84, 2u);
@@ -3860,6 +3865,69 @@ static void test_v3_capture_roundtrip_and_negative(const char *font_path, const 
     bad_mfr = mfr;
     bad_mfr.studio = &bad_st;
     assert(umber_capture_write(bad_path, &bad_mcap, why, sizeof why) == 0);
+
+    /* 200-byte v3 material records when rim_softness > 0: exact round-trip, GPU packing, and validation. */
+    umber_material smats[2] = {umber_default_material(), umber_default_material()};
+    smats[0].transmission = 1.0f;
+    smats[0].rim_band = 16.0f;
+    smats[0].rim_softness = 24.5f;
+    smats[1].transmission = 1.0f;
+    smats[1].rim_band = 16.0f;
+    smats[1].rim_softness = 0.0f;
+    umber_material_placement spls[2] = {umber_default_placement(0), umber_default_placement(1)};
+    umber_command scmds[2] = {
+        {.kind = UMBER_MATERIAL, .element = 1, .x = 4, .y = 4, .w = 40, .h = 40, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 20, .y = 10, .w = 40, .h = 40, .ref = 1},
+    };
+    umber_frame sfr = {
+        .commands = scmds,
+        .count = 2,
+        .materials = smats,
+        .material_count = 2,
+        .placements = spls,
+        .placement_count = 2,
+    };
+    umber_capture scap = {.width = 64, .height = 64, .frames = &sfr, .frame_count = 1};
+    assert(umber_capture_write(bad_path, &scap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long ssz = ftell(fp);
+    assert(ssz == 48 + 40 + 20 + 2 * 76 + 4 + 12 + 2 * 200 + 2 * 84);
+    rewind(fp);
+    uint8_t *sraw = malloc((size_t)ssz);
+    assert(sraw != NULL && fread(sraw, 1, (size_t)ssz, fp) == (size_t)ssz && fclose(fp) == 0);
+    assert(get_le32(sraw + 68) == 200u);
+    free(sraw);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frames[0].material_count == 2);
+    assert(material_eq_exact(&loaded.frames[0].materials[0], &smats[0]));
+    assert(material_eq_exact(&loaded.frames[0].materials[1], &smats[1]));
+    mock_backend *srb = calloc(1, sizeof *srb);
+    assert(srb != NULL);
+    srb->base.ops = &MOCK_OPS;
+    srb->gpu_timed = true;
+    srb->capture_materials = true;
+    umber *srg = umber_open(&srb->base, NULL, 0, why, sizeof why);
+    umber_target *srt = umber_offscreen_target(&srb->base, loaded.width, loaded.height, why, sizeof why);
+    assert(srg != NULL && srt != NULL);
+    umber_record srec = {0};
+    assert(umber_draw(srg, srt, &loaded.frames[0], &srec) == 1 && umber_finish(srg, &srec) == 1);
+    assert(srb->captured_mat_count >= 2);
+    float packed_soft0 = 0.0f, packed_soft1 = 0.0f;
+    memcpy(&packed_soft0, &srb->captured_mats[0].meta[1], sizeof packed_soft0);
+    memcpy(&packed_soft1, &srb->captured_mats[1].meta[1], sizeof packed_soft1);
+    assert(packed_soft0 == 24.5f && packed_soft1 == 0.0f);
+    umber_target_close(srt);
+    umber_close(srg);
+    umber_backend_close(&srb->base);
+    umber_capture_free(&loaded);
+
+    /* Invalid rim_softness values rejected by writer validation. */
+    const float bad_soft[3] = {-1.0f, NAN, 5000.0f};
+    for (int bi = 0; bi < 3; bi++) {
+        smats[0].rim_softness = bad_soft[bi];
+        assert(umber_capture_write(bad_path, &scap, why, sizeof why) == 0);
+    }
 
     puts("test_v3_capture_roundtrip_and_negative OK");
 }

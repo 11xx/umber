@@ -34,7 +34,8 @@ In v3 captures, a self-describing **v3 metadata section** immediately follows th
 
 - `uint32_t meta_bytes` — exact byte length of the remaining metadata fields (`36 + (ref_family_count + ref_image_count) * 4`).
 - Semantic Umber API version tags: `uint32_t api_major`, `api_minor`, `api_patch`, `api_tweak`.
-- Serialized wire record sizes: `uint32_t material_record_bytes` (`196`), `uint32_t placement_record_bytes`
+- Serialized wire record sizes: `uint32_t material_record_bytes` (`196` when all materials have
+  `rim_softness == 0`, or `200` when any material has `rim_softness > 0`), `uint32_t placement_record_bytes`
   (`84`), and `uint32_t studio_record_bytes` (`232`).
 - Referenced resource ID tables (strictly ascending unique IDs matching all frames in the capture):
   - `uint32_t ref_family_count`, followed by `ref_family_count` `uint32_t` font family IDs referenced
@@ -70,16 +71,18 @@ Four data sections follow in order, ending at exact EOF:
      `text_offset + length <= text_pool_bytes`.
    - **Material section (v3 only):**
      - `uint32_t material_section_bytes` — exact byte length of the remaining material section
-       (`12 + material_count * 196 + placement_count * 84 + (has_studio ? 232 : 0)`).
+       (`12 + material_count * material_record_bytes + placement_count * 84 + (has_studio ? 232 : 0)`).
      - `uint32_t material_count` (`0..65536`), `uint32_t placement_count` (`0..65536`),
        `uint32_t has_studio` (`0` or `1`).
-     - `material_count` fixed 196-byte little-endian `umber_material` records (`base_colour[4]`,
+     - `material_count` fixed little-endian `umber_material` records (`196` or `200` bytes as
+       declared by `material_record_bytes`): `base_colour[4]`,
        `metallic`, `roughness`, `emission[4]`, `emission_glow`, `transmission`, `frost`,
        `uint32_t frost_space`, `refraction`, `ior`, `absorption[4]`, `rim_band`, `rim_curve`,
        `edge_gain`, `rim_scatter`, `vivid`, `tint[4]`, `uint32_t light_anchor`,
        `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_width`, `rim_light_angle`,
        `rim_light_tail`, `studio_gain`, `elevation`, `bulge`, `fallback_colour[4]`,
-       `uint32_t flags`).
+       `uint32_t flags`, followed by `float rim_softness` (`0..4096`) when
+       `material_record_bytes == 200` (defaulting to `0` when reading `196`-byte records).
      - `placement_count` fixed 84-byte little-endian `umber_material_placement` records
        (`material`, `backdrop`, `fallbacks`, `flags`, `opacity`, `fold`, `waist`, `span`,
        `tint[4]`, `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_angle`).

@@ -312,13 +312,17 @@ dv.setUint32(sepTakesPtr + 8, 34, true); // lh = 34
 dv.setUint32(sepTakesPtr + 12, 1, true); // uniform = 1 (downH=1, downV=2, blurX=3, blurY=4)
 dv.setUint32(sepTakesPtr + 16, 43, true);
 dv.setUint32(sepTakesPtr + 20, TAKE_SEPARABLE, true);
+dv.setUint32(sepTakesPtr + 24, 0, true);
+dv.setUint32(sepTakesPtr + 28, 0, true);
 
-dv.setUint32(sepTakesPtr + 24 + 0, 1, true); // lens 1
-dv.setUint32(sepTakesPtr + 24 + 4, 90, true);
-dv.setUint32(sepTakesPtr + 24 + 8, 60, true);
-dv.setUint32(sepTakesPtr + 24 + 12, 5, true); // uniform = 5 (down=5, blurX=6, blurY=7)
-dv.setUint32(sepTakesPtr + 24 + 16, 44, true);
-dv.setUint32(sepTakesPtr + 24 + 20, 0, true);
+dv.setUint32(sepTakesPtr + 32 + 0, 1, true); // lens 1
+dv.setUint32(sepTakesPtr + 32 + 4, 90, true);
+dv.setUint32(sepTakesPtr + 32 + 8, 60, true);
+dv.setUint32(sepTakesPtr + 32 + 12, 5, true); // uniform = 5 (down=5, blurX=6, blurY=7)
+dv.setUint32(sepTakesPtr + 32 + 16, 44, true);
+dv.setUint32(sepTakesPtr + 32 + 20, 0, true);
+dv.setUint32(sepTakesPtr + 32 + 24, 0, true);
+dv.setUint32(sepTakesPtr + 32 + 28, 0, true);
 
 new Uint8Array(mem.buffer, sepUniformsPtr, 8 * 256).fill(0);
 dv.setFloat32(sepUniformsPtr + 0, 400, true);
@@ -407,5 +411,118 @@ assert.equal(stats.texturesCreated, midBefore);
 
 const memBeforeDestroy = imp.memory();
 assert.ok(memBeforeDestroy >= 64 * 256 * 8);
+
+// 4. Dedicated rim softness take (TAKE_COPY_ONLY | TAKE_HAS_RIM | TAKE_RIM_SEPARABLE):
+// body is 1:1 copy-only (1 pass) while rim uses separable downsample + blur (4 passes) = 5 passes total.
+const TAKE_COPY_ONLY = 1;
+const TAKE_HAS_RIM = 4;
+const TAKE_RIM_SEPARABLE = 8;
+const RIM_BASE = LENS_BASE + 64;
+const rimDrawsPtr = 28672;
+const rimUniformsPtr = 32768;
+const rimTakesPtr = 40960;
+const rimStepsPtr = 41216;
+const rimMatsPtr = 41472;
+const rimStudioPtr = 41728;
+
+// Take 0: lens=0, body 160x100 copy-only (uniform 1..3), rim 44x32 separable midH=180 (uniform 4..7).
+dv.setUint32(rimTakesPtr + 0, 0, true);
+dv.setUint32(rimTakesPtr + 4, 160, true);
+dv.setUint32(rimTakesPtr + 8, 100, true);
+dv.setUint32(rimTakesPtr + 12, 1, true);
+dv.setUint32(rimTakesPtr + 16, 55, true);
+dv.setUint32(rimTakesPtr + 20, TAKE_COPY_ONLY | TAKE_HAS_RIM | TAKE_RIM_SEPARABLE, true);
+dv.setUint32(rimTakesPtr + 24, 44, true);
+dv.setUint32(rimTakesPtr + 28, 32, true);
+
+// Draw 0: pipe=7 (PIPE_MATERIAL_GLASS), count=1, pages[0]=LENS_BASE+0, pages[1]=RIM_BASE+0.
+dv.setUint32(rimDrawsPtr + 0, 0, true);
+dv.setUint32(rimDrawsPtr + 4, 1, true);
+dv.setUint32(rimDrawsPtr + 8, 7, true);
+for (let k = 0; k < 16; k++) {
+  const slot = k === 0 ? LENS_BASE + 0 : k === 1 ? RIM_BASE + 0 : NO_SLOT;
+  dv.setUint32(rimDrawsPtr + 12 + 4 * k, slot, true);
+}
+
+new Uint8Array(mem.buffer, rimUniformsPtr, 8 * 256).fill(0);
+dv.setFloat32(rimUniformsPtr + 0, 400, true);
+dv.setFloat32(rimUniformsPtr + 4, 300, true);
+dv.setUint32(rimUniformsPtr + 12, LENS_BASE, true);
+for (let k = 0; k < 16; k++) {
+  const slot = k === 0 ? LENS_BASE + 0 : k === 1 ? RIM_BASE + 0 : NO_SLOT;
+  dv.setUint32(rimUniformsPtr + 16 + 4 * k, slot, true);
+}
+// Block 5 (rim downV): raw uv=[0, -8, 44, 188], texel=[0, 1], factor=8, radius=180 (rimMidH).
+const bRimDownV = rimUniformsPtr + 5 * 256;
+dv.setFloat32(bRimDownV + 0, 0.0, true);
+dv.setFloat32(bRimDownV + 4, -8.0, true);
+dv.setFloat32(bRimDownV + 8, 44.0, true);
+dv.setFloat32(bRimDownV + 12, 188.0, true);
+dv.setFloat32(bRimDownV + 20, 1.0, true);
+dv.setFloat32(bRimDownV + 24, 8.0, true);
+dv.setFloat32(bRimDownV + 28, 180.0, true);
+for (const block of [6, 7]) {
+  const b = rimUniformsPtr + block * 256;
+  dv.setFloat32(b + 24, 3.0, true);
+  dv.setFloat32(b + 28, 11.0, true);
+}
+
+dv.setUint32(rimStepsPtr + 0, 0x80000000, true);
+dv.setUint32(rimStepsPtr + 4, 0, true);
+
+dv.setUint32(argsPtr + 20, rimDrawsPtr, true);
+dv.setUint32(argsPtr + 24, rimUniformsPtr, true);
+dv.setUint32(argsPtr + 28, 1, true);
+dv.setUint32(argsPtr + 104, rimStepsPtr, true);
+dv.setUint32(argsPtr + 108, 2, true);
+dv.setUint32(argsPtr + 112, rimTakesPtr, true);
+dv.setUint32(argsPtr + 116, 1, true);
+dv.setUint32(argsPtr + 124, rimMatsPtr, true);
+dv.setUint32(argsPtr + 128, 1, true);
+dv.setUint32(argsPtr + 132, rimStudioPtr, true);
+dv.setUint32(argsPtr + 136, 1, true);
+
+stats.viewports.length = 0;
+assert.equal(imp.frame(argsPtr), 1);
+
+// Verify rimLens[0] bucketed to 64x64 with logical 44x32, and draw 0 page_extents patched for both slots.
+assert.ok(gpu.rimLenses[0] !== undefined);
+assert.equal(gpu.rimLenses[0].allocW, 64);
+assert.equal(gpu.rimLenses[0].allocH, 64);
+assert.equal(gpu.rimLenses[0].w, 44);
+assert.equal(gpu.rimLenses[0].h, 32);
+const rView = new DataView(gpu.uniforms.data.buffer);
+assert.equal(rView.getFloat32(80, true), 160);
+assert.equal(rView.getFloat32(84, true), 100);
+assert.equal(rView.getFloat32(88, true), 44);
+assert.equal(rView.getFloat32(92, true), 32);
+assert.ok(Math.abs(rView.getFloat32(6 * 256 + 8, true) - 44 / 64) < 1e-6);
+assert.ok(Math.abs(rView.getFloat32(6 * 256 + 12, true) - 32 / 64) < 1e-6);
+assert.ok(Math.abs(rView.getFloat32(7 * 256 + 20, true) - 1 / 64) < 1e-6);
+
+// Verify 5 lens passes: body copy (160x100) + rim downH (44x180) + rim downV/blurX/blurY (44x32).
+assert.equal(stats.viewports.length, 5);
+assert.deepEqual(stats.viewports[0], [0, 0, 160, 100, 0, 1]);
+assert.deepEqual(stats.viewports[1], [0, 0, 44, 180, 0, 1]);
+assert.deepEqual(stats.viewports[2], [0, 0, 44, 32, 0, 1]);
+assert.deepEqual(stats.viewports[3], [0, 0, 44, 32, 0, 1]);
+assert.deepEqual(stats.viewports[4], [0, 0, 44, 32, 0, 1]);
+
+// Jittering rim size inside 64x64 reuses rimLens[0] with zero texture allocations.
+const rimTexBefore = stats.texturesCreated;
+dv.setUint32(rimTakesPtr + 24, 48, true);
+dv.setUint32(rimTakesPtr + 28, 36, true);
+assert.equal(imp.frame(argsPtr), 1);
+assert.equal(stats.texturesCreated, rimTexBefore);
+assert.equal(gpu.rimLenses[0].w, 48);
+assert.equal(gpu.rimLenses[0].h, 36);
+
+// Disabling TAKE_HAS_RIM drops rimLens[0] and reclaims its textures.
+const rimDestBefore = stats.texturesDestroyed;
+dv.setUint32(rimTakesPtr + 20, TAKE_COPY_ONLY, true);
+assert.equal(imp.frame(argsPtr), 1);
+assert.equal(gpu.rimLenses[0], undefined);
+assert.equal(stats.texturesDestroyed, rimDestBefore + 2);
+
 imp.destroy();
-console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 separable_downMid=64x256 atlas_writes=2 (724B) OK");
+console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 separable_downMid=64x256 rim_soft=5pass atlas_writes=2 (724B) OK");
