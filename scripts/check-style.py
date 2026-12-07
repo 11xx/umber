@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 C_SOURCES = [
+    "src/umber_base.c",
     "src/core.c",
     "src/text.c",
     "src/vulkan.c",
@@ -24,6 +25,7 @@ C_HEADERS = [
     "include/umber.h",
     "include/umber_vulkan.h",
     "include/umber_webgpu.h",
+    "src/umber_base.h",
     "src/backend.h",
     "src/text.h",
     "extensions/inspector/inspector.h",

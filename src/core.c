@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 199309L
 #include "backend.h"
 #include "text.h"
+#include "umber_base.h"
 
 #include <float.h>
 #include <limits.h>
@@ -393,7 +394,10 @@ int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
         snprintf(g->error, sizeof g->error, "image %u: a backend and a valid image slot are required", ref);
         return 0;
     }
-    if (w < 1 || h < 1 || (size_t)w > SIZE_MAX / 4 / (size_t)h) {
+    size_t pixels = 0;
+    size_t rgba_bytes = 0;
+    if (w < 1 || h < 1 || !umber_base_mul_size((size_t)w, (size_t)h, &pixels) ||
+        !umber_base_mul_size(pixels, 4u, &rgba_bytes)) {
         snprintf(g->error, sizeof g->error, "image %u: invalid RGBA dimensions %dx%d", ref, w, h);
         umber_image_drop(g, ref);
         return 0;
@@ -405,7 +409,6 @@ int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
         return 0;
     }
     bool opaque = true;
-    size_t pixels = (size_t)w * (size_t)h;
     for (size_t p = 0; p < pixels; p++) {
         if (rgba[4 * p + 3] != 255u) {
             opaque = false;
@@ -414,7 +417,7 @@ int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
     }
     g->images[ref] = true;
     g->image_opaque[ref] = opaque;
-    g->image_bytes += (uint64_t)w * (uint64_t)h * 4;
+    g->image_bytes += (uint64_t)rgba_bytes;
     return 1;
 }
 
@@ -458,13 +461,22 @@ umber_extent umber_measure(umber *g, const char *text, uint32_t length, float si
 
 static umber_instance *instance(umber *g) {
     if (g->instance_count == g->instance_capacity) {
-        uint32_t capacity = g->instance_capacity ? 2 * g->instance_capacity : 4096;
-        umber_instance *grown = realloc(g->instances, capacity * sizeof *grown);
+        uint32_t needed = 0;
+        uint32_t capacity = 0;
+        size_t inst_bytes = 0;
+        size_t kind_bytes = 0;
+        if (!umber_base_add_u32(g->instance_count, 1u, &needed) ||
+            !umber_base_grow_cap_u32(g->instance_capacity, needed, 4096u, UINT32_MAX, &capacity) ||
+            !umber_base_mul_size((size_t)capacity, sizeof *g->instances, &inst_bytes) ||
+            !umber_base_mul_size((size_t)capacity, sizeof *g->inst_kinds, &kind_bytes)) {
+            return NULL;
+        }
+        umber_instance *grown = realloc(g->instances, inst_bytes);
         if (grown == NULL) {
             return NULL;
         }
         g->instances = grown;
-        uint8_t *kinds = realloc(g->inst_kinds, capacity * sizeof *kinds);
+        uint8_t *kinds = realloc(g->inst_kinds, kind_bytes);
         if (kinds == NULL) {
             return NULL;
         }
@@ -480,8 +492,15 @@ static umber_instance *instance(umber *g) {
 
 static umber_op *op(umber *g) {
     if (g->op_count == g->op_capacity) {
-        uint32_t capacity = g->op_capacity ? 2 * g->op_capacity : 64;
-        umber_op *grown = realloc(g->ops, capacity * sizeof *grown);
+        uint32_t needed = 0;
+        uint32_t capacity = 0;
+        size_t bytes = 0;
+        if (!umber_base_add_u32(g->op_count, 1u, &needed) ||
+            !umber_base_grow_cap_u32(g->op_capacity, needed, 64u, UINT32_MAX, &capacity) ||
+            !umber_base_mul_size((size_t)capacity, sizeof *g->ops, &bytes)) {
+            return NULL;
+        }
+        umber_op *grown = realloc(g->ops, bytes);
         if (grown == NULL) {
             return NULL;
         }
@@ -519,12 +538,21 @@ static void overflow_add(overflow_set *s, uint32_t element) {
     if (s == NULL || element == 0) {
         return;
     }
-    if ((s->count + 1u) * 2u > s->table_cap) {
-        uint32_t nc = s->table_cap ? s->table_cap * 2u : 64u;
-        if (nc <= s->table_cap) {
+    uint32_t next_count = 0;
+    uint32_t min_table = 0;
+    if (!umber_base_add_u32(s->count, 1u, &next_count) || !umber_base_mul_u32(next_count, 2u, &min_table)) {
+        s->incomplete = true;
+        return;
+    }
+    if (min_table > s->table_cap) {
+        uint32_t nc = 64u;
+        size_t table_bytes = 0;
+        if ((s->table_cap != 0u && !umber_base_mul_u32(s->table_cap, 2u, &nc)) ||
+            !umber_base_mul_size((size_t)nc, sizeof *s->table, &table_bytes)) {
             s->incomplete = true;
             return;
         }
+        (void)table_bytes;
         uint32_t *nt = calloc(nc, sizeof *nt);
         if (nt == NULL) {
             s->incomplete = true;
@@ -552,12 +580,14 @@ static void overflow_add(overflow_set *s, uint32_t element) {
         idx = (idx + 1u) & mask;
     }
     if (s->count == s->capacity) {
-        uint32_t nc = s->capacity ? s->capacity * 2u : 32u;
-        if (nc <= s->capacity) {
+        uint32_t nc = 32u;
+        size_t id_bytes = 0;
+        if ((s->capacity != 0u && !umber_base_mul_u32(s->capacity, 2u, &nc)) ||
+            !umber_base_mul_size((size_t)nc, sizeof *s->ids, &id_bytes)) {
             s->incomplete = true;
             return;
         }
-        uint32_t *ne = realloc(s->ids, (size_t)nc * sizeof *ne);
+        uint32_t *ne = realloc(s->ids, id_bytes);
         if (ne == NULL) {
             s->incomplete = true;
             return;
@@ -1134,11 +1164,14 @@ static bool append_gpu_material(umber *g, const umber_gpu_material *row, const u
         return false;
     }
     if (g->material_count == g->material_capacity) {
-        uint32_t cap = g->material_capacity ? g->material_capacity * 2u : 64u;
-        if (cap < g->material_capacity || cap > MAX_GPU_MATERIALS) {
-            cap = MAX_GPU_MATERIALS;
+        uint32_t cap = 0;
+        size_t bytes = 0;
+        if (!umber_base_grow_cap_u32(g->material_capacity, g->material_count + 1u, 64u, MAX_GPU_MATERIALS, &cap) ||
+            !umber_base_mul_size((size_t)cap, sizeof *g->materials, &bytes)) {
+            snprintf(g->error, sizeof g->error, "the frame's materials: no memory");
+            return false;
         }
-        umber_gpu_material *grown = realloc(g->materials, (size_t)cap * sizeof *grown);
+        umber_gpu_material *grown = realloc(g->materials, bytes);
         if (grown == NULL) {
             snprintf(g->error, sizeof g->error, "the frame's materials: no memory");
             return false;
@@ -1164,11 +1197,14 @@ static void mat_map_reset(umber *g) {
 }
 
 static bool mat_map_grow(umber *g) {
-    uint32_t nc = g->mat_map_cap ? g->mat_map_cap * 2u : 64u;
-    if (nc <= g->mat_map_cap) {
+    uint32_t nc = 64u;
+    size_t bytes = 0;
+    if ((g->mat_map_cap != 0u && !umber_base_mul_u32(g->mat_map_cap, 2u, &nc)) ||
+        !umber_base_mul_size((size_t)nc, sizeof *g->mat_map, &bytes)) {
         snprintf(g->error, sizeof g->error, "the frame's materials: no memory");
         return false;
     }
+    (void)bytes;
     mat_map_entry *nm = calloc(nc, sizeof *nm);
     if (nm == NULL) {
         snprintf(g->error, sizeof g->error, "the frame's materials: no memory");
@@ -1248,7 +1284,11 @@ static bool compact_used_materials(umber *g) {
         return true;
     }
     if (g->material_count > g->mat_compact_capacity) {
-        uint32_t *grown = realloc(g->mat_compact, (size_t)g->material_count * sizeof *grown);
+        size_t bytes = 0;
+        if (!umber_base_mul_size((size_t)g->material_count, sizeof *g->mat_compact, &bytes)) {
+            return false;
+        }
+        uint32_t *grown = realloc(g->mat_compact, bytes);
         if (grown == NULL) {
             return false;
         }
@@ -2704,13 +2744,22 @@ static void punch_quad_by_occs(const umber_instance *in, const occ_box *occs, ui
 
 static bool push_opt_instance(umber *g, uint32_t *out_count, const umber_instance *in, uint8_t kind) {
     if (*out_count == g->opt_instance_capacity) {
-        uint32_t cap = g->opt_instance_capacity ? 2 * g->opt_instance_capacity : 4096;
-        umber_instance *gi = realloc(g->opt_instances, cap * sizeof *gi);
+        uint32_t needed = 0;
+        uint32_t cap = 0;
+        size_t inst_bytes = 0;
+        size_t kind_bytes = 0;
+        if (!umber_base_add_u32(*out_count, 1u, &needed) ||
+            !umber_base_grow_cap_u32(g->opt_instance_capacity, needed, 4096u, UINT32_MAX, &cap) ||
+            !umber_base_mul_size((size_t)cap, sizeof *g->opt_instances, &inst_bytes) ||
+            !umber_base_mul_size((size_t)cap, sizeof *g->opt_kinds, &kind_bytes)) {
+            return false;
+        }
+        umber_instance *gi = realloc(g->opt_instances, inst_bytes);
         if (gi == NULL) {
             return false;
         }
         g->opt_instances = gi;
-        uint8_t *gk = realloc(g->opt_kinds, cap * sizeof *gk);
+        uint8_t *gk = realloc(g->opt_kinds, kind_bytes);
         if (gk == NULL) {
             return false;
         }
@@ -2725,8 +2774,15 @@ static bool push_opt_instance(umber *g, uint32_t *out_count, const umber_instanc
 
 static bool push_opt_op(umber *g, uint32_t *op_count, umber_op o) {
     if (*op_count == g->opt_op_capacity) {
-        uint32_t cap = g->opt_op_capacity ? 2 * g->opt_op_capacity : 64;
-        umber_op *grown = realloc(g->opt_ops, cap * sizeof *grown);
+        uint32_t needed = 0;
+        uint32_t cap = 0;
+        size_t bytes = 0;
+        if (!umber_base_add_u32(*op_count, 1u, &needed) ||
+            !umber_base_grow_cap_u32(g->opt_op_capacity, needed, 64u, UINT32_MAX, &cap) ||
+            !umber_base_mul_size((size_t)cap, sizeof *g->opt_ops, &bytes)) {
+            return false;
+        }
+        umber_op *grown = realloc(g->opt_ops, bytes);
         if (grown == NULL) {
             return false;
         }
@@ -2761,11 +2817,13 @@ static bool emit_opt_range_ops(umber *g, uint32_t *out_op_count, bool split, uin
 
 static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const clear_fold *cf) {
     if (s_end > g->opt_skip_capacity) {
-        uint32_t cap = g->opt_skip_capacity ? g->opt_skip_capacity : 4096;
-        while (cap < s_end) {
-            cap *= 2;
+        uint32_t cap = 0;
+        size_t bytes = 0;
+        if (!umber_base_grow_cap_u32(g->opt_skip_capacity, s_end, 4096u, UINT32_MAX, &cap) ||
+            !umber_base_mul_size((size_t)cap, sizeof *g->opt_skip, &bytes)) {
+            return false;
         }
-        uint8_t *grown = realloc(g->opt_skip, cap * sizeof *grown);
+        uint8_t *grown = realloc(g->opt_skip, bytes);
         if (grown == NULL) {
             return false;
         }
@@ -2875,16 +2933,20 @@ static bool ensure_batch_tmp(umber *g, uint32_t need) {
     if (need <= g->batch_tmp_capacity) {
         return true;
     }
-    uint32_t cap = g->batch_tmp_capacity ? g->batch_tmp_capacity : 1024;
-    while (cap < need) {
-        cap *= 2;
+    uint32_t cap = 0;
+    size_t inst_bytes = 0;
+    size_t kind_bytes = 0;
+    if (!umber_base_grow_cap_u32(g->batch_tmp_capacity, need, 1024u, UINT32_MAX, &cap) ||
+        !umber_base_mul_size((size_t)cap, sizeof *g->batch_tmp, &inst_bytes) ||
+        !umber_base_mul_size((size_t)cap, sizeof *g->batch_kinds, &kind_bytes)) {
+        return false;
     }
-    umber_instance *ti = realloc(g->batch_tmp, cap * sizeof *ti);
+    umber_instance *ti = realloc(g->batch_tmp, inst_bytes);
     if (ti == NULL) {
         return false;
     }
     g->batch_tmp = ti;
-    uint8_t *tk = realloc(g->batch_kinds, cap * sizeof *tk);
+    uint8_t *tk = realloc(g->batch_kinds, kind_bytes);
     if (tk == NULL) {
         return false;
     }
@@ -3857,8 +3919,16 @@ static intake_status overlay_made(umber *g, const umber_overlay_view *view) {
 umber_command *umber_overlay_command(umber_overlay_sink *sink) {
     overlay *o = &sink->g->over;
     if (o->count == o->capacity) {
-        uint32_t capacity = o->capacity ? 2 * o->capacity : 256;
-        umber_command *grown = realloc(o->commands, capacity * sizeof *grown);
+        uint32_t needed = 0;
+        uint32_t capacity = 0;
+        size_t bytes = 0;
+        if (!umber_base_add_u32(o->count, 1u, &needed) ||
+            !umber_base_grow_cap_u32(o->capacity, needed, 256u, UINT32_MAX, &capacity) ||
+            !umber_base_mul_size((size_t)capacity, sizeof *o->commands, &bytes)) {
+            o->starved = true;
+            return NULL;
+        }
+        umber_command *grown = realloc(o->commands, bytes);
         if (grown == NULL) {
             o->starved = true;
             return NULL;
@@ -3878,8 +3948,14 @@ uint16_t umber_overlay_clip(umber_overlay_sink *sink, int32_t x, int32_t y, int3
         return 0;
     }
     if (o->clip_count == o->clip_capacity) {
-        uint32_t capacity = o->clip_capacity ? 2 * o->clip_capacity : 64;
-        int32_t *grown = realloc(o->clips, capacity * 4 * sizeof *grown);
+        uint32_t capacity = 0;
+        size_t bytes = 0;
+        if (!umber_base_grow_cap_u32(o->clip_capacity, o->clip_count + 1u, 64u, UINT16_MAX, &capacity) ||
+            !umber_base_mul_size((size_t)capacity, 4u * sizeof *o->clips, &bytes)) {
+            o->starved = true;
+            return 0;
+        }
+        int32_t *grown = realloc(o->clips, bytes);
         if (grown == NULL) {
             o->starved = true;
             return 0;
@@ -3903,7 +3979,12 @@ const char *umber_overlay_text(umber_overlay_sink *sink, const char *text, uint3
     }
     if (t == NULL) {
         size_t capacity = length > OVER_TEXT_BLOCK ? length : OVER_TEXT_BLOCK;
-        t = malloc(sizeof *t + capacity);
+        size_t total = 0;
+        if (!umber_base_add_size(sizeof *t, capacity, &total)) {
+            o->starved = true;
+            return NULL;
+        }
+        t = malloc(total);
         if (t == NULL) {
             o->starved = true;
             return NULL;

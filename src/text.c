@@ -1,6 +1,7 @@
 /* Text shaping, measurement and FreeType glyph atlas for umber's core. */
 #define _POSIX_C_SOURCE 200809L
 #include "text.h"
+#include "umber_base.h"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -518,21 +519,10 @@ static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) 
 }
 
 static uint32_t step_utf8(const char **p, const char *end) {
-    const uint8_t *s = (const uint8_t *)*p;
-    uint32_t c = s[0];
-    int n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-    if (end - *p < n) {
-        n = 1;
-    }
-    if (n == 2) {
-        c = (c & 0x1f) << 6 | (s[1] & 0x3f);
-    } else if (n == 3) {
-        c = (c & 0x0f) << 12 | (s[1] & 0x3f) << 6 | (s[2] & 0x3f);
-    } else if (n == 4) {
-        c = (c & 0x07) << 18 | (s[1] & 0x3f) << 12 | (s[2] & 0x3f) << 6 | (s[3] & 0x3f);
-    }
+    uint32_t cp = 0xFFFDu;
+    size_t n = umber_base_utf8_decode(*p, (size_t)(end - *p), &cp);
     *p += n;
-    return c;
+    return cp;
 }
 
 static bool holds(const umber_text *t, int family, uint32_t cp, int weight) {
@@ -618,9 +608,14 @@ static int runs_of(umber_text *t, const char *text, uint32_t length, uint32_t fi
             continue;
         }
         if (n == t->split_capacity) {
-            int more = n > INT_MAX / 2 ? INT_MAX : n > 0 ? 2 * n : 64;
-            run *grown =
-                SIZE_MAX / (size_t)more >= sizeof *grown ? realloc(t->split, (size_t)more * sizeof *grown) : NULL;
+            uint32_t more_u32 = 0;
+            size_t bytes = 0;
+            bool ok = n < INT_MAX &&
+                      umber_base_grow_cap_u32((uint32_t)t->split_capacity, (uint32_t)n + 1u, 64u, (uint32_t)INT_MAX,
+                                              &more_u32) &&
+                      umber_base_mul_size((size_t)more_u32, sizeof *t->split, &bytes);
+            int more = ok ? (int)more_u32 : INT_MAX;
+            run *grown = ok ? realloc(t->split, bytes) : NULL;
             if (grown == NULL) {
                 snprintf(t->error, sizeof t->error, "no memory for a text's %d runs", more);
                 return -1;
@@ -745,7 +740,8 @@ static shaped *shape(umber_text *t, sized *s, const run *r) {
         i = (uint32_t)h & (RUN_SLOTS - 1);
     }
     if (n > t->pool_capacity) {
-        run_glyph *grown = SIZE_MAX / (size_t)n >= sizeof *grown ? realloc(t->pool, (size_t)n * sizeof *grown) : NULL;
+        size_t bytes = 0;
+        run_glyph *grown = umber_base_mul_size((size_t)n, sizeof *t->pool, &bytes) ? realloc(t->pool, bytes) : NULL;
         if (grown == NULL) {
             snprintf(t->error, sizeof t->error, "no memory for a run of %u glyphs", n);
             return NULL;
@@ -1323,11 +1319,17 @@ int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int
     uint32_t *cuts = local_cuts;
     char *candidate = local_candidate;
     if (length > FIT_LOCAL) {
-        size_t slots = (size_t)length + 1;
-        if (slots > (SIZE_MAX - length - ELLIPSIS_BYTES) / sizeof *cuts) {
+        size_t slots = 0;
+        size_t cuts_bytes = 0;
+        size_t cand_bytes = 0;
+        size_t total = 0;
+        if (!umber_base_add_size((size_t)length, 1u, &slots) ||
+            !umber_base_mul_size(slots, sizeof *cuts, &cuts_bytes) ||
+            !umber_base_add_size((size_t)length, (size_t)ELLIPSIS_BYTES, &cand_bytes) ||
+            !umber_base_add_size(cuts_bytes, cand_bytes, &total)) {
             return 0;
         }
-        cuts = malloc(slots * sizeof *cuts + length + ELLIPSIS_BYTES);
+        cuts = malloc(total);
         if (cuts == NULL) {
             return 0;
         }
@@ -1392,16 +1394,19 @@ static bool place_run(umber_text *t, sized *s, const shaped *k, text_scale scale
             continue;
         }
         if (*placed == *capacity) {
-            int next = *placed > INT_MAX / 2 ? INT_MAX : *placed > 0 ? *placed * 2 : 256;
-            umber_placed *more = next > *placed && (size_t)next <= SIZE_MAX / sizeof *more
-                                     ? realloc(*out, (size_t)next * sizeof *more)
-                                     : NULL;
+            uint32_t next_u32 = 0;
+            size_t bytes = 0;
+            bool ok = *placed < INT_MAX &&
+                      umber_base_grow_cap_u32((uint32_t)*capacity, (uint32_t)*placed + 1u, 256u, (uint32_t)INT_MAX,
+                                              &next_u32) &&
+                      umber_base_mul_size((size_t)next_u32, sizeof **out, &bytes);
+            umber_placed *more = ok ? realloc(*out, bytes) : NULL;
             if (more == NULL) {
                 snprintf(t->error, sizeof t->error, "no memory for placing a text's glyphs");
                 return false;
             }
             *out = more;
-            *capacity = next;
+            *capacity = (int)next_u32;
         }
         float gx = x + (at + g->left * ratio);
         float gy = baseline + ((scale.smooth ? rg->y : roundf(rg->y)) - g->top) * ratio;

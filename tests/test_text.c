@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 199309L
 #include "backend.h"
 #include "umber.h"
+#include "umber_base.h"
 
 #include <assert.h>
 #include <hb.h>
@@ -796,13 +797,270 @@ static void test_clear_fill_culling_linear(void) {
     umber_close(g);
 }
 
+static void test_umber_base_arithmetic(void) {
+    size_t sz = 0x5555u;
+    assert(umber_base_add_size(0u, 0u, &sz) && sz == 0u);
+    assert(umber_base_add_size(10u, 20u, &sz) && sz == 30u);
+    assert(umber_base_add_size(SIZE_MAX, 0u, &sz) && sz == SIZE_MAX);
+    assert(umber_base_add_size(SIZE_MAX - 1u, 1u, &sz) && sz == SIZE_MAX);
+    sz = 0x1234u;
+    assert(!umber_base_add_size(SIZE_MAX, 1u, &sz) && sz == 0x1234u);
+    assert(!umber_base_add_size(SIZE_MAX / 2u + 1u, SIZE_MAX / 2u + 1u, &sz) && sz == 0x1234u);
+
+    assert(umber_base_mul_size(0u, SIZE_MAX, &sz) && sz == 0u);
+    assert(umber_base_mul_size(SIZE_MAX, 0u, &sz) && sz == 0u);
+    assert(umber_base_mul_size(1u, SIZE_MAX, &sz) && sz == SIZE_MAX);
+    assert(umber_base_mul_size(64u, 160u, &sz) && sz == 10240u);
+    sz = 0x5678u;
+    assert(!umber_base_mul_size(SIZE_MAX / 2u + 1u, 2u, &sz) && sz == 0x5678u);
+    assert(!umber_base_mul_size(SIZE_MAX, 2u, &sz) && sz == 0x5678u);
+
+    uint32_t u32 = 0xAAu;
+    assert(umber_base_add_u32(UINT32_MAX, 0u, &u32) && u32 == UINT32_MAX);
+    assert(umber_base_add_u32(UINT32_MAX - 5u, 5u, &u32) && u32 == UINT32_MAX);
+    u32 = 0x77u;
+    assert(!umber_base_add_u32(UINT32_MAX, 1u, &u32) && u32 == 0x77u);
+    assert(!umber_base_add_u32(0x80000000u, 0x80000000u, &u32) && u32 == 0x77u);
+
+    assert(umber_base_mul_u32(0u, UINT32_MAX, &u32) && u32 == 0u);
+    assert(umber_base_mul_u32(UINT32_MAX, 0u, &u32) && u32 == 0u);
+    assert(umber_base_mul_u32(65535u, 65537u, &u32) && u32 == UINT32_MAX);
+    u32 = 0x88u;
+    assert(!umber_base_mul_u32(65536u, 65536u, &u32) && u32 == 0x88u);
+    assert(!umber_base_mul_u32(0x80000000u, 2u, &u32) && u32 == 0x88u);
+
+    uint64_t u64 = 0x99u;
+    assert(umber_base_add_u64(UINT64_MAX, 0u, &u64) && u64 == UINT64_MAX);
+    assert(umber_base_add_u64(UINT64_MAX - 1u, 1u, &u64) && u64 == UINT64_MAX);
+    u64 = 0x42u;
+    assert(!umber_base_add_u64(UINT64_MAX, 1u, &u64) && u64 == 0x42u);
+    assert(umber_base_mul_u64(0u, UINT64_MAX, &u64) && u64 == 0u);
+    assert(umber_base_mul_u64(UINT64_MAX, 1u, &u64) && u64 == UINT64_MAX);
+    assert(umber_base_mul_u64(UINT64_C(1) << 32, UINT64_C(1) << 31, &u64) && u64 == (UINT64_C(1) << 63));
+    u64 = 0x43u;
+    assert(!umber_base_mul_u64(UINT64_C(1) << 63, 2u, &u64) && u64 == 0x43u);
+    assert(!umber_base_mul_u64(UINT64_MAX, 2u, &u64) && u64 == 0x43u);
+
+    u64 = 0x111u;
+    assert(!umber_base_align_up_u64(0u, 0u, &u64) && u64 == 0x111u);
+    assert(!umber_base_align_up_u64(0u, 3u, &u64) && u64 == 0x111u);
+    assert(!umber_base_align_up_u64(16u, 6u, &u64) && u64 == 0x111u);
+    assert(!umber_base_align_up_u64(0u, UINT64_MAX, &u64) && u64 == 0x111u);
+    assert(umber_base_align_up_u64(0u, 1u, &u64) && u64 == 0u);
+    assert(umber_base_align_up_u64(UINT64_MAX, 1u, &u64) && u64 == UINT64_MAX);
+    assert(umber_base_align_up_u64(0u, 16u, &u64) && u64 == 0u);
+    assert(umber_base_align_up_u64(1u, 16u, &u64) && u64 == 16u);
+    assert(umber_base_align_up_u64(16u, 16u, &u64) && u64 == 16u);
+    assert(umber_base_align_up_u64(17u, 16u, &u64) && u64 == 32u);
+    assert(umber_base_align_up_u64(UINT64_MAX - 15u, 16u, &u64) && u64 == UINT64_MAX - 15u);
+    u64 = 0x222u;
+    assert(!umber_base_align_up_u64(UINT64_MAX - 14u, 16u, &u64) && u64 == 0x222u);
+    assert(!umber_base_align_up_u64(UINT64_MAX, 16u, &u64) && u64 == 0x222u);
+    assert(umber_base_align_up_u64(1u, UINT64_C(1) << 63, &u64) && u64 == (UINT64_C(1) << 63));
+    u64 = 0x333u;
+    assert(!umber_base_align_up_u64((UINT64_C(1) << 63) + 1u, UINT64_C(1) << 63, &u64) && u64 == 0x333u);
+
+    u32 = 0x999u;
+    assert(!umber_base_grow_cap_u32(0u, 1u, 0u, 1024u, &u32) && u32 == 0x999u);
+    assert(!umber_base_grow_cap_u32(0u, 1u, 2048u, 1024u, &u32) && u32 == 0x999u);
+    assert(!umber_base_grow_cap_u32(64u, 1025u, 64u, 1024u, &u32) && u32 == 0x999u);
+    assert(umber_base_grow_cap_u32(0u, 0u, 64u, 1024u, &u32) && u32 == 0u);
+    assert(umber_base_grow_cap_u32(128u, 64u, 64u, 1024u, &u32) && u32 == 128u);
+    assert(umber_base_grow_cap_u32(0u, 1u, 64u, UINT32_MAX, &u32) && u32 == 64u);
+    assert(umber_base_grow_cap_u32(64u, 65u, 64u, UINT32_MAX, &u32) && u32 == 128u);
+    assert(umber_base_grow_cap_u32(64u, 100u, 64u, 100u, &u32) && u32 == 100u);
+    assert(umber_base_grow_cap_u32(0u, 0x90000000u, 64u, UINT32_MAX, &u32) && u32 == UINT32_MAX);
+    assert(umber_base_grow_cap_u32(0x80000000u, 0x80000001u, 64u, UINT32_MAX, &u32) && u32 == UINT32_MAX);
+
+    assert(umber_base_ctz64(0u) == 64u);
+    for (uint32_t bit = 0; bit < 64u; bit++) {
+        assert(umber_base_ctz64(UINT64_C(1) << bit) == bit);
+    }
+    assert(umber_base_ctz64(UINT64_MAX) == 0u);
+    assert(umber_base_ctz64(UINT64_C(0xFF00)) == 8u);
+}
+
+static void test_umber_base_utf8(void) {
+    uint32_t cp = 0x1234u;
+    assert(umber_base_utf8_decode(NULL, 0u, &cp) == 0u && cp == 0x1234u);
+    assert(umber_base_utf8_decode("A", 0u, &cp) == 0u && cp == 0x1234u);
+    assert(umber_base_utf8_decode("A", 1u, NULL) == 1u);
+    assert(umber_base_utf8_valid(NULL, 0u));
+    assert(!umber_base_utf8_valid(NULL, 1u));
+    assert(umber_base_utf8_valid("", 0u));
+
+    const struct {
+        const char *bytes;
+        size_t len;
+        uint32_t cp;
+    } valid_cases[] = {
+        {"\x00", 1u, 0x0000u},
+        {"\x7F", 1u, 0x007Fu},
+        {"\xC2\x80", 2u, 0x0080u},
+        {"\xDF\xBF", 2u, 0x07FFu},
+        {"\xE0\xA0\x80", 3u, 0x0800u},
+        {"\xED\x9F\xBF", 3u, 0xD7FFu},
+        {"\xEE\x80\x80", 3u, 0xE000u},
+        {"\xEF\xBF\xBD", 3u, 0xFFFDu},
+        {"\xEF\xBF\xBF", 3u, 0xFFFFu},
+        {"\xF0\x90\x80\x80", 4u, 0x10000u},
+        {"\xF4\x8F\xBF\xBF", 4u, 0x10FFFFu},
+    };
+    for (size_t i = 0; i < sizeof valid_cases / sizeof *valid_cases; i++) {
+        char *buf = malloc(valid_cases[i].len);
+        assert(buf != NULL);
+        memcpy(buf, valid_cases[i].bytes, valid_cases[i].len);
+        assert(umber_base_utf8_valid(buf, valid_cases[i].len));
+        cp = 0u;
+        assert(umber_base_utf8_decode(buf, valid_cases[i].len, &cp) == valid_cases[i].len);
+        assert(cp == valid_cases[i].cp);
+        free(buf);
+    }
+
+    const struct {
+        const char *bytes;
+        size_t len;
+    } invalid_cases[] = {
+        {"\x80", 1u},
+        {"\xBF", 1u},
+        {"\xC0\x80", 2u},
+        {"\xC0\xAF", 2u},
+        {"\xC1\xBF", 2u},
+        {"\xE0\x80\x80", 3u},
+        {"\xE0\x80\xAF", 3u},
+        {"\xE0\x9F\xBF", 3u},
+        {"\xED\xA0\x80", 3u},
+        {"\xED\xAD\xBF", 3u},
+        {"\xED\xB0\x80", 3u},
+        {"\xED\xBF\xBF", 3u},
+        {"\xF0\x80\x80\x80", 4u},
+        {"\xF0\x80\x80\xAF", 4u},
+        {"\xF0\x8F\xBF\xBF", 4u},
+        {"\xF4\x90\x80\x80", 4u},
+        {"\xF5\x80\x80\x80", 4u},
+        {"\xF7\xBF\xBF\xBF", 4u},
+        {"\xFE", 1u},
+        {"\xFF", 1u},
+        {"\xC2", 1u},
+        {"\xE2", 1u},
+        {"\xE2\x82", 2u},
+        {"\xF0", 1u},
+        {"\xF0\x9F", 2u},
+        {"\xF0\x9F\x98", 3u},
+    };
+    for (size_t i = 0; i < sizeof invalid_cases / sizeof *invalid_cases; i++) {
+        char *buf = malloc(invalid_cases[i].len);
+        assert(buf != NULL);
+        memcpy(buf, invalid_cases[i].bytes, invalid_cases[i].len);
+        assert(!umber_base_utf8_valid(buf, invalid_cases[i].len));
+        cp = 0u;
+        assert(umber_base_utf8_decode(buf, invalid_cases[i].len, &cp) == 1u);
+        assert(cp == 0xFFFDu);
+        free(buf);
+    }
+
+    /* Stray continuation and broken lead bytes must not swallow a following valid byte. */
+    const char stray_ascii[] = {'\x80', 'A'};
+    assert(!umber_base_utf8_valid(stray_ascii, sizeof stray_ascii));
+    assert(umber_base_utf8_decode(stray_ascii, sizeof stray_ascii, &cp) == 1u && cp == 0xFFFDu);
+    assert(umber_base_utf8_decode(stray_ascii + 1, sizeof stray_ascii - 1u, &cp) == 1u && cp == 'A');
+
+    const char broken_lead[] = {'\xE2', '(', '\xA1'};
+    assert(!umber_base_utf8_valid(broken_lead, sizeof broken_lead));
+    assert(umber_base_utf8_decode(broken_lead, sizeof broken_lead, &cp) == 1u && cp == 0xFFFDu);
+    assert(umber_base_utf8_decode(broken_lead + 1, sizeof broken_lead - 1u, &cp) == 1u && cp == '(');
+}
+
+static void test_malformed_utf8_text(const char *regular, const char *fallback) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face faces[] = {
+        {.path = regular, .family = 0, .weight = 400},
+        {.path = fallback, .family = 1, .weight = 400},
+    };
+    umber *g = umber_open(&mb.base, faces, 2, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 256, 64, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+
+    /* Stray continuation bytes before ASCII must remain 1-byte cuts so following ASCII is never swallowed. */
+    const char stray[] = {'X', '\x80', 'A', 'B', 'C', 'D'};
+    umber_extent e_stray = umber_measure(g, stray, sizeof stray, 16.0f, 400, 0, 0.0f, NULL, 0);
+    umber_extent e_abcd = umber_measure(g, "ABCD", 4, 16.0f, 400, 0, 0.0f, NULL, 0);
+    umber_extent e_start = umber_measure(g, "…ABCD", (uint32_t)strlen("…ABCD"), 16.0f, 400, 0, 0.0f, NULL, 0);
+    assert(e_stray.lines == 1 && e_stray.width > e_abcd.width && e_stray.width > e_start.width);
+    char out[64];
+    umber_extent ell_ext;
+    assert(umber_ellipsize(g, stray, sizeof stray, 16.0f, 400, 0, e_start.width, UMBER_ELLIPSIZE_START, out, sizeof out,
+                           &ell_ext));
+    assert(strcmp(out, "…ABCD") == 0);
+    assert(ell_ext.width == e_start.width);
+
+    const char mid_stray[] = {'A', '\x80', 'B', 'C', 'D'};
+    const char mid_expect[] = "A\x80…";
+    umber_extent e_mid_fit = umber_measure(g, mid_expect, (uint32_t)strlen(mid_expect), 16.0f, 400, 0, 0.0f, NULL, 0);
+    umber_extent e_mid_full = umber_measure(g, mid_stray, sizeof mid_stray, 16.0f, 400, 0, 0.0f, NULL, 0);
+    assert(e_mid_full.width > e_mid_fit.width);
+    assert(umber_ellipsize(g, mid_stray, sizeof mid_stray, 16.0f, 400, 0, e_mid_fit.width, UMBER_ELLIPSIZE_END, out,
+                           sizeof out, &ell_ext));
+    assert(strcmp(out, mid_expect) == 0);
+    assert(ell_ext.width == e_mid_fit.width);
+
+    /* Exact-sized heap buffers ensure ASan catches any out-of-bounds read past length. */
+    const struct {
+        const char *bytes;
+        uint32_t len;
+    } samples[] = {
+        {"\x80" "A", 2u},
+        {"\xC0\xAF", 2u},
+        {"\xE0\x80\xAF", 3u},
+        {"\xF0\x80\x80\xAF", 4u},
+        {"\xED\xA0\x80", 3u},
+        {"\xF4\x90\x80\x80", 4u},
+        {"\xF5\x80\x80\x80", 4u},
+        {"\xFF", 1u},
+        {"\xE2\x82", 2u},
+        {"\xF0\x9F\x98", 3u},
+    };
+    const umber_ellipsize_mode modes[] = {UMBER_ELLIPSIZE_START, UMBER_ELLIPSIZE_END};
+    float ellipsis_w = umber_measure(g, "…", (uint32_t)strlen("…"), 16.0f, 400, 0, 0.0f, NULL, 0).width;
+    for (size_t i = 0; i < sizeof samples / sizeof *samples; i++) {
+        char *buf = malloc(samples[i].len);
+        assert(buf != NULL);
+        memcpy(buf, samples[i].bytes, samples[i].len);
+        umber_extent m = umber_measure(g, buf, samples[i].len, 16.0f, 400, 0, 0.0f, NULL, 0);
+        assert(m.lines == 1 && isfinite(m.width) && m.width >= 0.0f);
+        for (size_t mi = 0; mi < sizeof modes / sizeof *modes; mi++) {
+            assert(umber_ellipsize(g, buf, samples[i].len, 16.0f, 400, 0, ellipsis_w, modes[mi], out, sizeof out,
+                                   &ell_ext));
+            assert(ell_ext.width <= ellipsis_w);
+            assert(umber_ellipsize(g, buf, samples[i].len, 16.0f, 400, 0, m.width + 10.0f, modes[mi], out, sizeof out,
+                                   &ell_ext));
+            assert(strlen(out) == samples[i].len && memcmp(out, buf, samples[i].len) == 0);
+        }
+        umber_command cmd = {.kind = UMBER_TEXT, .w = 200, .h = 32, .colour = 0xffffffffu, .length = samples[i].len,
+                             .text = buf, .p = {16.0f, 400.0f}};
+        umber_frame fr = {.commands = &cmd, .count = 1};
+        assert(umber_draw(g, t, &fr, rec) == 1);
+        free(buf);
+    }
+
+    assert(umber_measure(g, NULL, 0, 16.0f, 400, 0, 0.0f, NULL, 0).lines == 1);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
         return 2;
     }
+    test_umber_base_arithmetic();
+    test_umber_base_utf8();
     test_face_limit_and_measure(argv[1], argv[2], argv[3]);
     test_ellipsize(argv[1], argv[3]);
+    test_malformed_utf8_text(argv[1], argv[3]);
     test_ellipsize_shaping_failures(argv[1]);
     test_text_numeric_domain(argv[1], argv[2]);
     test_mock_lenses_and_clipped_glyph_pixels(argv[1]);

@@ -587,8 +587,34 @@ def check_autopsy_compare_owners(scratch: Path, autopsy_dir: Path, cap: Path, vk
     print(f"autopsy_compare_owners OK ({elapsed:.2f}s)")
 
 
+def check_symbol_hygiene() -> None:
+    archive = OUT / "libumber.a"
+    out = subprocess.check_output(["nm", "-g", "--defined-only", str(archive)], text=True)
+    exported: dict[str, str] = {}
+    bad: list[str] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and len(parts[1]) == 1 and parts[1].isalpha():
+            kind, name = parts[1], parts[2]
+            exported[name] = kind
+            if not name.startswith("umber_"):
+                bad.append(f"{kind} {name}")
+    if bad:
+        raise SystemExit(f"{archive}: unprefixed exported symbols: {', '.join(bad)}")
+    for required in ("umber_base_utf8_decode", "umber_base_utf8_valid"):
+        if exported.get(required) != "T":
+            raise SystemExit(f"{archive}: expected defined text symbol {required}, got {exported.get(required)!r}")
+    for header in sorted((ROOT / "include").glob("*.h")):
+        text = header.read_text()
+        for forbidden in ("umber_base", "suhush", "cbase0"):
+            if forbidden in text:
+                raise SystemExit(f"{header}: public header leaks '{forbidden}'")
+    print(f"symbol_hygiene OK ({len(exported)} exported umber_* symbols)")
+
+
 def main() -> int:
     check_font_digests()
+    check_symbol_hygiene()
     run([sys.executable, str(ROOT / "tests/test_pinned.py")])
     run([sys.executable, "-B", str(ROOT / "tests/test_runner.py")])
 

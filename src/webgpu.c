@@ -1,5 +1,6 @@
 /* WebGPU backend planning side (wasm32); GPU work is provided by web/umber-webgpu.mjs. */
 #include "backend.h"
+#include "umber_base.h"
 #include "umber_webgpu.h"
 
 #include <stddef.h>
@@ -316,7 +317,15 @@ static int op_read(umber_target *base, uint8_t *rgba, size_t capacity) {
         snprintf(t->w->error, sizeof t->w->error, "no frame drawn into the target was captured");
         return 0;
     }
-    size_t bytes = (size_t)t->captured_w * (size_t)t->captured_h * 4;
+    size_t pixels = 0;
+    size_t bytes = 0;
+    if (t->captured_w < 1 || t->captured_h < 1 ||
+        !umber_base_mul_size((size_t)t->captured_w, (size_t)t->captured_h, &pixels) ||
+        !umber_base_mul_size(pixels, 4u, &bytes)) {
+        snprintf(t->w->error, sizeof t->w->error, "the captured frame, %dx%d, exceeds addressable memory",
+                 t->captured_w, t->captured_h);
+        return 0;
+    }
     if (capacity < bytes) {
         snprintf(t->w->error, sizeof t->w->error, "the captured frame, %dx%d, takes %zu bytes; %zu were given",
                  t->captured_w, t->captured_h, bytes, capacity);
@@ -338,11 +347,13 @@ static bool fit(void **items, uint32_t *capacity, uint32_t count, size_t size) {
     if (count <= *capacity) {
         return true;
     }
-    uint32_t grown = *capacity ? *capacity : 64;
-    while (grown < count) {
-        grown *= 2;
+    uint32_t grown = 0;
+    size_t bytes = 0;
+    if (!umber_base_grow_cap_u32(*capacity, count, 64u, UINT32_MAX, &grown) ||
+        !umber_base_mul_size((size_t)grown, size, &bytes)) {
+        return false;
     }
-    void *more = realloc(*items, grown * size);
+    void *more = realloc(*items, bytes);
     if (more == NULL) {
         return false;
     }
@@ -372,7 +383,9 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
                 snprintf(w->error, sizeof w->error, "the plan takes a lens's backdrop, which this backend does not");
                 return 0;
             }
-            if (!fit((void **)&w->steps, &w->step_capacity, s + 1, sizeof *w->steps)) {
+            uint32_t next_s = 0;
+            if (!umber_base_add_u32(s, 1u, &next_s) ||
+                !fit((void **)&w->steps, &w->step_capacity, next_s, sizeof *w->steps)) {
                 snprintf(w->error, sizeof w->error, "the frame's steps: no memory");
                 return 0;
             }
@@ -385,8 +398,11 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
         uint32_t start = o->first;
         uint32_t end = o->first + o->count;
         while (start < end) {
-            if (!fit((void **)&w->draws, &w->draw_capacity, n + 1, sizeof *w->draws) ||
-                !fit((void **)&w->steps, &w->step_capacity, s + 1, sizeof *w->steps)) {
+            uint32_t next_n = 0;
+            uint32_t next_s = 0;
+            if (!umber_base_add_u32(n, 1u, &next_n) || !umber_base_add_u32(s, 1u, &next_s) ||
+                !fit((void **)&w->draws, &w->draw_capacity, next_n, sizeof *w->draws) ||
+                !fit((void **)&w->steps, &w->step_capacity, next_s, sizeof *w->steps)) {
                 snprintf(w->error, sizeof w->error, "the frame's draws: no memory");
                 return 0;
             }
@@ -558,7 +574,11 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     if (!paged(w, plan, &count, &steps, &takes)) {
         return 0;
     }
-    if (!fit((void **)&w->uniforms, &w->uniform_capacity, count + TAKE_PASSES * takes, sizeof *w->uniforms)) {
+    uint32_t take_uniforms = 0;
+    uint32_t uniform_need = 0;
+    if (!umber_base_mul_u32(TAKE_PASSES, takes, &take_uniforms) ||
+        !umber_base_add_u32(count, take_uniforms, &uniform_need) ||
+        !fit((void **)&w->uniforms, &w->uniform_capacity, uniform_need, sizeof *w->uniforms)) {
         snprintf(w->error, sizeof w->error, "the frame's uniforms: no memory");
         return 0;
     }

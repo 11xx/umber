@@ -19,17 +19,17 @@ endif
 
 override CFLAGS += $(STRICT) -Iinclude -Isrc $(shell pkg-config --cflags vulkan $(PKGS))
 
-SOURCES = src/core.c src/text.c src/vulkan.c
+SOURCES = src/umber_base.c src/core.c src/text.c src/vulkan.c
 OBJECTS = $(SOURCES:src/%.c=$(OUT)/%.o)
 INSPECTOR_OBJ = $(OUT)/inspector.o
 AUTOPSY_OBJ = $(OUT)/autopsy.o
 MATERIAL_REF_OBJ = $(OUT)/material_ref.o
 AUTOPSY_CLI_OBJ = $(OUT)/umber-autopsy.o
-HEADERS = src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
+HEADERS = src/umber_base.h src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
 
 SANITIZERS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 LDLIBS = $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
-MATERIAL_REF_CFLAGS = $(filter-out -Isrc,$(CFLAGS))
+EXT_CFLAGS = $(filter-out -Isrc,$(CFLAGS))
 
 all: $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a $(OUT)/libumber_material_ref.a $(OUT)/umber-autopsy $(OUT)/umber.pc
 
@@ -51,15 +51,15 @@ $(OUT)/%.o: src/%.c $(HEADERS)
 
 $(OUT)/inspector.o: extensions/inspector/inspector.c extensions/inspector/inspector.h include/umber.h
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -Iextensions/inspector -c $< -o $@
+	$(CC) $(EXT_CFLAGS) -Iextensions/inspector -c $< -o $@
 
 $(OUT)/autopsy.o: extensions/autopsy/autopsy.c extensions/autopsy/autopsy.h include/umber.h
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -Iextensions/autopsy -c $< -o $@
+	$(CC) $(EXT_CFLAGS) -Iextensions/autopsy -c $< -o $@
 
 $(OUT)/material_ref.o: extensions/material_ref/material_ref.c extensions/material_ref/material_ref.h include/umber.h
 	@mkdir -p $(OUT)
-	$(CC) $(MATERIAL_REF_CFLAGS) -Iextensions/material_ref -c $< -o $@
+	$(CC) $(EXT_CFLAGS) -Iextensions/material_ref -c $< -o $@
 
 $(OUT)/umber-autopsy.o: tools/umber-autopsy.c extensions/autopsy/autopsy.h include/umber.h include/umber_vulkan.h
 	@mkdir -p $(OUT)

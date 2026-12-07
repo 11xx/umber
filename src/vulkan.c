@@ -5,6 +5,7 @@
 #include "umber_vulkan.h"
 #include "backend.h"
 #include "shaders.h"
+#include "umber_base.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -786,9 +787,10 @@ static bool take_staging(vk *v, pending *p, VkDeviceSize size) {
             }
             continue;
         }
-        VkDeviceSize at = (g->used + 15) & ~(VkDeviceSize)15;
-        if (at + size <= g->buf.size) {
-            g->used = at + size;
+        uint64_t at = 0;
+        uint64_t end = 0;
+        if (umber_base_align_up_u64(g->used, 16u, &at) && umber_base_add_u64(at, size, &end) && end <= g->buf.size) {
+            g->used = end;
             g->holders++;
             p->page = i;
             p->offset = at;
@@ -796,7 +798,13 @@ static bool take_staging(vk *v, pending *p, VkDeviceSize size) {
         }
     }
     if (free_entry == v->page_count) {
-        page *grown = realloc(v->pages, (v->page_count + 1) * sizeof *grown);
+        size_t next_pages = 0;
+        size_t bytes = 0;
+        if (v->page_count == UINT32_MAX || !umber_base_add_size((size_t)v->page_count, 1u, &next_pages) ||
+            !umber_base_mul_size(next_pages, sizeof *v->pages, &bytes)) {
+            return starve(v, "a staging page");
+        }
+        page *grown = realloc(v->pages, bytes);
         if (grown == NULL) {
             return starve(v, "a staging page");
         }
@@ -848,13 +856,14 @@ static bool fit_buffer(vk *v, buffer *b, VkDeviceSize size, VkBufferUsageFlags u
     if (size > limit) {
         return starve(v, "a device buffer");
     }
-    VkDeviceSize grown = 1u << 16;
+    uint64_t grown = 1u << 16;
     while (grown < size) {
-        if (grown > limit / 2) {
+        uint64_t doubled = 0;
+        if (!umber_base_mul_u64(grown, 2u, &doubled) || doubled > limit) {
             grown = has_limit ? limit : size;
             break;
         }
-        grown *= 2;
+        grown = doubled;
     }
     if (grown > limit) {
         grown = limit;
@@ -942,7 +951,7 @@ static bool allocate_image(vk *v, image *im, bool pooled) {
             }
         }
         if (block != NULL) {
-            uint32_t cell = (uint32_t)__builtin_ctzll(block->available);
+            uint32_t cell = umber_base_ctz64(block->available);
             block->available &= ~(UINT64_C(1) << cell);
             im->block = block;
             im->memory = block->memory;
@@ -1469,8 +1478,13 @@ static void retire_both(vk *v, image *im, buffer *buf) {
         return;
     }
     if (v->retired_count == v->retired_capacity) {
-        uint32_t capacity = v->retired_capacity ? 2 * v->retired_capacity : 64;
-        retired *grown = realloc(v->retired, capacity * sizeof *grown);
+        uint32_t needed = 0;
+        uint32_t capacity = 0;
+        size_t bytes = 0;
+        bool ok = umber_base_add_u32(v->retired_count, 1u, &needed) &&
+                  umber_base_grow_cap_u32(v->retired_capacity, needed, 64u, UINT32_MAX, &capacity) &&
+                  umber_base_mul_size((size_t)capacity, sizeof *v->retired, &bytes);
+        retired *grown = ok ? realloc(v->retired, bytes) : NULL;
         if (grown == NULL) {
             VkResult idle = v->abandoned_device ? VK_ERROR_OUT_OF_HOST_MEMORY : vkDeviceWaitIdle(v->device);
             if (idle == VK_ERROR_DEVICE_LOST) {
@@ -1600,11 +1614,17 @@ static void drop_all_presentation(vk *v) {
 static presented *let_presentation_go(vk *v, presented *at) {
     presented *g = at;
     if (v->presented_count == v->presented_capacity) {
-        uint32_t capacity = v->presented_capacity ? 2 * v->presented_capacity : 8;
-        presented *grown = realloc(v->presented, capacity * sizeof *grown);
-        if (grown != NULL) {
-            v->presented = grown;
-            v->presented_capacity = capacity;
+        uint32_t needed = 0;
+        uint32_t capacity = 0;
+        size_t bytes = 0;
+        if (umber_base_add_u32(v->presented_count, 1u, &needed) &&
+            umber_base_grow_cap_u32(v->presented_capacity, needed, 8u, UINT32_MAX, &capacity) &&
+            umber_base_mul_size((size_t)capacity, sizeof *v->presented, &bytes)) {
+            presented *grown = realloc(v->presented, bytes);
+            if (grown != NULL) {
+                v->presented = grown;
+                v->presented_capacity = capacity;
+            }
         }
     }
     if (v->presented_count < v->presented_capacity) {
@@ -3233,11 +3253,14 @@ static const char **instance_extension_list(vk *v, const umber_vulkan_options *o
         fail_error(v, "instance extension names are required");
         return NULL;
     }
-    if (count > UINT32_MAX - EXTRA_EXTENSIONS || (uint64_t)count + EXTRA_EXTENSIONS > SIZE_MAX / sizeof(const char *)) {
+    uint32_t total_count = 0;
+    size_t bytes = 0;
+    if (!umber_base_add_u32(count, EXTRA_EXTENSIONS, &total_count) ||
+        !umber_base_mul_size((size_t)total_count, sizeof(const char *), &bytes)) {
         starve(v, "instance extensions");
         return NULL;
     }
-    const char **extensions = malloc(((size_t)count + EXTRA_EXTENSIONS) * sizeof *extensions);
+    const char **extensions = malloc(bytes);
     if (extensions == NULL) {
         starve(v, "instance extensions");
         return NULL;
@@ -4779,13 +4802,13 @@ static enum cache_publish publish_cache_excl(vk *v, int tier, const char *where,
             return CACHE_PUBLISH_FAILED;
         }
     }
-    if (size > SIZE_MAX - sizeof *h) {
+    size_t total = 0;
+    if (!umber_base_add_size(sizeof *h, size, &total)) {
         if (own_place) {
             close(place);
         }
         return CACHE_PUBLISH_FAILED;
     }
-    size_t total = sizeof *h + size;
     uint8_t *buf = malloc(total);
     if (buf == NULL) {
         if (own_place) {
@@ -5779,17 +5802,30 @@ static void keep_frame(target *t, const umber_plan *plan, bool capture_presented
     if (k->instances != NULL && plan->instances == k->instances) {
         return;
     }
-    umber_instance *instances = realloc(k->instances, (plan->instance_count + 1) * sizeof *instances);
+    size_t inst_slots = 0;
+    size_t inst_bytes = 0;
+    umber_instance *instances = umber_base_add_size((size_t)plan->instance_count, 1u, &inst_slots) &&
+                                        umber_base_mul_size(inst_slots, sizeof *instances, &inst_bytes)
+                                    ? realloc(k->instances, inst_bytes)
+                                    : NULL;
     if (instances != NULL) {
         k->instances = instances;
     }
-    umber_op *ops = realloc(k->ops, (plan->op_count + 1) * sizeof *ops);
+    size_t op_slots = 0;
+    size_t op_bytes = 0;
+    umber_op *ops = umber_base_add_size((size_t)plan->op_count, 1u, &op_slots) &&
+                            umber_base_mul_size(op_slots, sizeof *ops, &op_bytes)
+                        ? realloc(k->ops, op_bytes)
+                        : NULL;
     if (ops != NULL) {
         k->ops = ops;
     }
     umber_gpu_material *materials = NULL;
     if (plan->has_materials && plan->material_count != 0) {
-        materials = realloc(k->materials, (size_t)plan->material_count * sizeof *materials);
+        size_t mat_bytes = 0;
+        if (umber_base_mul_size((size_t)plan->material_count, sizeof *materials, &mat_bytes)) {
+            materials = realloc(k->materials, mat_bytes);
+        }
         if (materials != NULL) {
             k->materials = materials;
         }
@@ -5843,10 +5879,13 @@ static bool fit_readback(vk *v, target *t, bool capture_presented) {
     if (!render_target_fits(v, t->w, t->h)) {
         return false;
     }
-    if ((size_t)t->h > SIZE_MAX / 4 / (size_t)t->w) {
+    size_t pixels = 0;
+    size_t total = 0;
+    if (t->w < 1 || t->h < 1 || !umber_base_mul_size((size_t)t->w, (size_t)t->h, &pixels) ||
+        !umber_base_mul_size(pixels, 4u, &total)) {
         return starve(v, "the capture buffer");
     }
-    VkDeviceSize read_bytes = (VkDeviceSize)((size_t)t->w * (size_t)t->h * 4);
+    VkDeviceSize read_bytes = (VkDeviceSize)total;
     if (t->readback.size >= read_bytes) {
         return true;
     }
@@ -6190,21 +6229,25 @@ static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
     pages = pages > r->page_capacity ? pages : r->page_capacity;
     lens_images = lens_images > r->lens_image_capacity ? lens_images : r->lens_image_capacity;
     lenses = lenses > r->lens_capacity ? lenses : r->lens_capacity;
-    if (pages > UINT32_MAX / TEXTURE_PAGE || pages * TEXTURE_PAGE > UINT32_MAX - lens_images ||
-        pages > UINT32_MAX - lens_images || pages + lens_images > UINT32_MAX - lenses) {
+    uint32_t page_imgs = 0;
+    uint32_t sampled_count = 0;
+    uint32_t base_sets = 0;
+    uint32_t max_sets = 0;
+    if (!umber_base_mul_u32(pages, TEXTURE_PAGE, &page_imgs) ||
+        !umber_base_add_u32(page_imgs, lens_images, &sampled_count) ||
+        !umber_base_add_u32(pages, lens_images, &base_sets) || !umber_base_add_u32(base_sets, lenses, &max_sets)) {
         return fail_error(v, "too many frame descriptors");
     }
     VkDescriptorPoolSize sizes[2];
     uint32_t n = 0;
     if (pages || lens_images) {
-        sizes[n++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, pages * TEXTURE_PAGE + lens_images};
+        sizes[n++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sampled_count};
     }
     if (lenses) {
         sizes[n++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, lenses};
     }
-    VkDescriptorPoolCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                       .maxSets = pages + lens_images + lenses, .poolSizeCount = n,
-                                       .pPoolSizes = sizes};
+    VkDescriptorPoolCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = max_sets,
+                                       .poolSizeCount = n, .pPoolSizes = sizes};
     VkDescriptorPool pool;
     if (!check(v, vkCreateDescriptorPool(v->device, &info, NULL, &pool), "frame descriptor pool")) {
         return false;
@@ -7336,8 +7379,13 @@ static bool made_upload(vk *v, uint32_t slot_number) {
         return false;
     }
     if (v->pending_count == v->pending_capacity) {
-        uint32_t capacity = v->pending_capacity ? 2 * v->pending_capacity : 64;
-        pending *grown = realloc(v->pending, capacity * sizeof *grown);
+        uint32_t needed = 0;
+        uint32_t capacity = 0;
+        size_t bytes = 0;
+        bool ok = umber_base_add_u32(v->pending_count, 1u, &needed) &&
+                  umber_base_grow_cap_u32(v->pending_capacity, needed, 64u, UINT32_MAX, &capacity) &&
+                  umber_base_mul_size((size_t)capacity, sizeof *v->pending, &bytes);
+        pending *grown = ok ? realloc(v->pending, bytes) : NULL;
         if (grown == NULL) {
             let_staging_go(v, &staged);
             free_image(v, im);
