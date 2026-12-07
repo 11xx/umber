@@ -41,15 +41,14 @@ float2 tap(int k, float f) {
     return float2(side * (a + wb / (wa + wb)), wa + wb);
 }
 
-float srgb_to_linear_ch(float c) {
-    float x = clamp(c, 0.0, 1.0);
-    return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+float3 srgb_to_linear_rgb(float3 c) {
+    float3 x = clamp(c, 0.0, 1.0);
+    return select(x <= 0.04045, x * (1.0 / 12.92), pow((x + 0.055) * (1.0 / 1.055), float3(2.4)));
 }
 
 float4 decode_premul_linear(float4 s) {
     if (s.a > 1e-6) {
-        float3 st = clamp(s.rgb / s.a, 0.0, 1.0);
-        return float4(srgb_to_linear_ch(st.r) * s.a, srgb_to_linear_ch(st.g) * s.a, srgb_to_linear_ch(st.b) * s.a, s.a);
+        return float4(srgb_to_linear_rgb(s.rgb / s.a) * s.a, s.a);
     }
     return float4(0.0, 0.0, 0.0, s.a);
 }
@@ -64,18 +63,34 @@ float4 down_main(Out input) : SV_Target {
     }
     float4 sum = float4(0.0);
     float total = 0.0;
-    if (linear_light) {
-        int taps = 2 * f;
-        for (int j = 0; j < taps; j++) {
-            float oy = float(j) - pass.factor + 0.5;
-            float wy = 1.0 - abs(oy) / pass.factor;
-            for (int i = 0; i < taps; i++) {
-                float ox = float(i) - pass.factor + 0.5;
-                float wx = 1.0 - abs(ox) / pass.factor;
-                float w = wx * wy;
-                sum += decode_premul_linear(source.SampleLevel(input.uv + float2(ox, oy) * pass.texel, 0.0)) * w;
-                total += w;
+    if (pass.texel.y == 0.0) {
+        if (linear_light) {
+            float inv_f = 1.0 / pass.factor;
+            for (int i = 0; i < f; i++) {
+                float d = float(i) + 0.5;
+                float w = 1.0 - d * inv_f;
+                float2 off = float2(d * pass.texel.x, 0.0);
+                float4 a = decode_premul_linear(source.SampleLevel(input.uv + off, 0.0));
+                float4 b = decode_premul_linear(source.SampleLevel(input.uv - off, 0.0));
+                sum += (a + b) * w;
             }
+            return sum * inv_f;
+        }
+        for (int i = 0; i < f; i++) {
+            float2 ti = tap(i, pass.factor);
+            sum += source.SampleLevel(input.uv + float2(ti.x * pass.texel.x, 0.0), 0.0) * ti.y;
+            total += ti.y;
+        }
+        return sum / total;
+    }
+    if (pass.texel.x == 0.0) {
+        float v_lo = 0.5 * pass.texel.y;
+        float v_hi = (pass.radius - 0.5) * pass.texel.y;
+        for (int j = 0; j < f; j++) {
+            float2 tj = tap(j, pass.factor);
+            float v = clamp(input.uv.y + tj.x * pass.texel.y, v_lo, v_hi);
+            sum += source.SampleLevel(float2(input.uv.x, v), 0.0) * tj.y;
+            total += tj.y;
         }
         return sum / total;
     }

@@ -300,5 +300,112 @@ assert.deepEqual(stats.textureWrites[1].origin, [1536, 1536]);
 assert.deepEqual(stats.textureWrites[1].size, [18, 18]);
 assert.equal(stats.textureWrites[1].offset, atlasPtr + 1536 * 2048 + 1536);
 
+// 3. Separable linear-light downsample (flags = TAKE_SEPARABLE = 2): 4 lens passes, downMid bucketing & patching.
+const TAKE_SEPARABLE = 2;
+const sepUniformsPtr = 20480;
+const sepTakesPtr = 24576;
+const sepStepsPtr = 24832;
+// Two takes in one frame: take 0 separable (lens 0, 50x34, midH=240, uniform=1..4) and take 1 non-separable (lens 1, 90x60, uniform=5..7).
+dv.setUint32(sepTakesPtr + 0, 0, true); // lens 0
+dv.setUint32(sepTakesPtr + 4, 50, true); // lw = 50
+dv.setUint32(sepTakesPtr + 8, 34, true); // lh = 34
+dv.setUint32(sepTakesPtr + 12, 1, true); // uniform = 1 (downH=1, downV=2, blurX=3, blurY=4)
+dv.setUint32(sepTakesPtr + 16, 43, true);
+dv.setUint32(sepTakesPtr + 20, TAKE_SEPARABLE, true);
+
+dv.setUint32(sepTakesPtr + 24 + 0, 1, true); // lens 1
+dv.setUint32(sepTakesPtr + 24 + 4, 90, true);
+dv.setUint32(sepTakesPtr + 24 + 8, 60, true);
+dv.setUint32(sepTakesPtr + 24 + 12, 5, true); // uniform = 5 (down=5, blurX=6, blurY=7)
+dv.setUint32(sepTakesPtr + 24 + 16, 44, true);
+dv.setUint32(sepTakesPtr + 24 + 20, 0, true);
+
+new Uint8Array(mem.buffer, sepUniformsPtr, 8 * 256).fill(0);
+dv.setFloat32(sepUniformsPtr + 0, 400, true);
+dv.setFloat32(sepUniformsPtr + 4, 300, true);
+dv.setUint32(sepUniformsPtr + 12, LENS_BASE, true);
+for (let k = 0; k < 16; k++) {
+  dv.setUint32(sepUniformsPtr + 16 + 4 * k, k === 0 ? LENS_BASE + 0 : NO_SLOT, true);
+}
+// Block 1 (downH): uv=[0, 0, 1, 0.8], texel=[1/400, 0], factor=8, radius=1
+const bDownH = sepUniformsPtr + 1 * 256;
+dv.setFloat32(bDownH + 8, 1.0, true);
+dv.setFloat32(bDownH + 12, 0.8, true);
+dv.setFloat32(bDownH + 16, 1 / 400, true);
+dv.setFloat32(bDownH + 24, 8.0, true);
+dv.setFloat32(bDownH + 28, 1.0, true);
+// Block 2 (downV): raw uv=[0, -16, 50, 256], texel=[0, 1], factor=8, radius=240 (midH)
+const bDownV = sepUniformsPtr + 2 * 256;
+dv.setFloat32(bDownV + 0, 0.0, true);
+dv.setFloat32(bDownV + 4, -16.0, true);
+dv.setFloat32(bDownV + 8, 50.0, true);
+dv.setFloat32(bDownV + 12, 256.0, true);
+dv.setFloat32(bDownV + 16, 0.0, true);
+dv.setFloat32(bDownV + 20, 1.0, true);
+dv.setFloat32(bDownV + 24, 8.0, true);
+dv.setFloat32(bDownV + 28, 240.0, true);
+// Blocks 3, 4 (blurX, blurY for separable take 0) and 6, 7 (blurX, blurY for non-separable take 1)
+for (const block of [3, 4, 6, 7]) {
+  const b = sepUniformsPtr + block * 256;
+  dv.setFloat32(b + 24, 3.0, true);
+  dv.setFloat32(b + 28, 11.0, true);
+}
+
+dv.setUint32(sepStepsPtr + 0, 0x80000000, true); // take 0 (separable)
+dv.setUint32(sepStepsPtr + 4, 0x80000001, true); // take 1 (non-separable)
+dv.setUint32(sepStepsPtr + 8, 0, true); // draw 0
+
+dv.setUint32(argsPtr + 24, sepUniformsPtr, true);
+dv.setUint32(argsPtr + 104, sepStepsPtr, true);
+dv.setUint32(argsPtr + 108, 3, true);
+dv.setUint32(argsPtr + 112, sepTakesPtr, true);
+dv.setUint32(argsPtr + 116, 2, true);
+dv.setUint32(argsPtr + 144, 0, true); // no atlas dirty rects
+
+stats.viewports.length = 0;
+stats.scissors.length = 0;
+assert.equal(imp.frame(argsPtr), 1);
+
+// downMid bucketed for 50x240 -> 64x256.
+assert.ok(gpu.downMid !== null);
+assert.equal(gpu.downMid.allocW, 64);
+assert.equal(gpu.downMid.allocH, 256);
+
+// Verify patched downV (block 2) and blurX/blurY (blocks 3, 4) for take 0 (50x34 in bucket 64x64).
+const sView = new DataView(gpu.uniforms.data.buffer);
+assert.equal(sView.getFloat32(2 * 256 + 0, true), 0);
+assert.ok(Math.abs(sView.getFloat32(2 * 256 + 4, true) - (-16 / 256)) < 1e-6);
+assert.ok(Math.abs(sView.getFloat32(2 * 256 + 8, true) - (50 / 64)) < 1e-6);
+assert.ok(Math.abs(sView.getFloat32(2 * 256 + 12, true) - (256 / 256)) < 1e-6);
+assert.equal(sView.getFloat32(2 * 256 + 16, true), 0);
+assert.ok(Math.abs(sView.getFloat32(2 * 256 + 20, true) - (1 / 256)) < 1e-6);
+assert.equal(sView.getFloat32(2 * 256 + 28, true), 240);
+assert.ok(Math.abs(sView.getFloat32(3 * 256 + 8, true) - (50 / 64)) < 1e-6);
+assert.ok(Math.abs(sView.getFloat32(3 * 256 + 12, true) - (34 / 64)) < 1e-6);
+assert.ok(Math.abs(sView.getFloat32(3 * 256 + 16, true) - (1 / 64)) < 1e-6);
+assert.ok(Math.abs(sView.getFloat32(4 * 256 + 20, true) - (1 / 64)) < 1e-6);
+// Verify take 1 (90x60 kept in 128x128 hysteresis bucket from section 1) blurX/blurY at blocks 6, 7.
+assert.ok(Math.abs(sView.getFloat32(6 * 256 + 8, true) - (90 / 128)) < 1e-6);
+assert.ok(Math.abs(sView.getFloat32(6 * 256 + 12, true) - (60 / 128)) < 1e-6);
+assert.ok(Math.abs(sView.getFloat32(7 * 256 + 20, true) - (1 / 128)) < 1e-6);
+
+// Verify viewports: 4 passes for take 0 (downH=50x240, downV/blurX/blurY=50x34) + 3 passes for take 1 (90x60).
+assert.equal(stats.viewports.length, 7);
+assert.deepEqual(stats.viewports[0], [0, 0, 50, 240, 0, 1]);
+assert.deepEqual(stats.viewports[1], [0, 0, 50, 34, 0, 1]);
+assert.deepEqual(stats.viewports[2], [0, 0, 50, 34, 0, 1]);
+assert.deepEqual(stats.viewports[3], [0, 0, 50, 34, 0, 1]);
+assert.deepEqual(stats.viewports[4], [0, 0, 90, 60, 0, 1]);
+assert.deepEqual(stats.viewports[5], [0, 0, 90, 60, 0, 1]);
+assert.deepEqual(stats.viewports[6], [0, 0, 90, 60, 0, 1]);
+
+// Re-running with slight midH jitter (240 -> 210) reuses downMid with 0 texture allocations.
+const midBefore = stats.texturesCreated;
+dv.setFloat32(bDownV + 28, 210.0, true);
+assert.equal(imp.frame(argsPtr), 1);
+assert.equal(stats.texturesCreated, midBefore);
+
+const memBeforeDestroy = imp.memory();
+assert.ok(memBeforeDestroy >= 64 * 256 * 8);
 imp.destroy();
-console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 atlas_writes=2 (724B) OK");
+console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 separable_downMid=64x256 atlas_writes=2 (724B) OK");

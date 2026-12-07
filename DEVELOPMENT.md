@@ -318,7 +318,10 @@ and uploaded. Frames with no surviving material or glass lens instances upload z
   `1 - 4 * refraction * bulge / rho0 > 0`); stronger curvature inverts the interior image
   deliberately, while folded geometry adds the pinch derivative and rim displacement also alters
   the sample mapping. By default (`UMBER_FROST_LINEAR`), backdrop downsampling decodes each
-  premultiplied sRGB source texel to premultiplied linear light before tent weighting, blurs in
+  premultiplied sRGB source texel to premultiplied linear light before tent weighting — splitting
+  factors `f >= 2` (and `UMBER_FROST_EXACT` factors `f >= 8`) into a horizontal 1D tent pass into
+  a shared size-bucketed `RGBA16F` scratch image clamped to the active vertical source span
+  followed by a hardware-bilinear-paired vertical 1D tent pass — blurs in
   linear `RGBA16F`, applies Rec.709 `vivid` without upper clamp, blends linear `tint` and partial
   `transmission` (`base_colour`), and encodes once to sRGB; setting `UMBER_FROST_EXACT` or
   `UMBER_MATERIAL_FLAG_EXACT` keeps encoded-sRGB downsampling, blurring, and clamped grading.
@@ -1106,8 +1109,9 @@ The lens instance reads the first texture as the slot its lens number gives from
 through its draw's page. The draws, pipeline binds, bindings and pass breaks the record counts are
 those the Vulkan backend counts for the same plan. Where WebGPU gives the frame another shape:
 
-- **Push constants** are uniform blocks: each backdrop's three passes take theirs after the draws'
-  in the frame's one uniform buffer, at 256 bytes apart, bound at a dynamic offset.
+- **Push constants** are uniform blocks: each backdrop's passes (three, or four when downsampling
+  separably) take theirs after the draws' in the frame's one uniform buffer, at 256 bytes apart,
+  bound at a dynamic offset.
 - **Push descriptors** are bind groups: each lens pass binds its source, the sampler and its uniform
   block in a bind group made as the frame is encoded.
 - **A lens's textures are kept once**, not for each frame in flight. WebGPU's one queue runs a
