@@ -145,6 +145,13 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
      material row cardinality and `material_bytes` remain unchanged, and `FORCE_FALLBACK`
      overrides the run's effective glass mode to `UMBER_GLASS_FALLBACK`). Unknown mask bits fail
      validation cleanly.
+   - **Optimizer ablations:** optional bitmask `options.optimizer_disable`
+     (`UMBER_OPT_NO_BATCH`, `UMBER_OPT_NO_OCCLUSION`, `UMBER_OPT_NO_COALESCE`,
+     `UMBER_OPT_NO_MATERIAL_COMPACT`) selectively disables core CPU optimizer passes via
+     `umber_optimizer()` while saving and restoring the caller's mask on exit. Setting
+     `options.verify_optimizer_pixels` (or calling `umber_autopsy_verify_optimizer_pixels`)
+     renders every frame with full optimization and with `optimizer_disable`, verifying bit-for-bit
+     RGBA8 pixel equivalence before timed rounds run. Unknown mask bits fail validation cleanly.
    - **Element ablations:** collects tagged non-zero elements across all frames (skipped when
      `no_elements` is set; setting `elements_truncated` whenever core sets
      `UMBER_RECORD_ELEMENTS_OVERFLOW` and treating any executed element missed by overflow in any
@@ -234,12 +241,17 @@ reconstructing them from raw pixel counts.
 - `umber-autopsy run [options] CAPTURE.umbf` — runs an autopsy on a capture and prints a formatted
   summary table, with optional `--json OUT.json`. Supports `--rounds`, `--warmup`, `--seed`,
   `--top-elements`, `--no-elements`, `--no-primitives`, `--no-specular`, `--no-dome`,
-  `--no-rim-light`, `--force-fallback`, `--glass full|reduced|fallback`,
-  `--profile vk13|vk11|custom`, `--compat-flags MASK`, `--cpu`, `--cpu-lenses`, `--validation`,
-  and repeatable `--without prim=KIND|element=ID` / `--only prim=KIND|element=ID`.
-- `umber-autopsy compare [options] CAPTURE.umbf` — runs the capture across `--profiles P1,P2,...`
-  and `--glasses G1,G2,...` (interleaved by round by default, or one row at a time with
-  `--sequential`) and prints a side-by-side table plus diffs against the first run.
+  `--no-rim-light`, `--force-fallback`, `--no-batch`, `--no-occlusion`, `--no-coalesce`,
+  `--no-material-compact`, `--verify-pixels`, `--no-verify-pixels`,
+  `--glass full|reduced|fallback`, `--profile vk13|vk11|custom`, `--compat-flags MASK`, `--cpu`,
+  `--cpu-lenses`, `--validation`, and repeatable `--without prim=KIND|element=ID` /
+  `--only prim=KIND|element=ID`. Toggling any optimizer disable flag enables pixel-equivalence
+  verification against full optimization by default unless `--no-verify-pixels` is set.
+- `umber-autopsy compare [options] CAPTURE.umbf` — runs the capture across `--profiles P1,P2,...`,
+  `--glasses G1,G2,...`, and `--optimizers O1,O2,...` (e.g.
+  `all,no-batch,no-occlusion,no-coalesce,no-material-compact,none`, interleaved by round by
+  default, or one row at a time with `--sequential`) and prints a side-by-side table plus diffs
+  against the first run.
 - `umber-autopsy diff BASE.json CANDIDATE.json [--json OUT.json]` — compares two saved JSON reports.
 - `umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N --with-materials]` —
   generates a self-contained synthetic multi-primitive UI capture (or a v3 capture with opaque and

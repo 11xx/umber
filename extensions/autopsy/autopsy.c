@@ -38,6 +38,8 @@ enum {
         UMBER_MATERIAL_FLAG_TINT_OVERRIDE | UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE | UMBER_MATERIAL_FLAG_MITRED_CORNERS,
     VALID_MATERIAL_ABLATION = UMBER_ABLATE_NO_SPECULAR | UMBER_ABLATE_NO_DOME | UMBER_ABLATE_NO_RIM_LIGHT |
         UMBER_ABLATE_FORCE_FALLBACK,
+    VALID_OPTIMIZER_DISABLE = UMBER_OPT_NO_BATCH | UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_COALESCE |
+        UMBER_OPT_NO_MATERIAL_COMPACT,
     DEFAULT_ROUNDS = 7,
     DEFAULT_WARMUP = 3,
     DEFAULT_TOP_ELEMENTS = 16,
@@ -297,6 +299,65 @@ int umber_autopsy_parse_glass(const char *name, umber_glass *out) {
         return 1;
     }
     return 0;
+}
+
+static bool parse_optimizer_token(const char *tok, size_t len, uint32_t *bit_out) {
+    if (len == 3 && memcmp(tok, "all", 3) == 0) {
+        *bit_out = 0u;
+        return true;
+    }
+    if (len == 4 && memcmp(tok, "none", 4) == 0) {
+        *bit_out = VALID_OPTIMIZER_DISABLE;
+        return true;
+    }
+    if (len == 8 && memcmp(tok, "no-batch", 8) == 0) {
+        *bit_out = UMBER_OPT_NO_BATCH;
+        return true;
+    }
+    if (len == 12 && memcmp(tok, "no-occlusion", 12) == 0) {
+        *bit_out = UMBER_OPT_NO_OCCLUSION;
+        return true;
+    }
+    if (len == 11 && memcmp(tok, "no-coalesce", 11) == 0) {
+        *bit_out = UMBER_OPT_NO_COALESCE;
+        return true;
+    }
+    if (len == 19 && memcmp(tok, "no-material-compact", 19) == 0) {
+        *bit_out = UMBER_OPT_NO_MATERIAL_COMPACT;
+        return true;
+    }
+    return false;
+}
+
+int umber_autopsy_parse_optimizer(const char *name, uint32_t *out_mask) {
+    if (name == NULL || name[0] == '\0' || out_mask == NULL) {
+        return 0;
+    }
+    uint32_t mask = 0u;
+    uint32_t parts = 0u;
+    const char *p = name;
+    while (*p != '\0') {
+        const char *plus = strchr(p, '+');
+        size_t len = plus != NULL ? (size_t)(plus - p) : strlen(p);
+        uint32_t bit = 0u;
+        if (len == 0 || !parse_optimizer_token(p, len, &bit)) {
+            return 0;
+        }
+        if (bit == 0u && (parts > 0 || plus != NULL)) {
+            return 0;
+        }
+        mask |= bit;
+        parts++;
+        if (plus == NULL) {
+            break;
+        }
+        p = plus + 1;
+        if (*p == '\0') {
+            return 0;
+        }
+    }
+    *out_mask = mask;
+    return 1;
 }
 
 static umber_autopsy_pass_kind pass_bucket_of(const char *name) {
@@ -3732,7 +3793,83 @@ typedef struct slot_state {
     uint64_t rng;
     char *clock_path;
     umber_record *rec;
+    uint32_t prev_optimizer;
+    bool saved_optimizer;
+    bool pixels_verified;
 } slot_state;
+
+static bool capture_frame_rgba(umber *g, umber_target *target, const umber_frame *fr, int width, int height,
+                               umber_record *rec, uint8_t *out_rgba, size_t bytes, char *why, size_t why_size) {
+    umber_target_capture(target);
+    if (!umber_draw(g, target, fr, rec) || !umber_finish(g, rec)) {
+        set_why(why, why_size, "pixel verify draw/finish failed: %s", umber_error(g));
+        return false;
+    }
+    if ((rec->flags & UMBER_RECORD_SKIPPED) != 0) {
+        set_why(why, why_size, "pixel verify draw was skipped by the backend");
+        return false;
+    }
+    int cw = 0, ch = 0;
+    if (!umber_target_captured(target, &cw, &ch) || cw != width || ch != height) {
+        set_why(why, why_size, "pixel verify readback unavailable or extent mismatch (%dx%d vs %dx%d)", cw, ch, width,
+                height);
+        return false;
+    }
+    if (!umber_target_read(target, out_rgba, bytes)) {
+        set_why(why, why_size, "pixel verify readback failed");
+        return false;
+    }
+    return true;
+}
+
+static bool verify_seq_optimizer_pixels(umber *g, umber_target *target, const filtered_seq *seq, int width, int height,
+                                        umber_glass glass, uint32_t disable_mask, umber_record *rec, char *why,
+                                        size_t why_size) {
+    if (width <= 0 || height <= 0 || (uint64_t)width > SIZE_MAX / 4u / (uint64_t)height) {
+        set_why(why, why_size, "invalid capture extent for pixel verification");
+        return false;
+    }
+    size_t bytes = (size_t)width * (size_t)height * 4u;
+    uint8_t *ref = malloc(bytes);
+    uint8_t *cand = malloc(bytes);
+    if (ref == NULL || cand == NULL) {
+        free(ref);
+        free(cand);
+        set_why(why, why_size, "out of memory allocating pixel verification buffers");
+        return false;
+    }
+    uint32_t prev_opt = umber_optimizer_disabled(g);
+    umber_glass_mode(g, glass);
+    bool ok = true;
+    for (uint32_t f = 0; ok && f < seq->count; f++) {
+        const umber_frame *fr = &seq->frames[f].frame;
+        umber_optimizer(g, 0u);
+        ok = capture_frame_rgba(g, target, fr, width, height, rec, ref, bytes, why, why_size);
+        if (ok) {
+            umber_optimizer(g, disable_mask);
+            ok = capture_frame_rgba(g, target, fr, width, height, rec, cand, bytes, why, why_size);
+        }
+        if (ok && memcmp(ref, cand, bytes) != 0) {
+            size_t diff_i = 0;
+            while (diff_i < bytes && ref[diff_i] == cand[diff_i]) {
+                diff_i++;
+            }
+            size_t px = diff_i / 4u;
+            int x = (int)(px % (size_t)width);
+            int y = (int)(px / (size_t)width);
+            const uint8_t *a = ref + px * 4u;
+            const uint8_t *b = cand + px * 4u;
+            set_why(why, why_size,
+                    "optimizer pixel mismatch on frame %u at (%d,%d): full=(%u,%u,%u,%u) ablated=(%u,%u,%u,%u)", f, x,
+                    y, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+            ok = false;
+        }
+    }
+    umber_optimizer(g, prev_opt);
+    free(ref);
+    free(cand);
+    return ok;
+}
 
 static void slot_state_free(slot_state *st) {
     variants_free(st->vars, st->var_count);
@@ -3792,11 +3929,19 @@ static bool slot_prepare(slot_state *st, const umber_autopsy_slot *in, const umb
         return false;
     }
     umber_glass_mode(st->core, st->opts.glass);
+    umber_optimizer(st->core, st->opts.optimizer_disable);
     for (uint32_t f = 0; f < st->full_seq.count; f++) {
         if (!umber_prepare(st->core, &st->full_seq.frames[f].frame)) {
             set_why(why, why_size, "prepare frame %u: %s", f, umber_error(st->core));
             return false;
         }
+    }
+    if (st->opts.verify_optimizer_pixels) {
+        if (!verify_seq_optimizer_pixels(st->core, st->target, &st->full_seq, cap->width, cap->height, st->opts.glass,
+                                         st->opts.optimizer_disable, st->rec, why, why_size)) {
+            return false;
+        }
+        st->pixels_verified = true;
     }
     return true;
 }
@@ -3818,6 +3963,7 @@ static bool slots_run_phases(slot_state *st, uint32_t count, char *why, size_t w
                 continue;
             }
             umber_glass_mode(st[i].core, st[i].opts.glass);
+            umber_optimizer(st[i].core, st[i].opts.optimizer_disable);
             if (!measure_seq(st[i].core, st[i].target, &st[i].full_seq, false, st[i].rec, NULL, &discard, NULL, why,
                              why_size)) {
                 return false;
@@ -3826,6 +3972,7 @@ static bool slots_run_phases(slot_state *st, uint32_t count, char *why, size_t w
     }
     for (uint32_t i = 0; i < count; i++) {
         umber_glass_mode(st[i].core, st[i].opts.glass);
+        umber_optimizer(st[i].core, st[i].opts.optimizer_disable);
         if (!st[i].opts.no_elements &&
             !probe_elements(st[i].core, st[i].target, &st[i].full_seq, st[i].rec, &st[i].elems, &st[i].elem_total,
                             &st[i].elements_truncated, why, why_size)) {
@@ -3864,6 +4011,7 @@ static bool slots_run_phases(slot_state *st, uint32_t count, char *why, size_t w
                 continue;
             }
             umber_glass_mode(s->core, s->opts.glass);
+            umber_optimizer(s->core, s->opts.optimizer_disable);
             const char *cp = (s->clock_path != NULL && s->clock_path[0] != '\0') ? s->clock_path : NULL;
             if (!run_one_round(s->core, s->target, &s->full_seq, s->vars, s->var_count, r, &s->rng, s->rec, cp,
                                s->order, why, why_size)) {
@@ -3876,6 +4024,27 @@ static bool slots_run_phases(slot_state *st, uint32_t count, char *why, size_t w
     return true;
 }
 
+static bool validate_interleaved_slots(const umber_autopsy_slot *slots, uint32_t slot_count, char *why,
+                                       size_t why_size) {
+    for (uint32_t i = 0; i < slot_count; i++) {
+        if (slots[i].core == NULL || slots[i].target == NULL) {
+            set_why(why, why_size, "valid core, target, capture and output are required");
+            return false;
+        }
+        if ((slots[i].options.material_ablation & ~VALID_MATERIAL_ABLATION) != 0) {
+            set_why(why, why_size, "slot %u has invalid material_ablation flags 0x%x", i,
+                    slots[i].options.material_ablation);
+            return false;
+        }
+        if ((slots[i].options.optimizer_disable & ~VALID_OPTIMIZER_DISABLE) != 0) {
+            set_why(why, why_size, "slot %u has invalid optimizer_disable flags 0x%x", i,
+                    slots[i].options.optimizer_disable);
+            return false;
+        }
+    }
+    return true;
+}
+
 int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot_count, const umber_capture *cap,
                                   umber_autopsy_report *out_reports, char *why, size_t why_size) {
     if (out_reports != NULL && slot_count > 0) {
@@ -3885,18 +4054,8 @@ int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot
         set_why(why, why_size, "at least one valid slot and output report are required");
         return 0;
     }
-    for (uint32_t i = 0; i < slot_count; i++) {
-        if (slots[i].core == NULL || slots[i].target == NULL) {
-            set_why(why, why_size, "valid core, target, capture and output are required");
-            return 0;
-        }
-        if ((slots[i].options.material_ablation & ~VALID_MATERIAL_ABLATION) != 0) {
-            set_why(why, why_size, "slot %u has invalid material_ablation flags 0x%x", i,
-                    slots[i].options.material_ablation);
-            return 0;
-        }
-    }
-    if (!validate_capture(cap, false, NULL, why, why_size)) {
+    if (!validate_interleaved_slots(slots, slot_count, why, why_size) ||
+        !validate_capture(cap, false, NULL, why, why_size)) {
         return 0;
     }
     slot_state *st = calloc(slot_count, sizeof *st);
@@ -3907,11 +4066,18 @@ int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot
     bool ok = true;
     for (uint32_t i = 0; ok && i < slot_count; i++) {
         bool first = true;
+        bool first_core = true;
         for (uint32_t j = 0; j < i; j++) {
-            if (slots[j].core == slots[i].core && slots[j].target == slots[i].target) {
-                first = false;
-                break;
+            if (slots[j].core == slots[i].core) {
+                first_core = false;
+                if (slots[j].target == slots[i].target) {
+                    first = false;
+                }
             }
+        }
+        if (first_core) {
+            st[i].prev_optimizer = umber_optimizer_disabled(slots[i].core);
+            st[i].saved_optimizer = true;
         }
         ok = slot_prepare(&st[i], &slots[i], cap, first, why, why_size);
     }
@@ -3933,6 +4099,8 @@ int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot
         out->warmup = st[i].opts.warmup;
         out->seed = st[i].opts.seed;
         out->glass = st[i].opts.glass;
+        out->optimizer_disable = st[i].opts.optimizer_disable;
+        out->optimizer_pixels_verified = st[i].pixels_verified;
         out->elements_truncated = trunc;
         out->has_tagged_elements = st[i].has_tagged_elements;
         copy_utf8_trunc(out->profile, sizeof out->profile,
@@ -3941,8 +4109,11 @@ int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot
                         st[i].opts.backend_desc != NULL ? st[i].opts.backend_desc : "");
         ok = populate_report(cap, st[i].vars, st[i].var_count, st[i].prim_count, st[i].elem_count, out, why, why_size);
     }
-    for (uint32_t i = 0; i < slot_count; i++) {
-        slot_state_free(&st[i]);
+    for (uint32_t i = slot_count; i > 0; i--) {
+        if (st[i - 1].saved_optimizer && st[i - 1].core != NULL) {
+            umber_optimizer(st[i - 1].core, st[i - 1].prev_optimizer);
+        }
+        slot_state_free(&st[i - 1]);
     }
     free(st);
     if (!ok) {
@@ -3950,6 +4121,61 @@ int umber_autopsy_run_interleaved(const umber_autopsy_slot *slots, uint32_t slot
             umber_autopsy_free(&out_reports[i]);
         }
     }
+    return ok ? 1 : 0;
+}
+
+int umber_autopsy_verify_optimizer_pixels(umber *g, umber_target *target, const umber_capture *cap,
+                                          const umber_autopsy_options *options, char *why, size_t why_size) {
+    if (g == NULL || target == NULL) {
+        set_why(why, why_size, "valid core, target and capture are required");
+        return 0;
+    }
+    umber_autopsy_options opts = options != NULL ? *options : (umber_autopsy_options){0};
+    if ((opts.material_ablation & ~VALID_MATERIAL_ABLATION) != 0) {
+        set_why(why, why_size, "invalid material_ablation flags 0x%x", opts.material_ablation);
+        return 0;
+    }
+    if ((opts.optimizer_disable & ~VALID_OPTIMIZER_DISABLE) != 0) {
+        set_why(why, why_size, "invalid optimizer_disable flags 0x%x", opts.optimizer_disable);
+        return 0;
+    }
+    if ((opts.material_ablation & UMBER_ABLATE_FORCE_FALLBACK) != 0) {
+        opts.glass = UMBER_GLASS_FALLBACK;
+    }
+    if (!validate_capture(cap, false, NULL, why, why_size) ||
+        !setup_capture_on_core(g, target, cap, opts.glass, why, why_size)) {
+        return 0;
+    }
+    filtered_seq seq = {0};
+    if (!build_seq(cap->frames, cap->frame_count, &opts.filter, &seq) ||
+        !apply_material_ablation(&seq, opts.material_ablation)) {
+        seq_free(&seq);
+        set_why(why, why_size, "out of memory building frame sequence for pixel verification");
+        return 0;
+    }
+    umber_record *rec = calloc(1, sizeof *rec);
+    if (rec == NULL) {
+        seq_free(&seq);
+        set_why(why, why_size, "out of memory allocating frame record");
+        return 0;
+    }
+    uint32_t prev_opt = umber_optimizer_disabled(g);
+    bool ok = true;
+    umber_optimizer(g, 0u);
+    for (uint32_t f = 0; ok && f < seq.count; f++) {
+        if (!umber_prepare(g, &seq.frames[f].frame)) {
+            set_why(why, why_size, "prepare frame %u: %s", f, umber_error(g));
+            ok = false;
+        }
+    }
+    if (ok) {
+        ok = verify_seq_optimizer_pixels(g, target, &seq, cap->width, cap->height, opts.glass, opts.optimizer_disable,
+                                         rec, why, why_size);
+    }
+    umber_optimizer(g, prev_opt);
+    umber_forget_record(g, rec);
+    free(rec);
+    seq_free(&seq);
     return ok ? 1 : 0;
 }
 
@@ -4301,6 +4527,8 @@ size_t umber_autopsy_json(const umber_autopsy_report *r, char *out, size_t cap) 
     n = j_primitives(out, cap, n, r);
     n = j_elements(out, cap, n, r);
     n = j_audit(out, cap, n, &r->audit);
+    n = j_printf(out, cap, n, ",\"optimizer_disable\":%u,\"optimizer_pixels_verified\":%s", r->optimizer_disable,
+                 r->optimizer_pixels_verified ? "true" : "false");
     n = j_putc(out, cap, n, '}');
     if (cap > 0) {
         out[n < cap ? n : cap - 1] = '\0';
@@ -5726,6 +5954,23 @@ static bool jp_clock_obj(jp *p, umber_autopsy_report *out, jp_clock_meta *meta) 
     return ok;
 }
 
+static bool jp_report_extra_field(jp *p, const char *key, uint32_t *seen, jp_clock_meta *clock_meta,
+                                  umber_autopsy_report *out) {
+    if (strcmp(key, "has_tagged_elements") == 0) {
+        return jp_claim(p, seen, 1u << 18) && jp_bool(p, &out->has_tagged_elements);
+    }
+    if (strcmp(key, "clock") == 0) {
+        return jp_claim(p, seen, 1u << 19) && jp_clock_obj(p, out, clock_meta);
+    }
+    if (strcmp(key, "optimizer_disable") == 0) {
+        return jp_claim(p, seen, 1u << 20) && jp_u32_range(p, &out->optimizer_disable, 0, VALID_OPTIMIZER_DISABLE);
+    }
+    if (strcmp(key, "optimizer_pixels_verified") == 0) {
+        return jp_claim(p, seen, 1u << 21) && jp_bool(p, &out->optimizer_pixels_verified);
+    }
+    return jp_skip_val(p, 0);
+}
+
 static bool jp_report_field(jp *p, const char *key, uint32_t *seen, int *fmt_ver, jp_clock_meta *clock_meta,
                             umber_autopsy_report *out) {
     uint32_t u32 = 0;
@@ -5810,13 +6055,7 @@ static bool jp_report_field(jp *p, const char *key, uint32_t *seen, int *fmt_ver
     if (strcmp(key, "audit") == 0) {
         return jp_claim(p, seen, 1u << 17) && jp_audit_obj(p, &out->audit);
     }
-    if (strcmp(key, "has_tagged_elements") == 0) {
-        return jp_claim(p, seen, 1u << 18) && jp_bool(p, &out->has_tagged_elements);
-    }
-    if (strcmp(key, "clock") == 0) {
-        return jp_claim(p, seen, 1u << 19) && jp_clock_obj(p, out, clock_meta);
-    }
-    return jp_skip_val(p, 0);
+    return jp_report_extra_field(p, key, seen, clock_meta, out);
 }
 
 int umber_autopsy_parse_json(const char *json, size_t length, umber_autopsy_report *out, char *why, size_t why_size) {

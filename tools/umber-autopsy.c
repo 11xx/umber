@@ -18,8 +18,14 @@ enum {
     MAX_FILTER_IDS = 128,
     MAX_PROFILES = 8,
     MAX_GLASSES = 3,
+    MAX_OPTIMIZERS = 8,
     MAX_COMPARE_SLOTS = MAX_PROFILES * MAX_GLASSES,
 };
+
+typedef struct opt_spec {
+    char name[48];
+    uint32_t disable_mask;
+} opt_spec;
 
 typedef struct compare_owner {
     umber_backend *backend;
@@ -45,6 +51,9 @@ typedef struct cli_opts {
     umber_glass glass;
     bool glass_set;
     uint32_t material_ablation;
+    uint32_t optimizer_disable;
+    bool verify_pixels;
+    bool verify_pixels_set;
     profile_spec profile;
     bool profile_set;
     bool compat_set;
@@ -65,38 +74,48 @@ typedef struct cli_opts {
     uint32_t profile_count;
     umber_glass glasses[MAX_GLASSES];
     uint32_t glass_count;
+    opt_spec optimizers[MAX_OPTIMIZERS];
+    uint32_t opt_count;
 } cli_opts;
 
 static void print_usage(FILE *fp) {
-    fprintf(fp, "usage:\n"
-                "  umber-autopsy run [options] CAPTURE.umbf\n"
-                "  umber-autopsy compare [options] CAPTURE.umbf\n"
-                "  umber-autopsy diff BASE.json CANDIDATE.json [--json OUT.json]\n"
-                "  umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N --with-materials]\n"
-                "\noptions (run / compare):\n"
-                "  --rounds N                 measurement rounds (default 7)\n"
-                "  --warmup N                 warmup iterations (default 3; 0 disables)\n"
-                "  --seed U64                 deterministic PRNG seed\n"
-                "  --top-elements N           top tagged elements to ablate (default 16; 0 = all)\n"
-                "  --no-elements              skip element ablations\n"
-                "  --no-primitives            skip primitive-kind ablations\n"
-                "  --no-specular              material ablation: zero studio_gain and set ior = 1.0\n"
-                "  --no-dome                  material ablation: zero bulge\n"
-                "  --no-rim-light             material ablation: zero rim light width and colours\n"
-                "  --force-fallback           material ablation: force glass fallback mode\n"
-                "  --glass full|reduced|fallback  (run only)\n"
-                "  --profile vk13|vk11|custom Vulkan capability profile (run only)\n"
-                "  --compat-flags MASK        override Vulkan compat flags (decimal or 0xHEX)\n"
-                "  --profiles P1,P2,...       compare profiles (compare only, e.g. vk13,vk11)\n"
-                "  --glasses G1,G2,...        compare glass tiers (compare only, e.g. full,reduced,fallback)\n"
-                "  --cpu                      require a CPU Vulkan device\n"
-                "  --cpu-lenses               enable glass on CPU Vulkan devices\n"
-                "  --validation               enable Khronos validation layer\n"
-                "  --without prim=KIND|element=ID  exclude primitive kind or element (repeatable)\n"
-                "  --only prim=KIND|element=ID     include only primitive kind or element (repeatable)\n"
-                "  --gpu-clock-path PATH      read GPU frequency from PATH instead of sysfs auto-detect\n"
-                "  --sequential               run compare profiles sequentially instead of interleaved\n"
-                "  --json OUT.json            write JSON report ('-' for stdout)\n");
+    fprintf(fp,
+            "usage:\n"
+            "  umber-autopsy run [options] CAPTURE.umbf\n"
+            "  umber-autopsy compare [options] CAPTURE.umbf\n"
+            "  umber-autopsy diff BASE.json CANDIDATE.json [--json OUT.json]\n"
+            "  umber-autopsy synth OUT.umbf [--width W --height H --font FONT.ttf --frames N --with-materials]\n"
+            "\noptions (run / compare):\n"
+            "  --rounds N                 measurement rounds (default 7)\n"
+            "  --warmup N                 warmup iterations (default 3; 0 disables)\n"
+            "  --seed U64                 deterministic PRNG seed\n"
+            "  --top-elements N           top tagged elements to ablate (default 16; 0 = all)\n"
+            "  --no-elements              skip element ablations\n"
+            "  --no-primitives            skip primitive-kind ablations\n"
+            "  --no-specular              material ablation: zero studio_gain and set ior = 1.0\n"
+            "  --no-dome                  material ablation: zero bulge\n"
+            "  --no-rim-light             material ablation: zero rim light width and colours\n"
+            "  --force-fallback           material ablation: force glass fallback mode\n"
+            "  --no-batch                 optimizer ablation: disable cross-pipeline batching\n"
+            "  --no-occlusion             optimizer ablation: disable occlusion culling/splitting\n"
+            "  --no-coalesce              optimizer ablation: disable lens backdrop coalescing\n"
+            "  --no-material-compact      optimizer ablation: disable GPU material row compaction\n"
+            "  --verify-pixels            verify rendered pixels match full optimization\n"
+            "  --no-verify-pixels         skip automatic pixel verification on optimizer ablation\n"
+            "  --glass full|reduced|fallback  (run only)\n"
+            "  --profile vk13|vk11|custom Vulkan capability profile (run only)\n"
+            "  --compat-flags MASK        override Vulkan compat flags (decimal or 0xHEX)\n"
+            "  --profiles P1,P2,...       compare profiles (compare only, e.g. vk13,vk11)\n"
+            "  --glasses G1,G2,...        compare glass tiers (compare only, e.g. full,reduced,fallback)\n"
+            "  --optimizers O1,O2,...     compare optimizer configs (compare only, e.g. all,no-batch,no-occlusion)\n"
+            "  --cpu                      require a CPU Vulkan device\n"
+            "  --cpu-lenses               enable glass on CPU Vulkan devices\n"
+            "  --validation               enable Khronos validation layer\n"
+            "  --without prim=KIND|element=ID  exclude primitive kind or element (repeatable)\n"
+            "  --only prim=KIND|element=ID     include only primitive kind or element (repeatable)\n"
+            "  --gpu-clock-path PATH      read GPU frequency from PATH instead of sysfs auto-detect\n"
+            "  --sequential               run compare profiles sequentially instead of interleaved\n"
+            "  --json OUT.json            write JSON report ('-' for stdout)\n");
 }
 
 static bool parse_u64(const char *s, uint64_t *out) {
@@ -234,6 +253,91 @@ static bool parse_csv_glasses(const char *csv, cli_opts *o) {
     return o->glass_count > 0;
 }
 
+static void format_optimizer_label(uint32_t mask, char out[48]) {
+    uint32_t all_dis =
+        UMBER_OPT_NO_BATCH | UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_COALESCE | UMBER_OPT_NO_MATERIAL_COMPACT;
+    if (mask == 0u) {
+        snprintf(out, 48, "all");
+        return;
+    }
+    if ((mask & all_dis) == all_dis) {
+        snprintf(out, 48, "none");
+        return;
+    }
+    static const struct {
+        uint32_t bit;
+        const char *name;
+    } PARTS[] = {
+        {UMBER_OPT_NO_BATCH, "no-batch"},
+        {UMBER_OPT_NO_OCCLUSION, "no-occlusion"},
+        {UMBER_OPT_NO_COALESCE, "no-coalesce"},
+        {UMBER_OPT_NO_MATERIAL_COMPACT, "no-material-compact"},
+    };
+    size_t pos = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof PARTS / sizeof *PARTS; i++) {
+        if ((mask & PARTS[i].bit) != 0u) {
+            int w = snprintf(out + pos, 48 - pos, "%s%s", pos > 0 ? "+" : "", PARTS[i].name);
+            if (w > 0 && pos + (size_t)w < 48) {
+                pos += (size_t)w;
+            }
+        }
+    }
+}
+
+static bool parse_csv_optimizers(const char *csv, cli_opts *o) {
+    const char *p = csv;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+        char tok[48];
+        if (len == 0 || len >= sizeof tok || o->opt_count >= MAX_OPTIMIZERS) {
+            return false;
+        }
+        memcpy(tok, p, len);
+        tok[len] = '\0';
+        uint32_t mask = 0u;
+        if (!umber_autopsy_parse_optimizer(tok, &mask)) {
+            return false;
+        }
+        o->optimizers[o->opt_count].disable_mask = mask;
+        snprintf(o->optimizers[o->opt_count].name, sizeof o->optimizers[o->opt_count].name, "%s", tok);
+        o->opt_count++;
+        p = comma != NULL ? comma + 1 : p + len;
+    }
+    return o->opt_count > 0;
+}
+
+static bool parse_optimizer_ablation_flag(const char *a, cli_opts *o) {
+    if (strcmp(a, "--no-batch") == 0) {
+        o->optimizer_disable |= UMBER_OPT_NO_BATCH;
+        return true;
+    }
+    if (strcmp(a, "--no-occlusion") == 0) {
+        o->optimizer_disable |= UMBER_OPT_NO_OCCLUSION;
+        return true;
+    }
+    if (strcmp(a, "--no-coalesce") == 0) {
+        o->optimizer_disable |= UMBER_OPT_NO_COALESCE;
+        return true;
+    }
+    if (strcmp(a, "--no-material-compact") == 0) {
+        o->optimizer_disable |= UMBER_OPT_NO_MATERIAL_COMPACT;
+        return true;
+    }
+    if (strcmp(a, "--verify-pixels") == 0) {
+        o->verify_pixels = true;
+        o->verify_pixels_set = true;
+        return true;
+    }
+    if (strcmp(a, "--no-verify-pixels") == 0) {
+        o->verify_pixels = false;
+        o->verify_pixels_set = true;
+        return true;
+    }
+    return false;
+}
+
 static bool parse_material_ablation_flag(const char *a, uint32_t *mask) {
     if (strcmp(a, "--no-specular") == 0) {
         *mask |= UMBER_ABLATE_NO_SPECULAR;
@@ -254,11 +358,41 @@ static bool parse_material_ablation_flag(const char *a, uint32_t *mask) {
     return false;
 }
 
+static int parse_compare_csv_opt(int argc, char **argv, int *i, cli_opts *o) {
+    const char *a = argv[*i];
+    if (strcmp(a, "--profiles") == 0) {
+        if (*i + 1 >= argc || !parse_csv_profiles(argv[++(*i)], o)) {
+            fprintf(stderr, "error: invalid or missing --profiles value\n");
+            return -1;
+        }
+        return 1;
+    }
+    if (strcmp(a, "--glasses") == 0) {
+        if (*i + 1 >= argc || !parse_csv_glasses(argv[++(*i)], o)) {
+            fprintf(stderr, "error: invalid or missing --glasses value\n");
+            return -1;
+        }
+        return 1;
+    }
+    if (strcmp(a, "--optimizers") == 0) {
+        if (*i + 1 >= argc || !parse_csv_optimizers(argv[++(*i)], o)) {
+            fprintf(stderr, "error: invalid or missing --optimizers value\n");
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static bool parse_common_opt_item(int argc, char **argv, int *i, cli_opts *o, const char **pos_arg) {
     const char *a = argv[*i];
     uint64_t v = 0;
-    if (parse_material_ablation_flag(a, &o->material_ablation)) {
+    if (parse_material_ablation_flag(a, &o->material_ablation) || parse_optimizer_ablation_flag(a, o)) {
         return true;
+    }
+    int csv = parse_compare_csv_opt(argc, argv, i, o);
+    if (csv != 0) {
+        return csv > 0;
     }
     if (strcmp(a, "--rounds") == 0) {
         if (!parse_u64_opt(argc, argv, i, a, 1, 10000, &v)) {
@@ -304,16 +438,6 @@ static bool parse_common_opt_item(int argc, char **argv, int *i, cli_opts *o, co
         }
         o->compat_flags = (uint32_t)v;
         o->compat_set = true;
-    } else if (strcmp(a, "--profiles") == 0) {
-        if (*i + 1 >= argc || !parse_csv_profiles(argv[++(*i)], o)) {
-            fprintf(stderr, "error: invalid or missing --profiles value\n");
-            return false;
-        }
-    } else if (strcmp(a, "--glasses") == 0) {
-        if (*i + 1 >= argc || !parse_csv_glasses(argv[++(*i)], o)) {
-            fprintf(stderr, "error: invalid or missing --glasses value\n");
-            return false;
-        }
     } else if (strcmp(a, "--cpu") == 0) {
         o->cpu = true;
     } else if (strcmp(a, "--cpu-lenses") == 0) {
@@ -414,12 +538,28 @@ static void format_effective_profile(const char *req_name, const char *backend_d
     snprintf(out, 64, "%s/%s", req_name, gname);
 }
 
+static void format_slot_label(const char *req_name, const char *backend_desc, umber_glass glass, const opt_spec *opt,
+                              bool show_opt, char out[64]) {
+    char base[64];
+    format_effective_profile(req_name, backend_desc, glass, base);
+    if (opt != NULL && (show_opt || opt->disable_mask != 0u)) {
+        snprintf(out, 64, "%.38s/%.24s", base, opt->name);
+    } else {
+        snprintf(out, 64, "%s", base);
+    }
+}
+
 static void print_report_summary(const umber_autopsy_report *r) {
     double vp_px = (r->width > 0 && r->height > 0) ? (double)r->width * (double)r->height : 0.0;
     printf("umber-autopsy  profile=%s  glass=%s  viewport=%dx%d  frames=%u  rounds=%u  warmup=%u\n", r->profile,
            umber_autopsy_glass_name(r->glass), r->width, r->height, r->frame_count, r->rounds, r->warmup);
     if (r->backend[0] != '\0') {
         printf("backend: %s\n", r->backend);
+    }
+    if (r->optimizer_disable != 0u || r->optimizer_pixels_verified) {
+        char opt_label[48];
+        format_optimizer_label(r->optimizer_disable, opt_label);
+        printf("optimizer: %s  pixels=%s\n", opt_label, r->optimizer_pixels_verified ? "verified" : "unverified");
     }
     printf("\nBaseline (per frame):\n");
     if (r->gpu_available) {
@@ -674,6 +814,13 @@ static void print_diff_table(const umber_autopsy_diff_report *d) {
             }
         }
     }
+    static const char *const SPANS[UMBER_SPANS] = {"intake", "batch", "upload", "record", "submit", "present", "wait"};
+    printf("\nCPU Spans:\n");
+    for (int s = 0; s < UMBER_SPANS; s++) {
+        if (d->cpu_spans[s].base_ns > 0.0 || d->cpu_spans[s].candidate_ns > 0.0) {
+            print_diff_row(SPANS[s], &d->cpu_spans[s], true, true, true, true);
+        }
+    }
     if (d->primitive_count > 0) {
         printf("\nPrimitives (%s delta):\n", gpu ? "GPU" : "CPU");
         for (uint32_t i = 0; i < d->primitive_count; i++) {
@@ -694,7 +841,7 @@ static void print_diff_table(const umber_autopsy_diff_report *d) {
 }
 
 static bool run_single_profile(const umber_capture *cap, const cli_opts *o, const profile_spec *prof, umber_glass glass,
-                               umber_autopsy_report *out) {
+                               const opt_spec *opt, bool show_opt, umber_autopsy_report *out) {
     char why[512] = "";
     umber_vulkan_options vopts = {
         .frames_in_flight = 2,
@@ -723,8 +870,10 @@ static bool run_single_profile(const umber_capture *cap, const cli_opts *o, cons
     }
     const char *bdesc = umber_vulkan_describe(b);
     umber_glass eff_glass = (o->material_ablation & UMBER_ABLATE_FORCE_FALLBACK) != 0 ? UMBER_GLASS_FALLBACK : glass;
+    uint32_t opt_mask = opt != NULL ? opt->disable_mask : 0u;
+    bool verify_px = o->verify_pixels_set ? o->verify_pixels : (opt_mask != 0u);
     char label[64];
-    format_effective_profile(prof->name, bdesc, eff_glass, label);
+    format_slot_label(prof->name, bdesc, eff_glass, opt, show_opt, label);
     umber_autopsy_options aopts = {
         .rounds = o->rounds,
         .warmup = o->warmup,
@@ -736,6 +885,8 @@ static bool run_single_profile(const umber_capture *cap, const cli_opts *o, cons
         .seed = o->seed,
         .glass = glass,
         .material_ablation = o->material_ablation,
+        .optimizer_disable = opt_mask,
+        .verify_optimizer_pixels = verify_px,
         .filter =
             {
                 .without_kinds = o->without_kinds,
@@ -786,8 +937,8 @@ static int cmd_run(int argc, char **argv) {
         print_usage(stderr);
         return 2;
     }
-    if (o.profile_count > 0 || o.glass_count > 0) {
-        fprintf(stderr, "error: --profiles and --glasses are only valid with 'compare'\n");
+    if (o.profile_count > 0 || o.glass_count > 0 || o.opt_count > 0) {
+        fprintf(stderr, "error: --profiles, --glasses and --optimizers are only valid with 'compare'\n");
         print_usage(stderr);
         return 2;
     }
@@ -797,8 +948,10 @@ static int cmd_run(int argc, char **argv) {
         fprintf(stderr, "error: %s\n", why);
         return 1;
     }
+    opt_spec run_opt = {.disable_mask = o.optimizer_disable};
+    format_optimizer_label(o.optimizer_disable, run_opt.name);
     umber_autopsy_report rep = {0};
-    bool ok = run_single_profile(&cap, &o, &o.profile, o.glass, &rep);
+    bool ok = run_single_profile(&cap, &o, &o.profile, o.glass, &run_opt, false, &rep);
     umber_capture_free(&cap);
     if (!ok) {
         return 1;
@@ -857,7 +1010,12 @@ static bool resolve_compare_matrix(cli_opts *o) {
         fprintf(stderr, "error: --profile and --glass are only valid with 'run' (use --profiles / --glasses)\n");
         return false;
     }
-    if (o->profile_count == 0 && o->glass_count == 0) {
+    if (o->opt_count > 0 && o->optimizer_disable != 0u) {
+        fprintf(stderr, "error: --no-batch/--no-occlusion/--no-coalesce/--no-material-compact cannot be combined "
+                        "with --optimizers\n");
+        return false;
+    }
+    if (o->profile_count == 0 && o->glass_count == 0 && o->opt_count == 0) {
         parse_csv_profiles(o->compat_set ? "vk13,custom" : "vk13,vk11", o);
     } else if (o->profile_count == 0) {
         o->profiles[0] = o->profile;
@@ -880,11 +1038,20 @@ static bool resolve_compare_matrix(cli_opts *o) {
         o->glasses[0] = o->glass;
         o->glass_count = 1;
     }
+    if (o->opt_count == 0) {
+        o->optimizers[0].disable_mask = o->optimizer_disable;
+        format_optimizer_label(o->optimizer_disable, o->optimizers[0].name);
+        o->opt_count = 1;
+    }
+    if (o->profile_count * o->glass_count * o->opt_count > MAX_COMPARE_SLOTS) {
+        fprintf(stderr, "error: compare matrix exceeds maximum of %d slots\n", MAX_COMPARE_SLOTS);
+        return false;
+    }
     return true;
 }
 
 static bool open_compare_owner(const umber_capture *cap, const cli_opts *o, const profile_spec *prof, umber_glass glass,
-                               compare_owner *owner, umber_autopsy_slot *slot) {
+                               const opt_spec *opt, bool show_opt, compare_owner *owner, umber_autopsy_slot *slot) {
     char why[512] = "";
     umber_vulkan_options vopts = {
         .frames_in_flight = 2,
@@ -907,7 +1074,9 @@ static bool open_compare_owner(const umber_capture *cap, const cli_opts *o, cons
     }
     const char *bdesc = umber_vulkan_describe(owner->backend);
     umber_glass eff_glass = (o->material_ablation & UMBER_ABLATE_FORCE_FALLBACK) != 0 ? UMBER_GLASS_FALLBACK : glass;
-    format_effective_profile(prof->name, bdesc, eff_glass, owner->label);
+    uint32_t opt_mask = opt != NULL ? opt->disable_mask : 0u;
+    bool verify_px = o->verify_pixels_set ? o->verify_pixels : (opt_mask != 0u);
+    format_slot_label(prof->name, bdesc, eff_glass, opt, show_opt, owner->label);
     *slot = (umber_autopsy_slot){
         .core = owner->core,
         .target = owner->target,
@@ -923,6 +1092,8 @@ static bool open_compare_owner(const umber_capture *cap, const cli_opts *o, cons
                 .seed = o->seed,
                 .glass = glass,
                 .material_ablation = o->material_ablation,
+                .optimizer_disable = opt_mask,
+                .verify_optimizer_pixels = verify_px,
                 .filter =
                     {
                         .without_kinds = o->without_kinds,
@@ -962,7 +1133,8 @@ static void close_compare_owners(compare_owner *owners, uint32_t count, bool che
 
 static bool run_compare_interleaved(const umber_capture *cap, const cli_opts *o, umber_autopsy_report *runs,
                                     uint32_t *done_out) {
-    uint32_t total = o->profile_count * o->glass_count;
+    uint32_t total = o->profile_count * o->glass_count * o->opt_count;
+    bool show_opt = o->opt_count > 1;
     compare_owner owners[MAX_COMPARE_SLOTS] = {0};
     umber_autopsy_slot slots[MAX_COMPARE_SLOTS];
     char why[512] = "";
@@ -970,8 +1142,11 @@ static bool run_compare_interleaved(const umber_capture *cap, const cli_opts *o,
     uint32_t idx = 0;
     for (uint32_t pi = 0; ok && pi < o->profile_count; pi++) {
         for (uint32_t gi = 0; ok && gi < o->glass_count; gi++) {
-            ok = open_compare_owner(cap, o, &o->profiles[pi], o->glasses[gi], &owners[idx], &slots[idx]);
-            idx++;
+            for (uint32_t oi = 0; ok && oi < o->opt_count; oi++) {
+                ok = open_compare_owner(cap, o, &o->profiles[pi], o->glasses[gi], &o->optimizers[oi], show_opt,
+                                        &owners[idx], &slots[idx]);
+                idx++;
+            }
         }
     }
     if (ok) {
@@ -1003,7 +1178,8 @@ static int cmd_compare(int argc, char **argv) {
         fprintf(stderr, "error: %s\n", why);
         return 1;
     }
-    uint32_t total = o.profile_count * o.glass_count;
+    uint32_t total = o.profile_count * o.glass_count * o.opt_count;
+    bool show_opt = o.opt_count > 1;
     umber_autopsy_report *runs = calloc(total, sizeof *runs);
     umber_autopsy_diff_report *diffs = total > 1 ? calloc(total - 1, sizeof *diffs) : NULL;
     if (runs == NULL || (total > 1 && diffs == NULL)) {
@@ -1017,9 +1193,12 @@ static int cmd_compare(int argc, char **argv) {
     if (o.sequential) {
         for (uint32_t pi = 0; ok && pi < o.profile_count; pi++) {
             for (uint32_t gi = 0; ok && gi < o.glass_count; gi++) {
-                ok = run_single_profile(&cap, &o, &o.profiles[pi], o.glasses[gi], &runs[done]);
-                if (ok) {
-                    done++;
+                for (uint32_t oi = 0; ok && oi < o.opt_count; oi++) {
+                    ok = run_single_profile(&cap, &o, &o.profiles[pi], o.glasses[gi], &o.optimizers[oi], show_opt,
+                                            &runs[done]);
+                    if (ok) {
+                        done++;
+                    }
                 }
             }
         }

@@ -95,6 +95,8 @@ typedef struct umber_autopsy_options {
     uint64_t seed; /* deterministic PRNG seed for round shuffling (0 -> default) */
     umber_glass glass; /* glass tier applied for this autopsy run */
     uint32_t material_ablation; /* bitmask of umber_autopsy_material_ablation */
+    uint32_t optimizer_disable; /* bitmask of umber_optimizer_disable */
+    bool verify_optimizer_pixels; /* verify rendered RGBA pixels match full optimization */
     umber_autopsy_filter filter;
     const char *profile_name; /* optional profile label recorded in report */
     const char *backend_desc; /* optional backend description recorded in report */
@@ -192,6 +194,8 @@ typedef struct umber_autopsy_report {
     uint32_t warmup;
     uint64_t seed;
     umber_glass glass;
+    uint32_t optimizer_disable; /* bitmask of umber_optimizer_disable active for this report */
+    bool optimizer_pixels_verified; /* true when rendered pixels were verified equal to full optimization */
     bool gpu_available; /* true when backend provided synchronous GPU timestamps for all samples */
     uint32_t gpu_samples; /* measured full-baseline rounds with valid GPU timestamps */
     bool elements_truncated; /* true if any frame exceeded UMBER_MAX_ELEMENTS during probe */
@@ -348,6 +352,13 @@ const char *umber_autopsy_pass_name(umber_autopsy_pass_kind pass);
 const char *umber_autopsy_glass_name(umber_glass glass);
 /* Parses a glass tier name into *OUT; returns 1 if valid. */
 int umber_autopsy_parse_glass(const char *name, umber_glass *out);
+/* Parses an optimizer preset or '+'-joined disable tokens ("all", "none", "no-batch", "no-occlusion",
+ * "no-coalesce", "no-material-compact") into a umber_optimizer_disable mask; returns 1 if valid. */
+int umber_autopsy_parse_optimizer(const char *name, uint32_t *out_mask);
+/* Verifies rendered RGBA pixels of CAPTURE under OPTIONS->optimizer_disable match full optimization.
+ * Returns 1 when every frame matches bit-for-bit, or 0 writing mismatch or error detail into WHY. */
+int umber_autopsy_verify_optimizer_pixels(umber *g, umber_target *target, const umber_capture *capture,
+                                          const umber_autopsy_options *options, char *why, size_t why_size);
 
 #ifdef __cplusplus
 }

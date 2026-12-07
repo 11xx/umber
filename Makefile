@@ -63,7 +63,7 @@ $(OUT)/material_ref.o: extensions/material_ref/material_ref.c extensions/materia
 
 $(OUT)/umber-autopsy.o: tools/umber-autopsy.c extensions/autopsy/autopsy.h include/umber.h include/umber_vulkan.h
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -Iextensions/autopsy -c $< -o $@
+	$(CC) $(EXT_CFLAGS) -Iextensions/autopsy -c $< -o $@
 
 $(OUT)/umber-autopsy: $(AUTOPSY_CLI_OBJ) $(OUT)/libumber_autopsy.a $(OUT)/libumber.a
 	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@

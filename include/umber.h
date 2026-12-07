@@ -225,6 +225,7 @@ typedef enum umber_record_what {
     UMBER_RECORD_LENSES = 4, /* per-lens rows without element rows */
     UMBER_RECORD_KINDS = 8, /* per-primitive-kind instance and pixel counts */
     UMBER_RECORD_VIEWPORT_AREA = 16, /* viewport-intersected per-kind quad pixel counts */
+    UMBER_RECORD_DIAGNOSTICS = 32, /* per-text placement and measurement CPU sub-timings */
 } umber_record_what;
 
 typedef enum umber_record_flag {
@@ -302,6 +303,22 @@ typedef struct umber_record {
     umber_lens_row lens_rows[UMBER_MAX_LENS_ROWS];
     umber_element_cost elements[UMBER_MAX_ELEMENTS];
 } umber_record;
+
+/* Per-frame CPU optimizer and text sub-timings (ns) and pre-optimization counts. */
+typedef struct umber_diagnostics {
+    uint64_t frame;
+    uint64_t measure_ns;
+    uint64_t placement_ns;
+    uint64_t lens_plan_ns;
+    uint64_t coalesce_ns;
+    uint64_t occlusion_ns;
+    uint64_t batch_ns;
+    uint64_t material_compact_ns;
+    uint64_t slot_wait_ns;
+    uint64_t atlas_dirty_texels;
+    uint32_t instances_before_optimization;
+    uint32_t instances_after_optimization;
+} umber_diagnostics;
 
 typedef enum umber_glass {
     UMBER_GLASS_FULL = 0, /* full Gaussian kernel and refraction */
@@ -383,6 +400,18 @@ typedef enum umber_fault {
 /* Enables deliberate lens faults (umber_fault mask) for quality-gate testing. */
 void umber_faults(umber *g, uint32_t faults);
 
+typedef enum umber_optimizer_disable {
+    UMBER_OPT_NO_BATCH = 1u << 0, /* disable cross-pipeline instance reordering */
+    UMBER_OPT_NO_OCCLUSION = 1u << 1, /* disable clear-fill culling and opaque occlusion splitting */
+    UMBER_OPT_NO_COALESCE = 1u << 2, /* disable lens backdrop take coalescing */
+    UMBER_OPT_NO_MATERIAL_COMPACT = 1u << 3, /* disable unused GPU material row compaction */
+} umber_optimizer_disable;
+
+/* Disables CPU optimizer passes (umber_optimizer_disable mask) for ablation profiling. */
+void umber_optimizer(umber *g, uint32_t disable_mask);
+/* Returns G's currently active umber_optimizer_disable bitmask. */
+uint32_t umber_optimizer_disabled(const umber *g);
+
 /* Pre-warms text, textures and pipelines for FRAME out of sight; returns 0 on failure. */
 int umber_prepare(umber *g, const umber_frame *frame);
 
@@ -401,6 +430,10 @@ void umber_forget_record(umber *g, const umber_record *record);
  * visible draw if NULL), writing the array pointer to *IDS and its length to *COUNT.
  * Returns 1 if the set is complete, or 0 if tracking was incomplete or RECORD is not current. */
 int umber_overflow_elements(const umber *g, const umber_record *record, const uint32_t **ids, uint32_t *count);
+
+/* Copies per-frame CPU diagnostics for RECORD (or the last visible draw if NULL) into *OUT.
+ * Returns 1 if diagnostics are available for that frame, or 0 leaving *OUT zeroed. */
+int umber_frame_diagnostics(const umber *g, const umber_record *record, umber_diagnostics *out);
 
 typedef struct umber_extent {
     float width; /* widest line in pixels */

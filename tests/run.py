@@ -641,6 +641,19 @@ def main() -> int:
         ])
         run([str(text_bin), str(REGULAR), str(BOLD), str(FALLBACK)])
 
+        # 1a. Sanitized P0/P1-A span attribution, bitset batch_chunk parity, and lens cursor parity.
+        batch_spans_bin = scratch / "test_batch_spans"
+        run([
+            CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}",
+            str(ROOT / "tests/test_batch_spans.c"),
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
+            "-o", str(batch_spans_bin),
+        ])
+        run([str(batch_spans_bin), str(REGULAR)])
+
         # 1b. Sanitized GPU-free normative material reference and frozen corpus parity tests.
         mat_ref_bin = scratch / "test_material_ref"
         run([
@@ -808,8 +821,11 @@ def main() -> int:
             [str(cli), "compare", "--profiles", "vk13,vk11", "--compat-flags", "0x5", str(synth_cap)],
             [str(cli), "run", "--profiles", "vk11", str(synth_cap)],
             [str(cli), "run", "--glasses", "full,fallback", str(synth_cap)],
+            [str(cli), "run", "--optimizers", "all,no-batch", str(synth_cap)],
             [str(cli), "compare", "--profile", "vk11", str(synth_cap)],
             [str(cli), "compare", "--glass", "fallback", str(synth_cap)],
+            [str(cli), "compare", "--optimizers", "all,no-batch", "--no-batch", str(synth_cap)],
+            [str(cli), "compare", "--optimizers", "bogus", str(synth_cap)],
         ]
         for bad_cmd in invalid_cli_cases:
             bad_cmp = subprocess.run(bad_cmd, capture_output=True, text=True)
@@ -950,6 +966,44 @@ def main() -> int:
         assert abs(dlrow[0]["gpu"]["delta_ns"] - (cand_l["delta_gpu_ns"] - base_l["delta_gpu_ns"])) <= 0.002
 
         check_autopsy_compare_owners(scratch, autopsy_dir, synth_cap, vk_env, vk_cflags, libs)
+
+        # Optimizer ablation CLI flags: per-flag run + interleaved compare with pixel verification.
+        mat_cap = autopsy_dir / "synth-mat.umbf"
+        run([str(cli), "synth", str(mat_cap), "--width", "200", "--height", "140",
+             "--font", str(REGULAR), "--with-materials"])
+        for flag, expected_mask in (
+            ("--no-batch", 1),
+            ("--no-occlusion", 2),
+            ("--no-coalesce", 4),
+            ("--no-material-compact", 8),
+        ):
+            opt_json = autopsy_dir / f"opt-{expected_mask}.json"
+            res_opt = subprocess.run([
+                str(cli), "run", "--cpu", "--cpu-lenses", "--validation",
+                flag, "--rounds", "2", "--warmup", "0", "--no-elements", "--no-primitives",
+                "--json", str(opt_json), str(mat_cap),
+            ], env=vk_env, capture_output=True, text=True, timeout=30)
+            assert res_opt.returncode == 0, f"optimizer CLI {flag} failed: {res_opt.stderr}"
+            assert not re.search(r"umber: validation (?:error|warning):", res_opt.stderr), f"{flag}: {res_opt.stderr}"
+            dopt = json.loads(opt_json.read_text())
+            assert dopt["optimizer_disable"] == expected_mask and dopt["optimizer_pixels_verified"] is True
+            assert dopt["full"]["cpu_spans"]["batch"]["p50_ns"] > 0
+
+        opt_cmp_json = autopsy_dir / "opt-compare.json"
+        res_ocmp = subprocess.run([
+            str(cli), "compare", "--cpu", "--cpu-lenses", "--validation",
+            "--optimizers", "all,no-batch,no-occlusion,no-coalesce,no-material-compact",
+            "--rounds", "2", "--warmup", "0", "--no-elements", "--no-primitives",
+            "--json", str(opt_cmp_json), str(mat_cap),
+        ], env=vk_env, capture_output=True, text=True, timeout=60)
+        assert res_ocmp.returncode == 0, f"optimizer compare CLI failed: {res_ocmp.stderr}"
+        assert not re.search(r"umber: validation (?:error|warning):", res_ocmp.stderr), res_ocmp.stderr
+        docmp = json.loads(opt_cmp_json.read_text())
+        assert docmp["format"] == "umber-autopsy-compare/2"
+        assert len(docmp["runs"]) == 5 and len(docmp["diffs"]) == 4
+        assert docmp["runs"][0]["optimizer_disable"] == 0 and docmp["runs"][0]["optimizer_pixels_verified"] is False
+        assert [r["optimizer_disable"] for r in docmp["runs"][1:]] == [1, 2, 4, 8]
+        assert all(r["optimizer_pixels_verified"] is True for r in docmp["runs"][1:])
         print("umber-autopsy CLI OK")
 
     print("ALL TESTS OK")

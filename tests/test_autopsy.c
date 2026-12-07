@@ -5040,6 +5040,237 @@ static void test_material_bytes_json_and_vulkan(const char *font_path) {
     puts("test_material_bytes_json_and_vulkan OK");
 }
 
+static void test_optimizer_ablation_and_pixel_parity(const char *font_path) {
+    char why[512] = "";
+    uint32_t mask = 99u;
+    assert(umber_autopsy_parse_optimizer("all", &mask) == 1 && mask == 0u);
+    assert(umber_autopsy_parse_optimizer("none", &mask) == 1 &&
+           mask ==
+               (UMBER_OPT_NO_BATCH | UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_COALESCE | UMBER_OPT_NO_MATERIAL_COMPACT));
+    assert(umber_autopsy_parse_optimizer("no-batch", &mask) == 1 && mask == UMBER_OPT_NO_BATCH);
+    assert(umber_autopsy_parse_optimizer("no-occlusion", &mask) == 1 && mask == UMBER_OPT_NO_OCCLUSION);
+    assert(umber_autopsy_parse_optimizer("no-coalesce", &mask) == 1 && mask == UMBER_OPT_NO_COALESCE);
+    assert(umber_autopsy_parse_optimizer("no-material-compact", &mask) == 1 && mask == UMBER_OPT_NO_MATERIAL_COMPACT);
+    assert(umber_autopsy_parse_optimizer("no-batch+no-coalesce", &mask) == 1 &&
+           mask == (UMBER_OPT_NO_BATCH | UMBER_OPT_NO_COALESCE));
+    assert(umber_autopsy_parse_optimizer("", &mask) == 0);
+    assert(umber_autopsy_parse_optimizer("bogus", &mask) == 0);
+    assert(umber_autopsy_parse_optimizer("all+no-batch", &mask) == 0);
+    assert(umber_autopsy_parse_optimizer("no-batch+", &mask) == 0);
+    assert(umber_autopsy_parse_optimizer("+no-batch", &mask) == 0);
+
+    umber_vulkan_options vopts = {.frames_in_flight = 2, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&vopts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 200, 140, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    uint8_t img_px[16 * 16 * 4];
+    for (int i = 0; i < 16 * 16; i++) {
+        img_px[i * 4 + 0] = (uint8_t)((i * 7) & 255);
+        img_px[i * 4 + 1] = (uint8_t)((i * 13) & 255);
+        img_px[i * 4 + 2] = 180;
+        img_px[i * 4 + 3] = 255;
+    }
+    umber_capture_image img = {.ref = 1, .width = 16, .height = 16, .rgba = img_px};
+    umber_face face = {.path = font_path, .weight = 400, .family = 0};
+
+    umber_material mats[2] = {umber_default_material(), umber_default_material()};
+    memcpy(mats[0].base_colour, (float[4]){0.25f, 0.45f, 0.70f, 1.0f}, sizeof mats[0].base_colour);
+    memcpy(mats[1].base_colour, (float[4]){0.75f, 0.35f, 0.25f, 1.0f}, sizeof mats[1].base_colour);
+    umber_material_placement pls[2] = {umber_default_placement(0), umber_default_placement(1)};
+
+    umber_command cmds[32];
+    memset(cmds, 0, sizeof cmds);
+    uint32_t n = 0;
+    /* 0: Background gradient partially occluded by opaque fill below. */
+    cmds[n++] = (umber_command){.kind = UMBER_GRADIENT,
+                                .element = 1,
+                                .x = 0,
+                                .y = 0,
+                                .w = 200,
+                                .h = 140,
+                                .colour = RGBA(24, 34, 58, 255),
+                                .colour2 = RGBA(62, 40, 82, 255),
+                                .p = {90.0f}};
+    /* 1: Opaque material 0 completely occluded by fill 2 -> tests material compaction. */
+    cmds[n++] = (umber_command){.kind = UMBER_MATERIAL, .element = 2, .x = 12, .y = 12, .w = 40, .h = 28, .ref = 0};
+    /* 2: Opaque fill occluding gradient and material 0 -> tests occlusion splitting/culling. */
+    cmds[n++] = (umber_command){
+        .kind = UMBER_FILL, .element = 3, .x = 8, .y = 8, .w = 56, .h = 40, .colour = RGBA(40, 56, 84, 255)};
+    /* 3: Visible opaque material 1. */
+    cmds[n++] = (umber_command){.kind = UMBER_MATERIAL, .element = 4, .x = 72, .y = 8, .w = 44, .h = 32, .ref = 1};
+    /* 4..15: Disjoint alternating mixed pipelines -> tests cross-pipeline batching. */
+    for (uint32_t k = 0; k < 12; k++) {
+        float x = 8.0f + (float)(k % 6u) * 30.0f;
+        float y = 56.0f + (float)(k / 6u) * 24.0f;
+        if (k % 3 == 0) {
+            cmds[n++] = (umber_command){.kind = UMBER_FILL,
+                                        .element = 10u + k,
+                                        .x = x,
+                                        .y = y,
+                                        .w = 22,
+                                        .h = 16,
+                                        .colour = RGBA(80, 120, 200, 220)};
+        } else if (k % 3 == 1) {
+            cmds[n++] = (umber_command){.kind = UMBER_ARC,
+                                        .element = 10u + k,
+                                        .x = x,
+                                        .y = y,
+                                        .w = 18,
+                                        .h = 18,
+                                        .colour = RGBA(90, 210, 150, 255),
+                                        .p = {3.0f, 0.0f, 0.75f}};
+        } else {
+            cmds[n++] = (umber_command){.kind = UMBER_IMAGE,
+                                        .element = 10u + k,
+                                        .x = x,
+                                        .y = y,
+                                        .w = 16,
+                                        .h = 16,
+                                        .colour = RGBA(255, 255, 255, 255),
+                                        .ref = 1};
+        }
+    }
+    /* Two disjoint lenses with a non-overlapping intervening draw -> tests backdrop coalescing. */
+    uint32_t bd0 = n;
+    cmds[n++] = (umber_command){
+        .kind = UMBER_FILL, .element = 30, .x = 132, .y = 10, .w = 56, .h = 24, .colour = RGBA(140, 100, 60, 255)};
+    uint32_t bd1 = n;
+    umber_lens lenses[2] = {
+        {.deviation = 4.0f,
+         .reach = 4.0f,
+         .band = 8.0f,
+         .scatter = 1.0f,
+         .opacity = 1.0f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.2f},
+         .backdrop = bd0,
+         .fallbacks = 0},
+        {.deviation = 4.0f,
+         .reach = 4.0f,
+         .band = 8.0f,
+         .scatter = 1.0f,
+         .opacity = 1.0f,
+         .tint = {1.0f, 1.0f, 1.0f, 0.2f},
+         .backdrop = bd1,
+         .fallbacks = 0},
+    };
+    cmds[n++] = (umber_command){
+        .kind = UMBER_LENS, .element = 31, .x = 10, .y = 104, .w = 72, .h = 28, .radii = {8, 8, 8, 8}, .ref = 0};
+    cmds[n++] = (umber_command){
+        .kind = UMBER_LENS, .element = 32, .x = 110, .y = 104, .w = 72, .h = 28, .radii = {8, 8, 8, 8}, .ref = 1};
+
+    umber_frame fr = {
+        .commands = cmds,
+        .count = n,
+        .lenses = lenses,
+        .lens_count = 2,
+        .clear = RGBA(12, 16, 24, 255),
+        .materials = mats,
+        .material_count = 2,
+        .placements = pls,
+        .placement_count = 2,
+    };
+    umber_capture cap = {
+        .width = 200,
+        .height = 140,
+        .faces = &face,
+        .face_count = 1,
+        .images = &img,
+        .image_count = 1,
+        .frames = &fr,
+        .frame_count = 1,
+    };
+
+    /* Unknown optimizer_disable bit must be rejected cleanly. */
+    umber_autopsy_report bad = {0};
+    umber_autopsy_options bad_opts = {.rounds = 1, .warmup = 0, .warmup_disabled = true, .optimizer_disable = 1u << 4};
+    assert(umber_autopsy_run(g, t, &cap, &bad_opts, &bad, why, sizeof why) == 0 &&
+           strstr(why, "optimizer_disable") != NULL);
+    assert(umber_autopsy_verify_optimizer_pixels(g, t, &cap, &bad_opts, why, sizeof why) == 0 &&
+           strstr(why, "optimizer_disable") != NULL);
+
+    /* Full-optimization baseline. */
+    umber_autopsy_options base_opts = {
+        .rounds = 2,
+        .warmup = 1,
+        .no_elements = true,
+        .no_primitives = true,
+        .glass = UMBER_GLASS_FULL,
+    };
+    umber_autopsy_report rep_base = {0};
+    assert(umber_autopsy_run(g, t, &cap, &base_opts, &rep_base, why, sizeof why) == 1);
+    assert(rep_base.optimizer_disable == 0u && !rep_base.optimizer_pixels_verified);
+    assert(rep_base.full.cpu_spans[UMBER_SPAN_BATCH].p50_ns > 0.0);
+
+    /* Independently disable each optimizer pass + all combined, verifying bit-for-bit pixel match. */
+    static const uint32_t MASKS[5] = {
+        UMBER_OPT_NO_BATCH,
+        UMBER_OPT_NO_OCCLUSION,
+        UMBER_OPT_NO_COALESCE,
+        UMBER_OPT_NO_MATERIAL_COMPACT,
+        UMBER_OPT_NO_BATCH | UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_COALESCE | UMBER_OPT_NO_MATERIAL_COMPACT,
+    };
+    umber_optimizer(g, UMBER_OPT_NO_BATCH);
+    for (size_t mi = 0; mi < 5; mi++) {
+        umber_autopsy_options opts = base_opts;
+        opts.optimizer_disable = MASKS[mi];
+        opts.verify_optimizer_pixels = true;
+        umber_autopsy_report rep = {0};
+        assert(umber_autopsy_run(g, t, &cap, &opts, &rep, why, sizeof why) == 1);
+        assert(rep.optimizer_disable == MASKS[mi] && rep.optimizer_pixels_verified);
+        /* Caller's optimizer mask must be restored on exit. */
+        assert(umber_optimizer_disabled(g) == UMBER_OPT_NO_BATCH);
+        if (MASKS[mi] == UMBER_OPT_NO_BATCH) {
+            assert(rep.full.draws > rep_base.full.draws);
+        } else if (MASKS[mi] == UMBER_OPT_NO_OCCLUSION) {
+            assert(rep.full.total_pixels > rep_base.full.total_pixels);
+        } else if (MASKS[mi] == UMBER_OPT_NO_COALESCE) {
+            assert(rep.full.pass_breaks > rep_base.full.pass_breaks);
+        } else if (MASKS[mi] == UMBER_OPT_NO_MATERIAL_COMPACT) {
+            assert(rep.full.material_bytes > rep_base.full.material_bytes);
+        }
+        /* JSON round-trip preserves optimizer_disable and optimizer_pixels_verified. */
+        size_t jlen = umber_autopsy_json(&rep, NULL, 0);
+        char *jbuf = malloc(jlen + 1);
+        assert(jbuf != NULL && umber_autopsy_json(&rep, jbuf, jlen + 1) == jlen);
+        umber_autopsy_report parsed = {0};
+        assert(umber_autopsy_parse_json(jbuf, jlen, &parsed, why, sizeof why) == 1);
+        assert(parsed.optimizer_disable == MASKS[mi] && parsed.optimizer_pixels_verified);
+        umber_autopsy_free(&parsed);
+        if (mi == 0) {
+            char *pos = strstr(jbuf, "\"optimizer_disable\":1");
+            assert(pos != NULL);
+            char *bad_json = malloc(jlen + 4);
+            assert(bad_json != NULL);
+            size_t pref = (size_t)(pos - jbuf) + strlen("\"optimizer_disable\":");
+            memcpy(bad_json, jbuf, pref);
+            memcpy(bad_json + pref, "99", 2);
+            memcpy(bad_json + pref + 2, jbuf + pref + 1, jlen - pref);
+            assert(umber_autopsy_parse_json(bad_json, strlen(bad_json), &parsed, why, sizeof why) == 0);
+            free(bad_json);
+        }
+        free(jbuf);
+        umber_autopsy_free(&rep);
+    }
+    umber_optimizer(g, 0u);
+
+    /* Direct pixel-verification helper succeeds and preserves caller mask. */
+    umber_autopsy_options ver_opts = {.glass = UMBER_GLASS_FULL, .optimizer_disable = MASKS[4]};
+    assert(umber_autopsy_verify_optimizer_pixels(g, t, &cap, &ver_opts, why, sizeof why) == 1);
+    assert(umber_optimizer_disabled(g) == 0u);
+
+    umber_autopsy_free(&rep_base);
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("test_optimizer_ablation_and_pixel_parity OK");
+}
+
 int main(int argc, char **argv) {
 #ifdef UMBER_TEST_WRAP_CALLOC
     if (argc == 2 && strcmp(argv[1], "--test-overflow-oom") == 0) {
@@ -5073,6 +5304,7 @@ int main(int argc, char **argv) {
     test_material_sentinel_lens_row_overflow();
     test_material_sentinel_probe_replan_and_overflow();
     test_material_bytes_json_and_vulkan(argv[1]);
+    test_optimizer_ablation_and_pixel_parity(argv[1]);
     puts("test_autopsy OK");
     return 0;
 }

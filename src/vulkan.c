@@ -6785,16 +6785,14 @@ static uint64_t carried_image_bytes(const vk *v, const pending *carried, uint32_
     return bytes;
 }
 
-static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *rec) {
-    lane *l = &v->lanes[t->lane];
-    bool back = t->lane == BACKGROUND, passes = (plan->recording & UMBER_RECORD_PASSES) != 0;
-    uint64_t t0 = now_ns();
+static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan, bool back, int *out_slot,
+                               uint64_t *out_slot_wait_ns) {
     if (v->lost || v->abandoned_device || !pipelines_ready(v)) {
-        return 0;
+        return false;
     }
     v->plan = plan;
     if (!frame_pipelines(v, plan)) {
-        return 0;
+        return false;
     }
     if (!back) {
         for (int k = RING; k < SLOTS; k++) {
@@ -6802,21 +6800,37 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
         }
         reclaim_presentation(v, false);
     }
-    bool window = t->surface != VK_NULL_HANDLE, skip = false;
     t->base.folded_clear = false;
     t->base.submitted_width = t->base.submitted_height = 0;
     int s = take(v, l);
     slot *r = &v->slots[s];
+    uint64_t tw0 = now_ns();
     if (!settle(v, s) || v->lost) {
-        return 0;
+        return false;
     }
+    *out_slot_wait_ns = now_ns() - tw0;
     v->drawing = s;
     if (!restore(v, plan)) {
-        return 0;
+        return false;
     }
     if ((!v->bindless || (!v->push_descriptor && !v->base.no_lenses)) && !prepare_draw_pool(v, r, s, plan)) {
+        return false;
+    }
+    *out_slot = s;
+    return true;
+}
+
+static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *rec) {
+    lane *l = &v->lanes[t->lane];
+    bool back = t->lane == BACKGROUND, passes = (plan->recording & UMBER_RECORD_PASSES) != 0;
+    bool window = t->surface != VK_NULL_HANDLE, skip = false;
+    uint64_t t0 = now_ns();
+    int s = 0;
+    uint64_t slot_wait_ns = 0;
+    if (!prepare_frame_slot(v, t, l, plan, back, &s, &slot_wait_ns)) {
         return 0;
     }
+    slot *r = &v->slots[s];
     uint64_t t1 = now_ns();
     bool capture_presented = t->capture_presented && window, atlas_whole = false;
     int32_t d[4] = {0};
@@ -6827,11 +6841,19 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     }
     uint32_t swap = 0;
     bool mismatch = false;
-    if (window && !acquire(v, t, r, plan, &swap, &skip, &mismatch)) {
-        return 0;
+    uint64_t ta0 = 0, ta1 = 0;
+    if (window) {
+        ta0 = now_ns();
+        if (!acquire(v, t, r, plan, &swap, &skip, &mismatch)) {
+            return 0;
+        }
+        ta1 = now_ns();
     }
+    uint64_t acquire_ns = ta1 - ta0;
     if (skip) {
-        rec->cpu_ns[UMBER_SPAN_PRESENT] = now_ns() - t0;
+        rec->cpu_ns[UMBER_SPAN_PRESENT] = acquire_ns;
+        rec->cpu_ns[UMBER_SPAN_WAIT] += slot_wait_ns;
+        v->base.last_slot_wait_ns = slot_wait_ns;
         return UMBER_FRAME_SKIPPED;
     }
     if (mismatch || (plan->replay && !replay_target_matches(t, plan))) {
@@ -6877,11 +6899,16 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     if (drawn == 0) {
         return 0;
     }
-    uint64_t t5 = now_ns();
-    rec->cpu_ns[UMBER_SPAN_UPLOAD] = t2 - t1;
+    uint64_t present_ns = acquire_ns + (window ? (now_ns() - t4) : 0);
+    uint64_t prep_total = t1 - t0;
+    uint64_t prep_ns = prep_total > slot_wait_ns ? prep_total - slot_wait_ns : 0;
+    uint64_t upload_body = t2 - t1;
+    rec->cpu_ns[UMBER_SPAN_UPLOAD] = prep_ns + (upload_body > acquire_ns ? upload_body - acquire_ns : 0);
     rec->cpu_ns[UMBER_SPAN_RECORD] = t3 - t2;
     rec->cpu_ns[UMBER_SPAN_SUBMIT] = t4 - t3;
-    rec->cpu_ns[UMBER_SPAN_PRESENT] = (t1 - t0) + (t5 - t4);
+    rec->cpu_ns[UMBER_SPAN_PRESENT] = present_ns;
+    rec->cpu_ns[UMBER_SPAN_WAIT] += slot_wait_ns;
+    v->base.last_slot_wait_ns = slot_wait_ns;
     return drawn;
 }
 
@@ -7206,7 +7233,7 @@ static int op_finish(umber_backend *b, umber_record *rec) {
     if (!settle(v, s)) {
         return 0;
     }
-    rec->cpu_ns[UMBER_SPAN_WAIT] = now_ns() - t0;
+    rec->cpu_ns[UMBER_SPAN_WAIT] += now_ns() - t0;
     times(v, s, rec);
     return 1;
 }

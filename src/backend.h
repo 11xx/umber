@@ -194,6 +194,7 @@ struct umber_backend {
     bool split_pipelines; /* splits flat/solid/textured/lens into separate draw ops */
     uint32_t max_render_width; /* 0 if unbounded; caps target and lens texture width */
     uint32_t max_render_height; /* 0 if unbounded; caps target and lens texture height */
+    uint64_t last_slot_wait_ns; /* ring slot fence settle wait on the most recent frame */
 };
 
 uint64_t umber_atlas_generation(umber_backend *b);

@@ -21,12 +21,20 @@ enum {
     KEPT_RECORDS = 4, /* ring of recent frame records kept for overlays */
     OVER_TEXT_BLOCK = 64 << 10,
     BATCH_NODES = 256,
+    BATCH_WORDS = BATCH_NODES / 64,
+    ELEM_HASH_CAP = 1024,
     CLEAR_SURV_LIMIT = 256,
     OCCLUDER_LIMIT = 32,
     MAX_GPU_MATERIALS = 1u << 24,
     COMPAT_LEGACY_940F6864 = 0x1Fu,
     UMBER_INST_FOLD_EMPTY = 32u,
+    UMBER_OPT_ALL_DISABLE = UMBER_OPT_NO_BATCH | UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_COALESCE |
+        UMBER_OPT_NO_MATERIAL_COMPACT,
 };
+
+_Static_assert(BATCH_NODES % 64 == 0 && BATCH_WORDS == 4, "BATCH_NODES must be 256 (4x64-bit bitset words)");
+_Static_assert(ELEM_HASH_CAP >= UMBER_MAX_ELEMENTS * 2 && (ELEM_HASH_CAP & (ELEM_HASH_CAP - 1)) == 0,
+               "ELEM_HASH_CAP must be a power of two >= 2 * UMBER_MAX_ELEMENTS");
 
 _Static_assert((UMBER_INST_FOLD_EMPTY & (UMBER_COLOUR_GLYPH | UMBER_TURNED | UMBER_INST_FORCE_FALLBACK |
                                          UMBER_INST_GLASS | UMBER_INST_GLOW | UMBER_INST_SHADOW)) == 0 &&
@@ -156,6 +164,13 @@ struct umber {
     umber_glass glass;
     uint32_t recording;
     uint32_t faults;
+    uint32_t opt_disable;
+    uint16_t elem_hash[ELEM_HASH_CAP];
+    bool elem_hash_used;
+    uint64_t measure_ns;
+    uint64_t frame_placement_ns;
+    umber_diagnostics diag[2];
+    bool diag_valid[2];
     umber_record *last; /* last unfinished visible draw's record, for umber_finish(g, NULL) */
     uint64_t last_visible_frame;
     bool last_visible_valid;
@@ -285,11 +300,21 @@ void umber_glass_mode(umber *g, umber_glass mode) {
 
 void umber_recording(umber *g, uint32_t what) {
     g->recording = what & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS |
-                           UMBER_RECORD_VIEWPORT_AREA);
+                           UMBER_RECORD_VIEWPORT_AREA | UMBER_RECORD_DIAGNOSTICS);
 }
 
 void umber_faults(umber *g, uint32_t faults) {
     g->faults = faults & (UMBER_FAULT_UNDITHERED | UMBER_FAULT_COARSE | UMBER_FAULT_ALIASED | UMBER_FAULT_UNBLURRED);
+}
+
+void umber_optimizer(umber *g, uint32_t disable_mask) {
+    if (g != NULL) {
+        g->opt_disable = disable_mask & UMBER_OPT_ALL_DISABLE;
+    }
+}
+
+uint32_t umber_optimizer_disabled(const umber *g) {
+    return g != NULL ? g->opt_disable : 0u;
 }
 
 static void overflow_free(overflow_set *s) {
@@ -444,8 +469,14 @@ bool umber_measure_checked(umber *g, const char *text, uint32_t length, float si
         (breaks == NULL && capacity != 0)) {
         return false;
     }
-    if (!umber_text_measure(g->text, text != NULL ? text : "", length, size, weight, family, wrap, breaks, capacity,
-                            out)) {
+    bool timed = (g->recording & UMBER_RECORD_DIAGNOSTICS) != 0;
+    uint64_t t0 = timed ? now_ns() : 0;
+    bool ok = umber_text_measure(g->text, text != NULL ? text : "", length, size, weight, family, wrap, breaks,
+                                 capacity, out);
+    if (timed) {
+        g->measure_ns += now_ns() - t0;
+    }
+    if (!ok) {
         snprintf(g->error, sizeof g->error, "%s", umber_text_error(g->text));
         return false;
     }
@@ -623,6 +654,33 @@ static umber_element_cost *cost_of(umber_record *r, overflow_set *ov, uint32_t e
         return NULL;
     }
     umber_element_cost *c = &r->elements[r->element_count++];
+    memset(c, 0, sizeof *c);
+    c->element = element;
+    return c;
+}
+
+static umber_element_cost *cost_of_hashed(umber_record *r, overflow_set *ov, uint16_t hash[ELEM_HASH_CAP],
+                                          bool *hash_used, uint32_t element) {
+    if (!(r->recorded & UMBER_RECORD_ELEMENTS)) {
+        return NULL;
+    }
+    uint32_t idx = overflow_hash(element) & (ELEM_HASH_CAP - 1u);
+    while (hash[idx] != 0u) {
+        umber_element_cost *c = &r->elements[hash[idx] - 1u];
+        if (c->element == element) {
+            return c;
+        }
+        idx = (idx + 1u) & (ELEM_HASH_CAP - 1u);
+    }
+    if (r->element_count == UMBER_MAX_ELEMENTS) {
+        r->flags |= UMBER_RECORD_ELEMENTS_OVERFLOW;
+        overflow_add(ov, element);
+        return NULL;
+    }
+    uint32_t row = r->element_count++;
+    hash[idx] = (uint16_t)(row + 1u);
+    *hash_used = true;
+    umber_element_cost *c = &r->elements[row];
     memset(c, 0, sizeof *c);
     c->element = element;
     return c;
@@ -1344,6 +1402,7 @@ typedef struct planned {
     uint32_t count;
     uint32_t at[UMBER_MAX_LENSES];
     uint32_t backdrop[UMBER_MAX_LENSES];
+    uint8_t bd_order[UMBER_MAX_LENSES]; /* lens indices sorted stably by (backdrop[l], l) */
     umber_take takes[UMBER_MAX_LENSES];
 } planned;
 
@@ -1454,8 +1513,13 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
     }
     float box[4] = {c->x, c->y, c->w, c->h};
     float right = 0;
+    bool diag_place = (r->recorded & UMBER_RECORD_DIAGNOSTICS) != 0;
+    uint64_t tp0 = diag_place ? now_ns() : 0;
     int n = umber_text_place(g->text, c->text, c->length, c->p[0], (int)weight, c->ref, box, c->p[2] != 0, &g->placed,
                              &g->placed_capacity, &right);
+    if (diag_place) {
+        g->frame_placement_ns += now_ns() - tp0;
+    }
     if (n < 0) {
         const char *error = umber_text_error(g->text);
         if (error != NULL) {
@@ -1507,11 +1571,19 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
 }
 
 static uint32_t find_planned_take(const planned *lenses, uint32_t k) {
-    uint32_t l = 0;
-    while (lenses != NULL && l < lenses->count && lenses->at[l] != k) {
-        l++;
+    if (lenses == NULL) {
+        return 0;
     }
-    return lenses != NULL ? l : 0;
+    uint32_t lo = 0, hi = lenses->count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (lenses->at[mid] < k) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < lenses->count && lenses->at[lo] == k ? lo : lenses->count;
 }
 
 static bool glass_unavailable(const umber *g, bool copy_only) {
@@ -2284,13 +2356,22 @@ static void plan_frame_lenses(umber *g, const umber_frame *frame, umber_record *
             }
         }
     }
+    for (uint32_t i = 0; i < lenses->count; i++) {
+        uint32_t bd = lenses->backdrop[i];
+        uint32_t pos = i;
+        while (pos > 0 && lenses->backdrop[lenses->bd_order[pos - 1]] > bd) {
+            lenses->bd_order[pos] = lenses->bd_order[pos - 1];
+            pos--;
+        }
+        lenses->bd_order[pos] = (uint8_t)i;
+    }
     r->lenses = lenses->count;
 }
 
 static intake_status intake_frame_commands(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov,
                                            const planned *lenses, bool split, uint32_t *first, umber_pipeline *pipe,
                                            int tw, int th, bool defer_fold, clear_fold *cf) {
-    uint64_t taken = 0;
+    uint32_t bd_cur = 0;
     uint32_t skip = 0;
     frame_turns turns_state = {0};
     bool folded = false;
@@ -2298,10 +2379,8 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
     umber_element_cost *timing = NULL;
     uint64_t since = timed ? now_ns() : 0;
     for (uint32_t k = 0; k <= frame->count; k++) {
-        for (uint32_t l = 0; l < lenses->count; l++) {
-            if (lenses->backdrop[l] != k || (taken & (1ull << l))) {
-                continue;
-            }
+        while (bd_cur < lenses->count && lenses->backdrop[lenses->bd_order[bd_cur]] == k) {
+            uint32_t l = lenses->bd_order[bd_cur++];
             if (!end_draw_to(g, first, g->instance_count, *pipe)) {
                 return starved(g, "passes");
             }
@@ -2310,7 +2389,6 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
                 return starved(g, "passes");
             }
             *o = (umber_op){.kind = UMBER_OP_TAKE, .take = lenses->takes[l]};
-            taken |= 1ull << l;
         }
         if (k == frame->count) {
             break;
@@ -2319,7 +2397,7 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
         if (k < skip) {
             continue;
         }
-        umber_element_cost *ec = cost_of(r, ov, c->element);
+        umber_element_cost *ec = cost_of_hashed(r, ov, g->elem_hash, &g->elem_hash_used, c->element);
         if (timed && ec != timing) {
             uint64_t t = now_ns();
             if (timing != NULL) {
@@ -2898,8 +2976,10 @@ static bool same_shadow_group(const umber_instance *a, const umber_instance *b) 
            a->box[1] == b->box[1] && a->box[2] == b->box[2] && a->box[3] == b->box[3];
 }
 
-static uint32_t build_batch_nodes(const umber *g, bool split, uint32_t start, uint32_t end, batch_node *nodes) {
+static uint32_t build_batch_nodes(const umber *g, bool split, uint32_t start, uint32_t end, batch_node *nodes,
+                                  uint32_t *switches_out) {
     uint32_t count = 0;
+    uint32_t switches = 0;
     uint32_t i = start;
     while (i < end && count < BATCH_NODES) {
         const umber_instance *in = &g->opt_instances[i];
@@ -2923,9 +3003,13 @@ static uint32_t build_batch_nodes(const umber *g, bool split, uint32_t start, ui
             nd.count++;
             j++;
         }
+        if (count > 0 && nodes[count - 1].pipe != p) {
+            switches++;
+        }
         nodes[count++] = nd;
         i = j;
     }
+    *switches_out = switches;
     return count;
 }
 
@@ -2955,53 +3039,132 @@ static bool ensure_batch_tmp(umber *g, uint32_t need) {
     return true;
 }
 
-static bool batch_chunk(umber *g, const batch_node *nodes, uint32_t n, uint32_t chunk_first, uint32_t chunk_end) {
-    uint16_t blockers[BATCH_NODES] = {0};
+static bool build_batch_edges(const batch_node *nodes, uint32_t n, uint32_t words,
+                              uint64_t edges[BATCH_NODES][BATCH_WORDS], uint16_t blockers[BATCH_NODES]) {
+    float x0[BATCH_NODES], y0[BATCH_NODES], x1[BATCH_NODES], y1[BATCH_NODES];
+    float bx0[BATCH_WORDS], by0[BATCH_WORDS], bx1[BATCH_WORDS], by1[BATCH_WORDS];
+    for (uint32_t w = 0; w < words; w++) {
+        bx0[w] = INFINITY;
+        by0[w] = INFINITY;
+        bx1[w] = -INFINITY;
+        by1[w] = -INFINITY;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const float *b = nodes[i].bbox;
+        x0[i] = b[0];
+        y0[i] = b[1];
+        x1[i] = b[2];
+        y1[i] = b[3];
+        uint32_t w = i >> 6;
+        bx0[w] = fminf(bx0[w], b[0]);
+        by0[w] = fminf(by0[w], b[1]);
+        bx1[w] = fmaxf(bx1[w], b[2]);
+        by1[w] = fmaxf(by1[w], b[3]);
+    }
+    bool any_edge = false;
+    for (uint32_t i = 0; i + 1u < n; i++) {
+        float ax0 = x0[i], ay0 = y0[i], ax1 = x1[i], ay1 = y1[i];
+        uint32_t w0 = (i + 1u) >> 6;
+        for (uint32_t w = w0; w < words; w++) {
+            if (!(ax0 < bx1[w] && bx0[w] < ax1 && ay0 < by1[w] && by0[w] < ay1)) {
+                edges[i][w] = 0u;
+                continue;
+            }
+            uint32_t j_lo = w == w0 ? i + 1u : (w << 6);
+            uint32_t j_hi = (w + 1u) << 6;
+            if (j_hi > n) {
+                j_hi = n;
+            }
+            uint64_t mask = 0u;
+            for (uint32_t j = j_lo; j < j_hi; j++) {
+                uint32_t ov = (uint32_t)((ax0 < x1[j]) & (x0[j] < ax1) & (ay0 < y1[j]) & (y0[j] < ay1));
+                mask |= (uint64_t)ov << (j & 63u);
+                blockers[j] += (uint16_t)ov;
+            }
+            edges[i][w] = mask;
+            any_edge |= mask != 0u;
+        }
+    }
+    return any_edge;
+}
+
+static umber_pipeline pick_ready_pipe(uint16_t ready[UMBER_PIPE_COUNT][BATCH_NODES],
+                                      const uint16_t ready_head[UMBER_PIPE_COUNT],
+                                      const uint16_t ready_tail[UMBER_PIPE_COUNT], uint32_t n, umber_pipeline cur) {
+    uint32_t best_cnt = 0u;
+    uint32_t best_idx = n;
+    for (int p = 0; p < UMBER_PIPE_COUNT; p++) {
+        uint32_t cnt = (uint32_t)(ready_tail[p] - ready_head[p]);
+        if (cnt > best_cnt || (cnt == best_cnt && cnt > 0u && ready[p][ready_head[p]] < best_idx)) {
+            best_cnt = cnt;
+            best_idx = ready[p][ready_head[p]];
+            cur = (umber_pipeline)p;
+        }
+    }
+    return cur;
+}
+
+static uint32_t schedule_batch_nodes(const batch_node *nodes, uint32_t n, uint32_t words,
+                                     const uint64_t edges[BATCH_NODES][BATCH_WORDS], uint16_t blockers[BATCH_NODES],
+                                     bool any_edge, uint16_t order[BATCH_NODES]) {
     uint16_t ready[UMBER_PIPE_COUNT][BATCH_NODES];
     uint16_t ready_head[UMBER_PIPE_COUNT] = {0};
     uint16_t ready_tail[UMBER_PIPE_COUNT] = {0};
-    uint16_t order[BATCH_NODES];
     for (uint32_t i = 0; i < n; i++) {
-        const float *bi = nodes[i].bbox;
-        for (uint32_t j = i + 1; j < n; j++) {
-            if (quads_overlap(bi, nodes[j].bbox)) {
-                blockers[j]++;
-            }
-        }
-        if (blockers[i] == 0) {
+        if (blockers[i] == 0u) {
             umber_pipeline p = nodes[i].pipe;
             ready[p][ready_tail[p]++] = (uint16_t)i;
         }
     }
     umber_pipeline cur = nodes[0].pipe;
-    bool moved = false;
-    for (uint32_t step = 0; step < n; step++) {
-        if (ready_head[cur] == ready_tail[cur]) {
-            uint32_t best_cnt = 0;
-            uint32_t best_idx = n;
-            for (int p = 0; p < UMBER_PIPE_COUNT; p++) {
-                uint32_t cnt = (uint32_t)(ready_tail[p] - ready_head[p]);
-                if (cnt > best_cnt || (cnt == best_cnt && cnt > 0 && ready[p][ready_head[p]] < best_idx)) {
-                    best_cnt = cnt;
-                    best_idx = ready[p][ready_head[p]];
-                    cur = (umber_pipeline)p;
-                }
+    uint32_t moved = 0u;
+    if (!any_edge) {
+        uint32_t step = 0u;
+        while (step < n) {
+            if (ready_head[cur] == ready_tail[cur]) {
+                cur = pick_ready_pipe(ready, ready_head, ready_tail, n, cur);
             }
+            while (ready_head[cur] < ready_tail[cur]) {
+                uint32_t pick = ready[cur][ready_head[cur]++];
+                order[step] = (uint16_t)pick;
+                moved |= pick ^ step;
+                step++;
+            }
+        }
+        return moved;
+    }
+    for (uint32_t step = 0u; step < n; step++) {
+        if (ready_head[cur] == ready_tail[cur]) {
+            cur = pick_ready_pipe(ready, ready_head, ready_tail, n, cur);
         }
         uint32_t pick = ready[cur][ready_head[cur]++];
         order[step] = (uint16_t)pick;
-        moved |= pick != step;
-        const float *bp = nodes[pick].bbox;
-        for (uint32_t j = pick + 1; j < n; j++) {
-            if (blockers[j] > 0 && quads_overlap(bp, nodes[j].bbox)) {
-                if (--blockers[j] == 0) {
-                    umber_pipeline p = nodes[j].pipe;
-                    ready[p][ready_tail[p]++] = (uint16_t)j;
+        moved |= pick ^ step;
+        if (pick + 1u < n) {
+            for (uint32_t w = (pick + 1u) >> 6; w < words; w++) {
+                uint64_t mask = edges[pick][w];
+                while (mask != 0u) {
+                    uint32_t bit = umber_base_ctz64(mask);
+                    mask &= mask - 1u;
+                    uint32_t j = (w << 6) | bit;
+                    if (--blockers[j] == 0u) {
+                        umber_pipeline p = nodes[j].pipe;
+                        ready[p][ready_tail[p]++] = (uint16_t)j;
+                    }
                 }
             }
         }
     }
-    if (!moved) {
+    return moved;
+}
+
+static bool batch_chunk(umber *g, const batch_node *nodes, uint32_t n, uint32_t chunk_first, uint32_t chunk_end) {
+    uint16_t blockers[BATCH_NODES] = {0};
+    uint64_t edges[BATCH_NODES][BATCH_WORDS];
+    uint16_t order[BATCH_NODES];
+    uint32_t words = (n + 63u) >> 6;
+    bool any_edge = build_batch_edges(nodes, n, words, edges, blockers);
+    if (schedule_batch_nodes(nodes, n, words, edges, blockers, any_edge, order) == 0u) {
         return true;
     }
     uint32_t total = chunk_end - chunk_first;
@@ -3039,9 +3202,10 @@ static bool batch_stretch_instances(umber *g, bool split, uint32_t start, uint32
     batch_node nodes[BATCH_NODES];
     uint32_t pos = start;
     while (pos < end) {
-        uint32_t n = build_batch_nodes(g, split, pos, end, nodes);
+        uint32_t chunk_switches = 0;
+        uint32_t n = build_batch_nodes(g, split, pos, end, nodes, &chunk_switches);
         uint32_t chunk_end = nodes[n - 1].first + nodes[n - 1].count;
-        if (n >= 3 && !batch_chunk(g, nodes, n, pos, chunk_end)) {
+        if (n >= 3 && chunk_switches >= 2 && !batch_chunk(g, nodes, n, pos, chunk_end)) {
             return false;
         }
         pos = chunk_end;
@@ -3049,11 +3213,20 @@ static bool batch_stretch_instances(umber *g, bool split, uint32_t start, uint32
     return true;
 }
 
-static bool optimize_stretch(umber *g, bool split, const clear_fold *cf, uint32_t s_begin, uint32_t s_end,
-                             bool first_stretch, uint32_t *out_count, uint32_t *out_op_count) {
-    if (s_begin == s_end) {
-        return true;
-    }
+typedef struct intake_diag {
+    uint64_t placement_ns;
+    uint64_t lens_plan_ns;
+    uint64_t coalesce_ns;
+    uint64_t occlusion_ns;
+    uint64_t batch_ns;
+    uint64_t material_compact_ns;
+    uint64_t opt_total_ns;
+    uint32_t instances_before_optimization;
+    uint32_t instances_after_optimization;
+} intake_diag;
+
+static bool occlude_stretch(umber *g, const clear_fold *cf, uint32_t s_begin, uint32_t s_end, bool first_stretch,
+                            uint32_t *out_count) {
     if (first_stretch && !mark_clear_fills(g, s_begin, s_end, cf)) {
         return false;
     }
@@ -3101,9 +3274,41 @@ static bool optimize_stretch(umber *g, bool split, const clear_fold *cf, uint32_
         g->opt_kinds[hi] = tk;
         lo++;
     }
-    uint32_t batch_start = (first_stretch && cf->defer && stretch_start == 0) ? 1u : stretch_start;
-    if (!batch_stretch_instances(g, split, batch_start, *out_count)) {
-        return false;
+    return true;
+}
+
+static bool optimize_stretch(umber *g, bool split, const clear_fold *cf, uint32_t s_begin, uint32_t s_end,
+                             bool first_stretch, uint32_t *out_count, uint32_t *out_op_count, intake_diag *diag) {
+    if (s_begin == s_end) {
+        return true;
+    }
+    uint32_t stretch_start = *out_count;
+    bool do_occ = (g->opt_disable & UMBER_OPT_NO_OCCLUSION) == 0;
+    bool do_batch = (g->opt_disable & UMBER_OPT_NO_BATCH) == 0;
+    uint64_t t0 = do_occ ? now_ns() : 0;
+    if (do_occ) {
+        if (!occlude_stretch(g, cf, s_begin, s_end, first_stretch, out_count)) {
+            return false;
+        }
+        if (diag != NULL) {
+            diag->occlusion_ns += now_ns() - t0;
+        }
+    } else {
+        for (uint32_t idx = s_begin; idx < s_end; idx++) {
+            if (!push_opt_instance(g, out_count, &g->instances[idx], g->inst_kinds[idx])) {
+                return false;
+            }
+        }
+    }
+    if (do_batch) {
+        uint64_t tb0 = now_ns();
+        uint32_t batch_start = (first_stretch && cf->defer && stretch_start == 0) ? 1u : stretch_start;
+        if (!batch_stretch_instances(g, split, batch_start, *out_count)) {
+            return false;
+        }
+        if (diag != NULL) {
+            diag->batch_ns += now_ns() - tb0;
+        }
     }
     return emit_opt_range_ops(g, out_op_count, split, stretch_start, *out_count);
 }
@@ -3149,8 +3354,9 @@ static void coalesce_lens_takes(umber *g) {
     }
 }
 
-static bool optimize_own_instances(umber *g, bool split, const clear_fold *cf) {
-    if (g->instance_count == 0) {
+static bool optimize_own_instances(umber *g, bool split, const clear_fold *cf, intake_diag *diag) {
+    if (g->instance_count == 0 || (g->opt_disable & (UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_BATCH)) ==
+                                      (UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_BATCH)) {
         return true;
     }
     uint32_t out_count = 0;
@@ -3189,7 +3395,7 @@ static bool optimize_own_instances(umber *g, bool split, const clear_fold *cf) {
             s_end = g->ops[i].first + g->ops[i].count;
             i++;
         }
-        if (!optimize_stretch(g, split, cf, s_begin, s_end, first_stretch, &out_count, &out_op_count)) {
+        if (!optimize_stretch(g, split, cf, s_begin, s_end, first_stretch, &out_count, &out_op_count, diag)) {
             return false;
         }
         first_stretch = false;
@@ -3214,14 +3420,18 @@ static bool optimize_own_instances(umber *g, bool split, const clear_fold *cf) {
     return true;
 }
 
-static umber_element_cost *find_element_cost(umber_record *r, uint32_t element, umber_element_cost *hint) {
+static umber_element_cost *find_element_cost(umber_record *r, const uint16_t hash[ELEM_HASH_CAP], uint32_t element,
+                                             umber_element_cost *hint) {
     if (hint != NULL && hint->element == element) {
         return hint;
     }
-    for (uint32_t i = 0; i < r->element_count; i++) {
-        if (r->elements[i].element == element) {
-            return &r->elements[i];
+    uint32_t idx = overflow_hash(element) & (ELEM_HASH_CAP - 1u);
+    while (hash[idx] != 0u) {
+        umber_element_cost *c = &r->elements[hash[idx] - 1u];
+        if (c->element == element) {
+            return c;
         }
+        idx = (idx + 1u) & (ELEM_HASH_CAP - 1u);
     }
     return NULL;
 }
@@ -3255,7 +3465,7 @@ static void tally_own_record(const umber *g, umber_record *r, clear_fold *cf, in
             }
         }
         if (elems) {
-            umber_element_cost *ec = find_element_cost(r, in->meta[2], hint);
+            umber_element_cost *ec = find_element_cost(r, g->elem_hash, in->meta[2], hint);
             if (ec != NULL) {
                 hint = ec;
                 ec->instances++;
@@ -3271,13 +3481,46 @@ static void tally_own_record(const umber *g, umber_record *r, clear_fold *cf, in
     }
 }
 
-static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
-                            bool split, int tw, int th, bool defer_fold, clear_fold *cf, uint32_t *own_instances_out) {
+static intake_status run_frame_optimizers(umber *g, bool split, const clear_fold *cf, intake_diag *diag) {
+    uint64_t t_opt0 = now_ns();
+    if ((g->opt_disable & UMBER_OPT_NO_COALESCE) == 0) {
+        coalesce_lens_takes(g);
+    }
+    uint64_t t_opt1 = now_ns();
+    if (diag != NULL) {
+        if ((g->opt_disable & UMBER_OPT_NO_COALESCE) == 0) {
+            diag->coalesce_ns += t_opt1 - t_opt0;
+        }
+        diag->instances_before_optimization = g->instance_count;
+    }
+    if (!optimize_own_instances(g, split, cf, diag)) {
+        return starved(g, "instances");
+    }
+    uint64_t t_opt2 = now_ns();
+    if ((g->opt_disable & UMBER_OPT_NO_MATERIAL_COMPACT) == 0 && !compact_used_materials(g)) {
+        return starved(g, "materials");
+    }
+    uint64_t t_opt3 = now_ns();
+    if (diag != NULL) {
+        if ((g->opt_disable & UMBER_OPT_NO_MATERIAL_COMPACT) == 0) {
+            diag->material_compact_ns += t_opt3 - t_opt2;
+        }
+        diag->opt_total_ns += t_opt3 - t_opt0;
+        diag->instances_after_optimization = g->instance_count;
+    }
+    return INTAKE_DONE;
+}
+
+static void reset_intake_state(umber *g, umber_record *r, overflow_set *ov, frame_overlay *over) {
     g->instance_count = 0;
     g->op_count = 0;
     g->material_count = 0;
     g->has_materials = false;
     mat_map_reset(g);
+    if (g->elem_hash_used) {
+        memset(g->elem_hash, 0, sizeof g->elem_hash);
+        g->elem_hash_used = false;
+    }
     r->instances = 0;
     r->viewport_width = 0;
     r->viewport_height = 0;
@@ -3304,12 +3547,23 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     if (over != NULL) {
         over->intake_ns = 0;
     }
+}
+
+static intake_status intake(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
+                            bool split, int tw, int th, bool defer_fold, clear_fold *cf, uint32_t *own_instances_out,
+                            intake_diag *diag) {
+    reset_intake_state(g, r, ov, over);
     *cf = (clear_fold){.clear_rgba = frame->clear};
     if (!validate_frame_materials(g, frame)) {
         return INTAKE_FAILED;
     }
+    uint64_t t_lp0 = now_ns();
     planned lenses = {0};
     plan_frame_lenses(g, frame, r, &lenses);
+    uint64_t t_lp1 = now_ns();
+    if (diag != NULL) {
+        diag->lens_plan_ns += t_lp1 - t_lp0;
+    }
     uint32_t first = 0;
     umber_pipeline pipe = UMBER_PIPE_FLAT;
     intake_status status =
@@ -3320,12 +3574,9 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
     if (!end_draw_to(g, &first, g->instance_count, pipe)) {
         return starved(g, "passes");
     }
-    coalesce_lens_takes(g);
-    if (!optimize_own_instances(g, split, cf)) {
-        return starved(g, "instances");
-    }
-    if (!compact_used_materials(g)) {
-        return starved(g, "materials");
+    status = run_frame_optimizers(g, split, cf, diag);
+    if (status != INTAKE_DONE) {
+        return status;
     }
     tally_own_record(g, r, cf, tw, th);
     if (own_instances_out != NULL) {
@@ -3351,13 +3602,17 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
 
 static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
                         bool reset_text_counters, bool split, int tw, int th, bool defer_fold, clear_fold *cf,
-                        uint32_t *own_instances_out) {
+                        uint32_t *own_instances_out, intake_diag *diag) {
+    g->frame_placement_ns = 0;
     umber_text_begin(g->text, reset_text_counters);
     intake_status taken;
     do {
-        taken = intake(g, frame, r, ov, over, split, tw, th, defer_fold, cf, own_instances_out);
+        taken = intake(g, frame, r, ov, over, split, tw, th, defer_fold, cf, own_instances_out, diag);
     } while (taken == INTAKE_FAILED && umber_text_retry(g->text));
     umber_text_end(g->text);
+    if (diag != NULL) {
+        diag->placement_ns += g->frame_placement_ns;
+    }
     return taken == INTAKE_DONE;
 }
 
@@ -3435,6 +3690,8 @@ typedef struct live_plan_state {
     int tallied_vp_w;
     int tallied_vp_h;
     clear_fold cf;
+    intake_diag diag;
+    uint64_t atlas_dirty_texels;
     bool replan_failed;
 } live_plan_state;
 
@@ -3453,8 +3710,9 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
     st->own_instances = 0;
     st->tallied_vp_w = 0;
     st->tallied_vp_h = 0;
+    intake_diag pass_diag = {0};
     if (!intake_whole(g, st->frame, st->r, ov, st->over, first_attempt, split, st->tw, st->th,
-                      st->target->dynamic_extent, &st->cf, &st->own_instances)) {
+                      st->target->dynamic_extent, &st->cf, &st->own_instances, &pass_diag)) {
         return false;
     }
     if ((st->r->recorded & UMBER_RECORD_VIEWPORT_AREA) != 0 && st->tw > 0 && st->th > 0) {
@@ -3468,8 +3726,25 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
     uint64_t t2 = now_ns();
     uint64_t intake_ns = t1 - t0;
     uint64_t overlay_ns = st->over != NULL ? st->over->intake_ns : 0;
-    st->r->cpu_ns[UMBER_SPAN_INTAKE] += intake_ns > overlay_ns ? intake_ns - overlay_ns : 0;
-    st->r->cpu_ns[UMBER_SPAN_BATCH] += t2 - t1;
+    uint64_t own_total = intake_ns > overlay_ns ? intake_ns - overlay_ns : 0;
+    uint64_t batch_in_intake = pass_diag.lens_plan_ns + pass_diag.opt_total_ns;
+    if (batch_in_intake > own_total) {
+        batch_in_intake = own_total;
+    }
+    st->r->cpu_ns[UMBER_SPAN_INTAKE] += own_total - batch_in_intake;
+    st->r->cpu_ns[UMBER_SPAN_BATCH] += batch_in_intake + (t2 - t1);
+    st->diag.placement_ns += pass_diag.placement_ns;
+    st->diag.lens_plan_ns += pass_diag.lens_plan_ns;
+    st->diag.coalesce_ns += pass_diag.coalesce_ns;
+    st->diag.occlusion_ns += pass_diag.occlusion_ns;
+    st->diag.batch_ns += pass_diag.batch_ns;
+    st->diag.material_compact_ns += pass_diag.material_compact_ns;
+    st->diag.opt_total_ns += pass_diag.opt_total_ns;
+    st->diag.instances_before_optimization = pass_diag.instances_before_optimization;
+    st->diag.instances_after_optimization = pass_diag.instances_after_optimization;
+    st->atlas_dirty_texels = (out->atlas_dirty[2] > 0 && out->atlas_dirty[3] > 0)
+                                 ? (uint64_t)out->atlas_dirty[2] * (uint64_t)out->atlas_dirty[3]
+                                 : 0u;
     if (st->over != NULL && first_attempt) {
         st->over->waited_ns = overlay_before_frame(g, st->target, &st->over->polled_ns);
     }
@@ -3529,7 +3804,7 @@ static void finalize_viewport_record(const umber *g, umber_record *r, const umbe
 }
 
 static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *frame, umber_record *r,
-                             frame_overlay *over, bool preparing, int tw, int th) {
+                             frame_overlay *over, bool preparing, int tw, int th, umber_diagnostics *diag_out) {
     live_plan_state st = {
         .g = g,
         .target = target,
@@ -3551,6 +3826,7 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
         target->folded_clear = false;
         target->submitted_width = 0;
         target->submitted_height = 0;
+        g->backend->last_slot_wait_ns = 0;
         int drawn = g->backend->ops->frame(g->backend, target, &plan, r);
         if (st.replan_failed) {
             const char *backend_err = g->backend->ops->error(g->backend);
@@ -3563,6 +3839,9 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
             bool folded = st.cf.defer && umber_frame_submitted(drawn) && target->folded_clear;
             if (folded) {
                 omit_folded_fill(r, &st.cf);
+                if (st.diag.instances_after_optimization > 0) {
+                    st.diag.instances_after_optimization--;
+                }
             }
             finalize_viewport_record(g, r, target, &st, drawn, folded);
             if (!target->background) {
@@ -3572,6 +3851,21 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
                 }
                 r->image_bytes = g->image_bytes;
                 g->image_bytes = 0;
+            }
+            if (diag_out != NULL) {
+                *diag_out = (umber_diagnostics){
+                    .frame = r->frame,
+                    .placement_ns = st.diag.placement_ns,
+                    .lens_plan_ns = st.diag.lens_plan_ns,
+                    .coalesce_ns = st.diag.coalesce_ns,
+                    .occlusion_ns = st.diag.occlusion_ns,
+                    .batch_ns = st.diag.batch_ns,
+                    .material_compact_ns = st.diag.material_compact_ns,
+                    .slot_wait_ns = g->backend->last_slot_wait_ns,
+                    .atlas_dirty_texels = st.atlas_dirty_texels,
+                    .instances_before_optimization = st.diag.instances_before_optimization,
+                    .instances_after_optimization = st.diag.instances_after_optimization,
+                };
             }
             if (drawn == 0) {
                 snprintf(g->error, sizeof g->error, "%s", g->backend->ops->error(g->backend));
@@ -3618,14 +3912,26 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
         over = &overlay_state;
         over->polled_ns = now_ns() - p0;
     }
-    int drawn = submit_frame_plan(g, target, frame, r, over, preparing, preparing ? 0 : tw, preparing ? 0 : th);
+    umber_diagnostics frame_diag = {0};
+    int drawn =
+        submit_frame_plan(g, target, frame, r, over, preparing, preparing ? 0 : tw, preparing ? 0 : th, &frame_diag);
     if (!drawn) {
         return 0;
     }
     if (drawn == UMBER_FRAME_SKIPPED) {
         r->flags |= UMBER_RECORD_SKIPPED;
     }
-    r->cpu_ns[UMBER_SPAN_PRESENT] += overlay_state.waited_ns;
+    r->cpu_ns[UMBER_SPAN_WAIT] += overlay_state.waited_ns;
+    if (!preparing) {
+        int lane = background ? 1 : 0;
+        frame_diag.slot_wait_ns += overlay_state.waited_ns;
+        if (!background) {
+            frame_diag.measure_ns = g->measure_ns;
+            g->measure_ns = 0;
+        }
+        g->diag[lane] = frame_diag;
+        g->diag_valid[lane] = true;
+    }
     if (!preparing && umber_frame_submitted(drawn)) {
         int lane = background ? 1 : 0;
         overflow_set prev = g->overflow[lane];
@@ -3667,7 +3973,7 @@ int umber_prepare(umber *g, const umber_frame *frame) {
     }
     if (g->backend == NULL || g->backend->ops->prepare == NULL) {
         clear_fold cf = {0};
-        int made = intake_whole(g, frame, scratch, NULL, NULL, true, false, 0, 0, false, &cf, NULL);
+        int made = intake_whole(g, frame, scratch, NULL, NULL, true, false, 0, 0, false, &cf, NULL, NULL);
         umber_text_take(g->text, scratch);
         g->instance_count = 0;
         g->op_count = 0;
@@ -3805,6 +4111,32 @@ int umber_overflow_elements(const umber *g, const umber_record *record, const ui
         *count = s->count;
     }
     return s->incomplete ? 0 : 1;
+}
+
+int umber_frame_diagnostics(const umber *g, const umber_record *record, umber_diagnostics *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+    }
+    if (g == NULL || out == NULL) {
+        return 0;
+    }
+    if (record == NULL) {
+        if (g->last_visible_valid && g->diag_valid[0] && g->diag[0].frame == g->last_visible_frame) {
+            *out = g->diag[0];
+            return 1;
+        }
+        return 0;
+    }
+    if (record->core_id != g->id) {
+        return 0;
+    }
+    for (int lane = 0; lane < 2; lane++) {
+        if (g->diag_valid[lane] && g->diag[lane].frame == record->frame) {
+            *out = g->diag[lane];
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void overlay_free(overlay *o) {
