@@ -54,25 +54,25 @@ enum {
 
 /* Packed GPU material row (12 float4/uint4 rows = 192 bytes; matches GpuMaterial in shapes.slang). */
 typedef struct umber_gpu_material {
-    float base_colour[4];
-    float emission[4]; /* rgb + linear strength */
+    float base_colour[4]; /* linear rgb when shaded/transmissive, sRGB when unshaded opaque; straight a */
+    float emission[4]; /* linear emission rgb * strength; w = strength */
     float absorption_glow[4]; /* absorption rgb + emission_glow */
-    float tint[4];
+    float tint[4]; /* premultiplied linear/sRGB tint (straight for legacy compat) + tint alpha */
     float rim_light_colour[4];
     float rim_light_colour2[4];
-    float fallback_tail[4]; /* fallback_colour rgb + rim_light_tail */
-    float surface[4]; /* metallic, roughness, transmission, ior */
-    float optics[4]; /* frost, refraction, rim_band, rim_curve */
+    float fallback_tail[4]; /* linear fallback rgb when shaded fallback, sRGB otherwise; w = rim_light_tail */
+    float surface[4]; /* metallic, inv_2soft, transmission, ior */
+    float optics[4]; /* f0_d (normal-incidence dielectric Fresnel), refraction, rim_band, rim_curve */
     float grade[4]; /* edge_gain, rim_scatter, vivid, studio_gain */
     float depth_rim[4]; /* elevation, bulge, rim_light_width, rim_light_angle */
-    uint32_t meta[4]; /* flags, compat_flags, reserved0, reserved1 */
+    uint32_t meta[4]; /* flags, compat_flags, dome_rb bits, inv_rough_norm bits */
 } umber_gpu_material;
 
 _Static_assert(sizeof(umber_gpu_material) == 192, "umber_gpu_material must match shaders/shapes.slang GpuMaterial");
 
 typedef struct umber_gpu_studio_light {
-    float dir_hx[4]; /* dir.xyz, half_angle_x */
-    float right_hy[4]; /* right.xyz, half_angle_y */
+    float dir_hx[4]; /* dir.xyz, half_angle_x trig (+sin if <= pi/4, else -cos) */
+    float right_hy[4]; /* ldexp-scaled right.xyz, half_angle_y trig (+sin if <= pi/4, else -cos) */
     float radiance[4]; /* radiance.rgb, lights[0].radiance[3] holds shadow_alpha */
 } umber_gpu_studio_light;
 
@@ -82,7 +82,7 @@ typedef struct umber_gpu_studio {
     float ambient_zenith[4]; /* rgb, shadow_dir[0] */
     float ambient_horizon[4]; /* rgb, shadow_dir[1] */
     float ambient_nadir[4]; /* rgb, shadow_blur_scale */
-    uint32_t meta[4]; /* light_count, reserved0, reserved1, reserved2 */
+    uint32_t meta[4]; /* light_count, precomputed diffuse_env.rgb float bits */
 } umber_gpu_studio;
 
 _Static_assert(sizeof(umber_gpu_studio) == 256, "umber_gpu_studio must match shaders/shapes.slang GpuStudio");

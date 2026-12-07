@@ -7579,6 +7579,297 @@ static void test_turned_glass_reference(void) {
     umber_backend_close(b);
 }
 
+static void test_material_prepared_and_early_out_parity(void) {
+    enum { W = 112, H = 96 };
+    const size_t bytes = (size_t)W * H * 4;
+    uint8_t *bg_px = malloc(bytes);
+    uint8_t *gpu_px = malloc(bytes);
+    uint8_t *ref_px = malloc(bytes);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(bg_px && gpu_px && ref_px && rec);
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1,
+                                 .cpu = test_profile == NATIVE,
+                                 .cpu_lenses = true,
+                                 .get_instance_proc_addr = test_vk_proc,
+                                 .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+    umber_command bg_cmds[2] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(24, 34, 52, 255)},
+        {.kind = UMBER_FILL, .element = 2, .x = 40, .y = 0, .w = 40, .h = H, .colour = RGBA(190, 95, 55, 255)},
+    };
+    umber_frame bg_fr = {.commands = bg_cmds, .count = 2};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &bg_fr, rec) && umber_finish(g, rec) && umber_target_read(t, bg_px, bytes));
+
+    /* Studio spans half-angles <= pi/4, == pi/4, > pi/4, and > 0.49*pi clamp with non-unit dir. */
+    umber_studio st = {0};
+    st.light_count = 3;
+    st.lights[0] = (umber_material_light){
+        .dir = {-0.4f, -0.3f, 1.8f}, .half_angle_x = 0.22f, .half_angle_y = 1.28f, .radiance = {1.1f, 0.95f, 0.85f}};
+    st.lights[1] = (umber_material_light){
+        .dir = {0.5f, 0.35f, 0.7f}, .half_angle_x = 1.45f, .half_angle_y = 0.18f, .radiance = {0.6f, 0.8f, 1.15f}};
+    st.lights[2] = (umber_material_light){
+        .dir = {0.0f, 0.2f, 0.95f}, .half_angle_x = 2.2f, .half_angle_y = 0.785398f, .radiance = {0.4f, 0.5f, 0.45f}};
+    st.ambient_zenith[0] = 0.20f;
+    st.ambient_zenith[1] = 0.24f;
+    st.ambient_zenith[2] = 0.32f;
+    st.ambient_horizon[0] = 0.14f;
+    st.ambient_horizon[1] = 0.16f;
+    st.ambient_horizon[2] = 0.20f;
+    st.ambient_nadir[0] = 0.08f;
+    st.ambient_nadir[1] = 0.10f;
+    st.ambient_nadir[2] = 0.14f;
+    st.shadow_dir[0] = 0.45f;
+    st.shadow_dir[1] = 0.65f;
+    st.shadow_blur_scale = 0.5f;
+    st.shadow_alpha = 0.45f;
+    umber_ref_studio rs = to_ref_studio(&st);
+
+    /* A1. Turned rounded folded opaque with high IOR/emission, elevation shadow, and rim light. */
+    umber_material om = umber_default_material();
+    om.base_colour[0] = 0.30f;
+    om.base_colour[1] = 0.52f;
+    om.base_colour[2] = 0.74f;
+    om.base_colour[3] = 0.92f;
+    om.metallic = 0.35f;
+    om.roughness = 0.28f;
+    om.ior = 3.2f;
+    om.rim_band = 6.0f;
+    om.rim_curve = 0.5f;
+    om.bulge = 0.25f;
+    om.emission[0] = 0.95f;
+    om.emission[1] = 0.42f;
+    om.emission[2] = 0.18f;
+    om.emission[3] = 1.6f;
+    om.elevation = 6.0f;
+    om.rim_light_width = 2.5f;
+    om.rim_light_colour[0] = 1.0f;
+    om.rim_light_colour[1] = 0.95f;
+    om.rim_light_colour[2] = 0.85f;
+    om.rim_light_colour[3] = 0.7f;
+    om.rim_light_colour2[0] = 0.6f;
+    om.rim_light_colour2[1] = 0.8f;
+    om.rim_light_colour2[2] = 1.0f;
+    om.rim_light_colour2[3] = 0.5f;
+    umber_material_placement opl = umber_default_placement(0);
+    opl.fold = 48.0f;
+    opl.waist = 7.0f;
+    opl.span = 14.0f;
+    umber_command ocmds[4] = {
+        bg_cmds[0],
+        bg_cmds[1],
+        {.kind = UMBER_TURN, .element = 3, .x = 56, .y = 48, .p = {23.0f}, .ref = 1},
+        {.kind = UMBER_MATERIAL,
+         .element = 4,
+         .x = 28,
+         .y = 24,
+         .w = 56,
+         .h = 48,
+         .radii = {10, 4, 12, 6},
+         .ref = 0},
+    };
+    umber_frame ofr = {.commands = ocmds,
+                       .count = 4,
+                       .materials = &om,
+                       .material_count = 1,
+                       .placements = &opl,
+                       .placement_count = 1,
+                       .studio = &st};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &ofr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+    umber_ref_material orm = to_ref_material(&om, false);
+    umber_ref_placement orp = to_ref_placement(&ocmds[3], &opl, W, H, false);
+    orp.turned = true;
+    orp.turn_angle = 23.0f;
+    orp.turn_pivot[0] = 56.0f;
+    orp.turn_pivot[1] = 48.0f;
+    memcpy(ref_px, bg_px, bytes);
+    assert(umber_ref_composite_rgba8(ref_px, W, H, bg_px, &orm, &rs, &orp, false) == 1);
+    assert(max_rgba_diff(ref_px, gpu_px, bytes) <= 2);
+    /* Verify zero-coverage exterior still carries elevation shadow. */
+    int ext_shadow = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            umber_ref_height_sample hs = umber_ref_eval_height(&orm, &orp, (float)x + 0.5f, (float)y + 0.5f);
+            if (hs.coverage <= 0.0f) {
+                const uint8_t *gp = px(gpu_px, W, x, y);
+                const uint8_t *bp = px(bg_px, W, x, y);
+                int d = abs((int)gp[0] - (int)bp[0]) + abs((int)gp[1] - (int)bp[1]) + abs((int)gp[2] - (int)bp[2]);
+                if (d > ext_shadow) {
+                    ext_shadow = d;
+                }
+            }
+        }
+    }
+    assert(ext_shadow >= 40);
+
+    /* A2. Turned rounded folded opaque with outer emission glow over black preserves exterior glow. */
+    umber_material glow_m = om;
+    glow_m.elevation = 0.0f;
+    glow_m.rim_light_width = 0.0f;
+    glow_m.emission_glow = 7.0f;
+    umber_command glow_cmds[2] = {ocmds[2], ocmds[3]};
+    umber_frame glow_fr = {.commands = glow_cmds,
+                           .count = 2,
+                           .clear = RGBA(0, 0, 0, 255),
+                           .materials = &glow_m,
+                           .material_count = 1,
+                           .placements = &opl,
+                           .placement_count = 1,
+                           .studio = &st};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &glow_fr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+    memset(ref_px, 0, bytes);
+    for (size_t k = 0; k < (size_t)W * H; k++) {
+        ref_px[4 * k + 3] = 255;
+    }
+    umber_ref_material grm_glow = to_ref_material(&glow_m, false);
+    assert(umber_ref_composite_rgba8(ref_px, W, H, NULL, &grm_glow, &rs, &orp, false) == 1);
+    assert(max_rgba_diff(ref_px, gpu_px, bytes) <= 1);
+    int ext_glow = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            umber_ref_height_sample hs = umber_ref_eval_height(&grm_glow, &orp, (float)x + 0.5f, (float)y + 0.5f);
+            if (hs.coverage <= 0.0f) {
+                const uint8_t *gp = px(gpu_px, W, x, y);
+                if ((int)gp[0] > ext_glow) {
+                    ext_glow = (int)gp[0];
+                }
+            }
+        }
+    }
+    assert(ext_glow >= 60);
+
+    /* B. Turned rounded transmissive glass (LINEAR & EXACT) with rim, bulge, tint, absorption, and studio. */
+    for (int sp = 0; sp < 2; sp++) {
+        umber_material gm = umber_default_material();
+        gm.base_colour[0] = 0.25f;
+        gm.base_colour[1] = 0.65f;
+        gm.base_colour[2] = 0.85f;
+        gm.base_colour[3] = 0.7f;
+        gm.transmission = 0.8f;
+        gm.frost = sp == 0 ? 3.0f : 0.0f;
+        gm.frost_space = sp == 0 ? UMBER_FROST_LINEAR : UMBER_FROST_EXACT;
+        gm.refraction = -6.0f;
+        gm.ior = 1.65f;
+        gm.rim_band = 5.0f;
+        gm.rim_curve = 0.4f;
+        gm.bulge = 0.2f;
+        gm.absorption[0] = 0.04f;
+        gm.absorption[1] = 0.01f;
+        gm.absorption[2] = 0.02f;
+        gm.tint[0] = 0.85f;
+        gm.tint[1] = 0.92f;
+        gm.tint[2] = 1.0f;
+        gm.tint[3] = 0.3f;
+        gm.elevation = 3.0f;
+        umber_material_placement gpl = umber_default_placement(0);
+        gpl.backdrop = 2;
+        umber_command gcmds[4] = {
+            bg_cmds[0],
+            bg_cmds[1],
+            {.kind = UMBER_TURN, .element = 5, .x = 56, .y = 48, .p = {-17.0f}, .ref = 1},
+            {.kind = UMBER_MATERIAL,
+             .element = 6,
+             .x = 24,
+             .y = 20,
+             .w = 64,
+             .h = 56,
+             .radii = {12, 3, 9, 5},
+             .ref = 0},
+        };
+        umber_frame gfr = {.commands = gcmds,
+                           .count = 4,
+                           .materials = &gm,
+                           .material_count = 1,
+                           .placements = &gpl,
+                           .placement_count = 1,
+                           .studio = &st};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &gfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+        umber_ref_material grm = to_ref_material(&gm, false);
+        umber_ref_placement grp = to_ref_placement(&gcmds[3], &gpl, W, H, false);
+        grp.turned = true;
+        grp.turn_angle = -17.0f;
+        grp.turn_pivot[0] = 56.0f;
+        grp.turn_pivot[1] = 48.0f;
+        memcpy(ref_px, bg_px, bytes);
+        assert(umber_ref_composite_rgba8(ref_px, W, H, bg_px, &grm, &rs, &grp, false) == 1);
+        assert(max_rgba_diff(ref_px, gpu_px, bytes) <= 1);
+    }
+
+    /* C. Conditional sRGB vs linear packing: unshaded opaque, unshaded fallback, and absorbed fallback. */
+    for (int mode = 0; mode < 3; mode++) {
+        umber_material cm = umber_default_material();
+        cm.studio_gain = 0.0f;
+        cm.base_colour[0] = 0.35f;
+        cm.base_colour[1] = 0.55f;
+        cm.base_colour[2] = 0.75f;
+        cm.base_colour[3] = 0.85f;
+        cm.fallback_colour[0] = 0.72f;
+        cm.fallback_colour[1] = 0.38f;
+        cm.fallback_colour[2] = 0.24f;
+        cm.transmission = mode == 0 ? 0.0f : (mode == 1 ? 1.0f : 0.75f);
+        if (mode == 2) {
+            cm.absorption[0] = 0.08f;
+            cm.absorption[1] = 0.03f;
+            cm.absorption[2] = 0.01f;
+            cm.elevation = 4.0f;
+            cm.bulge = 0.25f;
+            cm.rim_band = 5.0f;
+        }
+        umber_glass_mode(g, mode == 0 ? UMBER_GLASS_FULL : UMBER_GLASS_FALLBACK);
+        umber_material_placement cpl = umber_default_placement(0);
+        umber_command ccmds[3] = {
+            bg_cmds[0],
+            bg_cmds[1],
+            {.kind = UMBER_MATERIAL,
+             .element = 7,
+             .x = 24,
+             .y = 20,
+             .w = 64,
+             .h = 56,
+             .radii = {10, 6, 8, 4},
+             .ref = 0},
+        };
+        umber_frame cfr = {.commands = ccmds,
+                           .count = 3,
+                           .materials = &cm,
+                           .material_count = 1,
+                           .placements = &cpl,
+                           .placement_count = 1,
+                           .studio = &st};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &cfr, rec) && umber_finish(g, rec) && umber_target_read(t, gpu_px, bytes));
+        umber_ref_material crm = to_ref_material(&cm, false);
+        umber_ref_placement crp = to_ref_placement(&ccmds[2], &cpl, W, H, mode != 0);
+        memcpy(ref_px, bg_px, bytes);
+        assert(umber_ref_composite_rgba8(ref_px, W, H, bg_px, &crm, &rs, &crp, false) == 1);
+        assert(max_rgba_diff(ref_px, gpu_px, bytes) <= 1);
+    }
+
+    umber_glass_mode(g, UMBER_GLASS_FULL);
+    umber_faults(g, 0);
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    free(ref_px);
+    free(gpu_px);
+    free(bg_px);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -7622,6 +7913,7 @@ int main(int argc, char **argv) {
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
+    test_material_prepared_and_early_out_parity();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -7665,6 +7957,7 @@ int main(int argc, char **argv) {
     test_material_api_and_fallbacks();
     test_material_planner_and_sanitization();
     test_material_eligibility_and_compaction();
+    test_material_prepared_and_early_out_parity();
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);

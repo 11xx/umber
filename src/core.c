@@ -1092,6 +1092,19 @@ static void san_rgba(const float src[4], float dst[4]) {
     }
 }
 
+static float srgb_to_linear_f(float c) {
+    float x = san_clamp(c, 0.0f, 1.0f, 0.0f);
+    if (x >= 1.0f) {
+        return 1.0f;
+    }
+    return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
+}
+
+static float encode_half_angle_trig(float raw_angle) {
+    float h = fminf(fmaxf(raw_angle, 0.01f), 0.49f * 3.14159265f);
+    return h <= 0.7853981633974483f ? sinf(h) : -cosf(h);
+}
+
 static bool placement_folded(const umber_material_placement *p) {
     return isfinite(p->fold) && isfinite(p->waist) && isfinite(p->span) && p->waist > 0.0f && p->span > 0.0f;
 }
@@ -1126,12 +1139,26 @@ static void pack_studio(const umber_studio *src, umber_gpu_studio *dst) {
     }
     memset(dst, 0, sizeof *dst);
     uint32_t count = src->light_count <= UMBER_MAX_STUDIO_LIGHTS ? src->light_count : UMBER_MAX_STUDIO_LIGHTS;
+    for (int i = 0; i < 3; i++) {
+        dst->ambient_zenith[i] = san_nonneg(src->ambient_zenith[i]);
+        dst->ambient_horizon[i] = san_nonneg(src->ambient_horizon[i]);
+        dst->ambient_nadir[i] = san_nonneg(src->ambient_nadir[i]);
+    }
+    float diff_env[3];
+    for (int c = 0; c < 3; c++) {
+        diff_env[c] = 0.5f * (dst->ambient_zenith[c] + dst->ambient_horizon[c]);
+    }
     for (uint32_t i = 0; i < count; i++) {
         const umber_material_light *l = &src->lights[i];
-        dst->lights[i].dir_hx[0] = san_finite(l->dir[0], 0.0f);
-        dst->lights[i].dir_hx[1] = san_finite(l->dir[1], 0.0f);
-        dst->lights[i].dir_hx[2] = san_finite(l->dir[2], 0.0f);
-        dst->lights[i].dir_hx[3] = san_nonneg(l->half_angle_x);
+        float dx = san_finite(l->dir[0], 0.0f);
+        float dy = san_finite(l->dir[1], 0.0f);
+        float dz = san_finite(l->dir[2], 0.0f);
+        float raw_hx = san_nonneg(l->half_angle_x);
+        float raw_hy = san_nonneg(l->half_angle_y);
+        dst->lights[i].dir_hx[0] = dx;
+        dst->lights[i].dir_hx[1] = dy;
+        dst->lights[i].dir_hx[2] = dz;
+        dst->lights[i].dir_hx[3] = encode_half_angle_trig(raw_hx);
         double rx = (double)san_finite(l->right[0], 0.0f);
         double ry = (double)san_finite(l->right[1], 0.0f);
         double rz = (double)san_finite(l->right[2], 0.0f);
@@ -1142,53 +1169,71 @@ static void pack_studio(const umber_studio *src, umber_gpu_studio *dst) {
             dst->lights[i].right_hy[0] = (float)ldexp(rx, -e);
             dst->lights[i].right_hy[1] = (float)ldexp(ry, -e);
             dst->lights[i].right_hy[2] = (float)ldexp(rz, -e);
-        } else {
-            dst->lights[i].right_hy[0] = 0.0f;
-            dst->lights[i].right_hy[1] = 0.0f;
-            dst->lights[i].right_hy[2] = 0.0f;
         }
-        dst->lights[i].right_hy[3] = san_nonneg(l->half_angle_y);
+        dst->lights[i].right_hy[3] = encode_half_angle_trig(raw_hy);
         dst->lights[i].radiance[0] = san_nonneg(l->radiance[0]);
         dst->lights[i].radiance[1] = san_nonneg(l->radiance[1]);
         dst->lights[i].radiance[2] = san_nonneg(l->radiance[2]);
+        float nx = dx, ny = dy, nz = dz;
+        float gmax = fmaxf(fabsf(nx), fmaxf(fabsf(ny), fabsf(nz)));
+        if (gmax > 1e15f) {
+            nx /= gmax;
+            ny /= gmax;
+            nz /= gmax;
+        }
+        float len = sqrtf(nx * nx + ny * ny + nz * nz);
+        float ndl = fmaxf(len > 1e-7f ? nz / len : 1.0f, 0.0f);
+        double solid_d = (4.0 * (double)raw_hx * (double)raw_hy) / 3.14159265;
+        float solid =
+            isfinite(solid_d) ? (float)fmin(fmax(solid_d, 0.0), 1.0) : (raw_hx > 0.0f && raw_hy > 0.0f ? 1.0f : 0.0f);
+        float w = ndl * solid;
+        for (int c = 0; c < 3; c++) {
+            diff_env[c] += dst->lights[i].radiance[c] * w;
+        }
     }
     dst->lights[0].radiance[3] = san_clamp(src->shadow_alpha, 0.0f, 1.0f, 0.0f);
-    for (int i = 0; i < 3; i++) {
-        dst->ambient_zenith[i] = san_nonneg(src->ambient_zenith[i]);
-        dst->ambient_horizon[i] = san_nonneg(src->ambient_horizon[i]);
-        dst->ambient_nadir[i] = san_nonneg(src->ambient_nadir[i]);
-    }
     dst->ambient_zenith[3] = san_finite(src->shadow_dir[0], 0.0f);
     dst->ambient_horizon[3] = san_finite(src->shadow_dir[1], 0.0f);
     dst->ambient_nadir[3] = san_nonneg(src->shadow_blur_scale);
     dst->meta[0] = count;
+    memcpy(&dst->meta[1], diff_env, sizeof diff_env);
 }
 
 static void pack_material(const umber_material *m, const umber_material_placement *p, umber_gpu_material *dst) {
     memset(dst, 0, sizeof *dst);
-    san_rgba(m->base_colour, dst->base_colour);
+    float base_srgb[4], tint_srgb[4], fb_srgb[3];
+    san_rgba(m->base_colour, base_srgb);
+    float em_str = san_nonneg(m->emission[3]);
     for (int i = 0; i < 3; i++) {
-        dst->emission[i] = san_clamp(m->emission[i], 0.0f, 1.0f, 0.0f);
+        float em_ch = san_clamp(m->emission[i], 0.0f, 1.0f, 0.0f);
+        dst->emission[i] = em_str > 0.0f ? (float)((double)srgb_to_linear_f(em_ch) * (double)em_str) : 0.0f;
     }
-    dst->emission[3] = san_nonneg(m->emission[3]);
+    dst->emission[3] = em_str;
     dst->absorption_glow[0] = san_nonneg(m->absorption[0]);
     dst->absorption_glow[1] = san_nonneg(m->absorption[1]);
     dst->absorption_glow[2] = san_nonneg(m->absorption[2]);
     dst->absorption_glow[3] = san_nonneg(m->emission_glow);
     bool tint_ov = p != NULL && (p->flags & UMBER_MATERIAL_FLAG_TINT_OVERRIDE) != 0;
     bool rim_ov = p != NULL && (p->flags & UMBER_MATERIAL_FLAG_RIM_LIGHT_OVERRIDE) != 0;
-    san_rgba(tint_ov ? p->tint : m->tint, dst->tint);
+    san_rgba(tint_ov ? p->tint : m->tint, tint_srgb);
     san_rgba(rim_ov ? p->rim_light_colour : m->rim_light_colour, dst->rim_light_colour);
     san_rgba(rim_ov ? p->rim_light_colour2 : m->rim_light_colour2, dst->rim_light_colour2);
-    dst->fallback_tail[0] = san_clamp(m->fallback_colour[0], 0.0f, 1.0f, 0.0f);
-    dst->fallback_tail[1] = san_clamp(m->fallback_colour[1], 0.0f, 1.0f, 0.0f);
-    dst->fallback_tail[2] = san_clamp(m->fallback_colour[2], 0.0f, 1.0f, 0.0f);
+    for (int i = 0; i < 3; i++) {
+        fb_srgb[i] = san_clamp(m->fallback_colour[i], 0.0f, 1.0f, 0.0f);
+    }
     dst->fallback_tail[3] = san_clamp(m->rim_light_tail, 0.0f, 1.0f, 0.0f);
-    dst->surface[0] = san_clamp(m->metallic, 0.0f, 1.0f, 0.0f);
-    dst->surface[1] = san_clamp(m->roughness, 0.0f, 1.0f, 0.15f);
-    dst->surface[2] = san_clamp(m->transmission, 0.0f, 1.0f, 0.0f);
-    dst->surface[3] = isfinite(m->ior) && m->ior > 0.0f ? m->ior : 1.5f;
-    dst->optics[0] = san_nonneg(m->frost);
+    float metal = san_clamp(m->metallic, 0.0f, 1.0f, 0.0f);
+    float rough = san_clamp(m->roughness, 0.0f, 1.0f, 0.15f);
+    float rough2 = rough * rough;
+    float trans = san_clamp(m->transmission, 0.0f, 1.0f, 0.0f);
+    float ior = isfinite(m->ior) && m->ior > 0.0f ? m->ior : 1.5f;
+    double ior_d = (double)(ior > 1.0f ? ior : 1.0f);
+    double f0_r = (ior_d - 1.0) / (ior_d + 1.0);
+    dst->surface[0] = metal;
+    dst->surface[1] = 0.5f / (0.02f + 0.55f * rough2);
+    dst->surface[2] = trans;
+    dst->surface[3] = ior;
+    dst->optics[0] = (float)(f0_r * f0_r);
     dst->optics[1] = san_finite(m->refraction, 0.0f);
     dst->optics[2] = san_nonneg(m->rim_band);
     dst->optics[3] = san_clamp(m->rim_curve, 0.0f, 1.0f, 0.0f);
@@ -1208,11 +1253,25 @@ static void pack_material(const umber_material *m, const umber_material_placemen
     if (m->light_anchor == UMBER_ANCHOR_ELEMENT) {
         flags |= UMBER_MATERIAL_FLAG_ANCHOR_ELEMENT;
     }
+    bool has_abs = dst->absorption_glow[0] > 0.0f || dst->absorption_glow[1] > 0.0f || dst->absorption_glow[2] > 0.0f;
+    bool shaded = dst->grade[3] > 0.0f || metal > 0.0f || em_str > 0.0f;
+    bool base_lin = shaded || trans > 0.0f;
+    bool fb_lin = shaded || has_abs;
+    bool exact = (flags & UMBER_MATERIAL_FLAG_EXACT) != 0;
+    for (int i = 0; i < 3; i++) {
+        dst->base_colour[i] = base_lin ? srgb_to_linear_f(base_srgb[i]) : base_srgb[i];
+        dst->fallback_tail[i] = fb_lin ? srgb_to_linear_f(fb_srgb[i]) : fb_srgb[i];
+        dst->tint[i] = (exact ? tint_srgb[i] : srgb_to_linear_f(tint_srgb[i])) * tint_srgb[3];
+    }
+    dst->base_colour[3] = base_srgb[3];
+    dst->tint[3] = tint_srgb[3];
     dst->meta[0] = flags;
     dst->meta[1] = 0u;
     double dome_rb = (double)dst->optics[1] * (double)dst->depth_rim[1];
     float rb_f = (isfinite(dome_rb) && fabs(dome_rb) <= (double)FLT_MAX && dome_rb != 0.0) ? (float)dome_rb : 0.0f;
+    float inv_rough_norm = 1.0f / (1.0f + 2.5f * rough2);
     memcpy(&dst->meta[2], &rb_f, sizeof rb_f);
+    memcpy(&dst->meta[3], &inv_rough_norm, sizeof inv_rough_norm);
 }
 
 static bool append_gpu_material(umber *g, const umber_gpu_material *row, const umber_studio *studio,
@@ -1469,11 +1528,6 @@ static float shadow_grow(float blur, float alpha) {
     return tight < limit ? tight : limit;
 }
 
-static float srgb_to_linear_f(float c) {
-    float x = san_clamp(c, 0.0f, 1.0f, 0.0f);
-    return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
-}
-
 static double erfc_approx_f64(double x) {
     double t = 1.0 / (1.0 + 0.3275911 * x);
     double p = ((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592;
@@ -1619,10 +1673,10 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     float curve = rim ? fminf(fmaxf(lens->rim_curve, 0.0f), 1.0f) : 0.0f;
     umber_gpu_material row = {0};
     memcpy(row.tint, lens->tint, sizeof row.tint);
-    row.surface[1] = 0.15f;
+    row.surface[1] = 0.5f / (0.02f + 0.55f * 0.15f * 0.15f);
     row.surface[2] = 1.0f;
     row.surface[3] = 1.5f;
-    row.optics[0] = san_nonneg(lens->deviation);
+    row.optics[0] = 0.04f;
     row.optics[1] = rim ? -lens->reach : 0.0f;
     row.optics[2] = rim ? lens->band : 0.0f;
     row.optics[3] = curve;
@@ -1631,6 +1685,8 @@ static bool fill_lens_instance(umber *g, umber_instance *i, uint32_t k, const um
     row.grade[2] = lens->vivid;
     row.meta[0] = UMBER_MATERIAL_FLAG_EXACT;
     row.meta[1] = COMPAT_LEGACY_940F6864;
+    float inv_rn = 1.0f / (1.0f + 2.5f * 0.15f * 0.15f);
+    memcpy(&row.meta[3], &inv_rn, sizeof inv_rn);
     uint32_t mat_idx = 0;
     if (!append_gpu_material(g, &row, frame->studio, &mat_idx)) {
         *failed = true;
