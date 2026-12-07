@@ -174,9 +174,13 @@ pixels, a line holding a word at least; each line after the first has its first 
 layout can measure, as a Clay measure callback does, on a core opened with none before anything
 draws. At whole pixel sizes, a text in one face has SDL_ttf's width (`TTF_GetStringSize`). A text
 in several faces can measure a pixel wider than SDL_ttf measures it, where SDL_ttf starts each face's run on a whole
-pixel past the last. Measuring keeps the runs it shapes in the kept-run table drawing uses, and
-counts them apart in the record. The kept runs' glyphs share one pool of 1,048,576; a run that does
-not fit what is left empties the table, and a run longer than the pool grows it to hold that run.
+pixel past the last. Measuring shares the generational kept-run cache drawing uses and counts its
+hits and shapes apart in the record. Kept runs enter a bounded nursery segment (2,048 entries,
+262,144 glyphs, 1 MiB keys) and promote on reuse into two alternating hot segments (2,048 entries,
+262,144 glyphs, 1 MiB keys each), isolating one-shot text from persistent labels; a single run
+exceeding the nursery pool grows it to hold that run. Complete measurement results (extent and up to
+1,024 break offsets) are kept in a parallel bounded generational cache keyed by face revision,
+scale, weight, family, wrap width and UTF-8 bytes.
 
 `umber_ellipsize` fits a caller-supplied valid UTF-8 line within a finite, nonnegative width in pixels
 using the same measuring path. Pass a positive size that fits in an `int`, the byte length, and a

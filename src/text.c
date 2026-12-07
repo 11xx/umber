@@ -19,9 +19,20 @@ enum {
     MAX_SIZED = 256,
     GLYPH_SLOT_BITS = 15,
     GLYPH_SLOTS = 1 << GLYPH_SLOT_BITS,
-    RUN_SLOTS = 1 << 13,
-    RUN_GLYPHS = 1 << 20,
-    RUN_KEY_BYTES = 4 << 20,
+    RUN_NURSERY_SLOTS = 1 << 12,
+    RUN_HOT_SLOTS = 1 << 12,
+    RUN_NURSERY_GLYPHS = 1 << 18,
+    RUN_HOT_GLYPHS = 1 << 18,
+    RUN_NURSERY_KEY_BYTES = 1 << 20,
+    RUN_HOT_KEY_BYTES = 1 << 20,
+    MEASURE_NURSERY_SLOTS = 1 << 10,
+    MEASURE_HOT_SLOTS = 1 << 10,
+    MEASURE_NURSERY_KEY_BYTES = 256 << 10,
+    MEASURE_HOT_KEY_BYTES = 384 << 10,
+    MEASURE_NURSERY_BREAKS = 1 << 14,
+    MEASURE_HOT_BREAKS = 1 << 14,
+    MEASURE_MAX_KEY_BYTES = 64 << 10,
+    MEASURE_MAX_ENTRY_BREAKS = 1024,
     EMPTY_GLYPHS = 8,
     TILE_SIDE = UMBER_ATLAS_SIDE / 4,
     SMALL_TILES = 8,
@@ -33,6 +44,10 @@ enum {
 };
 
 static const uint64_t GOLDEN_64 = 0x9E3779B97F4A7C15ULL;
+
+#ifdef UMBER_TEST_RUN_HASH
+extern uint64_t umber_test_run_hash(uint64_t hash);
+#endif
 
 typedef struct face {
     FT_Face base; /* unsized, for character coverage */
@@ -82,9 +97,13 @@ typedef struct shaped {
     uint32_t first;
     uint32_t count;
     float advance;
+    double extent_left;
+    double extent_right;
+    float extent_ratio;
     uint32_t whole_family;
     int whole_weight;
     bool whole_valid;
+    bool extent_valid;
 } shaped;
 
 typedef struct run_glyph {
@@ -92,6 +111,62 @@ typedef struct run_glyph {
     float x, y;
     int16_t left, width;
 } run_glyph;
+
+typedef struct run_gen {
+    shaped *runs;
+    uint32_t slot_count;
+    uint32_t run_count;
+    char *keys;
+    uint32_t key_used;
+    uint32_t key_capacity;
+    uint32_t key_budget;
+    run_glyph *pool;
+    uint32_t pool_used;
+    uint32_t pool_capacity;
+    uint32_t pool_budget;
+} run_gen;
+
+typedef struct shaped_ref {
+    run_gen *gen;
+    shaped *entry;
+} shaped_ref;
+
+typedef struct measure_key {
+    uint64_t generation;
+    uint32_t size_bits;
+    uint32_t wrap_bits;
+    uint32_t family;
+    int weight;
+    uint32_t length;
+} measure_key;
+
+typedef struct measure_entry {
+    uint64_t hash; /* 0 for empty */
+    uint64_t generation;
+    uint32_t size_bits;
+    uint32_t wrap_bits;
+    uint32_t family;
+    int weight;
+    uint32_t key_offset;
+    uint32_t key_length;
+    uint32_t break_offset;
+    uint32_t break_stored;
+    umber_extent extent;
+} measure_entry;
+
+typedef struct measure_gen {
+    measure_entry *entries;
+    uint32_t slot_count;
+    uint32_t count;
+    char *keys;
+    uint32_t key_used;
+    uint32_t key_capacity;
+    uint32_t key_budget;
+    uint32_t *breaks;
+    uint32_t break_used;
+    uint32_t break_capacity;
+    uint32_t break_budget;
+} measure_gen;
 
 typedef struct tile {
     int x, y, side;
@@ -110,6 +185,7 @@ struct umber_text {
     int first_of[MAX_FACES + 1];
     int by_family[MAX_FACES];
     int named_count;
+    uint64_t face_generation;
     sized sized[MAX_SIZED];
     int sized_count;
     glyph *glyphs;
@@ -121,20 +197,21 @@ struct umber_text {
     bool placing_frame, frame_full;
     int retry_tile; /* one-based, zero for none */
     int32_t dirty[4]; /* x0, y0, x1, y1; x1 <= x0 for none */
-    shaped *runs;
-    uint32_t run_count;
-    char *run_keys;
-    uint32_t key_used, key_capacity;
+    run_gen run_nursery;
+    run_gen run_hot[2];
+    int hot_active;
+    measure_gen measure_nursery;
+    measure_gen measure_hot[2];
+    int measure_hot_active;
+    uint32_t measure_scratch[MEASURE_MAX_ENTRY_BREAKS];
     struct run *split;
     int split_capacity;
-    run_glyph *pool;
-    uint32_t pool_used;
-    uint32_t pool_capacity;
     hb_buffer_t *buffer;
     char error[256];
     bool measuring;
     uint32_t hits, misses, evictions, shaped, run_hits, shaped_glyphs;
     uint32_t measured, measure_shaped, measure_hits;
+    umber_text_stats stats;
 };
 
 static int64_t css_weight_distance(int weight, int64_t has) {
@@ -221,6 +298,34 @@ static void index_families(umber_text *t) {
     t->first_of[t->named_count] = t->face_count;
 }
 
+static bool run_gen_init(run_gen *g, uint32_t slots, uint32_t pool_budget, uint32_t key_budget) {
+    g->runs = calloc(slots, sizeof *g->runs);
+    g->slot_count = slots;
+    g->pool_budget = pool_budget;
+    g->key_budget = key_budget;
+    return g->runs != NULL;
+}
+
+static void run_gen_free(run_gen *g) {
+    free(g->runs);
+    free(g->keys);
+    free(g->pool);
+}
+
+static bool measure_gen_init(measure_gen *g, uint32_t slots, uint32_t key_budget, uint32_t break_budget) {
+    g->entries = calloc(slots, sizeof *g->entries);
+    g->slot_count = slots;
+    g->key_budget = key_budget;
+    g->break_budget = break_budget;
+    return g->entries != NULL;
+}
+
+static void measure_gen_free(measure_gen *g) {
+    free(g->entries);
+    free(g->keys);
+    free(g->breaks);
+}
+
 umber_text *umber_text_open(const umber_face *faces, int count, char *why, size_t why_size) {
     umber_text *t = calloc(1, sizeof *t);
     FT_Error started = t != NULL ? FT_Init_FreeType(&t->ft) : 0;
@@ -230,6 +335,7 @@ umber_text *umber_text_open(const umber_face *faces, int count, char *why, size_
         free(t);
         return NULL;
     }
+    t->face_generation = 1;
     if (count > MAX_FACES) {
         snprintf(why, why_size, "%d faces given, and a core holds at most %d", count, MAX_FACES);
         umber_text_close(t);
@@ -249,12 +355,16 @@ umber_text *umber_text_open(const umber_face *faces, int count, char *why, size_
     }
     t->tiles[LARGE_TILE] = (tile){.y = 2 * TILE_SIDE, .side = 2 * TILE_SIDE};
     t->tiles[COLOUR_TILE] = (tile){.x = 2 * TILE_SIDE, .y = 2 * TILE_SIDE, .side = TILE_SIDE};
-    t->runs = calloc(RUN_SLOTS, sizeof *t->runs);
-    t->pool = calloc(RUN_GLYPHS, sizeof *t->pool);
-    t->pool_capacity = RUN_GLYPHS;
+    bool caches_ok =
+        run_gen_init(&t->run_nursery, RUN_NURSERY_SLOTS, RUN_NURSERY_GLYPHS, RUN_NURSERY_KEY_BYTES) &&
+        run_gen_init(&t->run_hot[0], RUN_HOT_SLOTS, RUN_HOT_GLYPHS, RUN_HOT_KEY_BYTES) &&
+        run_gen_init(&t->run_hot[1], RUN_HOT_SLOTS, RUN_HOT_GLYPHS, RUN_HOT_KEY_BYTES) &&
+        measure_gen_init(&t->measure_nursery, MEASURE_NURSERY_SLOTS, MEASURE_NURSERY_KEY_BYTES,
+                         MEASURE_NURSERY_BREAKS) &&
+        measure_gen_init(&t->measure_hot[0], MEASURE_HOT_SLOTS, MEASURE_HOT_KEY_BYTES, MEASURE_HOT_BREAKS) &&
+        measure_gen_init(&t->measure_hot[1], MEASURE_HOT_SLOTS, MEASURE_HOT_KEY_BYTES, MEASURE_HOT_BREAKS);
     t->buffer = hb_buffer_create();
-    if (t->glyphs == NULL || t->atlas == NULL || t->runs == NULL || t->pool == NULL ||
-        !hb_buffer_allocation_successful(t->buffer)) {
+    if (t->glyphs == NULL || t->atlas == NULL || !caches_ok || !hb_buffer_allocation_successful(t->buffer)) {
         snprintf(why, why_size, "no memory for text");
         umber_text_close(t);
         return NULL;
@@ -281,10 +391,13 @@ void umber_text_close(umber_text *t) {
     FT_Done_FreeType(t->ft);
     free(t->glyphs);
     free(t->atlas);
-    free(t->runs);
-    free(t->run_keys);
+    run_gen_free(&t->run_nursery);
+    run_gen_free(&t->run_hot[0]);
+    run_gen_free(&t->run_hot[1]);
+    measure_gen_free(&t->measure_nursery);
+    measure_gen_free(&t->measure_hot[0]);
+    measure_gen_free(&t->measure_hot[1]);
     free(t->split);
-    free(t->pool);
     free(t);
 }
 
@@ -335,11 +448,57 @@ static int line_face(const umber_text *t, uint32_t family, int weight) {
     return fi >= 0 ? fi : face_for(t, 0, weight);
 }
 
-static void empty_runs(umber_text *t) {
-    memset(t->runs, 0, RUN_SLOTS * sizeof *t->runs);
-    t->run_count = 0;
-    t->pool_used = 0;
-    t->key_used = 0;
+static void run_gen_reset(run_gen *g, uint64_t *evictions) {
+    *evictions += g->run_count;
+    memset(g->runs, 0, (size_t)g->slot_count * sizeof *g->runs);
+    g->run_count = 0;
+    g->pool_used = 0;
+    g->key_used = 0;
+}
+
+static bool run_gen_fits(const run_gen *g, uint32_t glyphs, uint32_t key_len) {
+    return g->run_count < g->slot_count / 2u && glyphs <= g->pool_budget && g->pool_used <= g->pool_budget - glyphs &&
+           key_len <= g->key_budget && g->key_used <= g->key_budget - key_len;
+}
+
+static bool run_gen_ensure_storage(run_gen *g, uint32_t glyphs, uint32_t key_len) {
+    uint32_t pool_needed = 0;
+    uint32_t keys_needed = 0;
+    if (!umber_base_add_u32(g->pool_used, glyphs, &pool_needed) ||
+        !umber_base_add_u32(g->key_used, key_len, &keys_needed)) {
+        return false;
+    }
+    if (pool_needed > g->pool_capacity) {
+        uint32_t cap_max = pool_needed > g->pool_budget ? pool_needed : g->pool_budget;
+        uint32_t init = cap_max < 4096u ? cap_max : 4096u;
+        uint32_t next = 0;
+        size_t bytes = 0;
+        if (!umber_base_grow_cap_u32(g->pool_capacity, pool_needed, init, cap_max, &next) ||
+            !umber_base_mul_size((size_t)next, sizeof *g->pool, &bytes)) {
+            return false;
+        }
+        run_glyph *grown = realloc(g->pool, bytes);
+        if (grown == NULL) {
+            return false;
+        }
+        g->pool = grown;
+        g->pool_capacity = next;
+    }
+    if (keys_needed > g->key_capacity) {
+        uint32_t cap_max = keys_needed > g->key_budget ? keys_needed : g->key_budget;
+        uint32_t init = cap_max < 4096u ? cap_max : 4096u;
+        uint32_t next = 0;
+        if (!umber_base_grow_cap_u32(g->key_capacity, keys_needed, init, cap_max, &next)) {
+            return false;
+        }
+        char *grown = realloc(g->keys, (size_t)next);
+        if (grown == NULL) {
+            return false;
+        }
+        g->keys = grown;
+        g->key_capacity = next;
+    }
+    return true;
 }
 
 void umber_text_begin(umber_text *t, bool reset_counters) {
@@ -656,34 +815,56 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
     return true;
 }
 
+typedef struct extent {
+    double left;
+    double right;
+} extent;
+
+static bool reach_values(extent *e, double pen, double left, double width) {
+    double from = pen + left;
+    double to = from + width;
+    double low = from < e->left ? from : e->left;
+    double high = to > e->right ? to : e->right;
+    if (!(from >= -INT_MAX && to <= INT_MAX && to >= INT_MIN && from <= INT_MAX) || high - low > INT_MAX) {
+        return false;
+    }
+    e->left = low;
+    e->right = high;
+    return true;
+}
+
+static bool reach(umber_text *t, extent *e, double pen, double left, double width) {
+    if (!reach_values(e, pen, left, width)) {
+        snprintf(t->error, sizeof t->error, "text extent exceeds the supported pixel range");
+        return false;
+    }
+    return true;
+}
+
 static uint64_t hash_run(const char *chars, uint32_t length, uint64_t serial) {
     uint64_t h = 1469598103934665603ULL ^ serial * GOLDEN_64;
     for (uint32_t i = 0; i < length; i++) {
         h = (h ^ (uint8_t)chars[i]) * 1099511628211ULL;
     }
 #ifdef UMBER_TEST_RUN_HASH
-    extern uint64_t umber_test_run_hash(uint64_t hash);
     h = umber_test_run_hash(h);
 #endif
     return h == 0 ? 1 : h;
 }
 
-static shaped *find_shaped(umber_text *t, uint64_t serial, const char *chars, uint32_t length, uint64_t *hash_out,
-                           uint32_t *slot_out) {
-    uint64_t h = hash_run(chars, length, serial);
-    uint32_t i = (uint32_t)h & (RUN_SLOTS - 1);
-    for (;; i = (i + 1) & (RUN_SLOTS - 1)) {
-        if (t->runs[i].hash == 0) {
+static shaped *find_run_in_gen(run_gen *g, uint64_t h, uint64_t serial, const char *chars, uint32_t length,
+                               uint32_t *slot_out) {
+    uint32_t mask = g->slot_count - 1u;
+    uint32_t i = (uint32_t)h & mask;
+    for (;; i = (i + 1u) & mask) {
+        if (g->runs[i].hash == 0) {
             break;
         }
-        shaped *cached = &t->runs[i];
+        shaped *cached = &g->runs[i];
         if (cached->hash == h && cached->serial == serial && cached->key_length == length &&
-            memcmp(t->run_keys + cached->key_offset, chars, length) == 0) {
+            (length == 0 || memcmp(g->keys + cached->key_offset, chars, length) == 0)) {
             return cached;
         }
-    }
-    if (hash_out != NULL) {
-        *hash_out = h;
     }
     if (slot_out != NULL) {
         *slot_out = i;
@@ -691,11 +872,102 @@ static shaped *find_shaped(umber_text *t, uint64_t serial, const char *chars, ui
     return NULL;
 }
 
-static const shaped *find_whole_shaped(umber_text *t, uint64_t serial, const char *chars, uint32_t length,
-                                       uint32_t family, int weight) {
-    const shaped *cached = find_shaped(t, serial, chars, length, NULL, NULL);
-    if (cached == NULL || !cached->whole_valid || cached->whole_family != family || cached->whole_weight != weight) {
-        return NULL;
+static shaped_ref rotate_hot_preserving(umber_text *t, run_gen *prev, const shaped *src) {
+    shaped saved = *src;
+    if (saved.key_length > 0 && saved.key_offset > 0) {
+        memmove(prev->keys, prev->keys + saved.key_offset, saved.key_length);
+    }
+    if (saved.count > 0 && saved.first > 0) {
+        memmove(prev->pool, prev->pool + saved.first, (size_t)saved.count * sizeof *prev->pool);
+    }
+    t->stats.run_evictions += prev->run_count > 0 ? prev->run_count - 1u : 0u;
+    t->stats.run_hot_rotations++;
+    memset(prev->runs, 0, (size_t)prev->slot_count * sizeof *prev->runs);
+    saved.key_offset = 0;
+    saved.first = 0;
+    uint32_t slot = (uint32_t)saved.hash & (prev->slot_count - 1u);
+    prev->runs[slot] = saved;
+    prev->run_count = 1u;
+    prev->key_used = saved.key_length;
+    prev->pool_used = saved.count;
+    t->hot_active = 1 - t->hot_active;
+    t->stats.run_promotions++;
+    return (shaped_ref){prev, &prev->runs[slot]};
+}
+
+static shaped_ref promote_run(umber_text *t, run_gen *src_gen, shaped *src) {
+    if (src->count > RUN_HOT_GLYPHS || src->key_length > RUN_HOT_KEY_BYTES) {
+        return (shaped_ref){src_gen, src};
+    }
+    run_gen *dst = &t->run_hot[t->hot_active];
+    run_gen *prev = &t->run_hot[1 - t->hot_active];
+    if (!run_gen_fits(dst, src->count, src->key_length)) {
+        if (src_gen == prev) {
+            return rotate_hot_preserving(t, prev, src);
+        }
+        run_gen_reset(prev, &t->stats.run_evictions);
+        t->stats.run_hot_rotations++;
+        t->hot_active = 1 - t->hot_active;
+        dst = prev;
+    }
+    if (!run_gen_ensure_storage(dst, src->count, src->key_length)) {
+        return (shaped_ref){src_gen, src};
+    }
+    uint32_t mask = dst->slot_count - 1u;
+    uint32_t slot = (uint32_t)src->hash & mask;
+    while (dst->runs[slot].hash != 0) {
+        slot = (slot + 1u) & mask;
+    }
+    if (src->key_length > 0) {
+        memcpy(dst->keys + dst->key_used, src_gen->keys + src->key_offset, src->key_length);
+    }
+    if (src->count > 0) {
+        memcpy(dst->pool + dst->pool_used, src_gen->pool + src->first, (size_t)src->count * sizeof *dst->pool);
+    }
+    shaped copy = *src;
+    copy.key_offset = dst->key_used;
+    copy.first = dst->pool_used;
+    dst->runs[slot] = copy;
+    dst->key_used += copy.key_length;
+    dst->pool_used += copy.count;
+    dst->run_count++;
+    t->stats.run_promotions++;
+    return (shaped_ref){dst, &dst->runs[slot]};
+}
+
+static shaped_ref find_shaped(umber_text *t, uint64_t serial, const char *chars, uint32_t length, bool promote,
+                              uint64_t *hash_out, uint32_t *slot_out) {
+    uint64_t h = hash_run(chars, length, serial);
+    run_gen *hot = &t->run_hot[t->hot_active];
+    shaped *hit = find_run_in_gen(hot, h, serial, chars, length, NULL);
+    if (hit != NULL) {
+        return (shaped_ref){hot, hit};
+    }
+    run_gen *prev = &t->run_hot[1 - t->hot_active];
+    hit = find_run_in_gen(prev, h, serial, chars, length, NULL);
+    if (hit != NULL) {
+        return promote ? promote_run(t, prev, hit) : (shaped_ref){prev, hit};
+    }
+    run_gen *nursery = &t->run_nursery;
+    hit = find_run_in_gen(nursery, h, serial, chars, length, slot_out);
+    if (hit != NULL) {
+        return promote ? promote_run(t, nursery, hit) : (shaped_ref){nursery, hit};
+    }
+    if (hash_out != NULL) {
+        *hash_out = h;
+    }
+    return (shaped_ref){NULL, NULL};
+}
+
+static shaped_ref find_whole_shaped(umber_text *t, uint64_t serial, const char *chars, uint32_t length, uint32_t family,
+                                    int weight) {
+    shaped_ref cached = find_shaped(t, serial, chars, length, false, NULL, NULL);
+    if (cached.entry == NULL || !cached.entry->whole_valid || cached.entry->whole_family != family ||
+        cached.entry->whole_weight != weight) {
+        return (shaped_ref){NULL, NULL};
+    }
+    if (cached.gen != &t->run_hot[t->hot_active]) {
+        cached = promote_run(t, cached.gen, cached.entry);
     }
     if (t->measuring) {
         t->measure_hits++;
@@ -705,11 +977,11 @@ static const shaped *find_whole_shaped(umber_text *t, uint64_t serial, const cha
     return cached;
 }
 
-static shaped *shape(umber_text *t, sized *s, const run *r) {
+static shaped_ref shape(umber_text *t, sized *s, const run *r) {
     uint64_t h = 0;
-    uint32_t i = 0;
-    shaped *cached = find_shaped(t, s->serial, r->chars, r->length, &h, &i);
-    if (cached != NULL) {
+    uint32_t slot = 0;
+    shaped_ref cached = find_shaped(t, s->serial, r->chars, r->length, true, &h, &slot);
+    if (cached.entry != NULL) {
         if (t->measuring) {
             t->measure_hits++;
         } else {
@@ -725,71 +997,71 @@ static shaped *shape(umber_text *t, sized *s, const run *r) {
     hb_buffer_set_direction(t->buffer, direction == HB_DIRECTION_INVALID ? HB_DIRECTION_LTR : direction);
     if (!hb_shape_full(s->hb, t->buffer, NULL, 0, NULL)) {
         snprintf(t->error, sizeof t->error, "HarfBuzz could not shape a run");
-        return NULL;
+        return (shaped_ref){NULL, NULL};
     }
     unsigned n = 0;
     hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buffer, &n);
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buffer, NULL);
     if (!hb_buffer_allocation_successful(t->buffer) || (n > 0 && pos == NULL)) {
         snprintf(t->error, sizeof t->error, "shaping a run: no memory");
-        return NULL;
+        return (shaped_ref){NULL, NULL};
     }
-    if (t->run_count >= RUN_SLOTS / 2 || n > t->pool_capacity - t->pool_used ||
-        t->key_used + (uint64_t)r->length > RUN_KEY_BYTES) {
-        empty_runs(t);
-        i = (uint32_t)h & (RUN_SLOTS - 1);
+    run_gen *gen = &t->run_nursery;
+    if (!run_gen_fits(gen, n, r->length) && gen->run_count > 0) {
+        run_gen_reset(gen, &t->stats.run_evictions);
+        t->stats.run_nursery_resets++;
+        slot = (uint32_t)h & (gen->slot_count - 1u);
     }
-    if (n > t->pool_capacity) {
-        size_t bytes = 0;
-        run_glyph *grown = umber_base_mul_size((size_t)n, sizeof *t->pool, &bytes) ? realloc(t->pool, bytes) : NULL;
-        if (grown == NULL) {
-            snprintf(t->error, sizeof t->error, "no memory for a run of %u glyphs", n);
-            return NULL;
-        }
-        t->pool = grown;
-        t->pool_capacity = n;
+    if (!run_gen_ensure_storage(gen, n, r->length)) {
+        snprintf(t->error, sizeof t->error, "no memory for a run of %u glyphs", n);
+        return (shaped_ref){NULL, NULL};
     }
-    uint32_t keys_needed = t->key_used + r->length;
-    if (keys_needed > t->key_capacity) {
-        uint32_t next = t->key_capacity > 0 ? 2 * t->key_capacity : 4096;
-        if (next > RUN_KEY_BYTES || next < keys_needed) {
-            next = keys_needed;
-        }
-        char *keys = realloc(t->run_keys, next);
-        if (keys == NULL) {
-            snprintf(t->error, sizeof t->error, "no memory for run cache keys");
-            return NULL;
-        }
-        t->run_keys = keys;
-        t->key_capacity = next;
-    }
-    shaped *k = &t->runs[i];
+    shaped *k = &gen->runs[slot];
     float ratio = layout_scale(s);
     float pen = 0;
+    extent re = {0, 0};
+    bool re_ok = !s->smooth;
     for (unsigned g = 0; g < n; g++) {
-        run_glyph *rg = &t->pool[t->pool_used + g];
+        run_glyph *rg = &gen->pool[gen->pool_used + g];
         *rg = (run_glyph){
             .id = info[g].codepoint,
             .x = (pen + pos[g].x_offset / 64.0f) * ratio,
             .y = -(pos[g].y_offset / 64.0f) * ratio,
         };
         if (!ink_of(t, s, rg->id, rg)) {
-            return NULL;
+            return (shaped_ref){NULL, NULL};
+        }
+        if (re_ok && !reach_values(&re, floorf(rg->x), rg->left, rg->width)) {
+            re_ok = false;
         }
         pen += pos[g].x_advance / 64.0f + (float)s->bold;
     }
-    memcpy(t->run_keys + t->key_used, r->chars, r->length);
-    *k = (shaped){h, s->serial, t->key_used, r->length, t->pool_used, n, pen * ratio, 0, 0, false};
-    t->key_used = keys_needed;
-    t->pool_used += n;
-    t->run_count++;
+    if (r->length > 0) {
+        memcpy(gen->keys + gen->key_used, r->chars, r->length);
+    }
+    *k = (shaped){
+        .hash = h,
+        .serial = s->serial,
+        .key_offset = gen->key_used,
+        .key_length = r->length,
+        .first = gen->pool_used,
+        .count = n,
+        .advance = pen * ratio,
+        .extent_left = re_ok ? re.left : 0,
+        .extent_right = re_ok ? re.right : 0,
+        .extent_ratio = re_ok ? 1.0f : 0.0f,
+        .extent_valid = re_ok,
+    };
+    gen->key_used += r->length;
+    gen->pool_used += n;
+    gen->run_count++;
     if (t->measuring) {
         t->measure_shaped++;
     } else {
         t->shaped++;
         t->shaped_glyphs += n;
     }
-    return k;
+    return (shaped_ref){gen, k};
 }
 
 static void mark(umber_text *t, int x, int y, int w, int h) {
@@ -1073,33 +1345,28 @@ static const glyph *glyph_of(umber_text *t, sized *s, uint32_t id) {
     return &t->glyphs[i];
 }
 
-typedef struct extent {
-    double left;
-    double right;
-} extent;
-
-static bool reach(umber_text *t, extent *e, double pen, double left, double width) {
-    double from = pen + left;
-    double to = from + width;
-    double low = from < e->left ? from : e->left;
-    double high = to > e->right ? to : e->right;
-    if (!(from >= -INT_MAX && to <= INT_MAX && to >= INT_MIN && from <= INT_MAX) || high - low > INT_MAX) {
-        snprintf(t->error, sizeof t->error, "text extent exceeds the supported pixel range");
-        return false;
-    }
-    e->left = low;
-    e->right = high;
-    return true;
-}
-
-static bool extent_of_run(umber_text *t, const sized *s, const shaped *k, text_scale scale, float *pen, extent *e) {
+static bool extent_of_run(umber_text *t, const sized *s, shaped_ref ref, text_scale scale, float *pen, extent *e) {
+    shaped *k = ref.entry;
     float ratio = display_scale(scale, s);
+    bool from_zero = *pen == 0.0f && e->left == 0.0 && e->right == 0.0;
+    if (from_zero && k->extent_valid && k->extent_ratio == ratio) {
+        e->left = k->extent_left;
+        e->right = k->extent_right;
+        *pen += k->advance * ratio;
+        return true;
+    }
     for (uint32_t gi = 0; gi < k->count; gi++) {
-        const run_glyph *rg = &t->pool[k->first + gi];
+        const run_glyph *rg = &ref.gen->pool[k->first + gi];
         float at = *pen + rg->x * ratio;
         if (!reach(t, e, scale.smooth ? at : floorf(at), rg->left * (double)ratio, rg->width * (double)ratio)) {
             return false;
         }
+    }
+    if (from_zero) {
+        k->extent_left = e->left;
+        k->extent_right = e->right;
+        k->extent_ratio = ratio;
+        k->extent_valid = true;
     }
     *pen += k->advance * ratio;
     return true;
@@ -1117,8 +1384,9 @@ static bool line_extent(umber_text *t, const char *text, uint32_t length, text_s
     if (t->error[0] != '\0') {
         return false;
     }
-    const shaped *whole = first != NULL ? find_whole_shaped(t, first->serial, text, length, family, weight) : NULL;
-    if (whole != NULL) {
+    shaped_ref whole =
+        first != NULL ? find_whole_shaped(t, first->serial, text, length, family, weight) : (shaped_ref){NULL, NULL};
+    if (whole.entry != NULL) {
         return extent_of_run(t, first, whole, scale, &pen, e) && reach(t, e, scale.smooth ? pen : floorf(pen), 0, 0);
     }
     int n = runs_of(t, text, length, family, weight);
@@ -1132,14 +1400,14 @@ static bool line_extent(umber_text *t, const char *text, uint32_t length, text_s
             continue;
         }
         sized *s = r == 0 && fi == primary ? first : sized_for(t, fi, scale.px, weight, scale.smooth);
-        shaped *k = s != NULL && t->error[0] == '\0' ? shape(t, s, &runs[r]) : NULL;
-        if (k == NULL || !extent_of_run(t, s, k, scale, &pen, e)) {
+        shaped_ref ref = s != NULL && t->error[0] == '\0' ? shape(t, s, &runs[r]) : (shaped_ref){NULL, NULL};
+        if (ref.entry == NULL || !extent_of_run(t, s, ref, scale, &pen, e)) {
             return false;
         }
         if (n == 1 && runs[0].family == (int)family && s == first) {
-            k->whole_family = family;
-            k->whole_weight = weight;
-            k->whole_valid = true;
+            ref.entry->whole_family = family;
+            ref.entry->whole_weight = weight;
+            ref.entry->whole_valid = true;
         }
     }
     return reach(t, e, scale.smooth ? pen : floorf(pen), 0, 0);
@@ -1159,8 +1427,256 @@ static uint32_t word_end(const char *text, uint32_t i, uint32_t end) {
     return i;
 }
 
-static bool measure(umber_text *t, const char *text, uint32_t length, text_scale scale, int weight, uint32_t family,
-                    float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *result) {
+static void measure_gen_reset(measure_gen *g, uint64_t *evictions) {
+    *evictions += g->count;
+    memset(g->entries, 0, (size_t)g->slot_count * sizeof *g->entries);
+    g->count = 0;
+    g->key_used = 0;
+    g->break_used = 0;
+}
+
+static bool measure_gen_fits(const measure_gen *g, uint32_t key_len, uint32_t break_count) {
+    return g->count < g->slot_count / 2u && key_len <= g->key_budget && g->key_used <= g->key_budget - key_len &&
+           break_count <= g->break_budget && g->break_used <= g->break_budget - break_count;
+}
+
+static bool measure_gen_ensure_storage(measure_gen *g, uint32_t key_len, uint32_t break_count) {
+    uint32_t keys_needed = 0;
+    uint32_t breaks_needed = 0;
+    if (!umber_base_add_u32(g->key_used, key_len, &keys_needed) ||
+        !umber_base_add_u32(g->break_used, break_count, &breaks_needed)) {
+        return false;
+    }
+    if (keys_needed > g->key_capacity) {
+        uint32_t init = g->key_budget < 4096u ? g->key_budget : 4096u;
+        uint32_t next = 0;
+        if (!umber_base_grow_cap_u32(g->key_capacity, keys_needed, init, g->key_budget, &next)) {
+            return false;
+        }
+        char *grown = realloc(g->keys, (size_t)next);
+        if (grown == NULL) {
+            return false;
+        }
+        g->keys = grown;
+        g->key_capacity = next;
+    }
+    if (breaks_needed > g->break_capacity) {
+        uint32_t init = g->break_budget < 1024u ? g->break_budget : 1024u;
+        uint32_t next = 0;
+        size_t bytes = 0;
+        if (!umber_base_grow_cap_u32(g->break_capacity, breaks_needed, init, g->break_budget, &next) ||
+            !umber_base_mul_size((size_t)next, sizeof *g->breaks, &bytes)) {
+            return false;
+        }
+        uint32_t *grown = realloc(g->breaks, bytes);
+        if (grown == NULL) {
+            return false;
+        }
+        g->breaks = grown;
+        g->break_capacity = next;
+    }
+    return true;
+}
+
+static measure_key measure_make_key(const umber_text *t, text_scale scale, int weight, uint32_t family, float wrap,
+                                    uint32_t length) {
+    float norm_size = scale.size == 0.0f ? 0.0f : scale.size;
+    float norm_wrap = wrap > 0.0f ? wrap : 0.0f;
+    measure_key key = {
+        .generation = t->face_generation,
+        .family = family,
+        .weight = weight,
+        .length = length,
+    };
+    memcpy(&key.size_bits, &norm_size, sizeof key.size_bits);
+    memcpy(&key.wrap_bits, &norm_wrap, sizeof key.wrap_bits);
+    return key;
+}
+
+static uint64_t hash_measure(const char *text, const measure_key *key) {
+    uint64_t h = 1469598103934665603ULL ^ key->generation * GOLDEN_64;
+    h = (h ^ key->size_bits) * 1099511628211ULL;
+    h = (h ^ key->wrap_bits) * 1099511628211ULL;
+    h = (h ^ key->family) * 1099511628211ULL;
+    h = (h ^ (uint32_t)key->weight) * 1099511628211ULL;
+    h = (h ^ key->length) * 1099511628211ULL;
+    for (uint32_t i = 0; i < key->length; i++) {
+        h = (h ^ (uint8_t)text[i]) * 1099511628211ULL;
+    }
+#ifdef UMBER_TEST_RUN_HASH
+    h = umber_test_run_hash(h);
+#endif
+    return h == 0 ? 1 : h;
+}
+
+static measure_entry *find_measure_in_gen(measure_gen *g, uint64_t h, const measure_key *key, const char *text,
+                                          uint32_t *slot_out) {
+    uint32_t mask = g->slot_count - 1u;
+    uint32_t i = (uint32_t)h & mask;
+    for (;; i = (i + 1u) & mask) {
+        if (g->entries[i].hash == 0) {
+            break;
+        }
+        measure_entry *e = &g->entries[i];
+        if (e->hash == h && e->generation == key->generation && e->size_bits == key->size_bits &&
+            e->wrap_bits == key->wrap_bits && e->family == key->family && e->weight == key->weight &&
+            e->key_length == key->length &&
+            (key->length == 0 || memcmp(g->keys + e->key_offset, text, key->length) == 0)) {
+            return e;
+        }
+    }
+    if (slot_out != NULL) {
+        *slot_out = i;
+    }
+    return NULL;
+}
+
+typedef struct measure_ref {
+    measure_gen *gen;
+    measure_entry *entry;
+} measure_ref;
+
+static measure_ref rotate_measure_hot_preserving(umber_text *t, measure_gen *prev, const measure_entry *src) {
+    measure_entry saved = *src;
+    if (saved.key_length > 0 && saved.key_offset > 0) {
+        memmove(prev->keys, prev->keys + saved.key_offset, saved.key_length);
+    }
+    if (saved.break_stored > 0 && saved.break_offset > 0) {
+        memmove(prev->breaks, prev->breaks + saved.break_offset, (size_t)saved.break_stored * sizeof *prev->breaks);
+    }
+    t->stats.measure_evictions += prev->count > 0 ? prev->count - 1u : 0u;
+    t->stats.measure_hot_rotations++;
+    memset(prev->entries, 0, (size_t)prev->slot_count * sizeof *prev->entries);
+    saved.key_offset = 0;
+    saved.break_offset = 0;
+    uint32_t slot = (uint32_t)saved.hash & (prev->slot_count - 1u);
+    prev->entries[slot] = saved;
+    prev->count = 1u;
+    prev->key_used = saved.key_length;
+    prev->break_used = saved.break_stored;
+    t->measure_hot_active = 1 - t->measure_hot_active;
+    t->stats.measure_promotions++;
+    return (measure_ref){prev, &prev->entries[slot]};
+}
+
+static measure_ref promote_measure(umber_text *t, measure_gen *src_gen, measure_entry *src) {
+    measure_gen *dst = &t->measure_hot[t->measure_hot_active];
+    measure_gen *prev = &t->measure_hot[1 - t->measure_hot_active];
+    if (!measure_gen_fits(dst, src->key_length, src->break_stored)) {
+        if (src_gen == prev) {
+            return rotate_measure_hot_preserving(t, prev, src);
+        }
+        measure_gen_reset(prev, &t->stats.measure_evictions);
+        t->stats.measure_hot_rotations++;
+        t->measure_hot_active = 1 - t->measure_hot_active;
+        dst = prev;
+    }
+    if (!measure_gen_ensure_storage(dst, src->key_length, src->break_stored)) {
+        return (measure_ref){src_gen, src};
+    }
+    uint32_t mask = dst->slot_count - 1u;
+    uint32_t slot = (uint32_t)src->hash & mask;
+    while (dst->entries[slot].hash != 0) {
+        slot = (slot + 1u) & mask;
+    }
+    if (src->key_length > 0) {
+        memcpy(dst->keys + dst->key_used, src_gen->keys + src->key_offset, src->key_length);
+    }
+    if (src->break_stored > 0) {
+        memcpy(dst->breaks + dst->break_used, src_gen->breaks + src->break_offset,
+               (size_t)src->break_stored * sizeof *dst->breaks);
+    }
+    measure_entry copy = *src;
+    copy.key_offset = dst->key_used;
+    copy.break_offset = dst->break_used;
+    dst->entries[slot] = copy;
+    dst->key_used += copy.key_length;
+    dst->break_used += copy.break_stored;
+    dst->count++;
+    t->stats.measure_promotions++;
+    return (measure_ref){dst, &dst->entries[slot]};
+}
+
+static bool measure_lookup(umber_text *t, const measure_key *key, const char *text, uint32_t *breaks, uint32_t capacity,
+                           umber_extent *result, bool *already_cached) {
+    if (key->length > MEASURE_MAX_KEY_BYTES) {
+        return false;
+    }
+    uint64_t h = hash_measure(text, key);
+    measure_gen *gens[3] = {
+        &t->measure_hot[t->measure_hot_active],
+        &t->measure_hot[1 - t->measure_hot_active],
+        &t->measure_nursery,
+    };
+    for (int gi = 0; gi < 3; gi++) {
+        measure_entry *hit = find_measure_in_gen(gens[gi], h, key, text, NULL);
+        if (hit == NULL) {
+            continue;
+        }
+        uint32_t need = hit->extent.breaks < capacity ? hit->extent.breaks : capacity;
+        if (need > hit->break_stored) {
+            *already_cached = true;
+            return false;
+        }
+        measure_ref ref = gi == 0 ? (measure_ref){gens[0], hit} : promote_measure(t, gens[gi], hit);
+        if (need > 0) {
+            memcpy(breaks, ref.gen->breaks + ref.entry->break_offset, (size_t)need * sizeof *breaks);
+        }
+        *result = ref.entry->extent;
+        t->stats.measure_hits++;
+        if (key->length > 0) {
+            t->measure_hits++;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void measure_store(umber_text *t, const measure_key *key, const char *text, umber_extent ext,
+                          const uint32_t *saved_breaks, uint32_t stored_breaks) {
+    if (key->length > MEASURE_MAX_KEY_BYTES) {
+        return;
+    }
+    uint64_t h = hash_measure(text, key);
+    measure_gen *gen = &t->measure_nursery;
+    if (!measure_gen_fits(gen, key->length, stored_breaks)) {
+        measure_gen_reset(gen, &t->stats.measure_evictions);
+        t->stats.measure_nursery_resets++;
+    }
+    if (!measure_gen_ensure_storage(gen, key->length, stored_breaks)) {
+        return;
+    }
+    uint32_t mask = gen->slot_count - 1u;
+    uint32_t slot = (uint32_t)h & mask;
+    while (gen->entries[slot].hash != 0) {
+        slot = (slot + 1u) & mask;
+    }
+    if (key->length > 0) {
+        memcpy(gen->keys + gen->key_used, text, key->length);
+    }
+    if (stored_breaks > 0) {
+        memcpy(gen->breaks + gen->break_used, saved_breaks, (size_t)stored_breaks * sizeof *gen->breaks);
+    }
+    gen->entries[slot] = (measure_entry){
+        .hash = h,
+        .generation = key->generation,
+        .size_bits = key->size_bits,
+        .wrap_bits = key->wrap_bits,
+        .family = key->family,
+        .weight = key->weight,
+        .key_offset = gen->key_used,
+        .key_length = key->length,
+        .break_offset = gen->break_used,
+        .break_stored = stored_breaks,
+        .extent = ext,
+    };
+    gen->key_used += key->length;
+    gen->break_used += stored_breaks;
+    gen->count++;
+}
+
+static bool measure_uncached(umber_text *t, const char *text, uint32_t length, text_scale scale, int weight,
+                             uint32_t family, float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *result) {
     umber_extent out = {0};
     int main_face = line_face(t, family, weight);
     sized *line = main_face >= 0 ? sized_for(t, main_face, scale.px, weight, scale.smooth) : NULL;
@@ -1203,6 +1719,9 @@ static bool measure(umber_text *t, const char *text, uint32_t length, text_scale
             if (out.breaks < capacity) {
                 breaks[out.breaks] = next;
             }
+            if (out.breaks < MEASURE_MAX_ENTRY_BREAKS) {
+                t->measure_scratch[out.breaks] = next;
+            }
             out.breaks++;
             start = next;
         }
@@ -1213,9 +1732,30 @@ static bool measure(umber_text *t, const char *text, uint32_t length, text_scale
         if (out.breaks < capacity) {
             breaks[out.breaks] = para;
         }
+        if (out.breaks < MEASURE_MAX_ENTRY_BREAKS) {
+            t->measure_scratch[out.breaks] = para;
+        }
         out.breaks++;
     }
     *result = out;
+    return true;
+}
+
+static bool measure(umber_text *t, const char *text, uint32_t length, text_scale scale, int weight, uint32_t family,
+                    float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *result) {
+    measure_key key = measure_make_key(t, scale, weight, family, wrap, length);
+    bool already_cached = false;
+    if (measure_lookup(t, &key, text, breaks, capacity, result, &already_cached)) {
+        return true;
+    }
+    t->stats.measure_misses++;
+    if (!measure_uncached(t, text, length, scale, weight, family, wrap, breaks, capacity, result)) {
+        return false;
+    }
+    if (!already_cached) {
+        uint32_t stored = result->breaks <= MEASURE_MAX_ENTRY_BREAKS ? result->breaks : MEASURE_MAX_ENTRY_BREAKS;
+        measure_store(t, &key, text, *result, t->measure_scratch, stored);
+    }
     return true;
 }
 
@@ -1376,11 +1916,12 @@ static umber_placed place_glyph(const glyph *g, float gx, float gy, float ratio,
     };
 }
 
-static bool place_run(umber_text *t, sized *s, const shaped *k, text_scale scale, float x, float baseline, float *pen,
+static bool place_run(umber_text *t, sized *s, shaped_ref ref, text_scale scale, float x, float baseline, float *pen,
                       extent *e, umber_placed **out, int *capacity, int *placed) {
+    const shaped *k = ref.entry;
     float ratio = display_scale(scale, s);
     for (uint32_t gi = 0; gi < k->count; gi++) {
-        const run_glyph *rg = &t->pool[k->first + gi];
+        const run_glyph *rg = &ref.gen->pool[k->first + gi];
         float pen_x = *pen + rg->x * ratio;
         float at = scale.smooth ? pen_x : floorf(pen_x);
         if (!reach(t, e, at, rg->left * (double)ratio, rg->width * (double)ratio)) {
@@ -1440,8 +1981,9 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
     extent e = {0, 0};
     float pen = 0;
     int placed = 0;
-    const shaped *whole = primary >= 0 ? find_whole_shaped(t, line->serial, text, length, family, weight) : NULL;
-    if (whole != NULL) {
+    shaped_ref whole =
+        primary >= 0 ? find_whole_shaped(t, line->serial, text, length, family, weight) : (shaped_ref){NULL, NULL};
+    if (whole.entry != NULL) {
         if (!place_run(t, line, whole, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
             return -1;
         }
@@ -1461,14 +2003,14 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
             if (s == NULL) {
                 continue;
             }
-            shaped *k = shape(t, s, &runs[r]);
-            if (k == NULL || !place_run(t, s, k, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
+            shaped_ref ref = shape(t, s, &runs[r]);
+            if (ref.entry == NULL || !place_run(t, s, ref, scale, x, baseline, &pen, &e, out, capacity, &placed)) {
                 return -1;
             }
             if (n == 1 && runs[0].family == (int)family && s == line) {
-                k->whole_family = family;
-                k->whole_weight = weight;
-                k->whole_valid = true;
+                ref.entry->whole_family = family;
+                ref.entry->whole_weight = weight;
+                ref.entry->whole_valid = true;
             }
         }
     }
@@ -1532,4 +2074,11 @@ void umber_text_take_measuring(umber_text *t, umber_record *r) {
     t->measured = 0;
     t->measure_shaped = 0;
     t->measure_hits = 0;
+}
+
+void umber_text_stats_get(const umber_text *t, umber_text_stats *out) {
+    if (t == NULL || out == NULL) {
+        return;
+    }
+    *out = t->stats;
 }

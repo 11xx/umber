@@ -38,7 +38,22 @@ uint64_t umber_text_atlas_generation(const umber_text *t);
 const uint8_t *umber_text_atlas(umber_text *t, int32_t dirty[4]);
 void umber_text_uploaded(umber_text *t);
 
+typedef struct umber_text_stats {
+    uint64_t run_cache_resets;
+    uint64_t run_nursery_resets;
+    uint64_t run_hot_rotations;
+    uint64_t run_evictions;
+    uint64_t run_promotions;
+    uint64_t measure_hits;
+    uint64_t measure_misses;
+    uint64_t measure_nursery_resets;
+    uint64_t measure_hot_rotations;
+    uint64_t measure_evictions;
+    uint64_t measure_promotions;
+} umber_text_stats;
+
 void umber_text_take(umber_text *t, umber_record *record);
 void umber_text_take_measuring(umber_text *t, umber_record *record);
+void umber_text_stats_get(const umber_text *t, umber_text_stats *out);
 
 #endif

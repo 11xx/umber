@@ -2,6 +2,7 @@
  * Usage: test_text REGULAR.ttf BOLD.ttf FALLBACK.ttf */
 #define _POSIX_C_SOURCE 199309L
 #include "backend.h"
+#include "text.h"
 #include "umber.h"
 #include "umber_base.h"
 
@@ -18,6 +19,7 @@ static unsigned fail_hb_check;
 static bool fail_hb_shape;
 static bool collide_run_keys;
 static uint32_t unicode_script_calls;
+static uint32_t hb_shape_calls;
 
 hb_script_t __real_hb_unicode_script(hb_unicode_funcs_t *ufuncs, hb_codepoint_t unicode);
 hb_script_t __wrap_hb_unicode_script(hb_unicode_funcs_t *ufuncs, hb_codepoint_t unicode) {
@@ -42,6 +44,7 @@ hb_bool_t __real_hb_shape_full(hb_font_t *font, hb_buffer_t *buffer, const hb_fe
                              unsigned count, const char *const *shapers);
 hb_bool_t __wrap_hb_shape_full(hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features,
                              unsigned count, const char *const *shapers) {
+    hb_shape_calls++;
     hb_bool_t shaped = __real_hb_shape_full(font, buffer, features, count, shapers);
     if (fail_hb_shape) {
         fail_hb_shape = false;
@@ -1051,6 +1054,683 @@ static void test_malformed_utf8_text(const char *regular, const char *fallback) 
     umber_close(g);
 }
 
+static double monotonic_us(void) {
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static double percentile_sorted(const double *vals, size_t n, double p) {
+    assert(n > 0);
+    double idx = p * (double)(n - 1);
+    size_t lo = (size_t)idx;
+    size_t hi = lo + 1 < n ? lo + 1 : lo;
+    double frac = idx - (double)lo;
+    return vals[lo] * (1.0 - frac) + vals[hi] * frac;
+}
+
+static bool extents_bitwise_equal(umber_extent a, umber_extent b) {
+    uint32_t aw, bw, al, bl;
+    memcpy(&aw, &a.width, sizeof aw);
+    memcpy(&bw, &b.width, sizeof bw);
+    memcpy(&al, &a.line, sizeof al);
+    memcpy(&bl, &b.line, sizeof bl);
+    return aw == bw && al == bl && a.lines == b.lines && a.breaks == b.breaks;
+}
+
+static const char *find_proportional_font(void) {
+    const char *env = getenv("UMBER_TEST_PROPORTIONAL_FONT");
+    const char *candidates[] = {
+        env,
+        "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    };
+    for (size_t i = 0; i < sizeof candidates / sizeof *candidates; i++) {
+        if (candidates[i] == NULL || candidates[i][0] == '\0') {
+            continue;
+        }
+        FILE *f = fopen(candidates[i], "rb");
+        if (f != NULL) {
+            fclose(f);
+            return candidates[i];
+        }
+    }
+    return NULL;
+}
+
+static void assert_measure_parity(umber_text *warm, const umber_face *faces, int face_count, const char *text,
+                                  uint32_t length, float size, int weight, uint32_t family, float wrap) {
+    char why[256] = "";
+    umber_text *cold = umber_text_open(faces, face_count, why, sizeof why);
+    assert(cold != NULL);
+    uint32_t cold_breaks[256];
+    uint32_t warm_breaks[256];
+    memset(cold_breaks, 0xA5, sizeof cold_breaks);
+    memset(warm_breaks, 0x5A, sizeof warm_breaks);
+    umber_extent cold_ext = {0};
+    umber_extent warm1 = {0}, warm2 = {0}, warm3 = {0};
+
+    assert(umber_text_measure(cold, text, length, size, weight, family, wrap, cold_breaks, 256, &cold_ext));
+    assert(cold_ext.breaks <= 256);
+
+    umber_text_stats st0, st1, st2;
+    umber_text_stats_get(warm, &st0);
+    assert(umber_text_measure(warm, text, length, size, weight, family, wrap, warm_breaks, 256, &warm1));
+    assert(extents_bitwise_equal(cold_ext, warm1));
+    if (cold_ext.breaks > 0) {
+        assert(memcmp(cold_breaks, warm_breaks, (size_t)cold_ext.breaks * sizeof *cold_breaks) == 0);
+    }
+    for (uint32_t i = cold_ext.breaks; i < 256; i++) {
+        assert(warm_breaks[i] == 0x5A5A5A5Au);
+    }
+
+    /* Second call promotes nursery -> hot; third call hits hot directly with zero shaping. */
+    memset(warm_breaks, 0x3C, sizeof warm_breaks);
+    hb_shape_calls = 0;
+    unicode_script_calls = 0;
+    umber_text_stats_get(warm, &st1);
+    assert(umber_text_measure(warm, text, length, size, weight, family, wrap, warm_breaks, 256, &warm2));
+    umber_text_stats_get(warm, &st2);
+    assert(hb_shape_calls == 0 && unicode_script_calls == 0);
+    assert(st2.measure_hits == st1.measure_hits + 1);
+    assert(extents_bitwise_equal(cold_ext, warm2));
+    if (cold_ext.breaks > 0) {
+        assert(memcmp(cold_breaks, warm_breaks, (size_t)cold_ext.breaks * sizeof *cold_breaks) == 0);
+    }
+    for (uint32_t i = cold_ext.breaks; i < 256; i++) {
+        assert(warm_breaks[i] == 0x3C3C3C3Cu);
+    }
+
+    memset(warm_breaks, 0x7E, sizeof warm_breaks);
+    hb_shape_calls = 0;
+    unicode_script_calls = 0;
+    assert(umber_text_measure(warm, text, length, size, weight, family, wrap, warm_breaks, 256, &warm3));
+    assert(hb_shape_calls == 0 && unicode_script_calls == 0);
+    assert(extents_bitwise_equal(cold_ext, warm3));
+    if (cold_ext.breaks > 0) {
+        assert(memcmp(cold_breaks, warm_breaks, (size_t)cold_ext.breaks * sizeof *cold_breaks) == 0);
+    }
+    for (uint32_t i = cold_ext.breaks; i < 256; i++) {
+        assert(warm_breaks[i] == 0x7E7E7E7Eu);
+    }
+    (void)st0;
+    umber_text_close(cold);
+}
+
+static void test_measure_cache_parity_and_truncation(const char *regular, const char *bold, const char *fallback) {
+    char why[256] = "";
+    umber_face faces[] = {
+        {.path = regular, .family = 0, .weight = 400, .group = 0},
+        {.path = bold, .family = 0, .weight = 700, .group = 0},
+        {.path = fallback, .family = 1, .weight = 400, .group = 0},
+    };
+    umber_text *warm = umber_text_open(faces, 3, why, sizeof why);
+    assert(warm != NULL);
+
+    /* Multi-line wrapped paragraph with explicit newlines, multiple spaces, combining marks, and fallback glyphs. */
+    const char *para = "Alpha beta   gamma e\xcc\x81"
+                       "clair delta \xe2\x80\xa3 epsilon zeta eta theta iota.\n\n"
+                       "Second paragraph wraps across several lines with fallback \xe2\x80\xa3 symbols and "
+                       "longwordwithoutspaces plus trailing words.";
+    uint32_t para_len = (uint32_t)strlen(para);
+    const float sizes[] = {16.0f, 24.0f, 15.5f, 19.25f, 48.25f};
+    const int weights[] = {400, 700};
+    const float wraps[] = {0.0f, 80.0f, 140.0f, 220.0f};
+    for (size_t si = 0; si < sizeof sizes / sizeof *sizes; si++) {
+        for (size_t wi = 0; wi < sizeof weights / sizeof *weights; wi++) {
+            for (size_t ri = 0; ri < sizeof wraps / sizeof *wraps; ri++) {
+                assert_measure_parity(warm, faces, 3, para, para_len, sizes[si], weights[wi], 0, wraps[ri]);
+            }
+        }
+    }
+
+    /* Negative wrap width normalizes to 0 and shares the unwrapped cache entry. */
+    umber_text_stats st_before, st_after;
+    umber_extent ext_neg = {0}, ext_zero = {0};
+    umber_text_stats_get(warm, &st_before);
+    hb_shape_calls = 0;
+    assert(umber_text_measure(warm, para, para_len, 16.0f, 400, 0, -5.0f, NULL, 0, &ext_neg));
+    umber_text_stats_get(warm, &st_after);
+    assert(hb_shape_calls == 0);
+    assert(st_after.measure_hits == st_before.measure_hits + 1);
+    assert(st_after.measure_misses == st_before.measure_misses);
+    assert(umber_text_measure(warm, para, para_len, 16.0f, 400, 0, 0.0f, NULL, 0, &ext_zero));
+    assert(extents_bitwise_equal(ext_neg, ext_zero));
+
+    /* Break array truncation when capacity < out.breaks, seeded via capacity == 0. */
+    const char *trunc_text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
+    uint32_t trunc_len = (uint32_t)strlen(trunc_text);
+    uint32_t full_breaks[32];
+    umber_text *cold = umber_text_open(faces, 3, why, sizeof why);
+    assert(cold != NULL);
+    umber_extent ref_ext = {0};
+    assert(umber_text_measure(cold, trunc_text, trunc_len, 16.0f, 400, 0, 65.0f, full_breaks, 32, &ref_ext));
+    assert(ref_ext.breaks >= 6 && ref_ext.breaks < 32);
+    umber_text_close(cold);
+
+    umber_extent seeded = {0};
+    assert(umber_text_measure(warm, trunc_text, trunc_len, 16.0f, 400, 0, 65.0f, NULL, 0, &seeded));
+    assert(extents_bitwise_equal(seeded, ref_ext));
+
+    uint32_t small_buf[16];
+    for (size_t i = 0; i < 16; i++) {
+        small_buf[i] = 0xDEADBEEFu;
+    }
+    umber_text_stats_get(warm, &st_before);
+    hb_shape_calls = 0;
+    umber_extent trunc_ext = {0};
+    assert(umber_text_measure(warm, trunc_text, trunc_len, 16.0f, 400, 0, 65.0f, small_buf, 3, &trunc_ext));
+    umber_text_stats_get(warm, &st_after);
+    assert(hb_shape_calls == 0 && st_after.measure_hits == st_before.measure_hits + 1);
+    assert(extents_bitwise_equal(trunc_ext, ref_ext));
+    assert(memcmp(small_buf, full_breaks, 3 * sizeof *small_buf) == 0);
+    for (size_t i = 3; i < 16; i++) {
+        assert(small_buf[i] == 0xDEADBEEFu);
+    }
+
+    uint32_t full_buf[32];
+    for (size_t i = 0; i < 32; i++) {
+        full_buf[i] = 0xCAFEBABEu;
+    }
+    hb_shape_calls = 0;
+    umber_extent full_ext = {0};
+    assert(umber_text_measure(warm, trunc_text, trunc_len, 16.0f, 400, 0, 65.0f, full_buf, 32, &full_ext));
+    assert(hb_shape_calls == 0);
+    assert(extents_bitwise_equal(full_ext, ref_ext));
+    assert(memcmp(full_buf, full_breaks, (size_t)ref_ext.breaks * sizeof *full_buf) == 0);
+    for (uint32_t i = ref_ext.breaks; i < 32; i++) {
+        assert(full_buf[i] == 0xCAFEBABEu);
+    }
+
+    /* Beyond MEASURE_MAX_ENTRY_BREAKS (1,024): <=1024 break queries still hit, >1024 falls back cleanly. */
+    enum { MANY_LINES = 1100 };
+    char *many = malloc(MANY_LINES * 2u);
+    assert(many != NULL);
+    for (uint32_t i = 0; i < MANY_LINES; i++) {
+        many[2u * i] = 'a';
+        many[2u * i + 1u] = '\n';
+    }
+    umber_extent many0 = {0}, many16 = {0}, many1024 = {0}, many_all = {0};
+    assert(umber_text_measure(warm, many, MANY_LINES * 2u, 16.0f, 400, 0, 0.0f, NULL, 0, &many0));
+    assert(many0.breaks == MANY_LINES && many0.lines == MANY_LINES + 1u);
+
+    uint32_t b16[20];
+    for (size_t i = 0; i < 20; i++) {
+        b16[i] = 0x11111111u;
+    }
+    umber_text_stats_get(warm, &st_before);
+    hb_shape_calls = 0;
+    assert(umber_text_measure(warm, many, MANY_LINES * 2u, 16.0f, 400, 0, 0.0f, b16, 16, &many16));
+    umber_text_stats_get(warm, &st_after);
+    assert(hb_shape_calls == 0 && st_after.measure_hits == st_before.measure_hits + 1);
+    assert(extents_bitwise_equal(many16, many0));
+    for (uint32_t i = 0; i < 16; i++) {
+        assert(b16[i] == (i + 1u) * 2u);
+    }
+    for (uint32_t i = 16; i < 20; i++) {
+        assert(b16[i] == 0x11111111u);
+    }
+
+    uint32_t *b_all = malloc((MANY_LINES + 4u) * sizeof *b_all);
+    assert(b_all != NULL);
+    for (uint32_t i = 0; i < MANY_LINES + 4u; i++) {
+        b_all[i] = 0x22222222u;
+    }
+    umber_text_stats_get(warm, &st_before);
+    hb_shape_calls = 0;
+    assert(umber_text_measure(warm, many, MANY_LINES * 2u, 16.0f, 400, 0, 0.0f, b_all, 1024, &many1024));
+    umber_text_stats_get(warm, &st_after);
+    assert(hb_shape_calls == 0 && st_after.measure_hits == st_before.measure_hits + 1);
+    assert(extents_bitwise_equal(many1024, many0));
+    for (uint32_t i = 0; i < 1024; i++) {
+        assert(b_all[i] == (i + 1u) * 2u);
+    }
+    assert(b_all[1024] == 0x22222222u);
+
+    umber_text_stats_get(warm, &st_before);
+    assert(umber_text_measure(warm, many, MANY_LINES * 2u, 16.0f, 400, 0, 0.0f, b_all, MANY_LINES + 4u, &many_all));
+    umber_text_stats_get(warm, &st_after);
+    assert(st_after.measure_misses == st_before.measure_misses + 1);
+    assert(extents_bitwise_equal(many_all, many0));
+    for (uint32_t i = 0; i < MANY_LINES; i++) {
+        assert(b_all[i] == (i + 1u) * 2u);
+    }
+    for (uint32_t i = MANY_LINES; i < MANY_LINES + 4u; i++) {
+        assert(b_all[i] == 0x22222222u);
+    }
+
+    /* Subsequent <=1024 query still hits cache after the >1024 uncached fallback. */
+    umber_text_stats_get(warm, &st_before);
+    hb_shape_calls = 0;
+    assert(umber_text_measure(warm, many, MANY_LINES * 2u, 16.0f, 400, 0, 0.0f, b16, 16, &many16));
+    umber_text_stats_get(warm, &st_after);
+    assert(hb_shape_calls == 0 && st_after.measure_hits == st_before.measure_hits + 1);
+    free(b_all);
+    free(many);
+
+    /* Hash-collision disambiguation in the measure cache across size, wrap, family, weight and bytes. */
+    collide_run_keys = true;
+    assert_measure_parity(warm, faces, 3, "collision alpha beta gamma", 26, 16.0f, 400, 0, 75.0f);
+    assert_measure_parity(warm, faces, 3, "collision alpha beta gamma", 26, 16.5f, 400, 0, 75.0f);
+    assert_measure_parity(warm, faces, 3, "collision alpha beta gamma", 26, 16.0f, 700, 0, 75.0f);
+    assert_measure_parity(warm, faces, 3, "collision alpha beta gamma", 26, 16.0f, 400, 0, 120.0f);
+    assert_measure_parity(warm, faces, 3, "collision alpha beta gamma", 26, 16.0f, 400, 1, 75.0f);
+    assert_measure_parity(warm, faces, 3, "collision XXXXX YYYYY ZZZZ", 26, 16.0f, 400, 0, 75.0f);
+    collide_run_keys = false;
+
+    umber_text_close(warm);
+
+    /* Ligature and kerning parity with a proportional OpenType font when installed. */
+    const char *propo = find_proportional_font();
+    if (propo != NULL) {
+        umber_face pfaces[] = {
+            {.path = propo, .family = 0, .weight = 400, .group = 0},
+            {.path = fallback, .family = 1, .weight = 400, .group = 0},
+        };
+        umber_text *pwarm = umber_text_open(pfaces, 2, why, sizeof why);
+        assert(pwarm != NULL);
+        umber_extent e_fi = {0}, e_f = {0}, e_i = {0}, e_av = {0}, e_a = {0}, e_v = {0};
+        assert(umber_text_measure(pwarm, "fi", 2, 24.0f, 400, 0, 0.0f, NULL, 0, &e_fi));
+        assert(umber_text_measure(pwarm, "f", 1, 24.0f, 400, 0, 0.0f, NULL, 0, &e_f));
+        assert(umber_text_measure(pwarm, "i", 1, 24.0f, 400, 0, 0.0f, NULL, 0, &e_i));
+        assert(umber_text_measure(pwarm, "AV", 2, 24.0f, 400, 0, 0.0f, NULL, 0, &e_av));
+        assert(umber_text_measure(pwarm, "A", 1, 24.0f, 400, 0, 0.0f, NULL, 0, &e_a));
+        assert(umber_text_measure(pwarm, "V", 1, 24.0f, 400, 0, 0.0f, NULL, 0, &e_v));
+        /* Confirm the proportional font actually exercises ligature or kerning shaping. */
+        assert(e_fi.width < e_f.width + e_i.width || e_av.width < e_a.width + e_v.width);
+
+        const char *lig_para = "office waffle fjord AVATAR WAVE To-do offline affluent\n"
+                               "final flourish VAV AVA To-morrow \xe2\x80\xa3 difficult baffle";
+        uint32_t lig_len = (uint32_t)strlen(lig_para);
+        const float psizes[] = {16.0f, 24.0f, 16.5f, 21.25f};
+        const float pwraps[] = {0.0f, 95.0f, 160.0f};
+        for (size_t si = 0; si < sizeof psizes / sizeof *psizes; si++) {
+            for (size_t ri = 0; ri < sizeof pwraps / sizeof *pwraps; ri++) {
+                assert_measure_parity(pwarm, pfaces, 2, lig_para, lig_len, psizes[si], 400, 0, pwraps[ri]);
+            }
+        }
+        umber_text_close(pwarm);
+
+        mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+        umber *pg = umber_open(&mb.base, pfaces, 2, why, sizeof why);
+        umber_target *pt = umber_offscreen_target(&mb.base, 512, 128, why, sizeof why);
+        umber_record *prec = calloc(1, sizeof *prec);
+        assert(pg != NULL && pt != NULL && prec != NULL);
+        const char *kern_line = "office waffle AVATAR WAVE To-do";
+        umber_extent kl = umber_measure(pg, kern_line, (uint32_t)strlen(kern_line), 20.5f, 400, 0, 0.0f, NULL, 0);
+        umber_command kc = {.kind = UMBER_TEXT, .w = kl.width, .h = 40.0f, .colour = 0xffffffffu,
+                            .length = (uint32_t)strlen(kern_line), .text = kern_line, .p = {20.5f, 400.0f}};
+        umber_frame kf = {.commands = &kc, .count = 1};
+        assert(umber_draw(pg, pt, &kf, prec) == 1 && prec->texts_past_box == 0 && prec->glyphs_drawn > 0);
+        free(prec);
+        umber_target_close(pt);
+        umber_close(pg);
+    }
+
+    /* Font additions via umber_faces must invalidate previously cached measurements. */
+    umber_face initial_face = {.path = regular, .family = 0, .weight = 400, .group = 0};
+    umber *g = umber_open(NULL, &initial_face, 1, why, sizeof why);
+    assert(g != NULL);
+    const char *swap_text = "hello \xe2\x80\xa3 world \xe2\x80\xa3 bold wrap check";
+    uint32_t swap_len = (uint32_t)strlen(swap_text);
+    uint32_t breaks_before[16], breaks_after[16], breaks_fresh[16];
+    /* Touch twice to promote into hot measure cache before swapping faces. */
+    umber_extent before_bold = umber_measure(g, swap_text, swap_len, 20.0f, 700, 0, 120.0f, breaks_before, 16);
+    umber_extent before_bold2 = umber_measure(g, swap_text, swap_len, 20.0f, 700, 0, 120.0f, breaks_before, 16);
+    assert(extents_bitwise_equal(before_bold, before_bold2));
+    umber_extent before_reg = umber_measure(g, swap_text, swap_len, 16.0f, 400, 0, 95.0f, NULL, 0);
+    (void)umber_measure(g, swap_text, swap_len, 16.0f, 400, 0, 95.0f, NULL, 0);
+
+    assert(umber_faces(g, faces, 3) == 1);
+    umber *fresh = umber_open(NULL, faces, 3, why, sizeof why);
+    assert(fresh != NULL);
+    umber_extent after_bold = umber_measure(g, swap_text, swap_len, 20.0f, 700, 0, 120.0f, breaks_after, 16);
+    umber_extent fresh_bold = umber_measure(fresh, swap_text, swap_len, 20.0f, 700, 0, 120.0f, breaks_fresh, 16);
+    assert(extents_bitwise_equal(after_bold, fresh_bold));
+    assert(after_bold.breaks == fresh_bold.breaks);
+    if (fresh_bold.breaks > 0) {
+        assert(memcmp(breaks_after, breaks_fresh, (size_t)fresh_bold.breaks * sizeof *breaks_after) == 0);
+    }
+    /* Replacing synthetic bold with real bold face changes measured width. */
+    assert(after_bold.width != before_bold.width);
+    umber_extent after_reg = umber_measure(g, swap_text, swap_len, 16.0f, 400, 0, 95.0f, NULL, 0);
+    umber_extent fresh_reg = umber_measure(fresh, swap_text, swap_len, 16.0f, 400, 0, 95.0f, NULL, 0);
+    assert(extents_bitwise_equal(after_reg, fresh_reg));
+    (void)before_reg;
+
+    /* Failed umber_faces leaves post-swap cached measurements valid. */
+    umber_face bad = {.path = "/nonexistent/umber-swap-fail.ttf"};
+    assert(umber_faces(g, &bad, 1) == 0);
+    umber_extent still_after = umber_measure(g, swap_text, swap_len, 20.0f, 700, 0, 120.0f, NULL, 0);
+    assert(extents_bitwise_equal(still_after, fresh_bold));
+
+    umber_close(fresh);
+    umber_close(g);
+}
+
+static void test_generational_cache_pressure_and_benchmark(const char *regular, const char *fallback) {
+    char why[256] = "";
+    umber_face faces[] = {
+        {.path = regular, .family = 0, .weight = 400, .group = 0},
+        {.path = fallback, .family = 1, .weight = 400, .group = 0},
+    };
+    umber_text *t = umber_text_open(faces, 2, why, sizeof why);
+    assert(t != NULL);
+
+    enum { HOT_COUNT = 100, ONESHOT_ROUNDS = 60, ONESHOT_PER_ROUND = 100, ROTATE_ROUNDS = 80, ROTATE_PER_ROUND = 80 };
+    char hot_labels[HOT_COUNT][96];
+    uint32_t hot_lens[HOT_COUNT];
+    float hot_wraps[HOT_COUNT];
+    umber_extent hot_expected[HOT_COUNT];
+    uint32_t hot_breaks[HOT_COUNT][16];
+
+    for (int i = 0; i < HOT_COUNT; i++) {
+        if (i < HOT_COUNT / 2) {
+            snprintf(hot_labels[i], sizeof hot_labels[i], "UI chrome label #%02d status OK", i);
+            hot_wraps[i] = 0.0f;
+        } else {
+            snprintf(hot_labels[i], sizeof hot_labels[i],
+                     "Inspector panel item %02d description wraps cleanly across lines", i);
+            hot_wraps[i] = 140.0f;
+        }
+        hot_lens[i] = (uint32_t)strlen(hot_labels[i]);
+    }
+
+    const float box[4] = {0.0f, 0.0f, 400.0f, 32.0f};
+    umber_placed *placed = NULL;
+    int placed_cap = 0;
+    float right = 0.0f;
+
+    /* Warm up all 100 hot strings twice (measure + place) so they promote into hot segments. */
+    for (int pass = 0; pass < 2; pass++) {
+        umber_text_begin(t, true);
+        for (int i = 0; i < HOT_COUNT; i++) {
+            umber_extent ext = {0};
+            uint32_t b[16];
+            assert(umber_text_measure(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, hot_wraps[i], b, 16, &ext));
+            if (pass == 0) {
+                hot_expected[i] = ext;
+                assert(ext.breaks <= 16);
+                if (ext.breaks > 0) {
+                    memcpy(hot_breaks[i], b, (size_t)ext.breaks * sizeof *b);
+                }
+            } else {
+                assert(extents_bitwise_equal(ext, hot_expected[i]));
+            }
+            if (hot_wraps[i] == 0.0f) {
+                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, false, &placed, &placed_cap,
+                                        &right) >= 0);
+            }
+        }
+        umber_text_end(t);
+    }
+
+    /* Phase A: 6,000 one-shot transient strings mixed with 100 persistent hot strings. */
+    double oneshot_hot_us[ONESHOT_ROUNDS];
+    char transient[128];
+    for (int r = 0; r < ONESHOT_ROUNDS; r++) {
+        umber_text_begin(t, true);
+        for (int j = 0; j < ONESHOT_PER_ROUND; j++) {
+            int seq = r * ONESHOT_PER_ROUND + j;
+            int n = snprintf(transient, sizeof transient,
+                             "stream[%05d] transient payload token-%d delta-%d value=%d", seq, seq * 3, seq % 97,
+                             seq * 7);
+            assert(n > 0 && (size_t)n < sizeof transient);
+            if ((j & 1) == 0) {
+                umber_extent te = {0};
+                assert(umber_text_measure(t, transient, (uint32_t)n, 16.0f, 400, 0, 150.0f, NULL, 0, &te));
+                assert(te.lines >= 2);
+            } else {
+                assert(umber_text_place(t, transient, (uint32_t)n, 16.0f, 400, 0, box, false, &placed, &placed_cap,
+                                        &right) >= 0);
+            }
+        }
+
+        umber_text_stats st0, st1;
+        umber_text_stats_get(t, &st0);
+        hb_shape_calls = 0;
+        double t0 = monotonic_us();
+        for (int i = 0; i < HOT_COUNT; i++) {
+            umber_extent ext = {0};
+            uint32_t b[16];
+            assert(umber_text_measure(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, hot_wraps[i], b, 16, &ext));
+            assert(extents_bitwise_equal(ext, hot_expected[i]));
+            if (ext.breaks > 0) {
+                assert(memcmp(b, hot_breaks[i], (size_t)ext.breaks * sizeof *b) == 0);
+            }
+            if (hot_wraps[i] == 0.0f) {
+                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, false, &placed, &placed_cap,
+                                        &right) >= 0);
+            }
+        }
+        oneshot_hot_us[r] = monotonic_us() - t0;
+        umber_text_stats_get(t, &st1);
+        umber_text_end(t);
+
+        assert(hb_shape_calls == 0);
+        assert(st1.measure_misses == st0.measure_misses);
+        assert(st1.measure_hits == st0.measure_hits + HOT_COUNT);
+    }
+
+    umber_text_stats st_phase_a;
+    umber_text_stats_get(t, &st_phase_a);
+    assert(st_phase_a.run_cache_resets == 0);
+    assert(st_phase_a.measure_nursery_resets >= 4);
+    assert(st_phase_a.run_nursery_resets >= 2);
+    assert(st_phase_a.measure_hot_rotations == 0);
+    assert(st_phase_a.run_hot_rotations == 0);
+
+    /* Phase B: 6,400 measure+place transients force run_hot rotations while hot labels keep 100% hit rate. */
+    double rotate_hot_us[ROTATE_ROUNDS];
+    for (int r = 0; r < ROTATE_ROUNDS; r++) {
+        umber_text_begin(t, true);
+        for (int j = 0; j < ROTATE_PER_ROUND; j++) {
+            int seq = r * ROTATE_PER_ROUND + j;
+            int n = snprintf(transient, sizeof transient, "row-%05d metric=%d", seq, seq * 13);
+            assert(n > 0 && (size_t)n < sizeof transient);
+            umber_extent te = {0};
+            assert(umber_text_measure(t, transient, (uint32_t)n, 16.0f, 400, 0, 0.0f, NULL, 0, &te));
+            assert(umber_text_place(t, transient, (uint32_t)n, 16.0f, 400, 0, box, false, &placed, &placed_cap,
+                                    &right) >= 0);
+        }
+
+        umber_text_stats st0, st1;
+        umber_text_stats_get(t, &st0);
+        hb_shape_calls = 0;
+        double t0 = monotonic_us();
+        for (int i = 0; i < HOT_COUNT; i++) {
+            umber_extent ext = {0};
+            uint32_t b[16];
+            assert(umber_text_measure(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, hot_wraps[i], b, 16, &ext));
+            assert(extents_bitwise_equal(ext, hot_expected[i]));
+            if (hot_wraps[i] == 0.0f) {
+                assert(umber_text_place(t, hot_labels[i], hot_lens[i], 16.0f, 400, 0, box, false, &placed, &placed_cap,
+                                        &right) >= 0);
+            }
+        }
+        rotate_hot_us[r] = monotonic_us() - t0;
+        umber_text_stats_get(t, &st1);
+        umber_text_end(t);
+
+        assert(hb_shape_calls == 0);
+        assert(st1.measure_misses == st0.measure_misses);
+        assert(st1.measure_hits == st0.measure_hits + HOT_COUNT);
+    }
+
+    umber_text_stats st_phase_b;
+    umber_text_stats_get(t, &st_phase_b);
+    assert(st_phase_b.run_cache_resets == 0);
+    assert(st_phase_b.run_hot_rotations >= 2);
+    assert(st_phase_b.run_evictions > 0);
+    assert(st_phase_b.run_promotions > 0);
+
+    /* Directly exercise run_hot preserving rotation when active is full and prev holds the hit. */
+    umber_text *rt = umber_text_open(faces, 2, why, sizeof why);
+    assert(rt != NULL);
+    const char *rsent = "run-sentinel-preserve";
+    uint32_t rsent_len = (uint32_t)strlen(rsent);
+    float rsent_right = 0.0f, rsent_got_right = 0.0f;
+    umber_text_begin(rt, true);
+    int rsent_n = umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, false, &placed, &placed_cap, &rsent_right);
+    assert(rsent_n > 0);
+    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, false, &placed, &placed_cap, &rsent_got_right) ==
+           rsent_n);
+    assert(rsent_got_right == rsent_right);
+    for (int i = 0; i < 4095; i++) {
+        char rkey[32];
+        int n = snprintf(rkey, sizeof rkey, "rh-%04d", i);
+        assert(umber_text_place(rt, rkey, (uint32_t)n, 16.0f, 400, 0, box, false, &placed, &placed_cap, &right) > 0);
+        assert(umber_text_place(rt, rkey, (uint32_t)n, 16.0f, 400, 0, box, false, &placed, &placed_cap, &right) > 0);
+    }
+    umber_text_stats rst0, rst1;
+    umber_text_stats_get(rt, &rst0);
+    hb_shape_calls = 0;
+    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, false, &placed, &placed_cap, &rsent_got_right) ==
+           rsent_n);
+    umber_text_stats_get(rt, &rst1);
+    assert(hb_shape_calls == 0 && rsent_got_right == rsent_right);
+    assert(rst1.run_hot_rotations == rst0.run_hot_rotations + 1);
+    assert(rst1.run_evictions > rst0.run_evictions && rst1.run_cache_resets == 0);
+    hb_shape_calls = 0;
+    assert(umber_text_place(rt, rsent, rsent_len, 16.0f, 400, 0, box, false, &placed, &placed_cap, &rsent_got_right) ==
+           rsent_n);
+    assert(hb_shape_calls == 0 && rsent_got_right == rsent_right);
+    umber_text_end(rt);
+    umber_text_close(rt);
+
+    /* Directly exercise measure_hot rotation and rotate_measure_hot_preserving. */
+    umber_text *mt = umber_text_open(faces, 2, why, sizeof why);
+    assert(mt != NULL);
+    const char *sentinel_txt = "sentinel preserved wrapped text alpha beta gamma delta";
+    uint32_t sentinel_len = (uint32_t)strlen(sentinel_txt);
+    uint32_t sentinel_ref_b[16];
+    umber_extent sentinel_ref = {0};
+    assert(umber_text_measure(mt, sentinel_txt, sentinel_len, 16.0f, 400, 0, 90.0f, sentinel_ref_b, 16, &sentinel_ref));
+    assert(sentinel_ref.breaks >= 2);
+    assert(umber_text_measure(mt, sentinel_txt, sentinel_len, 16.0f, 400, 0, 90.0f, NULL, 0, &sentinel_ref));
+    for (int i = 0; i < 1023; i++) {
+        char key[64];
+        int n = snprintf(key, sizeof key, "mhot-%04d alpha beta gamma", i);
+        umber_extent e = {0};
+        assert(umber_text_measure(mt, key, (uint32_t)n, 16.0f, 400, 0, 90.0f, NULL, 0, &e));
+        assert(umber_text_measure(mt, key, (uint32_t)n, 16.0f, 400, 0, 90.0f, NULL, 0, &e));
+    }
+    /* Now active measure_hot is full (512 entries) and sentinel is in prev -> triggers preserving rotation. */
+    uint32_t sentinel_got_b[16];
+    umber_extent sentinel_got = {0};
+    hb_shape_calls = 0;
+    umber_text_stats mst0, mst1;
+    umber_text_stats_get(mt, &mst0);
+    assert(umber_text_measure(mt, sentinel_txt, sentinel_len, 16.0f, 400, 0, 90.0f, sentinel_got_b, 16, &sentinel_got));
+    umber_text_stats_get(mt, &mst1);
+    assert(hb_shape_calls == 0);
+    assert(mst1.measure_hot_rotations == mst0.measure_hot_rotations + 1);
+    assert(mst1.measure_evictions > mst0.measure_evictions);
+    assert(extents_bitwise_equal(sentinel_got, sentinel_ref));
+    assert(memcmp(sentinel_got_b, sentinel_ref_b, (size_t)sentinel_ref.breaks * sizeof *sentinel_got_b) == 0);
+    /* Re-verify preserved entry stays valid in the newly active measure_hot segment. */
+    memset(sentinel_got_b, 0, sizeof sentinel_got_b);
+    hb_shape_calls = 0;
+    assert(umber_text_measure(mt, sentinel_txt, sentinel_len, 16.0f, 400, 0, 90.0f, sentinel_got_b, 16, &sentinel_got));
+    assert(hb_shape_calls == 0 && extents_bitwise_equal(sentinel_got, sentinel_ref));
+    assert(memcmp(sentinel_got_b, sentinel_ref_b, (size_t)sentinel_ref.breaks * sizeof *sentinel_got_b) == 0);
+
+    /* Stale sized-face eviction (>256 sizes) and oversized key (>64 KiB) handling. */
+    for (int px = 8; px < 280; px++) {
+        umber_extent e = {0};
+        assert(umber_text_measure(mt, "sized-churn", 11, (float)px, 400, 0, 0.0f, NULL, 0, &e));
+        assert(e.width > 0.0f);
+    }
+    size_t big_len = 70000;
+    char *big_str = malloc(big_len);
+    assert(big_str != NULL);
+    memset(big_str, 'x', big_len);
+    umber_extent big_ext = {0};
+    assert(umber_text_measure(mt, big_str, (uint32_t)big_len, 16.0f, 400, 0, 0.0f, NULL, 0, &big_ext));
+    assert(big_ext.lines == 1 && big_ext.width > 10000.0f);
+    free(big_str);
+    umber_text_stats mst_end;
+    umber_text_stats_get(mt, &mst_end);
+    assert(mst_end.run_cache_resets == 0);
+    umber_text_close(mt);
+
+    /* Phase C: Wrapped-paragraph cold vs warm benchmark witness. */
+    const char *bench_para =
+        "Umber renders user interfaces with tight glyph atlases, exact HarfBuzz shaping, and bounded generational "
+        "caches so steady chrome labels remain warm while transient streaming text flows through the nursery without "
+        "evicting persistent layout measurements. Wrapping long paragraphs across narrow columns tests prefix probing "
+        "on cold calls and full-result break-offset replay on warm calls, preserving bitwise metric parity across "
+        "integer and fractional display scales while keeping frame times flat under sustained churn. Every line break "
+        "offset, glyph advance, and kerning pair matches the uncached shaping baseline exactly even when callers pass "
+        "truncated break buffers or switch font families at runtime.";
+    uint32_t bench_len = (uint32_t)strlen(bench_para);
+    uint32_t bench_cold_b[64], bench_warm_b[64];
+    umber_extent bench_cold_ext = {0}, bench_warm_ext = {0};
+
+    enum { COLD_RUNS = 5, WARM_RUNS = 1000 };
+    double cold_total_us = 0.0;
+    for (int i = 0; i < COLD_RUNS; i++) {
+        umber_text *ct = umber_text_open(faces, 2, why, sizeof why);
+        assert(ct != NULL);
+        double t0 = monotonic_us();
+        assert(umber_text_measure(ct, bench_para, bench_len, 16.0f, 400, 0, 240.0f, bench_cold_b, 64, &bench_cold_ext));
+        cold_total_us += monotonic_us() - t0;
+        umber_text_close(ct);
+    }
+    double cold_avg_us = cold_total_us / COLD_RUNS;
+    assert(bench_cold_ext.lines >= 8 && bench_cold_ext.breaks == bench_cold_ext.lines - 1u);
+
+    umber_text *wt = umber_text_open(faces, 2, why, sizeof why);
+    assert(wt != NULL);
+    /* Seed and promote to hot before timing warm loop. */
+    assert(umber_text_measure(wt, bench_para, bench_len, 16.0f, 400, 0, 240.0f, bench_warm_b, 64, &bench_warm_ext));
+    assert(umber_text_measure(wt, bench_para, bench_len, 16.0f, 400, 0, 240.0f, bench_warm_b, 64, &bench_warm_ext));
+    hb_shape_calls = 0;
+    double warm_t0 = monotonic_us();
+    for (int i = 0; i < WARM_RUNS; i++) {
+        assert(umber_text_measure(wt, bench_para, bench_len, 16.0f, 400, 0, 240.0f, bench_warm_b, 64, &bench_warm_ext));
+    }
+    double warm_avg_us = (monotonic_us() - warm_t0) / WARM_RUNS;
+    assert(hb_shape_calls == 0);
+    assert(extents_bitwise_equal(bench_cold_ext, bench_warm_ext));
+    assert(memcmp(bench_cold_b, bench_warm_b, (size_t)bench_cold_ext.breaks * sizeof *bench_cold_b) == 0);
+    umber_text_close(wt);
+
+    qsort(oneshot_hot_us, ONESHOT_ROUNDS, sizeof *oneshot_hot_us, cmp_double);
+    qsort(rotate_hot_us, ROTATE_ROUNDS, sizeof *rotate_hot_us, cmp_double);
+    if (getenv("UMBER_TEXT_BENCH") != NULL) {
+        printf("bench wrapped_paragraph: lines=%u breaks=%u cold_us=%.2f warm_us=%.3f speedup=%.1fx\n",
+               bench_cold_ext.lines, bench_cold_ext.breaks, cold_avg_us, warm_avg_us,
+               warm_avg_us > 0.0 ? cold_avg_us / warm_avg_us : 0.0);
+        printf("bench oneshot_pressure (100_hot, 6000_transient): p50_us=%.2f p95_us=%.2f p99_us=%.2f max_us=%.2f "
+               "run_nursery_resets=%llu measure_nursery_resets=%llu run_resets=%llu\n",
+               percentile_sorted(oneshot_hot_us, ONESHOT_ROUNDS, 0.50),
+               percentile_sorted(oneshot_hot_us, ONESHOT_ROUNDS, 0.95),
+               percentile_sorted(oneshot_hot_us, ONESHOT_ROUNDS, 0.99), oneshot_hot_us[ONESHOT_ROUNDS - 1],
+               (unsigned long long)st_phase_a.run_nursery_resets,
+               (unsigned long long)st_phase_a.measure_nursery_resets, (unsigned long long)st_phase_a.run_cache_resets);
+        printf("bench rotating_pressure (100_hot, 6400_transient): p50_us=%.2f p95_us=%.2f p99_us=%.2f max_us=%.2f "
+               "run_hot_rotations=%llu run_evictions=%llu run_resets=%llu\n",
+               percentile_sorted(rotate_hot_us, ROTATE_ROUNDS, 0.50),
+               percentile_sorted(rotate_hot_us, ROTATE_ROUNDS, 0.95),
+               percentile_sorted(rotate_hot_us, ROTATE_ROUNDS, 0.99), rotate_hot_us[ROTATE_ROUNDS - 1],
+               (unsigned long long)st_phase_b.run_hot_rotations, (unsigned long long)st_phase_b.run_evictions,
+               (unsigned long long)st_phase_b.run_cache_resets);
+    }
+
+    free(placed);
+    umber_text_close(t);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -1069,6 +1749,8 @@ int main(int argc, char **argv) {
     test_sized_lru_and_long_text(argv[1]);
     test_run_keys(argv[1]);
     test_run_cache_fallback_weight(argv[1], argv[3]);
+    test_measure_cache_parity_and_truncation(argv[1], argv[2], argv[3]);
+    test_generational_cache_pressure_and_benchmark(argv[1], argv[3]);
     test_clear_fill_culling_linear();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
