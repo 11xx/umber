@@ -85,6 +85,20 @@ struct Frame {
 #endif
 [[vk::binding(0, 0)]] StructuredBuffer<Instance> instances;
 
+#ifndef UMBER_WGSL
+// Decoupled 32-byte GPU instance for sharp axis-aligned fills and monochrome atlas glyphs.
+struct CompactInstance {
+    float4 quad;
+    uint4 data;
+};
+
+static const uint COMPACT_GLYPH_MINI = 1u;
+static const uint COMPACT_GLYPH_EXACT = 2u;
+static const uint COMPACT_IS_RECT = 4u;
+
+[[vk::binding(2, 0)]] StructuredBuffer<CompactInstance> compact_instances;
+#endif
+
 struct Out {
     float4 position : SV_Position;
     nointerpolation uint index : INDEX;
@@ -495,6 +509,141 @@ float4 fragment_main(Out input) : SV_Target {
     float a = colour.a * clamp(cover, 0.0, 1.0);
     return float4(colour.rgb * a, a);
 }
+#endif
+
+#ifndef UMBER_WGSL
+float4 sample_atlas_fixed(float2 uv) {
+#ifdef UMBER_VK_PAGED
+    return page_0.SampleLevel(linear_sampler, uv, 0.0);
+#else
+    return textures[0].SampleLevel(uv, 0.0);
+#endif
+}
+
+float4 unpack_rgba8(uint rgba) {
+    precise float4 col_u = float4(float(rgba & 255u), float((rgba >> 8) & 255u),
+                                  float((rgba >> 16) & 255u), float(rgba >> 24));
+    precise float4 col = col_u / 255.0;
+    return col;
+}
+
+struct CompactRectOut {
+    float4 position : SV_Position;
+    nointerpolation float4 colour : COLOR0;
+};
+
+[shader("vertex")]
+CompactRectOut compact_rect_vert(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    CompactInstance c = compact_instances[frame.first + instance];
+    uint corner = vertex == 3 ? 2 : vertex == 4 ? 1 : vertex == 5 ? 3 : vertex;
+    float2 p = float2((corner & 1) != 0 ? c.quad.z : c.quad.x, (corner & 2) != 0 ? c.quad.w : c.quad.y);
+    float2 ndc = p / frame.viewport * 2.0 - 1.0;
+    float4 col = unpack_rgba8(c.data.z);
+    CompactRectOut o;
+    o.position = float4(ndc, 0.0, 1.0);
+    o.colour = float4(col.rgb * col.a, col.a);
+    return o;
+}
+
+[shader("fragment")]
+float4 compact_rect_frag(CompactRectOut input) : SV_Target {
+    return input.colour;
+}
+
+struct CompactGlyphOut {
+    float4 position : SV_Position;
+    nointerpolation float4 origin_extent : TEXCOORD0;
+    nointerpolation float4 uv_rect : TEXCOORD1;
+    nointerpolation float4 colour : COLOR0;
+    nointerpolation uint flags : TEXCOORD2;
+};
+
+void fill_compact_glyph_out(CompactInstance c, float4 col, inout CompactGlyphOut o) {
+    float4 uv_px = float4(float(c.data.x & 0xffffu), float(c.data.x >> 16),
+                          float(c.data.y & 0xffffu), float(c.data.y >> 16));
+    if ((c.data.w & COMPACT_GLYPH_EXACT) != 0u) {
+        o.origin_extent = float4(uv_px.xy - c.quad.xy, 0.0, 0.0);
+        o.uv_rect = float4(0.0);
+    } else {
+        o.origin_extent = float4(c.quad.xy, c.quad.zw - c.quad.xy);
+        o.uv_rect = uv_px * (1.0 / 2048.0);
+    }
+    o.colour = col;
+    o.flags = c.data.w;
+}
+
+float eval_compact_glyph(CompactGlyphOut input) {
+    if ((input.flags & COMPACT_GLYPH_EXACT) != 0u) {
+        float2 at = (input.position.xy + input.origin_extent.xy) * (1.0 / 2048.0);
+        return sample_atlas_fixed(at).r;
+    }
+    float2 origin = input.origin_extent.xy;
+    float2 extent = input.origin_extent.zw;
+    float2 uv = (input.position.xy - origin) / extent;
+    float2 at = lerp(input.uv_rect.xy, input.uv_rect.zw, uv);
+    float2 lo = input.uv_rect.xy + 0.5 / 2048.0;
+    float2 hi = input.uv_rect.zw - 0.5 / 2048.0;
+    if ((input.flags & COMPACT_GLYPH_MINI) != 0u) {
+        float2 d = 0.25 * (input.uv_rect.zw - input.uv_rect.xy) / extent;
+        return 0.25 * (
+            sample_atlas_fixed(clamp(at - d, lo, hi)).r +
+            sample_atlas_fixed(clamp(at + float2(d.x, -d.y), lo, hi)).r +
+            sample_atlas_fixed(clamp(at + float2(-d.x, d.y), lo, hi)).r +
+            sample_atlas_fixed(clamp(at + d, lo, hi)).r);
+    }
+    return sample_atlas_fixed(clamp(at, lo, hi)).r;
+}
+
+[shader("vertex")]
+CompactGlyphOut compact_glyph_vert(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    CompactInstance c = compact_instances[frame.first + instance];
+    uint corner = vertex == 3 ? 2 : vertex == 4 ? 1 : vertex == 5 ? 3 : vertex;
+    float2 p = float2((corner & 1) != 0 ? c.quad.z : c.quad.x, (corner & 2) != 0 ? c.quad.w : c.quad.y);
+    float2 ndc = p / frame.viewport * 2.0 - 1.0;
+    CompactGlyphOut o;
+    o.position = float4(ndc, 0.0, 1.0);
+    fill_compact_glyph_out(c, unpack_rgba8(c.data.z), o);
+    return o;
+}
+
+[shader("fragment")]
+float4 compact_glyph_frag(CompactGlyphOut input) : SV_Target {
+    float cover = eval_compact_glyph(input);
+    float a = input.colour.a * clamp(cover, 0.0, 1.0);
+    return float4(input.colour.rgb * a, a);
+}
+
+#ifndef UMBER_VK_PAGED
+[shader("vertex")]
+CompactGlyphOut compact_fast_vert(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    CompactInstance c = compact_instances[frame.first + instance];
+    uint corner = vertex == 3 ? 2 : vertex == 4 ? 1 : vertex == 5 ? 3 : vertex;
+    float2 p = float2((corner & 1) != 0 ? c.quad.z : c.quad.x, (corner & 2) != 0 ? c.quad.w : c.quad.y);
+    float2 ndc = p / frame.viewport * 2.0 - 1.0;
+    float4 col = unpack_rgba8(c.data.z);
+    CompactGlyphOut o;
+    o.position = float4(ndc, 0.0, 1.0);
+    if ((c.data.w & COMPACT_IS_RECT) != 0u) {
+        o.origin_extent = float4(0.0);
+        o.uv_rect = float4(0.0);
+        o.colour = float4(col.rgb * col.a, col.a);
+        o.flags = c.data.w;
+    } else {
+        fill_compact_glyph_out(c, col, o);
+    }
+    return o;
+}
+
+[shader("fragment")]
+float4 compact_fast_frag(CompactGlyphOut input) : SV_Target {
+    if ((input.flags & COMPACT_IS_RECT) != 0u) {
+        return input.colour;
+    }
+    float cover = eval_compact_glyph(input);
+    float a = input.colour.a * clamp(cover, 0.0, 1.0);
+    return float4(input.colour.rgb * a, a);
+}
+#endif
 #endif
 
 static const uint INST_SHADOW = 128;

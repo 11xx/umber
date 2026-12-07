@@ -8484,6 +8484,376 @@ static void test_p2a_separable_linear_backdrop(void) {
     free(bg_img);
 }
 
+static void test_p2b_direct_compact_vs_full_parity(umber_backend *b, umber_target *t, int W, int H) {
+    uint8_t *atlas = calloc((size_t)UMBER_ATLAS_SIDE * UMBER_ATLAS_SIDE, 1);
+    assert(atlas != NULL);
+    /* Synthetic monochrome glyph at (16, 16) size 16x16 covering all gradient levels 0..255. */
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            atlas[(size_t)(16 + y) * UMBER_ATLAS_SIDE + (size_t)(16 + x)] = (uint8_t)(y * 16 + x);
+        }
+    }
+    /* Synthetic 4-plane premultiplied colour glyph at (1024+16, 1024+16) size 12x12. */
+    for (int y = 0; y < 12; y++) {
+        for (int x = 0; x < 12; x++) {
+            uint8_t a = (uint8_t)(160 + ((x + y) * 4));
+            atlas[(size_t)(1040 + y) * UMBER_ATLAS_SIDE + (size_t)(1040 + x)] = (uint8_t)(a * 3 / 4);
+            atlas[(size_t)(1040 + y) * UMBER_ATLAS_SIDE + (size_t)(1552 + x)] = (uint8_t)(a / 2);
+            atlas[(size_t)(1552 + y) * UMBER_ATLAS_SIDE + (size_t)(1040 + x)] = (uint8_t)(a / 4);
+            atlas[(size_t)(1552 + y) * UMBER_ATLAS_SIDE + (size_t)(1552 + x)] = a;
+        }
+    }
+    uint8_t dummy_img[4] = {255, 255, 255, 255};
+    assert(b->ops->image(b, 1, 1, 1, dummy_img));
+
+    const float u0 = 16.0f / 2048.0f, v0 = 16.0f / 2048.0f, u1 = 32.0f / 2048.0f, v1 = 32.0f / 2048.0f;
+    const float cu0 = 1040.0f / 2048.0f, cv0 = 1040.0f / 2048.0f, cu1 = 1052.0f / 2048.0f, cv1 = 1052.0f / 2048.0f;
+    umber_instance rects[16];
+    uint32_t nr = 0;
+    for (uint32_t i = 0; i < 16; i++) {
+        float x = (float)(4 + (i % 4) * 44);
+        float y = (float)(4 + (i / 4) * 20);
+        uint32_t col = RGBA(30 + i * 13, 60 + i * 9, 90 + i * 7, i < 8 ? 255u : (40u + i * 12u));
+        float rx0 = x + (i == 3 ? 4.0f : 0.0f);
+        float ry0 = y + (i == 5 ? 3.0f : 0.0f);
+        float rx1 = x + 36.0f - (i == 7 ? 5.0f : 0.0f);
+        float ry1 = y + 14.0f - (i == 11 ? 2.0f : 0.0f);
+        rects[nr++] = (umber_instance){
+            .quad = {rx0, ry0, rx1, ry1},
+            .box = {x, y, 36.0f, 14.0f},
+            .clip = {rx0, ry0, rx1, ry1},
+            .c0 = {(float)(col & 255u) / 255.0f, (float)((col >> 8) & 255u) / 255.0f,
+                   (float)((col >> 16) & 255u) / 255.0f, (float)(col >> 24) / 255.0f},
+            .meta = {UMBER_I_FILL, 0, i + 1u, 0},
+        };
+    }
+
+    umber_instance glyphs[18];
+    uint32_t ng = 0;
+    /* 1:1 unclipped monochrome glyphs, clipped 1:1 glyphs, fractional magnified, minified 4-tap, and colour glyph. */
+    for (uint32_t i = 0; i < 16; i++) {
+        float x = (float)(8 + (i % 8) * 22);
+        float y = (float)(92 + (i / 8) * 32);
+        uint32_t col = RGBA(240 - i * 10, 80 + i * 9, 40 + i * 12, i < 10 ? 255u : (96u + i * 8u));
+        umber_instance g = {
+            .quad = {x, y, x + 16.0f, y + 16.0f},
+            .box = {x, y, 16.0f, 16.0f},
+            .clip = {0, 0, (float)W, (float)H},
+            .c0 = {(float)(col & 255u) / 255.0f, (float)((col >> 8) & 255u) / 255.0f,
+                   (float)((col >> 16) & 255u) / 255.0f, (float)(col >> 24) / 255.0f},
+            .p1 = {u0, v0, u1, v1},
+            .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 100u + i, 0},
+        };
+        if (i == 2) { /* Clipped on left and bottom */
+            g.quad[0] += 3.0f;
+            g.quad[3] -= 4.0f;
+        } else if (i == 5) { /* Clipped on top and right */
+            g.quad[1] += 2.0f;
+            g.quad[2] -= 5.0f;
+        } else if (i == 8) { /* Fractional subpixel unclipped magnified */
+            g.quad[0] = x + 0.35f;
+            g.quad[1] = y + 0.65f;
+            g.quad[2] = g.quad[0] + 21.5f;
+            g.quad[3] = g.quad[1] + 19.25f;
+            g.box[0] = g.quad[0];
+            g.box[1] = g.quad[1];
+            g.box[2] = g.quad[2] - g.quad[0];
+            g.box[3] = g.quad[3] - g.quad[1];
+        } else if (i == 11) { /* Minified 4-tap fractional glyph */
+            g.quad[0] = x + 0.25f;
+            g.quad[1] = y + 0.75f;
+            g.quad[2] = g.quad[0] + 9.5f;
+            g.quad[3] = g.quad[1] + 8.5f;
+            g.box[0] = g.quad[0];
+            g.box[1] = g.quad[1];
+            g.box[2] = g.quad[2] - g.quad[0];
+            g.box[3] = g.quad[3] - g.quad[1];
+            g.p0[0] = 1.0f;
+        }
+        glyphs[ng++] = g;
+    }
+    /* Colour glyph must stay on full 160B path and match identically. */
+    glyphs[ng++] = (umber_instance){
+        .quad = {140.0f, 160.0f, 152.0f, 172.0f},
+        .box = {140.0f, 160.0f, 12.0f, 12.0f},
+        .clip = {0, 0, (float)W, (float)H},
+        .c0 = {1, 1, 1, 1},
+        .p1 = {cu0, cv0, cu1, cv1},
+        .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 200u, UMBER_COLOUR_GLYPH},
+    };
+
+    umber_instance compact_all[33];
+    memcpy(compact_all, rects, nr * sizeof *rects);
+    memcpy(compact_all + nr, glyphs, ng * sizeof *glyphs);
+    umber_op ops_c[2] = {
+        {.kind = UMBER_OP_DRAW, .first = 0, .count = nr, .pipe = UMBER_PIPE_FLAT},
+        {.kind = UMBER_OP_DRAW, .first = nr, .count = ng, .pipe = UMBER_PIPE_TEXTURED},
+    };
+    umber_op op_bindless = {.kind = UMBER_OP_DRAW, .first = 0, .count = nr + ng, .pipe = UMBER_PIPE_FLAT};
+    umber_plan plan_c = {
+        .frame = 9001,
+        .no_lenses = b->no_lenses,
+        .split_pipelines = b->split_pipelines,
+        .instances = compact_all,
+        .instance_count = nr + ng,
+        .ops = b->split_pipelines ? ops_c : &op_bindless,
+        .op_count = b->split_pipelines ? 2u : 1u,
+        .clear = {0.06f, 0.08f, 0.12f, 1.0f},
+        .atlas = atlas,
+        .atlas_dirty = {0, 0, UMBER_ATLAS_SIDE, UMBER_ATLAS_SIDE},
+    };
+
+    /* Interleave zero-area full sentinels between every instance so 100% execute through full 160B shaders. */
+    umber_instance full_all[66];
+    uint32_t nf = 0;
+    for (uint32_t i = 0; i < nr; i++) {
+        full_all[nf++] = (umber_instance){
+            .quad = {0, 0, 0, 0}, .box = {0, 0, 1, 1}, .meta = {UMBER_I_GRADIENT, 0, 0, 0}};
+        full_all[nf++] = rects[i];
+    }
+    uint32_t glyph_start = nf;
+    for (uint32_t i = 0; i < ng; i++) {
+        full_all[nf++] = (umber_instance){
+            .quad = {0, 0, 0, 0}, .box = {0, 0, 1, 1}, .p1 = {0, 0, 1, 1}, .meta = {UMBER_I_IMAGE, 1, 0, 0}};
+        full_all[nf++] = glyphs[i];
+    }
+    umber_op ops_f[2] = {
+        {.kind = UMBER_OP_DRAW, .first = 0, .count = glyph_start, .pipe = UMBER_PIPE_FLAT},
+        {.kind = UMBER_OP_DRAW, .first = glyph_start, .count = nf - glyph_start, .pipe = UMBER_PIPE_TEXTURED},
+    };
+    umber_op op_full_b = {.kind = UMBER_OP_DRAW, .first = 0, .count = nf, .pipe = UMBER_PIPE_FLAT};
+    umber_plan plan_f = {
+        .frame = 9002,
+        .no_lenses = b->no_lenses,
+        .split_pipelines = b->split_pipelines,
+        .instances = full_all,
+        .instance_count = nf,
+        .ops = b->split_pipelines ? ops_f : &op_full_b,
+        .op_count = b->split_pipelines ? 2u : 1u,
+        .clear = {0.06f, 0.08f, 0.12f, 1.0f},
+        .atlas = atlas,
+    };
+
+    size_t bytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *px_c = calloc(bytes, 1);
+    uint8_t *px_f = calloc(bytes, 1);
+    umber_record *rec_c = calloc(1, sizeof *rec_c);
+    umber_record *rec_f = calloc(1, sizeof *rec_f);
+    assert(px_c && px_f && rec_c && rec_f);
+
+    b->ops->capture(t);
+    assert(b->ops->frame(b, t, &plan_c, rec_c) == UMBER_FRAME_DRAWN);
+    assert(b->ops->finish(b, rec_c));
+    assert(b->ops->read(t, px_c, bytes));
+
+    b->ops->capture(t);
+    assert(b->ops->frame(b, t, &plan_f, rec_f) == UMBER_FRAME_DRAWN);
+    assert(b->ops->finish(b, rec_f));
+    assert(b->ops->read(t, px_f, bytes));
+
+    /* Compact batch uploaded 32B for all 32 compact rects/glyphs + 160B for 1 colour glyph. */
+    assert(rec_c->instance_bytes == 32u * 32u + 160u);
+    assert(rec_f->instance_bytes == (uint64_t)nf * sizeof(umber_instance));
+    assert(memcmp(px_c, px_f, bytes) == 0);
+
+    free(rec_c);
+    free(rec_f);
+    free(px_c);
+    free(px_f);
+    free(atlas);
+}
+
+static void test_p2b_compact_instances_and_fast_pipelines(const char *font_path) {
+    char why[512] = "";
+    const int fif = 2;
+    umber_vulkan_options opts = {
+        .frames_in_flight = fif, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    const int W = 256, H = 256;
+    umber_target *direct_t = umber_offscreen_target(b, 192, 192, why, sizeof why);
+    assert(direct_t != NULL);
+    test_p2b_direct_compact_vs_full_parity(b, direct_t, 192, 192);
+    umber_target_close(direct_t);
+
+    umber_face face = {.path = font_path, .weight = 400, .family = 0};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+
+    /* 1. Interleaved card UI: 64 cards x (1 sharp opaque rect + 12 monochrome glyphs) unifies to 1 compact_fast draw. */
+    enum { CARDS = 64 };
+    umber_command card_cmds[CARDS * 2];
+    char card_labels[CARDS][16];
+    for (int i = 0; i < CARDS; i++) {
+        int c = i % 8, r = i / 8;
+        int x = 4 + c * 31, y = 4 + r * 31;
+        card_cmds[2 * i] = (umber_command){
+            .kind = UMBER_FILL, .element = (uint32_t)(1 + i), .x = (float)x, .y = (float)y, .w = 29, .h = 29,
+            .colour = RGBA(30 + c * 15, 44 + r * 12, 70, 255)};
+        snprintf(card_labels[i], sizeof card_labels[i], "C%02d:%03d", i, i * 7);
+        card_cmds[2 * i + 1] = (umber_command){
+            .kind = UMBER_TEXT, .element = (uint32_t)(1 + i), .x = (float)(x + 2), .y = (float)(y + 6),
+            .w = 25, .h = 16, .colour = RGBA(240, 245, 255, 255), .p = {10.0f, 400.0f, 0, 0},
+            .ref = 0, .length = (uint32_t)strlen(card_labels[i]), .text = card_labels[i]};
+    }
+    umber_frame card_fr = {.commands = card_cmds, .count = CARDS * 2, .clear = RGBA(12, 16, 24, 255)};
+    size_t bytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *card_px = calloc(bytes, 1);
+    assert(card_px != NULL);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &card_fr, rec) && umber_finish(g, rec) && umber_target_read(t, card_px, bytes));
+    assert(rec->instances > 400);
+    assert(rec->instance_bytes == (uint64_t)rec->instances * 32u);
+    if (!b->split_pipelines) {
+        assert(rec->draws == 1 && rec->pipeline_binds == 1 && rec->descriptor_binds == 1);
+    }
+
+    /* 2. Complex mixed scene (sharp/rounded/bordered/rotated/punch/image/text fractional+clipped+minified/materials). */
+    uint8_t img_px[16 * 16 * 4];
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            int p = (y * 16 + x) * 4;
+            img_px[p + 0] = (uint8_t)(40 + x * 12);
+            img_px[p + 1] = (uint8_t)(80 + y * 10);
+            img_px[p + 2] = 200;
+            img_px[p + 3] = 255;
+        }
+    }
+    assert(umber_image(g, 2, 16, 16, img_px));
+    int32_t clips[4] = {18, 130, 80, 24};
+    umber_material mat = umber_default_material();
+    mat.base_colour[0] = 0.3f;
+    mat.base_colour[1] = 0.6f;
+    mat.base_colour[2] = 0.9f;
+    mat.metallic = 0.4f;
+    umber_material_placement pl = umber_default_placement(0);
+    umber_command mix_cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 256, .h = 256, .colour = RGBA(18, 22, 30, 255)},
+        {.kind = UMBER_FILL, .element = 2, .x = 12, .y = 12, .w = 60, .h = 40, .colour = RGBA(180, 60, 50, 255)},
+        {.kind = UMBER_FILL, .element = 3, .x = 20, .y = 20, .w = 60, .h = 40, .colour = RGBA(40, 180, 90, 140)},
+        {.kind = UMBER_FILL, .element = 4, .x = 90, .y = 12, .w = 50, .h = 40, .radii = {10, 6, 10, 6},
+         .colour = RGBA(70, 120, 220, 255)},
+        {.kind = UMBER_BORDER, .element = 5, .x = 90, .y = 12, .w = 50, .h = 40, .radii = {10, 6, 10, 6},
+         .colour = RGBA(240, 220, 120, 255), .colour2 = RGBA(100, 180, 255, 255),
+         .p = {2.0f, 35.0f, (float)UMBER_BORDER_SPECULAR, 0.5f}},
+        {.kind = UMBER_TURN, .element = 6, .x = 160, .y = 12, .w = 40, .h = 40, .p = {22.0f}, .ref = 1},
+        {.kind = UMBER_FILL, .element = 6, .x = 160, .y = 12, .w = 40, .h = 40, .colour = RGBA(210, 140, 40, 255)},
+        {.kind = UMBER_IMAGE, .element = 7, .x = 212, .y = 12, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 2},
+        {.kind = UMBER_PUNCH, .element = 8, .x = 16, .y = 66, .w = 24, .h = 24, .radii = {4, 4, 4, 4}},
+        {.kind = UMBER_TEXT, .element = 9, .x = 12, .y = 100, .w = 230, .h = 22, .colour = RGBA(235, 240, 250, 255),
+         .p = {14.0f, 400.0f, 0, 0}, .ref = 0, .length = 22, .text = "Whole-pixel glyph run!"},
+        {.kind = UMBER_TEXT, .element = 10, .clip = 1, .x = 12, .y = 132, .w = 180, .h = 22,
+         .colour = RGBA(255, 210, 120, 220), .p = {14.0f, 400.0f, 0, 0}, .ref = 0, .length = 20,
+         .text = "Clipped 1:1 text run"},
+        {.kind = UMBER_TEXT, .element = 11, .x = 12.3f, .y = 160.4f, .w = 220, .h = 24,
+         .colour = RGBA(160, 230, 180, 255), .p = {13.5f, 400.0f, 0, 0}, .ref = 0, .length = 21,
+         .text = "Fractional 13.5px run"},
+        {.kind = UMBER_TEXT, .element = 12, .x = 12.2f, .y = 188.6f, .w = 220, .h = 16,
+         .colour = RGBA(210, 180, 255, 255), .p = {6.3f, 400.0f, 0, 0}, .ref = 0, .length = 21,
+         .text = "Minified 6.3px 4-tap!"},
+        {.kind = UMBER_MATERIAL, .element = 13, .x = 150, .y = 190, .w = 90, .h = 54, .radii = {12, 12, 12, 12},
+         .ref = 0},
+    };
+    umber_frame mix_fr = {
+        .commands = mix_cmds, .count = (uint32_t)(sizeof mix_cmds / sizeof *mix_cmds),
+        .clips = clips, .clip_count = 1, .clear = RGBA(0, 0, 0, 255),
+        .materials = &mat, .material_count = 1, .placements = &pl, .placement_count = 1,
+    };
+    uint8_t *mix_px = calloc(bytes, 1);
+    assert(mix_px != NULL);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &mix_fr, rec) && umber_finish(g, rec) && umber_target_read(t, mix_px, bytes));
+    static uint8_t native_card_ref[256 * 256 * 4];
+    static uint8_t native_mix_ref[256 * 256 * 4];
+    static bool have_native_ref;
+    if (test_profile == NATIVE) {
+        memcpy(native_card_ref, card_px, bytes);
+        memcpy(native_mix_ref, mix_px, bytes);
+        have_native_ref = true;
+    } else if (have_native_ref) {
+        assert(memcmp(card_px, native_card_ref, bytes) == 0);
+        assert(memcmp(mix_px, native_mix_ref, bytes) == 0);
+    }
+
+    /* 3. High-instance compact growth (>64 KiB) + independent selective upload reuse for compact vs full buffers. */
+    enum { CRECTS = 400, CLINES = 64, RFULL = 4 };
+    umber_command *big = calloc(CRECTS + CLINES + RFULL, sizeof *big);
+    char (*lines)[48] = calloc(CLINES, sizeof *lines);
+    assert(big != NULL && lines != NULL);
+    uint32_t nb = 0;
+    for (int i = 0; i < CRECTS; i++) {
+        big[nb++] = (umber_command){
+            .kind = UMBER_FILL, .element = (uint32_t)(1 + (i % 32)),
+            .x = (float)((i % 20) * 12), .y = (float)((i / 20) * 12), .w = 10, .h = 10,
+            .colour = RGBA(40 + (i % 120), 80, 140, 255)};
+    }
+    for (int i = 0; i < CLINES; i++) {
+        snprintf(lines[i], sizeof lines[i], "line-%02d: compact glyph benchmark row #%03d", i, i * 11);
+        big[nb++] = (umber_command){
+            .kind = UMBER_TEXT, .element = (uint32_t)(50 + (i % 32)),
+            .x = 4.0f, .y = (float)((i % 16) * 15), .w = 248.0f, .h = 14.0f,
+            .colour = RGBA(230, 235, 245, 255), .p = {10.0f, 400.0f, 0, 0},
+            .ref = 0, .length = (uint32_t)strlen(lines[i]), .text = lines[i]};
+    }
+    for (int i = 0; i < RFULL; i++) {
+        big[nb++] = (umber_command){
+            .kind = UMBER_FILL, .element = (uint32_t)(200 + i),
+            .x = (float)(16 + i * 50), .y = 200.0f, .w = 40.0f, .h = 40.0f,
+            .radii = {8, 8, 8, 8}, .colour = RGBA(200, 90 + i * 30, 60, 255)};
+    }
+    umber_frame big_fr = {.commands = big, .count = nb, .clear = RGBA(8, 10, 14, 255)};
+    uint64_t compact_n = 0, expected_cold = 0;
+    for (int k = 0; k < fif + 2; k++) {
+        assert(umber_draw(g, t, &big_fr, rec) && umber_finish(g, rec));
+        if (k == 0) {
+            assert(rec->instances > 2500);
+            compact_n = rec->instances - RFULL;
+            assert(compact_n * 32u > 65536u); /* Grew compact buffer past initial 64 KiB allocation. */
+            expected_cold = compact_n * 32u + (uint64_t)RFULL * sizeof(umber_instance);
+            assert(expected_cold * 4u < (uint64_t)rec->instances * sizeof(umber_instance)); /* >75% reduction. */
+        }
+        assert(rec->instance_bytes == (k < fif ? expected_cold : 0u));
+        if (k >= fif) {
+            assert(rec->bytes_uploaded == 0u);
+        }
+    }
+    /* Mutate ONLY a full rounded rect -> only full buffer uploads; compact buffer stays 0 B! */
+    big[nb - 1].colour = RGBA(90, 220, 120, 255);
+    for (int k = 0; k < fif + 1; k++) {
+        assert(umber_draw(g, t, &big_fr, rec) && umber_finish(g, rec));
+        assert(rec->instance_bytes == (k < fif ? (uint64_t)RFULL * sizeof(umber_instance) : 0u));
+    }
+    /* Mutate ONLY a compact rect -> only compact buffer uploads; full buffer stays 0 B! */
+    big[0].colour = RGBA(220, 80, 190, 255);
+    for (int k = 0; k < fif + 1; k++) {
+        assert(umber_draw(g, t, &big_fr, rec) && umber_finish(g, rec));
+        assert(rec->instance_bytes == (k < fif ? compact_n * 32u : 0u));
+    }
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    if (test_profile == NATIVE) {
+        double pct_red = 100.0 * (1.0 - (double)expected_cold / ((double)(compact_n + RFULL) * sizeof(umber_instance)));
+        printf("witness p2b_compact_instances: max_diff=0 inst=%llu cold=%lluB (-%.1f%%) warm=0B "
+               "full_only=%lluB compact_only=%lluB OK\n",
+               (unsigned long long)(compact_n + RFULL), (unsigned long long)expected_cold, pct_red,
+               (unsigned long long)((uint64_t)RFULL * sizeof(umber_instance)), (unsigned long long)(compact_n * 32u));
+    }
+
+    free(lines);
+    free(big);
+    free(mix_px);
+    free(card_px);
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -8530,6 +8900,7 @@ int main(int argc, char **argv) {
     test_material_prepared_and_early_out_parity();
     test_p2c_atlas_clip_bg_and_selective_uploads(argv[1]);
     test_p2a_separable_linear_backdrop();
+    test_p2b_compact_instances_and_fast_pipelines(argv[1]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -8576,6 +8947,7 @@ int main(int argc, char **argv) {
     test_material_prepared_and_early_out_parity();
     test_p2c_atlas_clip_bg_and_selective_uploads(argv[1]);
     test_p2a_separable_linear_backdrop();
+    test_p2b_compact_instances_and_fast_pipelines(argv[1]);
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);

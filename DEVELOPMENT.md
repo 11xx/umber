@@ -241,15 +241,18 @@ their fallbacks. `umber_faults` draws lenses with deliberate faults, so a judge 
 their quality can be shown catching each: the dither left out, averaging down four times too far,
 averaging down by one read a texel without the tent, and the blur left out.
 
-All instances of a frame share one vertex shader and instance buffer. Backends declare whether they
-split draw ops by primitive kind (`split_pipelines`) while preserving strict painter's order: on
-paged Vulkan and WebGPU (`split_pipelines = true`), draws split across `flat` (`UMBER_FILL`,
-`UMBER_GRADIENT`, `UMBER_BORDER`, plus unblurred shadows), `solid` (`UMBER_ARC`, blurred
-`UMBER_SHADOW`), `textured` (`UMBER_IMAGE`, `UMBER_GLYPH`), `lens` (`UMBER_LENS`), and `punch`
-(`UMBER_PUNCH`, sharing `flat`'s shader with punch blending) so untextured pipelines declare no
-texture bindings for peak occupancy on tile-based GPUs; on bindless Vulkan (`split_pipelines =
-false`), standard shapes and lenses plan directly into one bindless draw run and split only at
-directional/specular borders, punches, and backdrop takes.
+All instances of a frame share one canonical 160-byte core representation (`umber_instance`) for
+planning, optimization, captures, and autopsy replay. Backends declare whether they split draw ops
+by primitive kind (`split_pipelines`) while preserving strict painter's order: on paged Vulkan and
+WebGPU (`split_pipelines = true`), draws split across `flat` (`UMBER_FILL`, `UMBER_GRADIENT`,
+`UMBER_BORDER`, plus unblurred shadows), `solid` (`UMBER_ARC`, blurred `UMBER_SHADOW`), `textured`
+(`UMBER_IMAGE`, `UMBER_GLYPH`), `lens` (`UMBER_LENS`), and `punch` (`UMBER_PUNCH`, sharing `flat`'s
+shader with punch blending) so untextured pipelines declare no texture bindings for peak occupancy
+on tile-based GPUs; on bindless Vulkan (`split_pipelines = false`), standard shapes and lenses plan
+directly into one bindless draw run and split only at directional/specular borders, punches, and
+backdrop takes. Backends may pack eligible unturned sharp solid rectangles and ordinary monochrome
+atlas glyphs into decoupled compact GPU instance buffers and specialized fast shaders while keeping
+`umber_instance` untouched in core and WebGPU.
 A punch, as a transparent window's see-through region is cleared, takes away what lies beneath by
 its rounded box's coverage, colour and alpha alike, through the punch pipeline whose blend keeps
 only what the coverage leaves.
@@ -745,6 +748,19 @@ for direct parity checks and profiling; `0` selects the automatic best path. Vul
   its `renderArea` and scissor to the clamped pixel bounding box of the upcoming draw stretch
   (keeping the full viewport) and skips opening an empty `LOAD` pass when no visible instances
   follow.
+* On both bindless and paged Vulkan paths, set 0 binding 2 carries a decoupled 32-byte
+  `CompactInstance` storage buffer alongside the canonical 160-byte `Instance` buffer at binding 0,
+  so switching between full and compact pipelines requires zero descriptor-set rebinds and each
+  buffer maintains its own per-slot content fingerprint for zero-byte warm-slot upload reuse.
+  Contiguous spans of unturned, integer-aligned, sharp-cornered solid rectangles (with tightened
+  exact pixel quads) and monochrome atlas glyphs (exact 1:1 whole-pixel clipped or unclipped, plus
+  unclipped fractional/minified glyphs) are promoted when a span spans the whole op, reaches at
+  least 8 instances, or covers at least 65,536 px² of rectangle area, avoiding pipeline switches on
+  short runs interleaved with complex primitives. Promoted spans route to `compact_rect_opaque`
+  (`REPLACE` blend, zero fragment SSBO loads or SDF math), `compact_glyph` (constant-index atlas
+  sampling with zero fragment SSBO loads), or `compact_fast` (unified single-draw `OVER` rect and
+  glyph pipeline on bindless, and `OVER` compact rect pipeline on paged), splitting opaque rect runs
+  out to `REPLACE` inside mixed compact spans when they reach at least 64 instances or 262,144 px².
 
 The front ring holds up to three frames in flight and the background ring holds two. A frame takes a slot of its lane's ring whose
 frame has finished where one has, so it waits for an earlier frame only when every slot it may take

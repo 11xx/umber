@@ -202,7 +202,10 @@ enum {
     CACHE_PIPE_MATERIAL_GLASS = 1u << 10,
     CACHE_PIPE_MATERIAL_GLASS_PUNCH = 1u << 11,
     CACHE_PIPE_MATERIAL_GLOW = 1u << 12,
-    CACHE_PIPE_ALL = (1u << 13) - 1u,
+    CACHE_PIPE_COMPACT_RECT_OPAQUE = 1u << 13,
+    CACHE_PIPE_COMPACT_FAST = 1u << 14,
+    CACHE_PIPE_COMPACT_GLYPH = 1u << 15,
+    CACHE_PIPE_ALL = (1u << 16) - 1u,
     CACHE_CFG_DYNAMIC = 1u << 16,
     CACHE_CFG_BINDLESS = 1u << 17,
     CACHE_CFG_LENS_PUSH = 1u << 18,
@@ -368,6 +371,47 @@ typedef struct buffer_stamp {
     bool valid;
 } buffer_stamp;
 
+enum {
+    COMPACT_GLYPH_MINI = 1u,
+    COMPACT_GLYPH_EXACT = 2u,
+    COMPACT_IS_RECT = 4u,
+    COMPACT_RUN_MIN = 8u,
+    COMPACT_OPAQUE_SPLIT_MIN = 64u,
+};
+
+static const float COMPACT_AREA_MIN = 65536.0f;
+static const float COMPACT_OPAQUE_AREA_MIN = 262144.0f;
+
+typedef struct compact_instance {
+    float quad[4];
+    uint32_t data[4];
+} compact_instance;
+_Static_assert(sizeof(compact_instance) == 32, "compact_instance must match shaders/shapes.slang CompactInstance");
+
+typedef enum vk_run_kind {
+    VK_RUN_FULL = 0,
+    VK_RUN_COMPACT_RECT_OPAQUE,
+    VK_RUN_COMPACT_FAST,
+    VK_RUN_COMPACT_GLYPH,
+} vk_run_kind;
+
+typedef struct vk_raw_run {
+    uint32_t src_first;
+    uint32_t tmp_first;
+    uint32_t count;
+    vk_run_kind kind;
+    float area;
+    bool promoted;
+} vk_raw_run;
+
+typedef struct vk_draw_run {
+    uint32_t op_index;
+    uint32_t src_first;
+    uint32_t dst_first;
+    uint32_t count;
+    vk_run_kind kind;
+} vk_draw_run;
+
 typedef struct slot {
     int lane;
     VkCommandPool pool;
@@ -391,6 +435,9 @@ typedef struct slot {
     buffer instances;
     VkBuffer instances_bound;
     buffer_stamp instances_stamp;
+    buffer compact;
+    VkBuffer compact_bound;
+    buffer_stamp compact_stamp;
     buffer materials;
     VkBuffer materials_bound;
     VkDeviceSize materials_bound_range;
@@ -480,6 +527,9 @@ struct vk {
     VkPipelineLayout material_opaque_layout;
     VkPipelineLayout material_glass_layout;
     VkPipeline pipes[UMBER_PIPE_COUNT];
+    VkPipeline compact_rect_opaque;
+    VkPipeline compact_fast;
+    VkPipeline compact_glyph;
     VkPipeline material_glass_punch;
     VkPipeline down;
     VkPipeline blur;
@@ -549,6 +599,19 @@ struct vk {
     const buffer *making_buffer;
     uint32_t uploading;
     int fitting;
+    bool compact_active;
+    bool full_contiguous;
+    vk_raw_run *raw_runs;
+    uint32_t raw_run_capacity;
+    vk_draw_run *runs;
+    uint32_t run_count;
+    uint32_t run_capacity;
+    compact_instance *compact_scratch;
+    uint32_t compact_count;
+    uint32_t compact_capacity;
+    umber_instance *full_scratch;
+    uint32_t full_count;
+    uint32_t full_capacity;
 };
 
 static uint64_t now_ns(void) {
@@ -2963,36 +3026,38 @@ static bool create_device_layouts(vk *v) {
         return fail_error(v, "sampler");
     }
     uint32_t texture_count = v->base.no_lenses ? LENS_SLOTS : TEXTURES;
-    VkDescriptorSetLayoutBinding bindings[2] = {
+    VkDescriptorSetLayoutBinding bindings[3] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
     };
     if (!v->bindless) {
         bindings[1] =
             (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &v->sampler};
     }
-    VkDescriptorBindingFlags binding_flags[2] = {
+    VkDescriptorBindingFlags binding_flags[3] = {
         0,
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+        0,
     };
     VkDescriptorSetLayoutBindingFlagsCreateInfo flags = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount = 2,
+        .bindingCount = 3,
         .pBindingFlags = binding_flags,
     };
     VkDescriptorSetLayoutCreateInfo li = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .pNext = v->bindless ? &flags : NULL,
         .flags = v->bindless ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
-        .bindingCount = 2,
+        .bindingCount = 3,
         .pBindings = bindings,
     };
     if (!check(v, vkCreateDescriptorSetLayout(v->device, &li, NULL, &v->set_layout), "set layout")) {
         return fail_error(v, "set layout");
     }
     VkDescriptorPoolSize sizes[3] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * SLOTS},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * SLOTS},
         {bindings[1].descriptorType, SLOTS * bindings[1].descriptorCount},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SLOTS},
     };
@@ -5335,9 +5400,23 @@ static bool make_pipelines(vk *v) {
                              VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_TEXTURED);
             }
         }
+        if (v->pipes[UMBER_PIPE_TEXTURED] != VK_NULL_HANDLE) {
+            v->compact_rect_opaque = pipeline(v, v->shapes_layout, shapes, "compact_rect_vert", "compact_rect_frag",
+                                              VK_FORMAT_R8G8B8A8_UNORM, REPLACE, CACHE_PIPE_COMPACT_RECT_OPAQUE);
+        }
+        if (v->compact_rect_opaque != VK_NULL_HANDLE) {
+            const char *fv = v->bindless ? "compact_fast_vert" : "compact_rect_vert";
+            const char *ff = v->bindless ? "compact_fast_frag" : "compact_rect_frag";
+            v->compact_fast =
+                pipeline(v, v->shapes_layout, shapes, fv, ff, VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_COMPACT_FAST);
+        }
+        if (v->compact_fast != VK_NULL_HANDLE) {
+            v->compact_glyph = pipeline(v, v->shapes_layout, shapes, "compact_glyph_vert", "compact_glyph_frag",
+                                        VK_FORMAT_R8G8B8A8_UNORM, OVER, CACHE_PIPE_COMPACT_GLYPH);
+        }
         vkDestroyShaderModule(v->device, shapes, NULL);
     }
-    return v->pipes[UMBER_PIPE_TEXTURED] != VK_NULL_HANDLE;
+    return v->compact_glyph != VK_NULL_HANDLE;
 }
 
 static bool make_punch(vk *v) {
@@ -6230,37 +6309,455 @@ static bool collect_atlas_dirty(vk *v, const umber_plan *plan, bool back, atlas_
     return true;
 }
 
-static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan, bool back, atlas_upload *atlas_up,
-                                  VkDeviceSize *ibytes_out, VkDeviceSize *abytes_out, VkDeviceSize *mbytes_out) {
-    VkDeviceSize ibytes = (VkDeviceSize)plan->instance_count * sizeof(umber_instance);
-    if (r->instances.size < ibytes + 1) {
-        r->instances_bound = VK_NULL_HANDLE;
-        r->instances_stamp.valid = false;
+static bool grow_host_buf(void **ptr, uint32_t *cap, uint32_t need, uint32_t min_cap, size_t elem) {
+    if (need <= *cap) {
+        return true;
     }
-    if (!fit_buffer(v, &r->instances, ibytes + 1, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+    uint32_t next = 0;
+    size_t bytes = 0;
+    if (!umber_base_grow_cap_u32(*cap, need, min_cap, UINT32_MAX, &next) ||
+        !umber_base_mul_size((size_t)next, elem, &bytes)) {
         return false;
     }
-    VkDeviceSize inst_uploaded = 0;
-    if (ibytes != 0) {
-        buf_fp inst_fp = fingerprint_bytes(plan->instances, (size_t)ibytes);
-        if (!stamp_matches(&r->instances_stamp, r->instances.buffer, ibytes, inst_fp)) {
-            memcpy(r->instances.mapped, plan->instances, ibytes);
-            stamp_set(&r->instances_stamp, r->instances.buffer, ibytes, inst_fp);
-            inst_uploaded = ibytes;
+    void *grown = realloc(*ptr, bytes);
+    if (grown == NULL) {
+        return false;
+    }
+    *ptr = grown;
+    *cap = next;
+    return true;
+}
+
+typedef struct rgba_cache {
+    float c[4];
+    uint32_t rgba;
+    bool valid;
+} rgba_cache;
+
+static inline bool pack_rgba8_cached(const float c[4], rgba_cache *cache, uint32_t *out) {
+    if (cache->valid && c[0] == cache->c[0] && c[1] == cache->c[1] && c[2] == cache->c[2] && c[3] == cache->c[3]) {
+        *out = cache->rgba;
+        return true;
+    }
+    float r = c[0], g = c[1], b = c[2], a = c[3];
+    if (!(r >= 0.0f && r <= 1.0f && g >= 0.0f && g <= 1.0f && b >= 0.0f && b <= 1.0f && a >= 0.0f && a <= 1.0f)) {
+        return false;
+    }
+    uint32_t rb = (uint32_t)(r * 255.0f + 0.5f);
+    uint32_t gb = (uint32_t)(g * 255.0f + 0.5f);
+    uint32_t bb = (uint32_t)(b * 255.0f + 0.5f);
+    uint32_t ab = (uint32_t)(a * 255.0f + 0.5f);
+    if ((float)rb / 255.0f != r || (float)gb / 255.0f != g || (float)bb / 255.0f != b || (float)ab / 255.0f != a) {
+        return false;
+    }
+    uint32_t packed = rb | (gb << 8) | (bb << 16) | (ab << 24);
+    cache->c[0] = r;
+    cache->c[1] = g;
+    cache->c[2] = b;
+    cache->c[3] = a;
+    cache->rgba = packed;
+    cache->valid = true;
+    *out = packed;
+    return true;
+}
+
+static inline bool exact_int_in(float x, float lo, float hi) {
+    return x >= lo && x <= hi && (float)(int)x == x;
+}
+
+static inline bool try_pack_compact_rect(const umber_instance *in, compact_instance *out, rgba_cache *cache,
+                                         vk_run_kind *kind_out, float *area_out) {
+    if ((in->meta[3] & UMBER_TURNED) != 0 || in->radii[0] != 0.0f || in->radii[1] != 0.0f || in->radii[2] != 0.0f ||
+        in->radii[3] != 0.0f) {
+        return false;
+    }
+    float bx = in->box[0], by = in->box[1], bw = in->box[2], bh = in->box[3];
+    if (!exact_int_in(bx, -16384.0f, 16384.0f) || !exact_int_in(by, -16384.0f, 16384.0f) ||
+        !exact_int_in(bw, 1.0f, 16384.0f) || !exact_int_in(bh, 1.0f, 16384.0f)) {
+        return false;
+    }
+    float qx0 = in->quad[0], qy0 = in->quad[1], qx1 = in->quad[2], qy1 = in->quad[3];
+    if (!(qx1 > qx0 && qy1 > qy0) || !isfinite(qx0) || !isfinite(qy0) || !isfinite(qx1) || !isfinite(qy1)) {
+        return false;
+    }
+    float rx0 = qx0 > bx ? qx0 : bx;
+    float ry0 = qy0 > by ? qy0 : by;
+    float bx1 = bx + bw, by1 = by + bh;
+    float rx1 = qx1 < bx1 ? qx1 : bx1;
+    float ry1 = qy1 < by1 ? qy1 : by1;
+    if (!(rx0 < rx1 && ry0 < ry1) || !exact_int_in(rx0, -16384.0f, 32768.0f) ||
+        !exact_int_in(ry0, -16384.0f, 32768.0f) || !exact_int_in(rx1, -16384.0f, 32768.0f) ||
+        !exact_int_in(ry1, -16384.0f, 32768.0f)) {
+        return false;
+    }
+    uint32_t rgba = 0;
+    if (!pack_rgba8_cached(in->c0, cache, &rgba)) {
+        return false;
+    }
+    out->quad[0] = rx0;
+    out->quad[1] = ry0;
+    out->quad[2] = rx1;
+    out->quad[3] = ry1;
+    out->data[0] = 0u;
+    out->data[1] = 0u;
+    out->data[2] = rgba;
+    out->data[3] = COMPACT_IS_RECT;
+    *kind_out = (rgba >> 24) == 255u ? VK_RUN_COMPACT_RECT_OPAQUE : VK_RUN_COMPACT_FAST;
+    *area_out = (rx1 - rx0) * (ry1 - ry0);
+    return true;
+}
+
+static inline bool try_pack_compact_glyph(const umber_instance *in, compact_instance *out, rgba_cache *cache) {
+    if (in->meta[1] != UMBER_ATLAS || (in->meta[3] & (UMBER_COLOUR_GLYPH | UMBER_TURNED)) != 0 ||
+        !isfinite(in->p0[0])) {
+        return false;
+    }
+    float qx0 = in->quad[0], qy0 = in->quad[1], qx1 = in->quad[2], qy1 = in->quad[3];
+    float qw = qx1 - qx0, qh = qy1 - qy0;
+    if (!(qw > 0.0f && qh > 0.0f) || !isfinite(qw) || !isfinite(qh)) {
+        return false;
+    }
+    float fu0 = in->p1[0] * 2048.0f, fv0 = in->p1[1] * 2048.0f;
+    float fu1 = in->p1[2] * 2048.0f, fv1 = in->p1[3] * 2048.0f;
+    if (!exact_int_in(fu0, 0.0f, 2048.0f) || !exact_int_in(fv0, 0.0f, 2048.0f) || !exact_int_in(fu1, 0.0f, 2048.0f) ||
+        !exact_int_in(fv1, 0.0f, 2048.0f)) {
+        return false;
+    }
+    uint32_t u0 = (uint32_t)fu0, v0 = (uint32_t)fv0, u1 = (uint32_t)fu1, v1 = (uint32_t)fv1;
+    if (u0 >= u1 || v0 >= v1) {
+        return false;
+    }
+    uint32_t rgba = 0;
+    if (!pack_rgba8_cached(in->c0, cache, &rgba)) {
+        return false;
+    }
+    bool mini = in->p0[0] > 0.0f;
+    uint32_t flags = mini ? COMPACT_GLYPH_MINI : 0u;
+    bool unclipped =
+        in->box[2] <= 0.0f || (qx0 == in->box[0] && qy0 == in->box[1] && qw == in->box[2] && qh == in->box[3]);
+    if (unclipped) {
+        if (!mini && qw == (float)(u1 - u0) && qh == (float)(v1 - v0) && exact_int_in(qx0, -16384.0f, 16384.0f) &&
+            exact_int_in(qy0, -16384.0f, 16384.0f)) {
+            flags = COMPACT_GLYPH_EXACT;
+        }
+    } else {
+        if (mini || in->box[2] != (float)(u1 - u0) || in->box[3] != (float)(v1 - v0) ||
+            !exact_int_in(in->box[0], -16384.0f, 16384.0f) || !exact_int_in(in->box[1], -16384.0f, 16384.0f) ||
+            !exact_int_in(qx0, -16384.0f, 32768.0f) || !exact_int_in(qy0, -16384.0f, 32768.0f) ||
+            !exact_int_in(qx1, -16384.0f, 32768.0f) || !exact_int_in(qy1, -16384.0f, 32768.0f)) {
+            return false;
+        }
+        float dx0 = qx0 - in->box[0], dy0 = qy0 - in->box[1];
+        float dx1 = (in->box[0] + in->box[2]) - qx1, dy1 = (in->box[1] + in->box[3]) - qy1;
+        if (dx0 < 0.0f || dy0 < 0.0f || dx1 < 0.0f || dy1 < 0.0f) {
+            return false;
+        }
+        uint32_t nu0 = u0 + (uint32_t)dx0, nv0 = v0 + (uint32_t)dy0;
+        uint32_t nu1 = u1 - (uint32_t)dx1, nv1 = v1 - (uint32_t)dy1;
+        if (nu0 >= nu1 || nv0 >= nv1) {
+            return false;
+        }
+        u0 = nu0;
+        v0 = nv0;
+        u1 = nu1;
+        v1 = nv1;
+        flags = COMPACT_GLYPH_EXACT;
+    }
+    out->quad[0] = qx0;
+    out->quad[1] = qy0;
+    out->quad[2] = qx1;
+    out->quad[3] = qy1;
+    out->data[0] = u0 | (v0 << 16);
+    out->data[1] = u1 | (v1 << 16);
+    out->data[2] = rgba;
+    out->data[3] = flags;
+    return true;
+}
+
+static bool scan_op_raw_runs(vk *v, const umber_plan *plan, const umber_op *o, bool allow_rect, bool allow_glyph,
+                             uint32_t *raw_count_out) {
+    uint32_t need_compact = 0;
+    if (!umber_base_add_u32(v->compact_count, o->count, &need_compact) ||
+        !grow_host_buf((void **)&v->compact_scratch, &v->compact_capacity, need_compact, 1024u,
+                       sizeof *v->compact_scratch)) {
+        return false;
+    }
+    uint32_t raw_count = 0;
+    uint32_t tmp_pos = v->compact_count;
+    rgba_cache cache = {0};
+    compact_instance *cdst = v->compact_scratch;
+    const umber_instance *insts = plan->instances;
+    uint32_t end = o->first + o->count;
+    for (uint32_t i = o->first; i < end; i++) {
+        const umber_instance *in = &insts[i];
+        uint32_t ik = in->meta[0];
+        vk_run_kind kind = VK_RUN_FULL;
+        float area = 0.0f;
+        uint32_t tmp_at = tmp_pos;
+        if (ik == UMBER_I_GLYPH) {
+            if (allow_glyph && try_pack_compact_glyph(in, &cdst[tmp_pos], &cache)) {
+                kind = VK_RUN_COMPACT_GLYPH;
+                tmp_pos++;
+            }
+        } else if (ik == UMBER_I_FILL) {
+            if (allow_rect && try_pack_compact_rect(in, &cdst[tmp_pos], &cache, &kind, &area)) {
+                tmp_pos++;
+            }
+        }
+        if (raw_count > 0 && v->raw_runs[raw_count - 1u].kind == kind) {
+            v->raw_runs[raw_count - 1u].count++;
+            v->raw_runs[raw_count - 1u].area += area;
+            continue;
+        }
+        if (raw_count == v->raw_run_capacity &&
+            !grow_host_buf((void **)&v->raw_runs, &v->raw_run_capacity, raw_count + 1u, 64u, sizeof *v->raw_runs)) {
+            return false;
+        }
+        v->raw_runs[raw_count++] = (vk_raw_run){
+            .src_first = i,
+            .tmp_first = tmp_at,
+            .count = 1u,
+            .kind = kind,
+            .area = area,
+            .promoted = false,
+        };
+    }
+    *raw_count_out = raw_count;
+    return true;
+}
+
+static void promote_compact_span(vk_raw_run *raw, uint32_t s, uint32_t e) {
+    if (e - s == 1u) {
+        raw[s].promoted = true;
+        return;
+    }
+    for (uint32_t k = s; k < e; k++) {
+        if (raw[k].kind == VK_RUN_COMPACT_RECT_OPAQUE &&
+            (raw[k].count >= COMPACT_OPAQUE_SPLIT_MIN || raw[k].area >= COMPACT_OPAQUE_AREA_MIN)) {
+            raw[k].promoted = true;
         }
     }
-    if (r->instances_bound != r->instances.buffer) {
-        VkDescriptorBufferInfo bi = {r->instances.buffer, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet bw = {
-            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = r->set,
-            .dstBinding = 0,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .pBufferInfo = &bi,
-        };
-        vkUpdateDescriptorSets(v->device, 1, &bw, 0, NULL);
-        r->instances_bound = r->instances.buffer;
+    uint32_t k = s;
+    while (k < e) {
+        if (raw[k].promoted) {
+            k++;
+            continue;
+        }
+        uint32_t a = k;
+        while (k < e && !raw[k].promoted) {
+            k++;
+        }
+        if (k - a == 1u) {
+            raw[a].promoted = true;
+        } else {
+            for (uint32_t j = a; j < k; j++) {
+                raw[j].kind = VK_RUN_COMPACT_FAST;
+                raw[j].promoted = true;
+            }
+        }
+    }
+}
+
+static void promote_raw_runs(vk_raw_run *raw, uint32_t raw_count) {
+    uint32_t k = 0;
+    while (k < raw_count) {
+        if (raw[k].kind == VK_RUN_FULL) {
+            k++;
+            continue;
+        }
+        uint32_t s = k;
+        uint32_t span_insts = 0;
+        float span_area = 0.0f;
+        while (k < raw_count && raw[k].kind != VK_RUN_FULL) {
+            span_insts += raw[k].count;
+            span_area += raw[k].area;
+            k++;
+        }
+        if ((s == 0u && k == raw_count) || span_insts >= COMPACT_RUN_MIN || span_area >= COMPACT_AREA_MIN) {
+            promote_compact_span(raw, s, k);
+        }
+    }
+}
+
+static bool push_draw_run(vk *v, uint32_t op_index, uint32_t src_first, uint32_t dst_first, uint32_t count,
+                          vk_run_kind kind) {
+    if (v->run_count > 0) {
+        vk_draw_run *prev = &v->runs[v->run_count - 1u];
+        if (prev->op_index == op_index && prev->kind == kind && prev->src_first + prev->count == src_first &&
+            prev->dst_first + prev->count == dst_first) {
+            prev->count += count;
+            return true;
+        }
+    }
+    if (!grow_host_buf((void **)&v->runs, &v->run_capacity, v->run_count + 1u, 64u, sizeof *v->runs)) {
+        return false;
+    }
+    v->runs[v->run_count++] = (vk_draw_run){
+        .op_index = op_index,
+        .src_first = src_first,
+        .dst_first = dst_first,
+        .count = count,
+        .kind = kind,
+    };
+    return true;
+}
+
+static bool emit_op_runs(vk *v, uint32_t op_index, uint32_t raw_count) {
+    for (uint32_t k = 0; k < raw_count; k++) {
+        const vk_raw_run *rn = &v->raw_runs[k];
+        vk_run_kind kind = rn->promoted ? rn->kind : VK_RUN_FULL;
+        uint32_t dst_first;
+        if (kind == VK_RUN_FULL) {
+            dst_first = v->full_count;
+            v->full_contiguous &= dst_first == rn->src_first;
+            v->full_count += rn->count;
+        } else {
+            dst_first = v->compact_count;
+            if (rn->tmp_first != dst_first) {
+                memmove(v->compact_scratch + dst_first, v->compact_scratch + rn->tmp_first,
+                        (size_t)rn->count * sizeof *v->compact_scratch);
+            }
+            v->compact_count += rn->count;
+        }
+        if (!push_draw_run(v, op_index, rn->src_first, dst_first, rn->count, kind)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void plan_frame_runs(vk *v, const umber_plan *plan) {
+    v->compact_active = false;
+    v->full_contiguous = true;
+    v->run_count = 0;
+    v->compact_count = 0;
+    v->full_count = 0;
+    if (plan->instance_count == 0 || plan->op_count == 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < plan->op_count; i++) {
+        const umber_op *o = &plan->ops[i];
+        if (o->kind != UMBER_OP_DRAW || o->count == 0) {
+            continue;
+        }
+        bool allow_rect = o->pipe == UMBER_PIPE_FLAT;
+        bool allow_glyph = v->bindless ? (o->pipe == UMBER_PIPE_FLAT || o->pipe == UMBER_PIPE_TEXTURED)
+                                       : (o->pipe == UMBER_PIPE_TEXTURED);
+        if (!allow_rect && !allow_glyph) {
+            uint32_t dst = v->full_count;
+            v->full_contiguous &= dst == o->first;
+            v->full_count += o->count;
+            if (!push_draw_run(v, i, o->first, dst, o->count, VK_RUN_FULL)) {
+                return;
+            }
+            continue;
+        }
+        uint32_t raw_count = 0;
+        if (!scan_op_raw_runs(v, plan, o, allow_rect, allow_glyph, &raw_count)) {
+            return;
+        }
+        promote_raw_runs(v->raw_runs, raw_count);
+        if (!emit_op_runs(v, i, raw_count)) {
+            return;
+        }
+    }
+    if (v->compact_count == 0) {
+        return;
+    }
+    if (v->full_count > 0 && !v->full_contiguous) {
+        if (!grow_host_buf((void **)&v->full_scratch, &v->full_capacity, v->full_count, 256u,
+                           sizeof *v->full_scratch)) {
+            return;
+        }
+        for (uint32_t k = 0; k < v->run_count; k++) {
+            const vk_draw_run *rn = &v->runs[k];
+            if (rn->kind == VK_RUN_FULL) {
+                memcpy(v->full_scratch + rn->dst_first, plan->instances + rn->src_first,
+                       (size_t)rn->count * sizeof *v->full_scratch);
+            }
+        }
+    }
+    v->compact_active = true;
+}
+
+static bool upload_slot_instances(vk *v, slot *r, const umber_plan *plan, VkDeviceSize *uploaded_out) {
+    uint32_t full_n = v->compact_active ? v->full_count : plan->instance_count;
+    uint32_t compact_n = v->compact_active ? v->compact_count : 0u;
+    VkDeviceSize full_bytes = (VkDeviceSize)full_n * sizeof(umber_instance);
+    VkDeviceSize compact_bytes = (VkDeviceSize)compact_n * sizeof(compact_instance);
+    VkDeviceSize uploaded = 0;
+    if (full_bytes > 0 || compact_bytes == 0) {
+        if (r->instances.size < full_bytes + 1) {
+            r->instances_bound = VK_NULL_HANDLE;
+            r->instances_stamp.valid = false;
+        }
+        if (!fit_buffer(v, &r->instances, full_bytes + 1, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+            return false;
+        }
+        if (full_bytes != 0) {
+            const umber_instance *src = (!v->compact_active || v->full_contiguous) ? plan->instances : v->full_scratch;
+            buf_fp fp = fingerprint_bytes(src, (size_t)full_bytes);
+            if (!stamp_matches(&r->instances_stamp, r->instances.buffer, full_bytes, fp)) {
+                memcpy(r->instances.mapped, src, full_bytes);
+                stamp_set(&r->instances_stamp, r->instances.buffer, full_bytes, fp);
+                uploaded += full_bytes;
+            }
+        }
+    }
+    if (compact_bytes > 0) {
+        if (r->compact.size < compact_bytes) {
+            r->compact_bound = VK_NULL_HANDLE;
+            r->compact_stamp.valid = false;
+        }
+        if (!fit_buffer(v, &r->compact, compact_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+            return false;
+        }
+        buf_fp cfp = fingerprint_bytes(v->compact_scratch, (size_t)compact_bytes);
+        if (!stamp_matches(&r->compact_stamp, r->compact.buffer, compact_bytes, cfp)) {
+            memcpy(r->compact.mapped, v->compact_scratch, compact_bytes);
+            stamp_set(&r->compact_stamp, r->compact.buffer, compact_bytes, cfp);
+            uploaded += compact_bytes;
+        }
+    }
+    VkBuffer want_full = r->instances.buffer != VK_NULL_HANDLE ? r->instances.buffer : r->compact.buffer;
+    VkBuffer want_compact = r->compact.buffer != VK_NULL_HANDLE ? r->compact.buffer : r->instances.buffer;
+    VkDescriptorBufferInfo bi[2];
+    VkWriteDescriptorSet bw[2];
+    uint32_t nw = 0;
+    if (r->instances_bound != want_full) {
+        bi[nw] = (VkDescriptorBufferInfo){want_full, 0, VK_WHOLE_SIZE};
+        bw[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        .dstSet = r->set,
+                                        .dstBinding = 0,
+                                        .descriptorCount = 1,
+                                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                        .pBufferInfo = &bi[nw]};
+        nw++;
+        r->instances_bound = want_full;
+    }
+    if (r->compact_bound != want_compact) {
+        bi[nw] = (VkDescriptorBufferInfo){want_compact, 0, VK_WHOLE_SIZE};
+        bw[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                        .dstSet = r->set,
+                                        .dstBinding = 2,
+                                        .descriptorCount = 1,
+                                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                        .pBufferInfo = &bi[nw]};
+        nw++;
+        r->compact_bound = want_compact;
+    }
+    if (nw > 0) {
+        vkUpdateDescriptorSets(v->device, nw, bw, 0, NULL);
+    }
+    *uploaded_out = uploaded;
+    return true;
+}
+
+static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan, bool back, atlas_upload *atlas_up,
+                                  VkDeviceSize *ibytes_out, VkDeviceSize *abytes_out, VkDeviceSize *mbytes_out) {
+    VkDeviceSize inst_uploaded = 0;
+    if (!upload_slot_instances(v, r, plan, &inst_uploaded)) {
+        return false;
     }
     if (!prepare_material_uploads(v, r, plan, mbytes_out)) {
         return false;
@@ -6438,18 +6935,27 @@ static bool add_page_slot(shape_constants *c, uint32_t *used, uint32_t texture) 
     return true;
 }
 
-static uint32_t stretch_texture_page(draw_state *st, const umber_plan *plan, const umber_op *o, uint32_t end) {
+static uint32_t stretch_texture_page(draw_state *st, const umber_plan *plan, const umber_op *o, uint32_t src_from,
+                                     uint32_t src_end) {
     shape_constants *c = &st->constants;
     memset(c->pages, 0xff, sizeof c->pages);
     uint32_t used = 0;
-    uint32_t i = c->first;
-    for (; i < end; i++) {
+    uint32_t i = src_from;
+    for (; i < src_end; i++) {
         const uint32_t *meta = plan->instances[i].meta;
         if ((meta[0] == UMBER_I_IMAGE || meta[0] == UMBER_I_GLYPH) && !add_page_slot(c, &used, meta[1])) {
             break;
         }
     }
-    bool full = i < end || used == TEXTURE_PAGE;
+    bool full = i < src_end || used == TEXTURE_PAGE;
+    uint32_t op_end = o->first + o->count;
+    for (uint32_t j = src_end; !full && j < op_end; j++) {
+        const uint32_t *meta = plan->instances[j].meta;
+        if ((meta[0] == UMBER_I_IMAGE || meta[0] == UMBER_I_GLYPH) && !add_page_slot(c, &used, meta[1])) {
+            full = true;
+            break;
+        }
+    }
     for (const umber_op *p = o + 1; !full && p < plan->ops + plan->op_count && p->kind == UMBER_OP_DRAW; p++) {
         if (p->pipe == UMBER_PIPE_LENS || p->pipe == UMBER_PIPE_MATERIAL_GLASS ||
             p->pipe == UMBER_PIPE_MATERIAL_OPAQUE || p->pipe == UMBER_PIPE_MATERIAL_GLOW) {
@@ -6487,8 +6993,29 @@ static uint32_t lens_run_end(const umber_instance *instances, uint32_t first, ui
     return i;
 }
 
+static void pool_count_textured_run(draw_state *st, const umber_plan *plan, const umber_op *op, uint32_t src_first,
+                                    uint32_t count, vk_run_kind kind, uint32_t *pages) {
+    uint32_t end = src_first + count;
+    if (kind == VK_RUN_COMPACT_GLYPH) {
+        if (!st->page_bound || st->page_used == 0 || st->constants.pages[0] != UMBER_ATLAS) {
+            stretch_texture_page(st, plan, op, src_first, end);
+            (*pages)++;
+            st->page_bound = true;
+        }
+        return;
+    }
+    if (!page_covers(st, plan->instances, src_first, end)) {
+        uint32_t at = src_first;
+        while (at < end) {
+            at = stretch_texture_page(st, plan, op, at, end);
+            (*pages)++;
+            st->page_bound = true;
+        }
+    }
+}
+
 static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
-    uint32_t pages = 0, lens_images = 0, lenses = 0;
+    uint32_t pages = 0, lens_images = 0, lenses = 0, run_idx = 0;
     draw_state st = {.constants = {.lens_base = lens_base(s)}};
     for (uint32_t i = 0; i < plan->op_count; i++) {
         const umber_op *op = &plan->ops[i];
@@ -6499,25 +7026,32 @@ static bool prepare_draw_pool(vk *v, slot *r, int s, const umber_plan *plan) {
             st.page_bound = false;
             st.page_used = 0;
         } else if (!v->bindless && op->pipe == UMBER_PIPE_TEXTURED) {
-            uint32_t end = op->first + op->count;
-            if (!page_covers(&st, plan->instances, op->first, end)) {
-                st.constants.first = op->first;
-                while (st.constants.first < end) {
-                    st.constants.first = stretch_texture_page(&st, plan, op, end);
-                    pages++;
-                    st.page_bound = true;
+            if (v->compact_active) {
+                while (run_idx < v->run_count && v->runs[run_idx].op_index == i) {
+                    const vk_draw_run *rn = &v->runs[run_idx++];
+                    pool_count_textured_run(&st, plan, op, rn->src_first, rn->count, rn->kind, &pages);
+                }
+            } else {
+                pool_count_textured_run(&st, plan, op, op->first, op->count, VK_RUN_FULL, &pages);
+            }
+        } else {
+            if (v->compact_active) {
+                while (run_idx < v->run_count && v->runs[run_idx].op_index == i) {
+                    run_idx++;
                 }
             }
-        } else if (!v->bindless && (op->pipe == UMBER_PIPE_LENS || op->pipe == UMBER_PIPE_MATERIAL_GLASS)) {
-            st.page_bound = false;
-            st.page_used = 0;
-            uint32_t end = op->first + op->count;
-            for (uint32_t at = op->first; at < end; lens_images++) {
-                at = lens_run_end(plan->instances, at, end);
+            if (!v->bindless && (op->pipe == UMBER_PIPE_LENS || op->pipe == UMBER_PIPE_MATERIAL_GLASS)) {
+                st.page_bound = false;
+                st.page_used = 0;
+                uint32_t end = op->first + op->count;
+                for (uint32_t at = op->first; at < end; lens_images++) {
+                    at = lens_run_end(plan->instances, at, end);
+                }
+            } else if (!v->bindless &&
+                       (op->pipe == UMBER_PIPE_MATERIAL_OPAQUE || op->pipe == UMBER_PIPE_MATERIAL_GLOW)) {
+                st.page_bound = false;
+                st.page_used = 0;
             }
-        } else if (!v->bindless && (op->pipe == UMBER_PIPE_MATERIAL_OPAQUE || op->pipe == UMBER_PIPE_MATERIAL_GLOW)) {
-            st.page_bound = false;
-            st.page_used = 0;
         }
     }
     if (!pages && !lens_images && !lenses) {
@@ -6676,11 +7210,78 @@ static void record_glass_run(vk *v, slot *r, VkPipelineLayout layout, uint32_t p
     }
 }
 
-static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_op *o, uint32_t first, uint32_t count,
-                           draw_state *st, umber_record *rec) {
-    VkPipeline wanted =
-        (o->pipe == UMBER_PIPE_MATERIAL_GLASS && !v->dual_src_blend) ? v->material_glass_punch : v->pipes[o->pipe];
-    VkPipelineLayout layout = pipe_layout_for(v, o->pipe);
+static VkPipeline pipeline_for_run(const vk *v, umber_pipeline pipe, vk_run_kind kind) {
+    if (kind == VK_RUN_COMPACT_RECT_OPAQUE) {
+        return v->compact_rect_opaque;
+    }
+    if (kind == VK_RUN_COMPACT_FAST) {
+        return v->compact_fast;
+    }
+    if (kind == VK_RUN_COMPACT_GLYPH) {
+        return v->compact_glyph;
+    }
+    return (pipe == UMBER_PIPE_MATERIAL_GLASS && !v->dual_src_blend) ? v->material_glass_punch : v->pipes[pipe];
+}
+
+static bool record_compact_glyph_run(vk *v, slot *r, const umber_plan *plan, const umber_op *o, VkPipelineLayout layout,
+                                     uint32_t push_base, uint32_t src_first, uint32_t dst_first, uint32_t count,
+                                     draw_state *st, umber_record *rec) {
+    if (!v->bindless && (!st->page_bound || st->page_used == 0 || st->constants.pages[0] != UMBER_ATLAS)) {
+        stretch_texture_page(st, plan, o, src_first, src_first + count);
+        if (!bind_page(v, r, &st->constants)) {
+            return false;
+        }
+        st->mat_bound_layout = VK_NULL_HANDLE;
+        st->constants.first = dst_first;
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof st->constants, &st->constants);
+        rec->descriptor_binds++;
+        st->page_bound = true;
+    } else {
+        st->constants.first = dst_first;
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
+                           &st->constants);
+    }
+    vkCmdDraw(r->cmd, 6, count, 0, 0);
+    rec->draws++;
+    return true;
+}
+
+static bool record_paged_textured_run(vk *v, slot *r, const umber_plan *plan, const umber_op *o,
+                                      VkPipelineLayout layout, uint32_t push_base, uint32_t src_first,
+                                      uint32_t dst_first, uint32_t count, draw_state *st, umber_record *rec) {
+    uint32_t end = src_first + count;
+    if (page_covers(st, plan->instances, src_first, end)) {
+        st->constants.first = dst_first;
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
+                           &st->constants);
+        vkCmdDraw(r->cmd, 6, count, 0, 0);
+        rec->draws++;
+        return true;
+    }
+    uint32_t at = src_first;
+    while (at < end) {
+        uint32_t next = stretch_texture_page(st, plan, o, at, end);
+        if (!bind_page(v, r, &st->constants)) {
+            return false;
+        }
+        st->mat_bound_layout = VK_NULL_HANDLE;
+        st->constants.first = dst_first + (at - src_first);
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof st->constants, &st->constants);
+        vkCmdDraw(r->cmd, 6, next - at, 0, 0);
+        rec->descriptor_binds++;
+        rec->draws++;
+        st->page_bound = true;
+        at = next;
+    }
+    return true;
+}
+
+static bool record_draw_run(vk *v, slot *r, const umber_plan *plan, const umber_op *o, uint32_t src_first,
+                            uint32_t dst_first, uint32_t count, vk_run_kind kind, draw_state *st, umber_record *rec) {
+    VkPipeline wanted = pipeline_for_run(v, o->pipe, kind);
+    VkPipelineLayout layout = kind != VK_RUN_FULL ? v->shapes_layout : pipe_layout_for(v, o->pipe);
     if (st->bound != wanted) {
         vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
         rec->pipeline_binds++;
@@ -6690,6 +7291,18 @@ static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_o
             st->set0_bound = true;
         }
         st->bound = wanted;
+    }
+    uint32_t push_base = (uint32_t)offsetof(shape_constants, pages);
+    if (kind == VK_RUN_COMPACT_RECT_OPAQUE || kind == VK_RUN_COMPACT_FAST) {
+        st->constants.first = dst_first;
+        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
+                           &st->constants);
+        vkCmdDraw(r->cmd, 6, count, 0, 0);
+        rec->draws++;
+        return true;
+    }
+    if (kind == VK_RUN_COMPACT_GLYPH) {
+        return record_compact_glyph_run(v, r, plan, o, layout, push_base, src_first, dst_first, count, st, rec);
     }
     if ((o->pipe == UMBER_PIPE_MATERIAL_OPAQUE || o->pipe == UMBER_PIPE_MATERIAL_GLASS ||
          o->pipe == UMBER_PIPE_MATERIAL_GLOW) &&
@@ -6702,66 +7315,80 @@ static bool record_draw_op(vk *v, slot *r, const umber_plan *plan, const umber_o
             st->page_bound = false;
         }
     }
-    st->constants.first = first;
-    uint32_t push_base = (uint32_t)offsetof(shape_constants, pages);
     if (v->bindless && o->pipe == UMBER_PIPE_MATERIAL_GLASS) {
-        record_glass_run(v, r, layout, push_base, first, count, st, rec);
+        record_glass_run(v, r, layout, push_base, dst_first, count, st, rec);
         return true;
     }
     if (v->bindless || o->pipe == UMBER_PIPE_FLAT || o->pipe == UMBER_PIPE_SOLID || o->pipe == UMBER_PIPE_PUNCH ||
         o->pipe == UMBER_PIPE_LIT_BORDER || o->pipe == UMBER_PIPE_MATERIAL_OPAQUE ||
         o->pipe == UMBER_PIPE_MATERIAL_GLOW) {
+        st->constants.first = dst_first;
         vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
                            &st->constants);
         vkCmdDraw(r->cmd, 6, count, 0, 0);
         rec->draws++;
         return true;
     }
-    uint32_t end = first + count;
     if (o->pipe == UMBER_PIPE_LENS || o->pipe == UMBER_PIPE_MATERIAL_GLASS) {
         st->page_bound = false;
         if (o->pipe == UMBER_PIPE_LENS) {
             st->mat_bound_layout = VK_NULL_HANDLE;
         }
-        while (st->constants.first < end) {
-            uint32_t run_first = st->constants.first;
-            uint32_t next = lens_run_end(plan->instances, run_first, end);
-            if (!bind_lens_image(v, r, layout, plan->instances[run_first].meta[1])) {
+        uint32_t at = src_first;
+        uint32_t end = src_first + count;
+        while (at < end) {
+            uint32_t next = lens_run_end(plan->instances, at, end);
+            if (!bind_lens_image(v, r, layout, plan->instances[at].meta[1])) {
                 return false;
             }
             rec->descriptor_binds++;
+            uint32_t run_dst = dst_first + (at - src_first);
             if (o->pipe == UMBER_PIPE_MATERIAL_GLASS) {
-                record_glass_run(v, r, layout, push_base, run_first, next - run_first, st, rec);
+                record_glass_run(v, r, layout, push_base, run_dst, next - at, st, rec);
             } else {
+                st->constants.first = run_dst;
                 vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                    push_base, &st->constants);
-                vkCmdDraw(r->cmd, 6, next - run_first, 0, 0);
+                vkCmdDraw(r->cmd, 6, next - at, 0, 0);
                 rec->draws++;
             }
-            st->constants.first = next;
+            at = next;
         }
         return true;
     }
-    if (page_covers(st, plan->instances, first, end)) {
-        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
-                           &st->constants);
-        vkCmdDraw(r->cmd, 6, count, 0, 0);
-        rec->draws++;
-        return true;
+    return record_paged_textured_run(v, r, plan, o, layout, push_base, src_first, dst_first, count, st, rec);
+}
+
+static bool record_op_runs(vk *v, slot *r, const umber_plan *plan, uint32_t op_index, bool *fold, uint32_t *run_idx,
+                           draw_state *st, umber_record *rec) {
+    const umber_op *o = &plan->ops[op_index];
+    if (!v->compact_active) {
+        uint32_t first = o->first, count = o->count;
+        if (*fold && op_index == 0) {
+            first++;
+            count--;
+            *fold = false;
+            if (count == 0) {
+                return true;
+            }
+        }
+        return record_draw_run(v, r, plan, o, first, first, count, VK_RUN_FULL, st, rec);
     }
-    while (st->constants.first < end) {
-        uint32_t next = stretch_texture_page(st, plan, o, end);
-        if (!bind_page(v, r, &st->constants)) {
+    while (*run_idx < v->run_count && v->runs[*run_idx].op_index == op_index) {
+        const vk_draw_run *rn = &v->runs[(*run_idx)++];
+        uint32_t src_first = rn->src_first, dst_first = rn->dst_first, count = rn->count;
+        if (*fold && op_index == 0) {
+            src_first++;
+            dst_first++;
+            count--;
+            *fold = false;
+            if (count == 0) {
+                continue;
+            }
+        }
+        if (!record_draw_run(v, r, plan, o, src_first, dst_first, count, rn->kind, st, rec)) {
             return false;
         }
-        st->mat_bound_layout = VK_NULL_HANDLE;
-        vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                           sizeof st->constants, &st->constants);
-        vkCmdDraw(r->cmd, 6, next - st->constants.first, 0, 0);
-        rec->descriptor_binds++;
-        rec->draws++;
-        st->page_bound = true;
-        st->constants.first = next;
     }
     return true;
 }
@@ -6797,21 +7424,18 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
     t->base.folded_clear = fold;
     begin_colour(v, r, dest, VK_ATTACHMENT_LOAD_OP_CLEAR, fold ? plan->folded_clear : plan->clear, NULL);
     bool in_pass = true;
+    uint32_t run_idx = 0;
     draw_state st = {.constants = {.viewport = {(float)t->w, (float)t->h}, .lens_base = lens_base(s)}};
-    for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
+    for (uint32_t op_i = 0; op_i < plan->op_count; op_i++) {
+        const umber_op *o = &plan->ops[op_i];
         if (o->kind == UMBER_OP_DRAW) {
             if (!in_pass) {
+                while (v->compact_active && run_idx < v->run_count && v->runs[run_idx].op_index == op_i) {
+                    run_idx++;
+                }
                 continue;
             }
-            uint32_t first = o->first, count = o->count;
-            if (fold && o == plan->ops) {
-                first++;
-                count--;
-                if (count == 0) {
-                    continue;
-                }
-            }
-            if (!record_draw_op(v, r, plan, o, first, count, &st, rec)) {
+            if (!record_op_runs(v, r, plan, op_i, &fold, &run_idx, &st, rec)) {
                 end_colour(v, r);
                 return false;
             }
@@ -6826,21 +7450,22 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
         for (;;) {
-            if (!take_backdrop(v, t, r, &o->take, passes)) {
+            if (!take_backdrop(v, t, r, &plan->ops[op_i].take, passes)) {
                 return false;
             }
-            uint32_t take_steps = o->take.copy_only ? 1u : (take_uses_separable(&o->take) ? 4u : 3u);
+            uint32_t take_steps =
+                plan->ops[op_i].take.copy_only ? 1u : (take_uses_separable(&plan->ops[op_i].take) ? 4u : 3u);
             rec->draws += take_steps;
             rec->pipeline_binds += take_steps;
             rec->descriptor_binds += take_steps;
-            if (o + 1 < plan->ops + plan->op_count && (o + 1)->kind == UMBER_OP_TAKE) {
-                o++;
+            if (op_i + 1 < plan->op_count && plan->ops[op_i + 1].kind == UMBER_OP_TAKE) {
+                op_i++;
                 continue;
             }
             break;
         }
         VkRect2D area;
-        if (stretch_bounds(plan, o + 1, t->w, t->h, &area)) {
+        if (stretch_bounds(plan, &plan->ops[op_i] + 1, t->w, t->h, &area)) {
             move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
@@ -7113,6 +7738,7 @@ static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan
     if (!restore(v, plan)) {
         return false;
     }
+    plan_frame_runs(v, plan);
     if ((!v->bindless || (!v->push_descriptor && !v->base.no_lenses)) && !prepare_draw_pool(v, r, s, plan)) {
         return false;
     }
@@ -8039,6 +8665,7 @@ static void destroy_device_objects(vk *v) {
         }
         free_image(v, &r->down_mid);
         free_buffer(v, &r->instances);
+        free_buffer(v, &r->compact);
         free_buffer(v, &r->materials);
         free_buffer(v, &r->studio);
         free_buffer(v, &r->staging);
@@ -8088,6 +8715,9 @@ static void destroy_device_objects(vk *v) {
             vkDestroyPipeline(v->device, v->pipes[p], NULL);
         }
     }
+    vkDestroyPipeline(v->device, v->compact_rect_opaque, NULL);
+    vkDestroyPipeline(v->device, v->compact_fast, NULL);
+    vkDestroyPipeline(v->device, v->compact_glyph, NULL);
     vkDestroyPipeline(v->device, v->material_glass_punch, NULL);
     vkDestroyPipeline(v->device, v->down, NULL);
     vkDestroyPipeline(v->device, v->blur, NULL);
@@ -8150,7 +8780,15 @@ static void reset_device_state(vk *v) {
     v->material_opaque_layout = VK_NULL_HANDLE;
     v->material_glass_layout = VK_NULL_HANDLE;
     memset(v->pipes, 0, sizeof v->pipes);
+    v->compact_rect_opaque = VK_NULL_HANDLE;
+    v->compact_fast = VK_NULL_HANDLE;
+    v->compact_glyph = VK_NULL_HANDLE;
     v->material_glass_punch = VK_NULL_HANDLE;
+    v->compact_active = false;
+    v->full_contiguous = false;
+    v->run_count = 0;
+    v->compact_count = 0;
+    v->full_count = 0;
     v->down = VK_NULL_HANDLE;
     v->blur = VK_NULL_HANDLE;
     v->cache = VK_NULL_HANDLE;
@@ -8226,6 +8864,10 @@ static void op_destroy(umber_backend *b) {
         }
         vkDestroyInstance(v->instance, NULL);
     }
+    free(v->raw_runs);
+    free(v->runs);
+    free(v->compact_scratch);
+    free(v->full_scratch);
     free(v->cache_dir);
     free(v->cache_path);
     free(v->cache_glass_path);

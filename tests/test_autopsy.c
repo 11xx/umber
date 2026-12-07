@@ -5290,6 +5290,99 @@ static void test_optimizer_ablation_and_pixel_parity(const char *font_path) {
     puts("test_optimizer_ablation_and_pixel_parity OK");
 }
 
+static void test_p2b_compact_capture_replay_parity(const char *font_path, const char *scratch) {
+    char why[512] = "";
+    const int W = 192, H = 128;
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_face face = {.path = font_path, .weight = 400, .family = 0};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    umber_material mat = umber_default_material();
+    mat.base_colour[0] = 0.25f;
+    mat.base_colour[1] = 0.55f;
+    mat.base_colour[2] = 0.85f;
+    umber_material_placement pl = umber_default_placement(0);
+    enum { NRECT = 24, NTEXT = 8 };
+    umber_command cmds[NRECT + NTEXT + 1];
+    char texts[NTEXT][32];
+    uint32_t n = 0;
+    for (int i = 0; i < NRECT; i++) {
+        cmds[n++] = (umber_command){
+            .kind = UMBER_FILL, .element = (uint32_t)(1 + i),
+            .x = (float)((i % 6) * 30 + 6), .y = (float)((i / 6) * 28 + 6), .w = 26, .h = 24,
+            .colour = RGBA(36 + i * 7, 50 + i * 5, 80 + i * 3, i < 16 ? 255 : 180)};
+    }
+    for (int i = 0; i < NTEXT; i++) {
+        snprintf(texts[i], sizeof texts[i], "autopsy-row-%02d: OK", i);
+        cmds[n++] = (umber_command){
+            .kind = UMBER_TEXT, .element = (uint32_t)(100 + i),
+            .x = 8.0f, .y = (float)(8 + i * 14), .w = 176.0f, .h = 14.0f,
+            .colour = RGBA(235, 240, 250, 255), .p = {11.0f, 400.0f, 0, 0},
+            .ref = 0, .length = (uint32_t)strlen(texts[i]), .text = texts[i]};
+    }
+    cmds[n++] = (umber_command){
+        .kind = UMBER_MATERIAL, .element = 200, .x = 132, .y = 84, .w = 50, .h = 34, .radii = {8, 8, 8, 8}, .ref = 0};
+    umber_frame fr = {
+        .commands = cmds, .count = n, .clear = RGBA(12, 16, 22, 255),
+        .materials = &mat, .material_count = 1, .placements = &pl, .placement_count = 1,
+    };
+
+    size_t bytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *live_px = calloc(bytes, 1);
+    uint8_t *replay_px = calloc(bytes, 1);
+    umber_record *rec_live = calloc(1, sizeof *rec_live);
+    umber_record *rec_rep = calloc(1, sizeof *rec_rep);
+    assert(live_px && replay_px && rec_live && rec_rep);
+
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec_live) && umber_finish(g, rec_live) && umber_target_read(t, live_px, bytes));
+    assert(rec_live->instances > 100);
+    /* Compact packing keeps instance upload well below half of canonical 160B/instance. */
+    assert(rec_live->instance_bytes < (uint64_t)rec_live->instances * 80u);
+
+    char path[512];
+    snprintf(path, sizeof path, "%s/p2b-compact.umbf", scratch);
+    umber_capture src = {
+        .width = W, .height = H, .faces = &face, .face_count = 1, .frames = &fr, .frame_count = 1,
+    };
+    assert(umber_capture_write(path, &src, why, sizeof why) == 1);
+    umber_capture loaded = {0};
+    assert(umber_capture_read(path, &loaded, why, sizeof why) == 1);
+    assert(loaded.frame_count == 1 && loaded.frames[0].count == n);
+
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &loaded.frames[0], rec_rep) && umber_finish(g, rec_rep) &&
+           umber_target_read(t, replay_px, bytes));
+    assert(rec_rep->instances == rec_live->instances);
+    assert(memcmp(live_px, replay_px, bytes) == 0);
+
+    umber_autopsy_report rep = {0};
+    umber_autopsy_options aopts = {.warmup = 1, .rounds = 2, .glass = UMBER_GLASS_FULL};
+    assert(umber_autopsy_run(g, t, &loaded, &aopts, &rep, why, sizeof why) == 1);
+    assert(rep.full.instances == rec_live->instances);
+    umber_autopsy_free(&rep);
+    umber_capture_free(&loaded);
+
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+
+    umber_forget_record(g, rec_live);
+    umber_forget_record(g, rec_rep);
+    free(rec_live);
+    free(rec_rep);
+    free(live_px);
+    free(replay_px);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("test_p2b_compact_capture_replay_parity OK");
+}
+
 int main(int argc, char **argv) {
 #ifdef UMBER_TEST_WRAP_CALLOC
     if (argc == 2 && strcmp(argv[1], "--test-overflow-oom") == 0) {
@@ -5324,6 +5417,7 @@ int main(int argc, char **argv) {
     test_material_sentinel_probe_replan_and_overflow();
     test_material_bytes_json_and_vulkan(argv[1]);
     test_optimizer_ablation_and_pixel_parity(argv[1]);
+    test_p2b_compact_capture_replay_parity(argv[1], argv[2]);
     puts("test_autopsy OK");
     return 0;
 }
