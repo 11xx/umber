@@ -3,6 +3,13 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.3.0
+
+- Order-independent screen-space glass backdrop composition (`UMBER_BACKDROP_SCREEN`, `UMBER_UNREFLECTED`, `umber_command.plane`, `umber_command.reflect`, `umber_lens.reflect_sources`, `umber_material_placement.reflect_sources`, `umber_lens_row.backdrop`, `umber_record.backdrop_passes`, `umber_record.backdrop_instances`, and parallel `lens_backdrops` JSON serialization): screen-space glass reads reflectable commands strictly below its plane across Vulkan 1.3 dynamic rendering, Vulkan 1.1 render passes, device-loss replay, and WebGPU, reusing in-place takes with zero overhead when member sets match a command prefix and composing scissored, target-owned scratch backdrop blocks (outside the 128 MiB lens budget) otherwise.
+- Wave-batched Vulkan backdrop takes collapsing consecutive same-source lens downsamples and separable blurs across batched image barriers on both sync2 and Vulkan 1.1 paths, plus a zero-occluder forward fast path in `occlude_stretch`.
+- Folded-SDF shader optimization adding exact span and Lipschitz far-field guards, a safeguarded 5-step smooth-sidewall Newton exterior AA solver, and scalar `FoldedCrit` selection eliminating dynamic local stack-array spills across SPIR-V and WGSL while preserving `material_ref` parity; also silenced `-Werror=unused-parameter` in `extensions/material_ref/material_ref.c`.
+- Whole-pixel edge-snapping and pointer conversion helpers (`umber_rect`, `umber_snap_edge`, `umber_snap_rect`, `umber_snap_clip`, `umber_logical_to_pixel`, `umber_rect_contains_pixel`).
+
 ## 0.1.2.1
 
 - Bounded Vulkan WSI window waits: `umber_window_options.acquire_timeout_ns` (default 100 ms when zero, `UINT64_MAX` for unbounded waiting) shares one deadline across in-flight window frame-slot fence settlement and `vkAcquireNextImageKHR`, returning a non-fatal busy skip (`UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY`, `umber_vulkan_window_presented == 0`, `umber_vulkan_window_busy == 1`) on `VK_TIMEOUT` or `VK_NOT_READY` without marking the surface or backend lost or reusing unsignaled synchronization objects.
