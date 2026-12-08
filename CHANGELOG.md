@@ -3,6 +3,10 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.3.2
+
+- Core CPU clear-fill and batching optimizations (`src/core.c`): reverse-scan for clear-colored fills in `mark_clear_fills` (returning immediately on zero matches and capping the occlusion tracking loop at the last matching fill), carry the lookahead pipeline across iterations in `build_batch_nodes`, trim `batch_chunk` copies to the modified `[first_diff, last_diff)` range while keeping bit-for-bit oracle parity, and stop `batch_stretch_instances` at the final pipeline switch.
+
 ## 0.1.3.1
 
 - Folded shadow and outer-glow SDF optimizations (`shaders/shapes.slang`): added far-tail zero-alpha early-out (`d_box >= 4 * denom`) in `eval_material_shadow`, exact `q_box` outside-fold short-circuit for `exterior_mode == 2`, and a smooth-sidewall fold-clamped Newton exterior distance solver (`folded_exterior_dist_glow_smooth`), eliminating the 185-iteration general search on smooth vertical sidewalls.
