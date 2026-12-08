@@ -3,6 +3,13 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.2.0
+
+- Principled 2D material model (`UMBER_MATERIAL`, `umber_material`, `umber_material_placement`) with analytic rim refraction, folded dome bulge, smooth and mitred tight-corner bevels, linear frost transport, copy-only clear takes, studio softbox lighting with anchors and positional rim light, metallic Fresnel, Beer-Lambert absorption, self-emission, additive outer glow, elevation shadows, turned-glass rendering, 2D isotropic rim backdrop softness (`rim_softness`), and the normative C11 `material_ref` scalar reference.
+- Full-shape rendering on Vulkan 1.1 devices, two-tier persistent `VkPipelineCache`, device 2D render extent enforcement, multi-GPU recovery hardening, and raised lens limits (up to 64 lenses and a 128 MiB blur budget per frame).
+- Autopsy profiler (`umber-autopsy`) and `.umbf` v3 material captures with interleaved DVFS-safe comparisons, GPU clock/cycle and overdraw diagnostics, optimizer ablation flags (`--no-batch`, `--no-occlusion`, `--no-coalesce`, `--no-material-compact`), and per-term material ablations.
+- Core, text, and GPU throughput improvements: decoupled 32-byte compact GPU instances with specialized fast pipelines, separable 1D linear-light backdrop tent downsampling on Vulkan and WebGPU, prepared GPU material/studio precomputation and zero-coverage fragment early-outs, `256x256` bitset dependency batching and sorted lens-event scheduling, wrapped paragraph measurement cache with generational run-cache eviction, sparse 16-rect glyph atlas dirty tracking, clip-culled glyph rasterization, generation-aware selective GPU uploads, WebGPU lens bucket reuse, and private `suhush` checked-math and UTF-8 primitives.
+
 ## 0.1.1.0
 
 - Single-line UTF-8 ellipsization (`umber_ellipsize`) and Wayland window-present observation (`umber_vulkan_window_presented`), plus hardened transparent Wayland swapchain lifecycle and HarfBuzz failure propagation.
