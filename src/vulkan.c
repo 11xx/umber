@@ -41,6 +41,9 @@ enum {
 enum { FRONT, BACKGROUND };
 enum { RECOVERED_DEVICES, RECOVERED_MEMORY, RECOVERED_SURFACES, RECOVERED_CPU };
 
+static const uint64_t DEFAULT_ACQUIRE_TIMEOUT_NS = UINT64_C(100000000); /* 100 ms default WSI draw bound */
+static const uint64_t TEARDOWN_FENCE_TIMEOUT_NS = UINT64_C(1000000000); /* 1 s teardown/retirement fence bound */
+
 _Static_assert(offsetof(umber_record, passes) < offsetof(umber_record, lens_rows) &&
                    offsetof(umber_record, lens_rows) < offsetof(umber_record, elements) &&
                    offsetof(umber_record, elements) + sizeof(((umber_record *)0)->elements) == sizeof(umber_record),
@@ -351,6 +354,8 @@ typedef struct target {
     bool alpha_offered;
     bool surface_lost;
     bool stale;
+    bool last_busy;
+    uint64_t acquire_timeout_ns;
     uint32_t made;
     VkSurfaceKHR (*make_surface)(void *context, VkInstance instance);
     void *surface_context;
@@ -1434,13 +1439,24 @@ static VkPipeline pipeline(vk *v, VkPipelineLayout layout, VkShaderModule m, con
     return p;
 }
 
-static VkResult check_fence_done(vk *v, VkFence fence, bool wait) {
+static uint64_t remaining_budget(uint64_t timeout_ns, uint64_t start_ns) {
+    if (timeout_ns == UINT64_MAX) {
+        return UINT64_MAX;
+    }
+    if (timeout_ns == 0) {
+        return 0;
+    }
+    uint64_t elapsed = now_ns() - start_ns;
+    return elapsed < timeout_ns ? timeout_ns - elapsed : 0;
+}
+
+static VkResult check_fence_done_timeout(vk *v, VkFence fence, uint64_t timeout_ns) {
     VkResult done = vkGetFenceStatus(v->device, fence);
-    if (done == VK_NOT_READY && wait) {
-        done = vkWaitForFences(v->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    if (done == VK_NOT_READY && timeout_ns > 0) {
+        done = vkWaitForFences(v->device, 1, &fence, VK_TRUE, timeout_ns);
     }
     if (done == VK_ERROR_DEVICE_LOST) {
-        check(v, done, wait ? "vkWaitForFences" : "vkGetFenceStatus");
+        check(v, done, timeout_ns > 0 ? "vkWaitForFences" : "vkGetFenceStatus");
     }
     return done;
 }
@@ -1469,17 +1485,25 @@ static bool reset_or_replace_fence(vk *v, VkFence *fence, bool *signaled) {
     return false;
 }
 
-static bool settle_slot(vk *v, int s, bool wait) {
+static bool settle_slot_timeout(vk *v, int s, uint64_t timeout_ns, bool *timed_out) {
+    if (timed_out != NULL) {
+        *timed_out = false;
+    }
+    uint64_t start_ns = timeout_ns != UINT64_MAX && timeout_ns > 0 ? now_ns() : 0;
     slot *r = &v->slots[s];
     lane *l = &v->lanes[r->lane];
     if (r->submitted) {
-        VkResult done = check_fence_done(v, r->fence, wait);
-        if (done == VK_NOT_READY) {
+        uint64_t rem = remaining_budget(timeout_ns, start_ns);
+        VkResult done = check_fence_done_timeout(v, r->fence, rem);
+        if (done == VK_NOT_READY || done == VK_TIMEOUT) {
+            if (timed_out != NULL) {
+                *timed_out = true;
+            }
             return false;
         }
         /* driver: a lost device runs no further work, so its slot resources may be freed */
         if (done != VK_SUCCESS && done != VK_ERROR_DEVICE_LOST) {
-            if (wait) {
+            if (timeout_ns > 0) {
                 check(v, done, "vkWaitForFences");
             }
             return false;
@@ -1496,12 +1520,16 @@ static bool settle_slot(vk *v, int s, bool wait) {
         return false;
     }
     if (r->acquire_pending) {
-        VkResult done = check_fence_done(v, r->acquire_fence, wait);
-        if (done == VK_NOT_READY) {
+        uint64_t rem = remaining_budget(timeout_ns, start_ns);
+        VkResult done = check_fence_done_timeout(v, r->acquire_fence, rem);
+        if (done == VK_NOT_READY || done == VK_TIMEOUT) {
+            if (timed_out != NULL) {
+                *timed_out = true;
+            }
             return false;
         }
         if (done != VK_SUCCESS && done != VK_ERROR_DEVICE_LOST) {
-            if (wait) {
+            if (timeout_ns > 0) {
                 check(v, done, "vkWaitForFences");
             }
             return false;
@@ -1542,6 +1570,10 @@ static bool settle_slot(vk *v, int s, bool wait) {
         }
     }
     return true;
+}
+
+static bool settle_slot(vk *v, int s, bool wait) {
+    return settle_slot_timeout(v, s, wait ? UINT64_MAX : 0, NULL);
 }
 
 static bool settle(vk *v, int s) {
@@ -1722,10 +1754,12 @@ static void let_presentation_now(vk *v, presented *g) {
     }
     bool settled = idle == VK_SUCCESS || v->device_lost;
     if (!v->device_lost && g->fence_count > 0) {
-        VkResult wf = vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, UINT64_MAX);
+        VkResult wf = vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, TEARDOWN_FENCE_TIMEOUT_NS);
         if (wf == VK_ERROR_DEVICE_LOST) {
             mark_device_lost(v);
             settled = true;
+        } else if (wf == VK_TIMEOUT) {
+            settled = false;
         } else if (wf != VK_SUCCESS) {
             check(v, wf, "a present's vkWaitForFences");
             settled = false;
@@ -1784,18 +1818,23 @@ static void reclaim_presentation(vk *v, bool idle) {
     if (v->abandoned_device) {
         return;
     }
+    uint64_t start_ns = idle ? now_ns() : 0;
     for (uint32_t i = 0; i < v->presented_count;) {
         presented *g = &v->presented[i];
+        bool wf_timed_out = false;
         if (idle && !v->device_lost && g->fence_count > 0) {
-            VkResult wf = vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, UINT64_MAX);
+            uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, start_ns);
+            VkResult wf = rem > 0 ? vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, rem) : VK_TIMEOUT;
             if (wf == VK_ERROR_DEVICE_LOST) {
                 mark_device_lost(v);
+            } else if (wf == VK_TIMEOUT) {
+                wf_timed_out = true;
             } else if (wf != VK_SUCCESS) {
                 check(v, wf, "a present's vkWaitForFences");
             }
         }
-        bool done = v->device_lost || (idle && !v->abandoned_device) ||
-                    (!g->needs_idle && v->lanes[FRONT].completed >= g->serial);
+        bool done = v->device_lost || (!wf_timed_out && ((idle && !v->abandoned_device) ||
+                                                         (!g->needs_idle && v->lanes[FRONT].completed >= g->serial)));
         for (uint32_t f = 0; f < g->fence_count && done && !v->device_lost; f++) {
             done = signalled(v, g->fences[f]);
         }
@@ -4000,9 +4039,11 @@ static bool remake_surface(vk *v, target *t) {
         mark_device_lost(v);
     }
     bool slots_settled = true;
+    uint64_t slot_start = now_ns();
     for (int s = 0; s < SLOTS; s++) {
         slot *r = &v->slots[s];
-        if (!settle_slot(v, s, true) && (r->submitted || r->acquire_pending)) {
+        uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, slot_start);
+        if (!settle_slot_timeout(v, s, rem, NULL) && (r->submitted || r->acquire_pending)) {
             slots_settled = false;
         }
     }
@@ -4070,9 +4111,11 @@ static void op_close_target(umber_target *base) {
     }
     bool idled = idle == VK_SUCCESS || v->device_lost;
     bool slots_settled = true;
+    uint64_t slot_start = now_ns();
     for (int s = 0; s < SLOTS; s++) {
         slot *r = &v->slots[s];
-        if (!settle_slot(v, s, true) && (r->submitted || r->acquire_pending)) {
+        uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, slot_start);
+        if (!settle_slot_timeout(v, s, rem, NULL) && (r->submitted || r->acquire_pending)) {
             slots_settled = false;
         }
     }
@@ -4145,6 +4188,7 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
     t->wanted_format = o->format;
     t->vsync = o->vsync;
     t->transparent = o->transparent;
+    t->acquire_timeout_ns = o->acquire_timeout_ns != 0 ? o->acquire_timeout_ns : DEFAULT_ACQUIRE_TIMEOUT_NS;
     bool empty = false;
     if (!make_swapchain(v, t, &empty)) {
         snprintf(why, why_size, "the swapchain: %s", v->error);
@@ -5817,8 +5861,10 @@ static bool replay_target_matches(const target *t, const umber_plan *plan) {
     return true;
 }
 
-static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint32_t *swap, bool *skip, bool *mismatch) {
+static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t budget_ns, uint64_t start_ns,
+                   uint32_t *swap, bool *skip, bool *busy, bool *mismatch) {
     *skip = false;
+    *busy = false;
     *mismatch = false;
     if (v->abandoned_device || v->unrecoverable) {
         return 0;
@@ -5844,7 +5890,8 @@ static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint32_t *
             t->capture_presented = false;
             return lose_capture(v, t, "the swapchain's format or readability changed");
         }
-        VkResult a = vkAcquireNextImageKHR(v->device, t->swapchain, UINT64_MAX, r->acquired, r->acquire_fence, swap);
+        uint64_t timeout_ns = remaining_budget(budget_ns, start_ns);
+        VkResult a = vkAcquireNextImageKHR(v->device, t->swapchain, timeout_ns, r->acquired, r->acquire_fence, swap);
         if (a == VK_SUCCESS) {
             r->acquire_pending = true;
             return 1;
@@ -5855,6 +5902,11 @@ static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint32_t *
             /* platform: Android returns VK_SUBOPTIMAL_KHR on every rotated frame under identity preTransform. */
             t->stale = true;
 #endif
+            return 1;
+        }
+        if (a == VK_TIMEOUT || a == VK_NOT_READY) {
+            *skip = true;
+            *busy = true;
             return 1;
         }
         if (a != VK_ERROR_OUT_OF_DATE_KHR) {
@@ -5922,7 +5974,7 @@ static void unsubmit_window(vk *v, lane *l, target *t, slot *r, uint32_t swap) {
             reset_or_replace_fence(v, &r->fence, &r->fence_signaled);
         }
         if (idled && r->acquire_pending) {
-            VkResult acq = check_fence_done(v, r->acquire_fence, true);
+            VkResult acq = check_fence_done_timeout(v, r->acquire_fence, TEARDOWN_FENCE_TIMEOUT_NS);
             if (acq == VK_SUCCESS) {
                 r->acquire_pending = false;
                 r->acquire_fence_signaled = true;
@@ -5947,7 +5999,7 @@ static void unsubmit_window(vk *v, lane *l, target *t, slot *r, uint32_t swap) {
     t->stale = true;
     r->acquired_unwaited = true;
     if (r->acquire_pending) {
-        VkResult acq = check_fence_done(v, r->acquire_fence, true);
+        VkResult acq = check_fence_done_timeout(v, r->acquire_fence, TEARDOWN_FENCE_TIMEOUT_NS);
         if (acq == VK_SUCCESS) {
             r->acquire_pending = false;
             r->acquire_fence_signaled = true;
@@ -7805,8 +7857,9 @@ static uint64_t carried_image_bytes(const vk *v, const pending *carried, uint32_
     return bytes;
 }
 
-static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan, bool back, int *out_slot,
-                               uint64_t *out_slot_wait_ns) {
+static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan, bool back, uint64_t wait_timeout_ns,
+                               int *out_slot, uint64_t *out_slot_wait_ns, bool *out_busy) {
+    *out_busy = false;
     if (v->lost || v->abandoned_device || !pipelines_ready(v)) {
         return false;
     }
@@ -7825,10 +7878,14 @@ static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan
     int s = take(v, l);
     slot *r = &v->slots[s];
     uint64_t tw0 = now_ns();
-    if (!settle(v, s) || v->lost) {
+    bool slot_timed_out = false;
+    bool settled =
+        wait_timeout_ns == UINT64_MAX ? settle(v, s) : settle_slot_timeout(v, s, wait_timeout_ns, &slot_timed_out);
+    *out_slot_wait_ns = now_ns() - tw0;
+    if (!settled || v->lost) {
+        *out_busy = slot_timed_out && !v->lost;
         return false;
     }
-    *out_slot_wait_ns = now_ns() - tw0;
     v->drawing = s;
     if (!restore(v, plan)) {
         return false;
@@ -7844,11 +7901,18 @@ static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan
 static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *rec) {
     lane *l = &v->lanes[t->lane];
     bool back = t->lane == BACKGROUND, passes = (plan->recording & UMBER_RECORD_PASSES) != 0;
-    bool window = t->surface != VK_NULL_HANDLE, skip = false;
+    bool window = t->surface != VK_NULL_HANDLE, skip = false, busy = false;
+    uint64_t budget_ns = window ? t->acquire_timeout_ns : UINT64_MAX;
+    uint64_t wait_start_ns = budget_ns != UINT64_MAX ? now_ns() : 0;
     uint64_t t0 = now_ns();
     int s = 0;
     uint64_t slot_wait_ns = 0;
-    if (!prepare_frame_slot(v, t, l, plan, back, &s, &slot_wait_ns)) {
+    if (!prepare_frame_slot(v, t, l, plan, back, budget_ns, &s, &slot_wait_ns, &busy)) {
+        if (busy) {
+            rec->cpu_ns[UMBER_SPAN_WAIT] += slot_wait_ns;
+            v->base.last_slot_wait_ns = slot_wait_ns;
+            return UMBER_FRAME_BUSY;
+        }
         return 0;
     }
     slot *r = &v->slots[s];
@@ -7864,7 +7928,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     uint64_t ta0 = 0, ta1 = 0;
     if (window) {
         ta0 = now_ns();
-        if (!acquire(v, t, r, plan, &swap, &skip, &mismatch)) {
+        if (!acquire(v, t, r, plan, budget_ns, wait_start_ns, &swap, &skip, &busy, &mismatch)) {
             return 0;
         }
         ta1 = now_ns();
@@ -7874,7 +7938,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
         rec->cpu_ns[UMBER_SPAN_PRESENT] = acquire_ns;
         rec->cpu_ns[UMBER_SPAN_WAIT] += slot_wait_ns;
         v->base.last_slot_wait_ns = slot_wait_ns;
-        return UMBER_FRAME_SKIPPED;
+        return busy ? UMBER_FRAME_BUSY : UMBER_FRAME_SKIPPED;
     }
     if (mismatch || (plan->replay && !replay_target_matches(t, plan))) {
         return UMBER_FRAME_REPLAN;
@@ -7937,6 +8001,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     vk *v = (vk *)b;
     target *t = (target *)base;
     entered(v);
+    t->last_busy = false;
     unsigned char before[offsetof(umber_record, passes)];
     memcpy(before, rec, sizeof before);
     const umber_plan *active_plan = plan;
@@ -7994,6 +8059,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     rec->recovered_memory = v->recovered[RECOVERED_MEMORY];
     rec->recovered_surfaces = v->recovered[RECOVERED_SURFACES];
     rec->recovered_cpu = v->recovered[RECOVERED_CPU];
+    t->last_busy = drawn == UMBER_FRAME_BUSY;
     return drawn;
 }
 
@@ -8179,6 +8245,9 @@ static bool redraw(vk *v, target *t) {
                                  : "the recovered device requires a new frame plan";
         return lose_capture(v, t, reason);
     }
+    if (drawn == UMBER_FRAME_BUSY && v->error[0] == '\0') {
+        snprintf(v->error, sizeof v->error, "capture readback: window presentation timed out");
+    }
     if (drawn == 0 && !broken(v)) {
         umber_plan after_plan = kept_plan_of(t);
         if (!plan_materials_fit(v, &after_plan)) {
@@ -8348,6 +8417,11 @@ int umber_vulkan_window_alpha(const umber_target *base) {
 
 int umber_vulkan_window_presented(const umber_target *base) {
     return ((const target *)base)->surface != VK_NULL_HANDLE && base->last_drawn;
+}
+
+int umber_vulkan_window_busy(const umber_target *base) {
+    const target *t = (const target *)base;
+    return t->surface != VK_NULL_HANDLE && t->last_busy;
 }
 
 int umber_vulkan_capture_presented(umber_target *base) {
@@ -8663,6 +8737,7 @@ static bool device_teardown_idle(vk *v, VkResult *idle_out) {
     }
     bool queue_idle = idle == VK_SUCCESS || v->device_lost;
     bool all_slots_idle = true;
+    uint64_t wait_start = now_ns();
     for (int s = 0; s < SLOTS; s++) {
         slot *r = &v->slots[s];
         if (r->submitted) {
@@ -8672,7 +8747,8 @@ static bool device_teardown_idle(vk *v, VkResult *idle_out) {
                     v->lanes[r->lane].completed = r->serial;
                 }
             } else {
-                VkResult done = check_fence_done(v, r->fence, true);
+                uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, wait_start);
+                VkResult done = check_fence_done_timeout(v, r->fence, rem);
                 if (done == VK_SUCCESS || done == VK_ERROR_DEVICE_LOST) {
                     r->submitted = false;
                     if (r->serial > v->lanes[r->lane].completed) {
@@ -8687,7 +8763,8 @@ static bool device_teardown_idle(vk *v, VkResult *idle_out) {
             if (v->device_lost) {
                 r->acquire_pending = false;
             } else {
-                VkResult done = check_fence_done(v, r->acquire_fence, true);
+                uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, wait_start);
+                VkResult done = check_fence_done_timeout(v, r->acquire_fence, rem);
                 if (done == VK_SUCCESS || done == VK_ERROR_DEVICE_LOST) {
                     r->acquire_pending = false;
                 } else {
@@ -8714,7 +8791,8 @@ static bool device_teardown_idle(vk *v, VkResult *idle_out) {
         if (g->fence_count == 0) {
             continue;
         }
-        VkResult done = vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, UINT64_MAX);
+        uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, wait_start);
+        VkResult done = rem > 0 ? vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, rem) : VK_TIMEOUT;
         if (done == VK_ERROR_DEVICE_LOST) {
             mark_device_lost(v);
             return true;
@@ -8731,7 +8809,8 @@ static bool device_teardown_idle(vk *v, VkResult *idle_out) {
             if (t->presented[i] == VK_NULL_HANDLE) {
                 continue;
             }
-            VkResult done = check_fence_done(v, t->presented[i], true);
+            uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, wait_start);
+            VkResult done = check_fence_done_timeout(v, t->presented[i], rem);
             if (done == VK_ERROR_DEVICE_LOST) {
                 return true;
             }

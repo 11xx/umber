@@ -50,6 +50,7 @@ typedef struct umber_window_options {
     VkFormat format; /* preferred swapchain format, or VK_FORMAT_UNDEFINED */
     VkSurfaceKHR (*make_surface)(void *context, VkInstance instance);
     void *surface_context;
+    uint64_t acquire_timeout_ns; /* max ns to wait on window acquire or slot; 0 uses 100 ms, UINT64_MAX unbounded */
 } umber_window_options;
 
 /* Creates a window target taking ownership of SURFACE (destroyed even on failure).
@@ -63,6 +64,11 @@ int umber_vulkan_window_alpha(const umber_target *t);
 /* Returns non-zero if the last umber_draw on Vulkan target T accepted a window present.
  * Skipped and failed draws, targets before their first draw, and offscreen targets return 0. */
 int umber_vulkan_window_presented(const umber_target *t);
+
+/* Returns non-zero if the last umber_draw on Vulkan target T skipped because waiting for a
+ * swapchain image or in-flight frame slot timed out. Other skips, draws, errors, and offscreen
+ * targets return 0. */
+int umber_vulkan_window_busy(const umber_target *t);
 
 /* Returns non-zero if window target T lost its surface without recovery. */
 int umber_vulkan_surface_lost(const umber_target *t);

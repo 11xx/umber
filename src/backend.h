@@ -166,6 +166,7 @@ typedef struct umber_plan {
 enum {
     UMBER_FRAME_DRAWN = 1,
     UMBER_FRAME_SKIPPED,
+    UMBER_FRAME_BUSY, /* window acquire or in-flight slot wait timed out */
     UMBER_FRAME_PRESENT_OUT_OF_DATE,
     UMBER_FRAME_REPLAN, /* device recovery changed the lens capability */
 };

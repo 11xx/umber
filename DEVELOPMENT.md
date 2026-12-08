@@ -566,9 +566,14 @@ support. Pass configured or chosen dimensions in target pixels and update them w
 
 Request `wl_surface_frame` and install its listener before calling `umber_draw`. When
 `umber_vulkan_window_presented(target)` is nonzero, leave the frame's attach, damage and commit to
-`vkQueuePresentKHR` and dispatch Wayland for the callback. A zero-area surface or a present
-rejected as out of date returns 1 from `umber_draw` and 0 from the query.
-When the query returns 0, destroy the callback proxy with `wl_callback_destroy` and clear the
+`vkQueuePresentKHR` and dispatch Wayland for the callback. A zero-area surface, a present
+rejected as out of date, or a window acquire or in-flight frame slot wait that exceeds
+`acquire_timeout_ns` (default 100 ms when left zero; pass `UINT64_MAX` to wait without bound)
+returns 1 from `umber_draw` and 0 from `umber_vulkan_window_presented`. A timeout also sets
+`UMBER_RECORD_BUSY` alongside `UMBER_RECORD_SKIPPED` and makes `umber_vulkan_window_busy(target)`
+return nonzero without marking the surface or backend lost, letting the host re-check stop,
+hidden, or newer frame state before retrying.
+When `umber_vulkan_window_presented` returns 0, destroy the callback proxy with `wl_callback_destroy` and clear the
 outstanding callback pointer. Keep the frame pending after a skip and arrange a retry when the
 surface can draw again. Request a fresh callback before that draw. Handle a return of 0 from
 `umber_draw` through `umber_error`. [Vulkan Wayland WSI specification](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html)
@@ -613,8 +618,9 @@ holds its timestamps; finishing a record again leaves the same times in it. A no
 passed to a visible `umber_draw` stays tracked for `umber_finish(umber, NULL)` (preserving retries
 for deferred timestamps or repeated failure checks) until `umber_forget_record(umber, record)`
 detaches it or a subsequent visible `umber_draw` replaces it. It always holds CPU spans (intake, batching, upload, recording, submit, presenting), the
-frame's whole GPU time (`UMBER_RECORD_GPU_TIMED` in `flags` when backend timestamps arrived, and
-`UMBER_RECORD_SKIPPED` when the backend skipped drawing) and counts (instances, draws, pipeline and
+frame's whole GPU time (`UMBER_RECORD_GPU_TIMED` in `flags` when backend timestamps arrived,
+`UMBER_RECORD_SKIPPED` when the backend skipped drawing, and `UMBER_RECORD_BUSY` when that skip
+came from a bounded window acquire or slot wait timing out) and counts (instances, draws, pipeline and
 descriptor binds, pass breaks, lenses drawn and drawn as their fallbacks, bytes uploaded by kind,
 atlas hits, misses and evictions, runs shaped and kept, glyphs drawn, texts whose last pixel lies
 past their box's right edge by more than half a pixel, texts measured since the frame before with

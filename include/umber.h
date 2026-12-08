@@ -235,6 +235,7 @@ typedef enum umber_record_flag {
     UMBER_RECORD_ELEMENTS_OVERFLOW = 4, /* frame had more distinct elements than UMBER_MAX_ELEMENTS */
     UMBER_RECORD_VIEWPORT_PIXELS = 8, /* viewport_kind_pixels matches submitted viewport extent */
     UMBER_RECORD_VIEWPORT_EXTENT = 16, /* viewport_width and viewport_height hold verified submitted extent */
+    UMBER_RECORD_BUSY = 32, /* backend skipped drawing because window acquire or frame slot timed out */
 } umber_record_flag;
 
 typedef struct umber_pass_time {

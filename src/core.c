@@ -4064,8 +4064,11 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     if (!drawn) {
         return 0;
     }
-    if (drawn == UMBER_FRAME_SKIPPED) {
+    if (drawn == UMBER_FRAME_SKIPPED || drawn == UMBER_FRAME_BUSY) {
         r->flags |= UMBER_RECORD_SKIPPED;
+        if (drawn == UMBER_FRAME_BUSY) {
+            r->flags |= UMBER_RECORD_BUSY;
+        }
     }
     r->cpu_ns[UMBER_SPAN_WAIT] += overlay_state.waited_ns;
     if (!preparing) {

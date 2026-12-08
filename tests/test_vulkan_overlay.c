@@ -49,6 +49,10 @@ static bool fail_all_submits;
 static bool fail_wait_idle;
 static bool force_fence_not_ready;
 static bool fail_wait_fences;
+static bool timeout_wait_fences_once;
+static uint64_t last_wait_fences_timeout;
+static VkResult force_acquire_result;
+static uint64_t last_acquire_timeout;
 static VkFence held_fences[16];
 static unsigned held_fence_count;
 static VkFence last_present_fence;
@@ -171,8 +175,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
 VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
                                                      VkSemaphore semaphore, VkFence fence, uint32_t *index) {
     acquire_calls++;
+    last_acquire_timeout = timeout;
     if (verify_submit_fences_unsignaled && fence != VK_NULL_HANDLE) {
         assert(REAL(vkGetFenceStatus)(device, fence) == VK_NOT_READY);
+    }
+    if (force_acquire_result != VK_SUCCESS) {
+        VkResult forced = force_acquire_result;
+        force_acquire_result = VK_SUCCESS;
+        return forced;
     }
     VkResult r = REAL(vkAcquireNextImageKHR)(device, swapchain, timeout, semaphore, fence, index);
     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
@@ -213,8 +223,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(VkDevice device, const VkComm
     return REAL(vkCreateCommandPool)(device, info, allocator, pool);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *count,
-                                                          VkPhysicalDevice *out) {
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *count, VkPhysicalDevice *out) {
     if (test_fake_device_count == 0) {
         return REAL(vkEnumeratePhysicalDevices)(instance, count, out);
     }
@@ -254,8 +263,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDe
     return REAL(vkGetPhysicalDeviceSurfaceSupportKHR)(query, real_family, surface, supported);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice device,
-                                                                         VkSurfaceKHR surface,
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice device, VkSurfaceKHR surface,
                                                                          VkSurfaceCapabilitiesKHR *caps) {
     if (fail_surface_caps) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -403,8 +411,13 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice device, uint32_t count, co
 
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all,
                                                uint64_t timeout) {
+    last_wait_fences_timeout = timeout;
     if (fail_wait_fences) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (timeout_wait_fences_once) {
+        timeout_wait_fences_once = false;
+        return VK_TIMEOUT;
     }
     for (uint32_t i = 0; i < count; i++) {
         if (is_held_fence(fences[i])) {
@@ -438,8 +451,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) {
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks *allocator) {
-    if (track_unconfirmed_destroys &&
-        (fence == last_cleanup_fence || fence == last_acquire_fence)) {
+    if (track_unconfirmed_destroys && (fence == last_cleanup_fence || fence == last_acquire_fence)) {
         destroyed_unconfirmed++;
     }
     for (unsigned i = 0; i < fence_device_count; i++) {
@@ -457,8 +469,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(VkDevice device, VkSemaphore semap
     if (fail_wait_idle) {
         destroy_sem_while_wait_failed++;
     }
-    if (track_unconfirmed_destroys &&
-        (semaphore == last_cleanup_sem || semaphore == last_acquire_sem)) {
+    if (track_unconfirmed_destroys && (semaphore == last_cleanup_sem || semaphore == last_acquire_sem)) {
         destroyed_unconfirmed++;
     }
     REAL(vkDestroySemaphore)(device, semaphore, allocator);
@@ -532,16 +543,16 @@ static VkImage blit_destination;
 static unsigned blit_calls;
 static bool read_from_swapchain;
 
-VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout,
-                                         VkImage dst, VkImageLayout dst_layout, uint32_t count,
-                                         const VkImageBlit *regions, VkFilter filter) {
+VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout, VkImage dst,
+                                          VkImageLayout dst_layout, uint32_t count, const VkImageBlit *regions,
+                                          VkFilter filter) {
     blit_destination = dst;
     blit_calls++;
     REAL(vkCmdBlitImage)(cmd, src, src_layout, dst, dst_layout, count, regions, filter);
 }
 
-VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer cmd, VkImage src, VkImageLayout layout,
-                                                 VkBuffer dst, uint32_t count, const VkBufferImageCopy *regions) {
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(VkCommandBuffer cmd, VkImage src, VkImageLayout layout, VkBuffer dst,
+                                                  uint32_t count, const VkBufferImageCopy *regions) {
     copy_to_buffer_calls++;
     read_from_swapchain = src == blit_destination;
     REAL(vkCmdCopyImageToBuffer)(cmd, src, layout, dst, count, regions);
@@ -957,8 +968,7 @@ static void check_direct_and_lens_transitions(wayland *wl, umber_backend *b, umb
     unsigned direct_reused = 0, lensed_reused = 0;
     /* Groups of 3 plus alternating frames exercise same-generation index reuse within and across modes. */
     static const bool IS_LENSED[16] = {
-        false, false, false, true,  true,  true,  false, true,
-        false, true,  false, false, false, true,  true,  true,
+        false, false, false, true, true, true, false, true, false, true, false, false, false, true, true, true,
     };
     for (size_t step = 0; step < sizeof IS_LENSED / sizeof *IS_LENSED; step++) {
         unsigned blits = blit_calls;
@@ -1126,8 +1136,13 @@ static void check_window_clear_fold_nan_and_saturation(wayland *wl, umber_backen
     huge[0] = (umber_command){
         .kind = UMBER_FILL, .element = 5, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(200, 40, 40, 255)};
     for (int i = 1; i < 5; i++) {
-        huge[i] = (umber_command){
-            .kind = UMBER_FILL, .element = 5, .x = -1e9f, .y = -1e9f, .w = 2e9f, .h = 2e9f, .colour = RGBA(200, 40, 40, 255)};
+        huge[i] = (umber_command){.kind = UMBER_FILL,
+                                  .element = 5,
+                                  .x = -1e9f,
+                                  .y = -1e9f,
+                                  .w = 2e9f,
+                                  .h = 2e9f,
+                                  .colour = RGBA(200, 40, 40, 255)};
     }
     umber_frame hfr = {.commands = huge, .count = 5, .clear = RGBA(0, 0, 0, 255)};
     bool done = false;
@@ -1740,7 +1755,8 @@ static void check_realloc_oom_teardown_guards(const char *font, const char *cach
                 held_fence_count = 0;
                 for (int gen = 0; gen < 8; gen++) {
                     done = false;
-                    assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+                    assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 &&
+                           done);
                     held_fences[held_fence_count++] = last_present_fence;
                     assert(umber_target_resize(t, WIDTH + gen + 1, HEIGHT));
                 }
@@ -2325,8 +2341,8 @@ static void check_window_extent_limits(wayland *wl, const char *font, const char
             .make_surface = make_surface,
             .surface_context = &win_a,
         };
-        umber_target *ta = umber_window_target(qb, make_surface(&win_a, umber_vulkan_instance(qb)), &qwo, why,
-                                               sizeof why);
+        umber_target *ta =
+            umber_window_target(qb, make_surface(&win_a, umber_vulkan_instance(qb)), &qwo, why, sizeof why);
         qwo.surface_context = &win_b;
         VkSurfaceKHR surf_b = make_surface(&win_b, umber_vulkan_instance(qb));
         umber_target *tb = umber_window_target(qb, surf_b, &qwo, why, sizeof why);
@@ -2447,8 +2463,15 @@ static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
     const uint8_t image[] = {0, 255, 0, 255};
     assert(umber_image(g, 1, 1, 1, image));
     const umber_command commands[] = {
-        {.kind = UMBER_TEXT, .x = 4, .y = 4, .w = 20, .h = 20, .p = {13, 400},
-         .text = "Z", .length = 1, .colour = RGBA(255, 255, 255, 255)},
+        {.kind = UMBER_TEXT,
+         .x = 4,
+         .y = 4,
+         .w = 20,
+         .h = 20,
+         .p = {13, 400},
+         .text = "Z",
+         .length = 1,
+         .colour = RGBA(255, 255, 255, 255)},
         {.kind = UMBER_IMAGE, .x = 40, .y = 4, .w = 8, .h = 8, .ref = 1, .colour = UINT32_MAX},
     };
     const umber_frame frame = {.commands = commands, .count = sizeof commands / sizeof *commands};
@@ -2510,6 +2533,137 @@ static void check_submitted_capture(wayland *wl, umber_backend *b, umber *g) {
     wl_surface_destroy(win.surface);
     assert(wl_display_roundtrip(wl->display) >= 0);
     puts("Wayland rejected present preserves capture recovery and clears the submitted atlas upload");
+}
+
+static void check_bounded_wsi_wait(wayland *wl, umber_backend *b, umber *g) {
+    /* 1. Default window acquire timeout is bounded (100 ms), never UINT64_MAX. */
+    window win_def = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t_def = open_target(b, &win_def);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    const umber_command cmd_text[] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(30, 50, 80, 255)},
+        {.kind = UMBER_TEXT,
+         .x = 8,
+         .y = 8,
+         .w = 24,
+         .h = 24,
+         .p = {13, 400},
+         .text = "W",
+         .length = 1,
+         .colour = RGBA(255, 255, 255, 255)},
+    };
+    const umber_frame fr = {.commands = cmd_text, .count = sizeof cmd_text / sizeof *cmd_text};
+
+    /* Snapshot cumulative recovery counters from earlier checks on shared backend B. */
+    const umber_command base_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(10, 20, 30, 255)};
+    const umber_frame base_fr = {.commands = &base_cmd, .count = 1};
+    bool done = false;
+    assert(draw_frame(g, t_def, &win_def, &base_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(umber_vulkan_window_presented(t_def) && !umber_vulkan_window_busy(t_def));
+    const uint32_t rec_dev_before = rec->recovered_devices;
+    const uint32_t rec_cpu_before = rec->recovered_cpu;
+
+    last_acquire_timeout = UINT64_MAX;
+    force_acquire_result = VK_TIMEOUT;
+    verify_submit_fences_unsignaled = true;
+    assert(umber_draw(g, t_def, &fr, rec) == 1);
+    assert(last_acquire_timeout > 0 && last_acquire_timeout <= UINT64_C(100000000));
+    assert(!umber_vulkan_window_presented(t_def) && umber_vulkan_window_busy(t_def));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY)) == (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY));
+    assert(!umber_backend_lost(b) && !umber_vulkan_surface_lost(t_def));
+    assert(rec->recovered_devices == rec_dev_before && rec->recovered_cpu == rec_cpu_before && rec->glyph_bytes == 0);
+
+    /* VK_NOT_READY also reports a non-fatal busy skip without marking surface or backend lost. */
+    force_acquire_result = VK_NOT_READY;
+    assert(umber_draw(g, t_def, &fr, rec) == 1);
+    assert(!umber_vulkan_window_presented(t_def) && umber_vulkan_window_busy(t_def));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY)) == (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY));
+    assert(!umber_backend_lost(b) && !umber_vulkan_surface_lost(t_def));
+    assert(rec->recovered_devices == rec_dev_before && rec->recovered_cpu == rec_cpu_before);
+
+    /* Zero-area empty surface skip sets UMBER_RECORD_SKIPPED without UMBER_RECORD_BUSY. */
+    assert(umber_target_resize(t_def, WIDTH + 1, HEIGHT));
+    zero_extent = true;
+    assert(umber_draw(g, t_def, &fr, rec) == 1);
+    assert(!umber_vulkan_window_presented(t_def) && !umber_vulkan_window_busy(t_def));
+    assert((rec->flags & UMBER_RECORD_SKIPPED) != 0 && (rec->flags & UMBER_RECORD_BUSY) == 0);
+    zero_extent = false;
+    assert(umber_target_resize(t_def, WIDTH, HEIGHT));
+
+    /* Subsequent draw after timeouts succeeds cleanly and preserves deferred glyph uploads. */
+    done = false;
+    assert(draw_frame(g, t_def, &win_def, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(umber_vulkan_window_presented(t_def) && !umber_vulkan_window_busy(t_def));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY)) == 0);
+    assert(rec->glyph_bytes > 0);
+    verify_submit_fences_unsignaled = false;
+    umber_forget_record(g, rec);
+    umber_target_close(t_def);
+    wl_surface_destroy(win_def.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+
+    /* 2. Custom acquire_timeout_ns bounds both vkAcquireNextImageKHR and in-flight slot vkWaitForFences. */
+    window win_custom = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    VkSurfaceKHR surf = make_surface(&win_custom, umber_vulkan_instance(b));
+    assert(surf != VK_NULL_HANDLE);
+    char why[256] = "";
+    const uint64_t custom_ns = UINT64_C(50000000); /* 50 ms */
+    umber_window_options wo = {
+        .width = WIDTH,
+        .height = HEIGHT,
+        .transparent = true,
+        .vsync = true,
+        .make_surface = make_surface,
+        .surface_context = &win_custom,
+        .acquire_timeout_ns = custom_ns,
+    };
+    umber_target *t_custom = umber_window_target(b, surf, &wo, why, sizeof why);
+    assert(t_custom != NULL);
+
+    /* Submit frames to occupy the ring slots so the next draw hits slot fence settlement. */
+    const umber_command fill_cmd = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(40, 120, 180, 255)};
+    const umber_frame fill_fr = {.commands = &fill_cmd, .count = 1};
+    for (int i = 0; i < 3; i++) {
+        done = false;
+        assert(draw_frame(g, t_custom, &win_custom, &fill_fr, rec, &done));
+        assert(wl_display_roundtrip(wl->display) >= 0 && done);
+    }
+    assert(last_acquire_timeout > 0 && last_acquire_timeout <= custom_ns);
+
+    /* Force the next slot fence check to appear pending and time out inside vkWaitForFences. */
+    last_wait_fences_timeout = UINT64_MAX;
+    force_fence_not_ready = true;
+    timeout_wait_fences_once = true;
+    assert(umber_draw(g, t_custom, &fill_fr, rec) == 1);
+    force_fence_not_ready = false;
+    assert(!timeout_wait_fences_once);
+    assert(last_wait_fences_timeout > 0 && last_wait_fences_timeout <= custom_ns);
+    assert(!umber_vulkan_window_presented(t_custom) && umber_vulkan_window_busy(t_custom));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY)) == (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY));
+    assert(!umber_backend_lost(b) && !umber_vulkan_surface_lost(t_custom));
+
+    /* Next draw after the fence unblocks settles the slot and presents cleanly. */
+    done = false;
+    assert(draw_frame(g, t_custom, &win_custom, &fill_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 &&
+           done);
+    assert(umber_vulkan_window_presented(t_custom) && !umber_vulkan_window_busy(t_custom));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY)) == 0);
+
+    /* Offscreen targets always report umber_vulkan_window_busy == 0. */
+    umber_target *off = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(off != NULL && !umber_vulkan_window_busy(off));
+    umber_target_close(off);
+
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t_custom);
+    wl_surface_destroy(win_custom.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland bounded WSI acquire and slot fence waits OK");
 }
 
 static void check_pixels(umber_target *t, int format) {
@@ -2638,6 +2792,7 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
         check_direct_capture_bookkeeping(wl, b, g);
         check_window_extent_limits(wl, font, cache);
         check_submitted_capture(wl, b, g);
+        check_bounded_wsi_wait(wl, b, g);
         puts("Wayland sanitized target churn starting");
         fflush(stdout);
         churn(wl, b, g);
