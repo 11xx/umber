@@ -515,6 +515,7 @@ struct vk {
     int frames;
     image textures[UMBER_IMAGES + 1];
     uint8_t stale[UMBER_IMAGES + 1];
+    uint8_t stale_slots;
     pending *pending;
     uint32_t pending_count;
     uint32_t pending_capacity;
@@ -2837,6 +2838,7 @@ static bool query_features(vk *v, device_features *f, void **features) {
                   i->descriptorBindingSampledImageUpdateAfterBind && i->descriptorBindingUpdateUnusedWhilePending &&
                   bindless_limits(v);
     v->base.split_pipelines = !v->bindless;
+    v->base.compact_batch = v->bindless;
     *i = (VkPhysicalDeviceDescriptorIndexingFeatures){.sType = i->sType,
                                                       .runtimeDescriptorArray = v->bindless,
                                                       .shaderSampledImageArrayNonUniformIndexing = v->bindless,
@@ -5848,11 +5850,11 @@ static bool make_optional_pipeline(vk *v, bool (*make)(vk *)) {
 }
 
 static bool frame_pipelines(vk *v, const umber_plan *plan) {
-    if (takes_backdrops(plan->ops, plan->op_count) && v->down == VK_NULL_HANDLE &&
+    if (v->down == VK_NULL_HANDLE && takes_backdrops(plan->ops, plan->op_count) &&
         !make_optional_pipeline(v, make_lens_down)) {
         return false;
     }
-    if (takes_blur(plan->ops, plan->op_count) && v->blur == VK_NULL_HANDLE &&
+    if (v->blur == VK_NULL_HANDLE && takes_blur(plan->ops, plan->op_count) &&
         !make_optional_pipeline(v, make_lens_blur)) {
         return false;
     }
@@ -6016,13 +6018,18 @@ static bool pipelines_ready(vk *v) {
 }
 
 static void refresh_slot(vk *v, int s) {
+    uint8_t bit = (uint8_t)(1u << s);
+    if ((v->stale_slots & bit) == 0u) {
+        return;
+    }
     for (uint32_t i = 1; i <= UMBER_IMAGES; i++) {
-        if (!(v->stale[i] & (1u << s))) {
+        if ((v->stale[i] & bit) == 0u) {
             continue;
         }
         write_texture(v, i, v->textures[i].image != VK_NULL_HANDLE ? &v->textures[i] : &v->textures[UMBER_ATLAS], s);
-        v->stale[i] &= (uint8_t)~(1u << s);
+        v->stale[i] &= (uint8_t)~bit;
     }
+    v->stale_slots &= (uint8_t)~bit;
 }
 
 static bool lose_capture(vk *v, target *t, const char *why) {
@@ -6106,17 +6113,21 @@ typedef struct unsubmitted {
     VkImageLayout rim_other[UMBER_MAX_LENSES];
     VkImageLayout down_mid;
     uint64_t taken_back_latest;
+    bool has_lenses;
 } unsubmitted;
 
-static unsubmitted before_recording(vk *v, const slot *r) {
+static unsubmitted before_recording(vk *v, const slot *r, bool has_lenses) {
     unsubmitted u = {.atlas = v->textures[UMBER_ATLAS].layout,
                      .down_mid = r->down_mid.layout,
-                     .taken_back_latest = v->taken_back_latest};
-    for (int k = 0; k < UMBER_MAX_LENSES; k++) {
-        u.low[k] = r->low[k].layout;
-        u.other[k] = r->other[k].layout;
-        u.rim_low[k] = r->rim_low[k].layout;
-        u.rim_other[k] = r->rim_other[k].layout;
+                     .taken_back_latest = v->taken_back_latest,
+                     .has_lenses = has_lenses};
+    if (has_lenses) {
+        for (int k = 0; k < UMBER_MAX_LENSES; k++) {
+            u.low[k] = r->low[k].layout;
+            u.other[k] = r->other[k].layout;
+            u.rim_low[k] = r->rim_low[k].layout;
+            u.rim_other[k] = r->rim_other[k].layout;
+        }
     }
     return u;
 }
@@ -6205,11 +6216,13 @@ static int unsubmit(vk *v, lane *l, target *t, slot *r, const unsubmitted *u, bo
     char why[sizeof v->error];
     snprintf(why, sizeof why, "%s", v->error);
     v->textures[UMBER_ATLAS].layout = u->atlas;
-    for (int k = 0; k < UMBER_MAX_LENSES; k++) {
-        r->low[k].layout = u->low[k];
-        r->other[k].layout = u->other[k];
-        r->rim_low[k].layout = u->rim_low[k];
-        r->rim_other[k].layout = u->rim_other[k];
+    if (u->has_lenses) {
+        for (int k = 0; k < UMBER_MAX_LENSES; k++) {
+            r->low[k].layout = u->low[k];
+            r->other[k].layout = u->other[k];
+            r->rim_low[k].layout = u->rim_low[k];
+            r->rim_other[k].layout = u->rim_other[k];
+        }
     }
     r->down_mid.layout = u->down_mid;
     v->taken_back_latest = u->taken_back_latest;
@@ -6268,7 +6281,11 @@ static void build_image_refs(const umber_plan *plan, image_ref_set *set) {
         return;
     }
     memset(set->bits, 0, sizeof set->bits);
+    const uint8_t *kinds = plan->inst_kinds;
     for (uint32_t i = 0; i < plan->instance_count; i++) {
+        if (kinds != NULL && kinds[i] != UMBER_STAT_IMAGE) {
+            continue;
+        }
         const umber_instance *in = &plan->instances[i];
         uint32_t ref = in->meta[1];
         if (in->meta[0] == UMBER_I_IMAGE && ref <= UMBER_IMAGES) {
@@ -6463,32 +6480,48 @@ static buf_fp fingerprint_bytes(const void *data, size_t bytes) {
     const uint8_t *p = data;
     uint64_t a = UINT64_C(0x243f6a8885a308d3) ^ (uint64_t)bytes;
     uint64_t b = UINT64_C(0x13198a2e03707344) ^ ((uint64_t)bytes * UINT64_C(0x9e3779b97f4a7c15));
+    uint64_t c = UINT64_C(0xa4093822299f31d0) ^ ((uint64_t)bytes * UINT64_C(0xbf58476d1ce4e5b9));
+    uint64_t d = UINT64_C(0x082efa98ec4e6c89) ^ ((uint64_t)bytes * UINT64_C(0x94d049bb133111eb));
     size_t i = 0;
-    for (; i + 16 <= bytes; i += 16) {
+    for (; i + 32 <= bytes; i += 32) {
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        memcpy(&w0, p + i, 8);
+        memcpy(&w1, p + i + 8, 8);
+        memcpy(&w2, p + i + 16, 8);
+        memcpy(&w3, p + i + 24, 8);
+        a = (a ^ w0) * UINT64_C(0x9e3779b97f4a7c15);
+        a = (a << 27) | (a >> 37);
+        b = (b ^ w1) * UINT64_C(0xbf58476d1ce4e5b9);
+        b = (b << 31) | (b >> 33);
+        c = (c ^ w2) * UINT64_C(0x94d049bb133111eb);
+        c = (c << 29) | (c >> 35);
+        d = (d ^ w3) * UINT64_C(0xa0761d6478bd642f);
+        d = (d << 33) | (d >> 31);
+    }
+    a ^= c;
+    b ^= d;
+    if (i + 16 <= bytes) {
         uint64_t w0 = 0, w1 = 0;
         memcpy(&w0, p + i, 8);
         memcpy(&w1, p + i + 8, 8);
         a = (a ^ w0) * UINT64_C(0x9e3779b97f4a7c15);
         a = (a << 27) | (a >> 37);
-        a += b;
         b = (b ^ w1) * UINT64_C(0xbf58476d1ce4e5b9);
         b = (b << 31) | (b >> 33);
-        b += a;
+        i += 16;
     }
     if (i < bytes) {
         uint8_t tail[16] = {0};
         size_t rem = bytes - i;
-        for (size_t k = 0; k < rem && k < sizeof tail; k++) {
-            tail[k] = p[i + k];
-        }
+        memcpy(tail, p + i, rem);
         uint64_t t0 = 0, t1 = 0;
         memcpy(&t0, tail, 8);
         memcpy(&t1, tail + 8, 8);
         a = (a ^ t0) * UINT64_C(0x9e3779b97f4a7c15);
         b = (b ^ t1) * UINT64_C(0xbf58476d1ce4e5b9);
     }
-    uint64_t h0 = mix64(a ^ (b >> 17));
-    uint64_t h1 = mix64(b ^ (a >> 23) ^ UINT64_C(0xa0761d6478bd642f));
+    uint64_t h0 = mix64(a ^ (b >> 17) ^ (c << 13));
+    uint64_t h1 = mix64(b ^ (a >> 23) ^ (d << 11) ^ UINT64_C(0xa0761d6478bd642f));
     return (buf_fp){h0, h1};
 }
 
@@ -6656,23 +6689,27 @@ typedef struct rgba_cache {
     bool valid;
 } rgba_cache;
 
-static inline bool pack_rgba8_cached(const float c[4], rgba_cache *cache, uint32_t *out) {
-    if (cache->valid && c[0] == cache->c[0] && c[1] == cache->c[1] && c[2] == cache->c[2] && c[3] == cache->c[3]) {
-        *out = cache->rgba;
-        return true;
-    }
+static float u8_div_255(uint32_t b) {
+    static const float INV255 = 1.0f / 255.0f;
+    return (float)b * INV255;
+}
+
+static bool pack_rgba8_slow(const float c[4], rgba_cache *cache, uint32_t *out) {
     float r = c[0], g = c[1], b = c[2], a = c[3];
     if (!(r >= 0.0f && r <= 1.0f && g >= 0.0f && g <= 1.0f && b >= 0.0f && b <= 1.0f && a >= 0.0f && a <= 1.0f)) {
         return false;
     }
-    uint32_t rb = (uint32_t)(r * 255.0f + 0.5f);
-    uint32_t gb = (uint32_t)(g * 255.0f + 0.5f);
-    uint32_t bb = (uint32_t)(b * 255.0f + 0.5f);
-    uint32_t ab = (uint32_t)(a * 255.0f + 0.5f);
-    if ((float)rb / 255.0f != r || (float)gb / 255.0f != g || (float)bb / 255.0f != b || (float)ab / 255.0f != a) {
+    int32_t rb = (int32_t)(r * 255.0f + 0.5f);
+    int32_t gb = (int32_t)(g * 255.0f + 0.5f);
+    int32_t bb = (int32_t)(b * 255.0f + 0.5f);
+    int32_t ab = (int32_t)(a * 255.0f + 0.5f);
+    if ((u8_div_255((uint32_t)rb) != r && (float)rb / 255.0f != r) ||
+        (u8_div_255((uint32_t)gb) != g && (float)gb / 255.0f != g) ||
+        (u8_div_255((uint32_t)bb) != b && (float)bb / 255.0f != b) ||
+        (u8_div_255((uint32_t)ab) != a && (float)ab / 255.0f != a)) {
         return false;
     }
-    uint32_t packed = rb | (gb << 8) | (bb << 16) | (ab << 24);
+    uint32_t packed = (uint32_t)rb | ((uint32_t)gb << 8) | ((uint32_t)bb << 16) | ((uint32_t)ab << 24);
     cache->c[0] = r;
     cache->c[1] = g;
     cache->c[2] = b;
@@ -6681,6 +6718,14 @@ static inline bool pack_rgba8_cached(const float c[4], rgba_cache *cache, uint32
     cache->valid = true;
     *out = packed;
     return true;
+}
+
+static inline bool pack_rgba8_cached(const float c[4], rgba_cache *cache, uint32_t *out) {
+    if (cache->valid && c[0] == cache->c[0] && c[1] == cache->c[1] && c[2] == cache->c[2] && c[3] == cache->c[3]) {
+        *out = cache->rgba;
+        return true;
+    }
+    return pack_rgba8_slow(c, cache, out);
 }
 
 static inline bool exact_int_in(float x, float lo, float hi) {
@@ -6741,12 +6786,11 @@ static inline bool try_pack_compact_glyph(const umber_instance *in, compact_inst
     }
     float fu0 = in->p1[0] * 2048.0f, fv0 = in->p1[1] * 2048.0f;
     float fu1 = in->p1[2] * 2048.0f, fv1 = in->p1[3] * 2048.0f;
-    if (!exact_int_in(fu0, 0.0f, 2048.0f) || !exact_int_in(fv0, 0.0f, 2048.0f) || !exact_int_in(fu1, 0.0f, 2048.0f) ||
-        !exact_int_in(fv1, 0.0f, 2048.0f)) {
+    if (!(fu0 >= 0.0f && fu1 <= 2048.0f && fu0 < fu1 && fv0 >= 0.0f && fv1 <= 2048.0f && fv0 < fv1)) {
         return false;
     }
-    uint32_t u0 = (uint32_t)fu0, v0 = (uint32_t)fv0, u1 = (uint32_t)fu1, v1 = (uint32_t)fv1;
-    if (u0 >= u1 || v0 >= v1) {
+    int32_t u0 = (int32_t)fu0, v0 = (int32_t)fv0, u1 = (int32_t)fu1, v1 = (int32_t)fv1;
+    if (((float)u0 != fu0) | ((float)v0 != fv0) | ((float)u1 != fu1) | ((float)v1 != fv1)) {
         return false;
     }
     uint32_t rgba = 0;
@@ -6755,27 +6799,27 @@ static inline bool try_pack_compact_glyph(const umber_instance *in, compact_inst
     }
     bool mini = in->p0[0] > 0.0f;
     uint32_t flags = mini ? COMPACT_GLYPH_MINI : 0u;
-    bool unclipped =
-        in->box[2] <= 0.0f || (qx0 == in->box[0] && qy0 == in->box[1] && qw == in->box[2] && qh == in->box[3]);
+    float bx = in->box[0], by = in->box[1], bw = in->box[2], bh = in->box[3];
+    bool unclipped = (qx0 == bx && qy0 == by && qw == bw && qh == bh) || bw <= 0.0f;
     if (unclipped) {
-        if (!mini && qw == (float)(u1 - u0) && qh == (float)(v1 - v0) && exact_int_in(qx0, -16384.0f, 16384.0f) &&
-            exact_int_in(qy0, -16384.0f, 16384.0f)) {
+        if (!mini && qw == (float)(u1 - u0) && qh == (float)(v1 - v0) && qx0 >= -16384.0f && qx0 <= 16384.0f &&
+            qy0 >= -16384.0f && qy0 <= 16384.0f && (float)(int)qx0 == qx0 && (float)(int)qy0 == qy0) {
             flags = COMPACT_GLYPH_EXACT;
         }
     } else {
-        if (mini || in->box[2] != (float)(u1 - u0) || in->box[3] != (float)(v1 - v0) ||
-            !exact_int_in(in->box[0], -16384.0f, 16384.0f) || !exact_int_in(in->box[1], -16384.0f, 16384.0f) ||
-            !exact_int_in(qx0, -16384.0f, 32768.0f) || !exact_int_in(qy0, -16384.0f, 32768.0f) ||
-            !exact_int_in(qx1, -16384.0f, 32768.0f) || !exact_int_in(qy1, -16384.0f, 32768.0f)) {
+        if (mini || bw != (float)(u1 - u0) || bh != (float)(v1 - v0) || !exact_int_in(bx, -16384.0f, 16384.0f) ||
+            !exact_int_in(by, -16384.0f, 16384.0f) || !exact_int_in(qx0, -16384.0f, 32768.0f) ||
+            !exact_int_in(qy0, -16384.0f, 32768.0f) || !exact_int_in(qx1, -16384.0f, 32768.0f) ||
+            !exact_int_in(qy1, -16384.0f, 32768.0f)) {
             return false;
         }
-        float dx0 = qx0 - in->box[0], dy0 = qy0 - in->box[1];
-        float dx1 = (in->box[0] + in->box[2]) - qx1, dy1 = (in->box[1] + in->box[3]) - qy1;
+        float dx0 = qx0 - bx, dy0 = qy0 - by;
+        float dx1 = (bx + bw) - qx1, dy1 = (by + bh) - qy1;
         if (dx0 < 0.0f || dy0 < 0.0f || dx1 < 0.0f || dy1 < 0.0f) {
             return false;
         }
-        uint32_t nu0 = u0 + (uint32_t)dx0, nv0 = v0 + (uint32_t)dy0;
-        uint32_t nu1 = u1 - (uint32_t)dx1, nv1 = v1 - (uint32_t)dy1;
+        int32_t nu0 = u0 + (int32_t)dx0, nv0 = v0 + (int32_t)dy0;
+        int32_t nu1 = u1 - (int32_t)dx1, nv1 = v1 - (int32_t)dy1;
         if (nu0 >= nu1 || nv0 >= nv1) {
             return false;
         }
@@ -6789,8 +6833,8 @@ static inline bool try_pack_compact_glyph(const umber_instance *in, compact_inst
     out->quad[1] = qy0;
     out->quad[2] = qx1;
     out->quad[3] = qy1;
-    out->data[0] = u0 | (v0 << 16);
-    out->data[1] = u1 | (v1 << 16);
+    out->data[0] = (uint32_t)u0 | ((uint32_t)v0 << 16);
+    out->data[1] = (uint32_t)u1 | ((uint32_t)v1 << 16);
     out->data[2] = rgba;
     out->data[3] = flags;
     return true;
@@ -6810,6 +6854,8 @@ static bool scan_op_raw_runs(vk *v, const umber_plan *plan, const umber_op *o, b
     compact_instance *cdst = v->compact_scratch;
     const umber_instance *insts = plan->instances;
     uint32_t end = o->first + o->count;
+    bool has_cur = false;
+    vk_raw_run cur = {0};
     for (uint32_t i = o->first; i < end; i++) {
         const umber_instance *in = &insts[i];
         uint32_t ik = in->meta[0];
@@ -6826,16 +6872,19 @@ static bool scan_op_raw_runs(vk *v, const umber_plan *plan, const umber_op *o, b
                 tmp_pos++;
             }
         }
-        if (raw_count > 0 && v->raw_runs[raw_count - 1u].kind == kind) {
-            v->raw_runs[raw_count - 1u].count++;
-            v->raw_runs[raw_count - 1u].area += area;
+        if (has_cur && cur.kind == kind) {
+            cur.count++;
+            cur.area += area;
             continue;
         }
-        if (raw_count == v->raw_run_capacity &&
-            !grow_host_buf((void **)&v->raw_runs, &v->raw_run_capacity, raw_count + 1u, 64u, sizeof *v->raw_runs)) {
-            return false;
+        if (has_cur) {
+            if (raw_count == v->raw_run_capacity &&
+                !grow_host_buf((void **)&v->raw_runs, &v->raw_run_capacity, raw_count + 1u, 64u, sizeof *v->raw_runs)) {
+                return false;
+            }
+            v->raw_runs[raw_count++] = cur;
         }
-        v->raw_runs[raw_count++] = (vk_raw_run){
+        cur = (vk_raw_run){
             .src_first = i,
             .tmp_first = tmp_at,
             .count = 1u,
@@ -6843,6 +6892,14 @@ static bool scan_op_raw_runs(vk *v, const umber_plan *plan, const umber_op *o, b
             .area = area,
             .promoted = false,
         };
+        has_cur = true;
+    }
+    if (has_cur) {
+        if (raw_count == v->raw_run_capacity &&
+            !grow_host_buf((void **)&v->raw_runs, &v->raw_run_capacity, raw_count + 1u, 64u, sizeof *v->raw_runs)) {
+            return false;
+        }
+        v->raw_runs[raw_count++] = cur;
     }
     *raw_count_out = raw_count;
     return true;
@@ -8203,10 +8260,11 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     if (mismatch || (plan->replay && !replay_target_matches(t, plan))) {
         return UMBER_FRAME_REPLAN;
     }
-    const unsubmitted undo = before_recording(v, r);
+    bool has_takes = takes_backdrops(plan->ops, plan->op_count);
+    const unsubmitted undo = before_recording(v, r, has_takes);
     l->next = (uint32_t)(s - l->first + 1) % (uint32_t)l->count;
     if ((plan->main_op > 0 && !fit_target_scratch(v, t)) || !fit_readback(v, t, capture_presented) ||
-        !fit_frame_down_mid(v, s, plan, t->h)) {
+        (has_takes && !fit_frame_down_mid(v, s, plan, t->h))) {
         return v->abandoned_device ? 0 : unsubmit(v, l, t, r, &undo, window, swap);
     }
     if (v->bindless) {
@@ -8223,9 +8281,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     rec->material_bytes = mbytes;
     rec->bytes_uploaded = ibytes + abytes + mbytes + carried_image_bytes(v, carried, carried_count);
     uint64_t t2 = now_ns();
-    bool direct = window && t->swap_direct && !t->capture && !capture_presented &&
-                  !takes_backdrops(plan->ops, plan->op_count),
-         did_capture = false;
+    bool direct = window && t->swap_direct && !t->capture && !capture_presented && !has_takes, did_capture = false;
     record_frame_uploads(v, l, r, back, passes,
                          query_budget(plan, passes, (!direct && window) || t->capture || capture_presented), carried,
                          carried_count, &atlas_up, abytes);
@@ -8749,6 +8805,7 @@ static void evict(vk *v, uint32_t slot_number) {
         v->evicted_count++;
     }
     v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
+    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
     v->taken_back[slot_number] = 0;
 }
 
@@ -8800,12 +8857,20 @@ static bool made_upload(vk *v, uint32_t slot_number) {
         v->evicted_count--;
     }
     v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
+    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
     v->taken_back[slot_number] = 0;
     return true;
 }
 
 static bool restore(vk *v, const umber_plan *plan) {
+    if (v->evicted_count == 0) {
+        return true;
+    }
+    const uint8_t *kinds = plan->inst_kinds;
     for (uint32_t i = 0; i < plan->instance_count && v->evicted_count > 0; i++) {
+        if (kinds != NULL && kinds[i] != UMBER_STAT_IMAGE) {
+            continue;
+        }
         const umber_instance *in = &plan->instances[i];
         uint32_t ref = in->meta[1];
         if (in->meta[0] == UMBER_I_IMAGE && ref >= 1 && ref <= UMBER_IMAGES && v->evicted[ref] && !upload(v, ref)) {
@@ -8834,6 +8899,7 @@ static int op_image(umber_backend *b, uint32_t slot_number, int w, int h, const 
     forget_pending(v, slot_number);
     retire(v, im);
     v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
+    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
     v->taken_back[slot_number] = 0;
     if (v->abandoned_device || !image_fits(v, w, h)) {
         forget_kept(v, slot_number);
@@ -8872,6 +8938,7 @@ static void op_drop_image(umber_backend *b, uint32_t slot_number) {
     forget_kept(v, slot_number);
     retire(v, &v->textures[slot_number]);
     v->stale[slot_number] = (uint8_t)((1u << SLOTS) - 1);
+    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
     v->taken_back[slot_number] = 0;
 }
 
@@ -9291,6 +9358,7 @@ static void reset_device_state(vk *v) {
             v->evicted_count++;
         }
     }
+    v->stale_slots = (uint8_t)((1u << SLOTS) - 1);
 }
 
 static void close_device(vk *v) {

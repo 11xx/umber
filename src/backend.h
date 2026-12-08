@@ -149,6 +149,7 @@ typedef struct umber_plan {
     bool (*replan)(void *data, struct umber_plan *out); /* rebuilds live plan for a recovered backend */
     void *replan_data;
     const umber_instance *instances;
+    const uint8_t *inst_kinds; /* optional UMBER_STAT_* per instance (NULL for external plans) */
     uint32_t instance_count;
     const umber_op *ops;
     uint32_t op_count;
@@ -210,6 +211,7 @@ struct umber_backend {
     bool no_lenses; /* skips UMBER_OP_TAKE and draws lens fallbacks */
     bool no_blur; /* skips blurred UMBER_OP_TAKE while allowing copy-only takes */
     bool split_pipelines; /* splits flat/solid/textured/lens into separate draw ops */
+    bool compact_batch; /* separates compact-eligible fills/glyphs when split_pipelines is false */
     uint32_t max_render_width; /* 0 if unbounded; caps target and lens texture width */
     uint32_t max_render_height; /* 0 if unbounded; caps target and lens texture height */
     uint64_t last_slot_wait_ns; /* ring slot fence settle wait on the most recent frame */

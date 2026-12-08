@@ -117,6 +117,7 @@ typedef struct occ_box {
     float x1;
     float y1;
     float r[4];
+    bool flat_corners;
 } occ_box;
 
 typedef struct mat_map_entry {
@@ -643,29 +644,62 @@ umber_extent umber_measure(umber *g, const char *text, uint32_t length, float si
     return out;
 }
 
+static inline float fast_minf(float a, float b) {
+    return a < b ? a : b;
+}
+
+static inline float fast_maxf(float a, float b) {
+    return a > b ? a : b;
+}
+
+static inline float fast_floorf(float v) {
+    if (v >= -2147483520.0f && v <= 2147483520.0f) {
+        int iv = (int)v;
+        return (float)(iv - (v < (float)iv));
+    }
+    return floorf(v);
+}
+
+static inline float fast_ceilf(float v) {
+    if (v >= -2147483520.0f && v <= 2147483520.0f) {
+        int iv = (int)v;
+        return (float)(iv + (v > (float)iv));
+    }
+    return ceilf(v);
+}
+
+static bool ensure_instances(umber *g, uint32_t need) {
+    if (need <= g->instance_capacity) {
+        return true;
+    }
+    uint32_t capacity = 0;
+    size_t inst_bytes = 0;
+    size_t kind_bytes = 0;
+    if (!umber_base_grow_cap_u32(g->instance_capacity, need, 4096u, UINT32_MAX, &capacity) ||
+        !umber_base_mul_size((size_t)capacity, sizeof *g->instances, &inst_bytes) ||
+        !umber_base_mul_size((size_t)capacity, sizeof *g->inst_kinds, &kind_bytes)) {
+        return false;
+    }
+    umber_instance *grown = realloc(g->instances, inst_bytes);
+    if (grown == NULL) {
+        return false;
+    }
+    g->instances = grown;
+    uint8_t *kinds = realloc(g->inst_kinds, kind_bytes);
+    if (kinds == NULL) {
+        return false;
+    }
+    g->inst_kinds = kinds;
+    g->instance_capacity = capacity;
+    return true;
+}
+
 static umber_instance *instance(umber *g) {
     if (g->instance_count == g->instance_capacity) {
         uint32_t needed = 0;
-        uint32_t capacity = 0;
-        size_t inst_bytes = 0;
-        size_t kind_bytes = 0;
-        if (!umber_base_add_u32(g->instance_count, 1u, &needed) ||
-            !umber_base_grow_cap_u32(g->instance_capacity, needed, 4096u, UINT32_MAX, &capacity) ||
-            !umber_base_mul_size((size_t)capacity, sizeof *g->instances, &inst_bytes) ||
-            !umber_base_mul_size((size_t)capacity, sizeof *g->inst_kinds, &kind_bytes)) {
+        if (!umber_base_add_u32(g->instance_count, 1u, &needed) || !ensure_instances(g, needed)) {
             return NULL;
         }
-        umber_instance *grown = realloc(g->instances, inst_bytes);
-        if (grown == NULL) {
-            return NULL;
-        }
-        g->instances = grown;
-        uint8_t *kinds = realloc(g->inst_kinds, kind_bytes);
-        if (kinds == NULL) {
-            return NULL;
-        }
-        g->inst_kinds = kinds;
-        g->instance_capacity = capacity;
     }
     uint32_t idx = g->instance_count++;
     g->inst_kinds[idx] = UMBER_STAT_FILL;
@@ -824,17 +858,17 @@ static bool place(umber_instance *i, float x0, float y0, float x1, float y1) {
     if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) {
         return false;
     }
-    x0 = fmaxf(x0, i->clip[0]);
-    y0 = fmaxf(y0, i->clip[1]);
-    x1 = fminf(x1, i->clip[2]);
-    y1 = fminf(y1, i->clip[3]);
+    x0 = fast_maxf(x0, i->clip[0]);
+    y0 = fast_maxf(y0, i->clip[1]);
+    x1 = fast_minf(x1, i->clip[2]);
+    y1 = fast_minf(y1, i->clip[3]);
     if (!(x1 > x0 && y1 > y0)) {
         return false;
     }
-    i->quad[0] = floorf(x0);
-    i->quad[1] = floorf(y0);
-    i->quad[2] = ceilf(x1);
-    i->quad[3] = ceilf(y1);
+    i->quad[0] = fast_floorf(x0);
+    i->quad[1] = fast_floorf(y0);
+    i->quad[2] = fast_ceilf(x1);
+    i->quad[3] = fast_ceilf(y1);
     return true;
 }
 
@@ -1605,7 +1639,11 @@ static bool compact_used_materials(umber *g) {
         g->mat_compact_capacity = g->material_count;
     }
     memset(g->mat_compact, 0, (size_t)g->material_count * sizeof *g->mat_compact);
+    const uint8_t *kinds = g->inst_kinds;
     for (uint32_t i = 0; i < g->instance_count; i++) {
+        if (kinds[i] != UMBER_STAT_MATERIAL && kinds[i] != UMBER_STAT_LENS) {
+            continue;
+        }
         const umber_instance *in = &g->instances[i];
         if (in->meta[0] == UMBER_I_MATERIAL) {
             uint32_t idx = in->meta[3] >> 8;
@@ -1615,6 +1653,7 @@ static bool compact_used_materials(umber *g) {
         }
     }
     uint32_t kept = 0;
+    bool remapped = false;
     for (uint32_t old_idx = 0; old_idx < g->material_count; old_idx++) {
         if (g->mat_compact[old_idx] == 0) {
             continue;
@@ -1622,6 +1661,7 @@ static bool compact_used_materials(umber *g) {
         g->mat_compact[old_idx] = kept;
         if (kept != old_idx) {
             g->materials[kept] = g->materials[old_idx];
+            remapped = true;
         }
         kept++;
     }
@@ -1630,12 +1670,17 @@ static bool compact_used_materials(umber *g) {
         g->has_materials = false;
         return true;
     }
-    for (uint32_t i = 0; i < g->instance_count; i++) {
-        umber_instance *in = &g->instances[i];
-        if (in->meta[0] == UMBER_I_MATERIAL) {
-            uint32_t old_idx = in->meta[3] >> 8;
-            if (old_idx < g->material_count) {
-                in->meta[3] = (in->meta[3] & 0xFFu) | (g->mat_compact[old_idx] << 8);
+    if (remapped) {
+        for (uint32_t i = 0; i < g->instance_count; i++) {
+            if (kinds[i] != UMBER_STAT_MATERIAL && kinds[i] != UMBER_STAT_LENS) {
+                continue;
+            }
+            umber_instance *in = &g->instances[i];
+            if (in->meta[0] == UMBER_I_MATERIAL) {
+                uint32_t old_idx = in->meta[3] >> 8;
+                if (old_idx < g->material_count) {
+                    in->meta[3] = (in->meta[3] & 0xFFu) | (g->mat_compact[old_idx] << 8);
+                }
             }
         }
     }
@@ -1821,23 +1866,35 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
     if (own) {
         r->texts_past_box += right > c->x + c->w + 0.5f;
     }
+    if (n == 0) {
+        return INTAKE_DONE;
+    }
+    uint32_t need = 0;
+    if (!umber_base_add_u32(g->instance_count, (uint32_t)n, &need) || !ensure_instances(g, need)) {
+        return starved(g, "glyphs");
+    }
     float colour[4];
     straight(c->colour, colour);
+    float cl0 = clip[0], cl1 = clip[1], cl2 = clip[2], cl3 = clip[3];
+    uint32_t elem = c->element;
+    uint32_t count = g->instance_count;
+    uint32_t added = 0;
+    umber_instance *dst = g->instances;
+    uint8_t *dst_k = g->inst_kinds;
+    const umber_placed *placed = g->placed;
     for (int q = 0; q < n; q++) {
-        const float *gq = g->placed[q].quad;
-        float x0 = fmaxf(gq[0], clip[0]);
-        float y0 = fmaxf(gq[1], clip[1]);
-        float x1 = fminf(gq[2], clip[2]);
-        float y1 = fminf(gq[3], clip[3]);
+        const float *gq = placed[q].quad;
+        float x0 = fast_maxf(gq[0], cl0);
+        float y0 = fast_maxf(gq[1], cl1);
+        float x1 = fast_minf(gq[2], cl2);
+        float y1 = fast_minf(gq[3], cl3);
         if (x1 <= x0 || y1 <= y0) {
             continue;
         }
-        r->glyphs_drawn++;
-        umber_instance *i = instance(g);
-        if (i == NULL) {
-            return starved(g, "glyphs");
-        }
-        g->inst_kinds[g->instance_count - 1] = UMBER_STAT_GLYPH;
+        umber_instance *i = &dst[count];
+        dst_k[count] = UMBER_STAT_GLYPH;
+        count++;
+        added++;
         i->quad[0] = x0;
         i->quad[1] = y0;
         i->quad[2] = x1;
@@ -1846,17 +1903,25 @@ static intake_status take_in_text(umber *g, const umber_command *c, const float 
         i->box[1] = gq[1];
         i->box[2] = gq[2] - gq[0];
         i->box[3] = gq[3] - gq[1];
-        memcpy(i->p1, g->placed[q].uv, sizeof i->p1);
-        memcpy(i->clip, clip, 4 * sizeof *clip);
+        memset(i->radii, 0, sizeof i->radii);
+        memcpy(i->clip, clip, sizeof i->clip);
         memcpy(i->c0, colour, sizeof i->c0);
-        if (!own) {
-            r->instances++;
-        }
-        i->p0[0] = g->placed[q].minified ? 1 : 0;
+        memset(i->c1, 0, sizeof i->c1);
+        i->p0[0] = placed[q].minified ? 1.0f : 0.0f;
+        i->p0[1] = 0.0f;
+        i->p0[2] = 0.0f;
+        i->p0[3] = 0.0f;
+        memcpy(i->p1, placed[q].uv, sizeof i->p1);
+        memset(i->p2, 0, sizeof i->p2);
         i->meta[0] = UMBER_I_GLYPH;
         i->meta[1] = UMBER_ATLAS;
-        i->meta[2] = c->element;
-        i->meta[3] = g->placed[q].colour ? UMBER_COLOUR_GLYPH : 0;
+        i->meta[2] = elem;
+        i->meta[3] = placed[q].colour ? UMBER_COLOUR_GLYPH : 0u;
+    }
+    g->instance_count = count;
+    r->glyphs_drawn += added;
+    if (!own) {
+        r->instances += added;
     }
     return INTAKE_DONE;
 }
@@ -2437,7 +2502,7 @@ static intake_status take_in(umber *g, uint32_t k, const umber_command *c, const
     return INTAKE_DONE;
 }
 
-static umber_pipeline pipe_of_stat(bool split, uint8_t stat_kind, const umber_instance *in) {
+static inline umber_pipeline pipe_of_stat(bool split, uint8_t stat_kind, const umber_instance *in) {
     if (stat_kind == UMBER_STAT_PUNCH) {
         return UMBER_PIPE_PUNCH;
     }
@@ -2479,7 +2544,18 @@ static bool end_draw_to(umber *g, uint32_t *first, uint32_t limit, umber_pipelin
 
 static bool switch_pipe(umber *g, bool split, uint32_t *first, uint32_t before, umber_pipeline *pipe,
                         uint16_t cmd_kind) {
+    if (before >= g->instance_count) {
+        return true;
+    }
     uint8_t sk = (uint8_t)stat_kind_of(cmd_kind);
+    if (cmd_kind != UMBER_MATERIAL) {
+        umber_pipeline wanted = pipe_of_stat(split, sk, &g->instances[before]);
+        if (wanted != *pipe && !end_draw_to(g, first, before, *pipe)) {
+            return false;
+        }
+        *pipe = wanted;
+        return true;
+    }
     for (uint32_t idx = before; idx < g->instance_count; idx++) {
         umber_pipeline wanted = pipe_of_stat(split, sk, &g->instances[idx]);
         if (wanted != *pipe && !end_draw_to(g, first, idx, *pipe)) {
@@ -3030,6 +3106,9 @@ static intake_status intake_frame_commands(umber *g, const umber_frame *frame, u
 typedef struct compose_rects {
     int64_t rects[2 * UMBER_MAX_LENSES][4];
     int64_t bbox[4];
+    float frects[2 * UMBER_MAX_LENSES][4];
+    float fbbox[4];
+    bool float_exact;
     uint32_t count;
     int32_t area[4];
 } compose_rects;
@@ -3116,41 +3195,90 @@ static void build_compose_rects(const planned *lenses, int8_t gi, int tw, int th
     cr->area[1] = (int32_t)ay0;
     cr->area[2] = (int32_t)(ax1 - ax0);
     cr->area[3] = (int32_t)(ay1 - ay0);
+    bool exact = true;
+    for (int k = 0; k < 4; k++) {
+        cr->fbbox[k] = (float)cr->bbox[k];
+        if ((int64_t)cr->fbbox[k] != cr->bbox[k]) {
+            exact = false;
+        }
+    }
+    for (uint32_t i = 0; i < cr->count; i++) {
+        for (int k = 0; k < 4; k++) {
+            cr->frects[i][k] = (float)cr->rects[i][k];
+            if ((int64_t)cr->frects[i][k] != cr->rects[i][k]) {
+                exact = false;
+            }
+        }
+    }
+    cr->float_exact = exact;
 }
 
-static bool quad_hits_compose_rects(const float q[4], const compose_rects *cr) {
-    if (!isfinite(q[0]) || !isfinite(q[1]) || !isfinite(q[2]) || !isfinite(q[3])) {
+static inline bool quad_hits_compose_rects(const float q[4], const compose_rects *cr) {
+    float q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+    if (cr->float_exact) {
+        if (q0 >= cr->fbbox[2] || cr->fbbox[0] >= q2 || q1 >= cr->fbbox[3] || cr->fbbox[1] >= q3) {
+            return !isfinite(q0) || !isfinite(q1) || !isfinite(q2) || !isfinite(q3);
+        }
+        if (!(q0 < cr->fbbox[2] && cr->fbbox[0] < q2 && q1 < cr->fbbox[3] && cr->fbbox[1] < q3)) {
+            return true; /* NaN */
+        }
+        for (uint32_t i = 0; i < cr->count; i++) {
+            const float *r = cr->frects[i];
+            if (q0 < r[2] && r[0] < q2 && q1 < r[3] && r[1] < q3) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!isfinite(q0) || !isfinite(q1) || !isfinite(q2) || !isfinite(q3)) {
         return true;
     }
-    double q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
-    if (!(q0 < (double)cr->bbox[2] && (double)cr->bbox[0] < q2 && q1 < (double)cr->bbox[3] &&
-          (double)cr->bbox[1] < q3)) {
+    double dq0 = q0, dq1 = q1, dq2 = q2, dq3 = q3;
+    if (!(dq0 < (double)cr->bbox[2] && (double)cr->bbox[0] < dq2 && dq1 < (double)cr->bbox[3] &&
+          (double)cr->bbox[1] < dq3)) {
         return false;
     }
     for (uint32_t i = 0; i < cr->count; i++) {
         const int64_t *r = cr->rects[i];
-        if (q0 < (double)r[2] && (double)r[0] < q2 && q1 < (double)r[3] && (double)r[1] < q3) {
+        if (dq0 < (double)r[2] && (double)r[0] < dq2 && dq1 < (double)r[3] && (double)r[1] < dq3) {
             return true;
         }
     }
     return false;
 }
 
-static intake_status compose_append_inst(umber *g, bool split, uint32_t *first, umber_pipeline *pipe,
-                                         const umber_instance *src, uint8_t kind) {
+static intake_status compose_append_inst(umber *g, bool split, uint32_t *first, umber_pipeline *pipe, uint32_t src_idx,
+                                         const umber_instance *synth, uint8_t kind) {
     uint32_t before = g->instance_count;
-    umber_instance *dst = instance(g);
-    if (dst == NULL) {
-        return starved(g, "instances");
+    if (before == g->instance_capacity) {
+        uint32_t needed = 0;
+        if (!umber_base_add_u32(before, 1u, &needed) || !ensure_instances(g, needed)) {
+            return starved(g, "instances");
+        }
     }
-    *dst = *src;
+    umber_instance *dst = &g->instances[before];
+    *dst = synth != NULL ? *synth : g->instances[src_idx];
     g->inst_kinds[before] = kind;
+    g->instance_count = before + 1u;
     umber_pipeline wanted = pipe_of_stat(split, kind, dst);
     if (wanted != *pipe && !end_draw_to(g, first, before, *pipe)) {
         return starved(g, "passes");
     }
     *pipe = wanted;
     return INTAKE_DONE;
+}
+
+static bool clip_disjoint_compose(const umber_frame *frame, uint16_t clip_id, const compose_rects *cr) {
+    if (clip_id == 0 || clip_id > frame->clip_count || !cr->float_exact) {
+        return false;
+    }
+    const int32_t *cl = &frame->clips[4u * (uint32_t)(clip_id - 1u)];
+    int64_t cx0 = cl[0], cy0 = cl[1];
+    int64_t cx1 = cx0 + (int64_t)cl[2], cy1 = cy0 + (int64_t)cl[3];
+    if (cx0 < -16777216 || cy0 < -16777216 || cx1 > 16777216 || cy1 > 16777216) {
+        return false;
+    }
+    return cx0 >= cr->bbox[2] || cr->bbox[0] >= cx1 || cy0 >= cr->bbox[3] || cr->bbox[1] >= cy1;
 }
 
 static intake_status compose_one_block(umber *g, const umber_frame *frame, const planned *lenses, int8_t gi,
@@ -3184,26 +3312,29 @@ static intake_status compose_one_block(umber *g, const umber_frame *frame, const
             synth.meta[2] = c->element;
             if (place(&synth, c->x - 1.0f, c->y - 1.0f, c->x + c->w + 1.0f, c->y + c->h + 1.0f) &&
                 quad_hits_compose_rects(synth.quad, &cr)) {
-                intake_status st = compose_append_inst(g, split, &first, &pipe, &synth, UMBER_STAT_FILL);
+                intake_status st = compose_append_inst(g, split, &first, &pipe, 0u, &synth, UMBER_STAT_FILL);
                 if (st != INTAKE_DONE) {
                     return st;
                 }
             }
             continue;
         }
+        if (m->inst_count == 0 || (m->inst_count > 1 && clip_disjoint_compose(frame, frame->commands[k].clip, &cr))) {
+            continue;
+        }
         uint32_t end = m->inst_first + m->inst_count;
         for (uint32_t idx = m->inst_first; idx < end; idx++) {
-            if (!quad_hits_compose_rects(g->instances[idx].quad, &cr)) {
+            const umber_instance *src = &g->instances[idx];
+            if (!quad_hits_compose_rects(src->quad, &cr)) {
                 continue;
             }
-            umber_instance copy = g->instances[idx];
             uint8_t kind = g->inst_kinds[idx];
-            bool is_glass = copy.meta[0] == UMBER_I_LENS ||
-                            (copy.meta[0] == UMBER_I_MATERIAL && (copy.meta[3] & UMBER_INST_GLASS) != 0);
+            bool is_glass = src->meta[0] == UMBER_I_LENS ||
+                            (src->meta[0] == UMBER_I_MATERIAL && (src->meta[3] & UMBER_INST_GLASS) != 0);
             if (is_glass) {
-                assert(copy.meta[1] < UMBER_MAX_LENSES && (*taken_lenses & (UINT64_C(1) << copy.meta[1])) != 0);
+                assert(src->meta[1] < UMBER_MAX_LENSES && (*taken_lenses & (UINT64_C(1) << src->meta[1])) != 0);
             }
-            intake_status st = compose_append_inst(g, split, &first, &pipe, &copy, kind);
+            intake_status st = compose_append_inst(g, split, &first, &pipe, idx, NULL, kind);
             if (st != INTAKE_DONE) {
                 return st;
             }
@@ -3315,10 +3446,10 @@ static bool extract_occluder(const umber *g, const umber_instance *in, uint8_t k
         ik != UMBER_I_MATERIAL) {
         return false;
     }
-    if (kind == UMBER_STAT_PUNCH || (in->meta[3] & UMBER_TURNED) != 0 || !finite_safe_box(in)) {
+    if (kind == UMBER_STAT_PUNCH || (in->meta[3] & UMBER_TURNED) != 0) {
         return false;
     }
-    switch (in->meta[0]) {
+    switch (ik) {
     case UMBER_I_FILL:
         if (in->c0[3] < 1.0f) {
             return false;
@@ -3354,37 +3485,46 @@ static bool extract_occluder(const umber *g, const umber_instance *in, uint8_t k
     default:
         return false;
     }
-    bool exact_x = floorf(in->box[0]) == in->box[0] && floorf(in->box[2]) == in->box[2];
-    bool exact_y = floorf(in->box[1]) == in->box[1] && floorf(in->box[3]) == in->box[3];
+    if (!finite_safe_box(in)) {
+        return false;
+    }
+    bool exact_x = fast_floorf(in->box[0]) == in->box[0] && fast_floorf(in->box[2]) == in->box[2];
+    bool exact_y = fast_floorf(in->box[1]) == in->box[1] && fast_floorf(in->box[3]) == in->box[3];
     float eps_x = exact_x ? 0.0f : 1e-3f;
     float eps_y = exact_y ? 0.0f : 1e-3f;
-    float x0 = ceilf(in->box[0] + eps_x);
-    float y0 = ceilf(in->box[1] + eps_y);
-    float x1 = floorf(in->box[0] + in->box[2] - eps_x);
-    float y1 = floorf(in->box[1] + in->box[3] - eps_y);
-    float cx0 = ceilf(fmaxf(in->clip[0], -16384.0f));
-    float cy0 = ceilf(fmaxf(in->clip[1], -16384.0f));
-    float cx1 = floorf(fminf(in->clip[2], 16384.0f));
-    float cy1 = floorf(fminf(in->clip[3], 16384.0f));
-    out->x0 = fmaxf(x0, cx0);
-    out->y0 = fmaxf(y0, cy0);
-    out->x1 = fminf(x1, cx1);
-    out->y1 = fminf(y1, cy1);
+    float x0 = fast_ceilf(in->box[0] + eps_x);
+    float y0 = fast_ceilf(in->box[1] + eps_y);
+    float x1 = fast_floorf(in->box[0] + in->box[2] - eps_x);
+    float y1 = fast_floorf(in->box[1] + in->box[3] - eps_y);
+    float cx0 = fast_ceilf(fast_maxf(in->clip[0], -16384.0f));
+    float cy0 = fast_ceilf(fast_maxf(in->clip[1], -16384.0f));
+    float cx1 = fast_floorf(fast_minf(in->clip[2], 16384.0f));
+    float cy1 = fast_floorf(fast_minf(in->clip[3], 16384.0f));
+    out->x0 = fast_maxf(x0, cx0);
+    out->y0 = fast_maxf(y0, cy0);
+    out->x1 = fast_minf(x1, cx1);
+    out->y1 = fast_minf(y1, cy1);
     if (out->x1 <= out->x0 || out->y1 <= out->y0) {
         return false;
     }
-    float max_r = 0.5f * fminf(in->box[2], in->box[3]);
-    for (int j = 0; j < 4; j++) {
-        out->r[j] = fminf(in->radii[j], max_r);
+    if (in->radii[0] == 0.0f && in->radii[1] == 0.0f && in->radii[2] == 0.0f && in->radii[3] == 0.0f) {
+        out->r[0] = out->r[1] = out->r[2] = out->r[3] = 0.0f;
+        out->flat_corners = true;
+    } else {
+        float max_r = 0.5f * fast_minf(in->box[2], in->box[3]);
+        for (int j = 0; j < 4; j++) {
+            out->r[j] = fast_minf(in->radii[j], max_r);
+        }
+        out->flat_corners = out->r[0] == 0.0f && out->r[1] == 0.0f && out->r[2] == 0.0f && out->r[3] == 0.0f;
     }
     return true;
 }
 
-static bool occ_subsumes(const occ_box *a, const occ_box *b) {
+static inline bool occ_subsumes(const occ_box *a, const occ_box *b) {
     if (a->x0 > b->x0 || a->y0 > b->y0 || a->x1 < b->x1 || a->y1 < b->y1) {
         return false;
     }
-    if (a->r[0] == 0.0f && a->r[1] == 0.0f && a->r[2] == 0.0f && a->r[3] == 0.0f) {
+    if (a->flat_corners) {
         return true;
     }
     return a->x0 == b->x0 && a->y0 == b->y0 && a->x1 == b->x1 && a->y1 == b->y1 && a->r[0] <= b->r[0] &&
@@ -3398,6 +3538,7 @@ static bool try_merge_occ(occ_box *a, const occ_box *b) {
             a->x1 = b->x1;
             a->r[1] = b->r[1];
             a->r[2] = b->r[2];
+            a->flat_corners = a->r[0] == 0.0f && a->r[1] == 0.0f && a->r[2] == 0.0f && a->r[3] == 0.0f;
             return true;
         }
         if (b->x0 <= a->x0 && b->x1 >= a->x0 && b->x1 <= a->x1 && b->r[1] == 0.0f && b->r[2] == 0.0f &&
@@ -3405,6 +3546,7 @@ static bool try_merge_occ(occ_box *a, const occ_box *b) {
             a->x0 = b->x0;
             a->r[0] = b->r[0];
             a->r[3] = b->r[3];
+            a->flat_corners = a->r[0] == 0.0f && a->r[1] == 0.0f && a->r[2] == 0.0f && a->r[3] == 0.0f;
             return true;
         }
     }
@@ -3414,6 +3556,7 @@ static bool try_merge_occ(occ_box *a, const occ_box *b) {
             a->y1 = b->y1;
             a->r[2] = b->r[2];
             a->r[3] = b->r[3];
+            a->flat_corners = a->r[0] == 0.0f && a->r[1] == 0.0f && a->r[2] == 0.0f && a->r[3] == 0.0f;
             return true;
         }
         if (b->y0 <= a->y0 && b->y1 >= a->y0 && b->y1 <= a->y1 && b->r[2] == 0.0f && b->r[3] == 0.0f &&
@@ -3421,6 +3564,7 @@ static bool try_merge_occ(occ_box *a, const occ_box *b) {
             a->y0 = b->y0;
             a->r[0] = b->r[0];
             a->r[1] = b->r[1];
+            a->flat_corners = a->r[0] == 0.0f && a->r[1] == 0.0f && a->r[2] == 0.0f && a->r[3] == 0.0f;
             return true;
         }
     }
@@ -3428,31 +3572,37 @@ static bool try_merge_occ(occ_box *a, const occ_box *b) {
 }
 
 static bool push_occ(umber *g, uint32_t *occ_count, float occ_bbox[4], occ_box b) {
-    for (uint32_t i = 0; i < *occ_count; i++) {
-        if (occ_subsumes(&g->opt_occs[i], &b)) {
-            return true;
+    uint32_t n = *occ_count;
+    bool disjoint = n > 0 && (b.x1 < occ_bbox[0] || b.x0 > occ_bbox[2] || b.y1 < occ_bbox[1] || b.y0 > occ_bbox[3]);
+    if (!disjoint && n > 0) {
+        occ_box *occs = g->opt_occs;
+        for (uint32_t i = 0; i < n; i++) {
+            if (occ_subsumes(&occs[i], &b)) {
+                return true;
+            }
         }
-    }
-    for (;;) {
-        bool merged = false;
-        for (uint32_t i = 0; i < *occ_count; i++) {
-            if (try_merge_occ(&g->opt_occs[i], &b)) {
-                b = g->opt_occs[i];
-                g->opt_occs[i] = g->opt_occs[--(*occ_count)];
-                merged = true;
+        for (;;) {
+            bool merged = false;
+            for (uint32_t i = 0; i < n; i++) {
+                if ((occs[i].y0 == b.y0 || occs[i].x0 == b.x0) && try_merge_occ(&occs[i], &b)) {
+                    b = occs[i];
+                    occs[i] = occs[--n];
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
                 break;
             }
         }
-        if (!merged) {
-            break;
+        for (uint32_t i = 0; i < n;) {
+            if (occ_subsumes(&b, &occs[i])) {
+                occs[i] = occs[--n];
+            } else {
+                i++;
+            }
         }
-    }
-    for (uint32_t i = 0; i < *occ_count;) {
-        if (occ_subsumes(&b, &g->opt_occs[i])) {
-            g->opt_occs[i] = g->opt_occs[--(*occ_count)];
-        } else {
-            i++;
-        }
+        *occ_count = n;
     }
     /* At capacity a distinct box can still be drawn without tracking its coverage. */
     if (*occ_count == OCCLUDER_LIMIT) {
@@ -3470,17 +3620,17 @@ static bool push_occ(umber *g, uint32_t *occ_count, float occ_bbox[4], occ_box b
         occ_bbox[2] = b.x1;
         occ_bbox[3] = b.y1;
     } else {
-        occ_bbox[0] = fminf(occ_bbox[0], b.x0);
-        occ_bbox[1] = fminf(occ_bbox[1], b.y0);
-        occ_bbox[2] = fmaxf(occ_bbox[2], b.x1);
-        occ_bbox[3] = fmaxf(occ_bbox[3], b.y1);
+        occ_bbox[0] = fast_minf(occ_bbox[0], b.x0);
+        occ_bbox[1] = fast_minf(occ_bbox[1], b.y0);
+        occ_bbox[2] = fast_maxf(occ_bbox[2], b.x1);
+        occ_bbox[3] = fast_maxf(occ_bbox[3], b.y1);
     }
     g->opt_occs[(*occ_count)++] = b;
     return true;
 }
 
 static float diag_inset(float r) {
-    return r > 0.0f ? ceilf(0.29289322f * r + 1.0f) : 0.0f;
+    return r > 0.0f ? fast_ceilf(0.29289322f * r + 1.0f) : 0.0f;
 }
 
 static uint32_t split_strips(const float p[4], const float h[4], float strips[4][4]) {
@@ -3517,21 +3667,37 @@ static uint32_t split_strips(const float p[4], const float h[4], float strips[4]
 }
 
 static float best_inscribed_hole(const occ_box *o, const float q[4], float split_cost, float out[4], uint32_t *out_ns) {
-    float top_r = fmaxf(o->r[0], o->r[1]);
-    float bot_r = fmaxf(o->r[2], o->r[3]);
-    float left_r = fmaxf(o->r[0], o->r[3]);
-    float right_r = fmaxf(o->r[1], o->r[2]);
+    if (o->flat_corners) {
+        float h0 = fast_maxf(q[0], o->x0);
+        float h1 = fast_maxf(q[1], o->y0);
+        float h2 = fast_minf(q[2], o->x1);
+        float h3 = fast_minf(q[3], o->y1);
+        if (h2 <= h0 || h3 <= h1) {
+            *out_ns = 0;
+            return 0.0f;
+        }
+        out[0] = h0;
+        out[1] = h1;
+        out[2] = h2;
+        out[3] = h3;
+        *out_ns = (uint32_t)(h1 > q[1]) + (uint32_t)(q[3] > h3) + (uint32_t)(h0 > q[0]) + (uint32_t)(q[2] > h2);
+        return (h2 - h0) * (h3 - h1);
+    }
+    float top_r = fast_maxf(o->r[0], o->r[1]);
+    float bot_r = fast_maxf(o->r[2], o->r[3]);
+    float left_r = fast_maxf(o->r[0], o->r[3]);
+    float right_r = fast_maxf(o->r[1], o->r[2]);
     float cands[3][4] = {
-        {o->x0, ceilf(o->y0 + top_r), o->x1, floorf(o->y1 - bot_r)},
-        {ceilf(o->x0 + left_r), o->y0, floorf(o->x1 - right_r), o->y1},
+        {o->x0, fast_ceilf(o->y0 + top_r), o->x1, fast_floorf(o->y1 - bot_r)},
+        {fast_ceilf(o->x0 + left_r), o->y0, fast_floorf(o->x1 - right_r), o->y1},
         {o->x0 + diag_inset(left_r), o->y0 + diag_inset(top_r), o->x1 - diag_inset(right_r), o->y1 - diag_inset(bot_r)},
     };
     float best_score = -1e30f;
     float best_area = 0.0f;
     uint32_t best_ns = 0;
     for (int k = 0; k < 3; k++) {
-        float h[4] = {fmaxf(q[0], cands[k][0]), fmaxf(q[1], cands[k][1]), fminf(q[2], cands[k][2]),
-                      fminf(q[3], cands[k][3])};
+        float h[4] = {fast_maxf(q[0], cands[k][0]), fast_maxf(q[1], cands[k][1]), fast_minf(q[2], cands[k][2]),
+                      fast_minf(q[3], cands[k][3])};
         if (h[2] <= h[0] || h[3] <= h[1]) {
             continue;
         }
@@ -3559,10 +3725,10 @@ static void punch_quad_by_occs(const umber_instance *in, const occ_box *occs, ui
     memcpy(eff, in->quad, sizeof eff);
     if (!has_halo && !(in->meta[0] == UMBER_I_MATERIAL && in->c0[1] > 0.0f) && (in->meta[3] & UMBER_TURNED) == 0 &&
         finite_safe_box(in)) {
-        eff[0] = fmaxf(eff[0], floorf(in->box[0]));
-        eff[1] = fmaxf(eff[1], floorf(in->box[1]));
-        eff[2] = fminf(eff[2], ceilf(in->box[0] + in->box[2]));
-        eff[3] = fminf(eff[3], ceilf(in->box[1] + in->box[3]));
+        eff[0] = fast_maxf(eff[0], fast_floorf(in->box[0]));
+        eff[1] = fast_maxf(eff[1], fast_floorf(in->box[1]));
+        eff[2] = fast_minf(eff[2], fast_ceilf(in->box[0] + in->box[2]));
+        eff[3] = fast_minf(eff[3], fast_ceilf(in->box[1] + in->box[3]));
         if (eff[2] <= eff[0] || eff[3] <= eff[1]) {
             *piece_count = 0;
             return;
@@ -3712,11 +3878,8 @@ static bool emit_opt_range_ops(umber *g, uint32_t *out_op_count, bool split, uin
                        (umber_op){.kind = UMBER_OP_DRAW, .first = run_first, .count = end - run_first, .pipe = cur});
 }
 
-static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const clear_fold *cf) {
-    if (!ensure_opt_skip(g, s_end)) {
-        return false;
-    }
-    memset(g->opt_skip + s_begin, 0, (s_end - s_begin) * sizeof *g->opt_skip);
+static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const clear_fold *cf, bool *any_skip_out) {
+    *any_skip_out = false;
     uint32_t eff_rgba = cf->defer ? cf->deferred_rgba : cf->clear_rgba;
     if ((eff_rgba >> 24) != 255u) {
         return true;
@@ -3726,6 +3889,10 @@ static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const c
     uint32_t prev_start = cf->defer && s_begin == 0 ? 1u : s_begin;
     uint32_t scan_end = prev_start;
     for (uint32_t i = s_end; i > prev_start; i--) {
+        uint8_t sk = g->inst_kinds[i - 1u];
+        if (sk != UMBER_STAT_FILL && sk != UMBER_STAT_SHADOW) {
+            continue;
+        }
         const umber_instance *in = &g->instances[i - 1u];
         if (in->meta[0] == UMBER_I_FILL && in->c0[0] == clear_c[0] && in->c0[1] == clear_c[1] &&
             in->c0[2] == clear_c[2] && in->c0[3] == clear_c[3]) {
@@ -3736,17 +3903,23 @@ static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const c
     if (scan_end == prev_start) {
         return true;
     }
+    if (!ensure_opt_skip(g, s_end)) {
+        return false;
+    }
+    memset(g->opt_skip + s_begin, 0, (s_end - s_begin) * sizeof *g->opt_skip);
+    bool any_skip = false;
     uint32_t surv[CLEAR_SURV_LIMIT];
     uint32_t surv_count = 0;
     float surv_bbox[4] = {0};
     bool surv_unbounded = false;
     for (uint32_t i = prev_start; i < scan_end; i++) {
         const umber_instance *in = &g->instances[i];
-        bool candidate = g->inst_kinds[i] != UMBER_STAT_PUNCH && in->meta[0] == UMBER_I_FILL &&
-                         (in->meta[3] & UMBER_TURNED) == 0 && finite_safe_box(in) && in->c0[0] == clear_c[0] &&
-                         in->c0[1] == clear_c[1] && in->c0[2] == clear_c[2] && in->c0[3] == clear_c[3] &&
-                         (!cf->defer || (in->quad[0] >= 0.0f && in->quad[1] >= 0.0f &&
-                                         in->quad[2] <= floorf(cf->cover[0]) && in->quad[3] <= floorf(cf->cover[1])));
+        bool candidate =
+            g->inst_kinds[i] != UMBER_STAT_PUNCH && in->meta[0] == UMBER_I_FILL && (in->meta[3] & UMBER_TURNED) == 0 &&
+            in->c0[0] == clear_c[0] && in->c0[1] == clear_c[1] && in->c0[2] == clear_c[2] && in->c0[3] == clear_c[3] &&
+            finite_safe_box(in) &&
+            (!cf->defer || (in->quad[0] >= 0.0f && in->quad[1] >= 0.0f && in->quad[2] <= fast_floorf(cf->cover[0]) &&
+                            in->quad[3] <= fast_floorf(cf->cover[1])));
         if (candidate) {
             bool covered_before = false;
             if (surv_count > 0 && (surv_unbounded || quads_overlap(surv_bbox, in->quad))) {
@@ -3763,6 +3936,7 @@ static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const c
             }
             if (!covered_before) {
                 g->opt_skip[i] = 1;
+                any_skip = true;
                 continue;
             }
         }
@@ -3771,16 +3945,17 @@ static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const c
         } else if (surv_count == 0) {
             memcpy(surv_bbox, in->quad, sizeof surv_bbox);
         } else if (!surv_unbounded) {
-            surv_bbox[0] = fminf(surv_bbox[0], in->quad[0]);
-            surv_bbox[1] = fminf(surv_bbox[1], in->quad[1]);
-            surv_bbox[2] = fmaxf(surv_bbox[2], in->quad[2]);
-            surv_bbox[3] = fmaxf(surv_bbox[3], in->quad[3]);
+            surv_bbox[0] = fast_minf(surv_bbox[0], in->quad[0]);
+            surv_bbox[1] = fast_minf(surv_bbox[1], in->quad[1]);
+            surv_bbox[2] = fast_maxf(surv_bbox[2], in->quad[2]);
+            surv_bbox[3] = fast_maxf(surv_bbox[3], in->quad[3]);
         }
         if (surv_count < CLEAR_SURV_LIMIT) {
             surv[surv_count] = i;
         }
         surv_count++;
     }
+    *any_skip_out = any_skip;
     return true;
 }
 
@@ -3796,41 +3971,88 @@ static bool same_shadow_group(const umber_instance *a, const umber_instance *b) 
            a->box[1] == b->box[1] && a->box[2] == b->box[2] && a->box[3] == b->box[3];
 }
 
-static uint32_t build_batch_nodes(const umber *g, bool split, uint32_t start, uint32_t end, batch_node *nodes,
-                                  uint32_t *switches_out) {
+static inline umber_pipeline batch_bucket_of(bool split, bool compact_batch, uint8_t stat_kind,
+                                             const umber_instance *in) {
+    umber_pipeline p = pipe_of_stat(split, stat_kind, in);
+    if (!compact_batch || split || p != UMBER_PIPE_FLAT) {
+        return p;
+    }
+    uint32_t ik = in->meta[0];
+    if (ik == UMBER_I_GLYPH) {
+        if (in->meta[1] == UMBER_ATLAS && (in->meta[3] & (UMBER_COLOUR_GLYPH | UMBER_TURNED)) == 0) {
+            return UMBER_PIPE_TEXTURED;
+        }
+    } else if (ik == UMBER_I_FILL) {
+        if ((in->meta[3] & UMBER_TURNED) == 0 && in->radii[0] == 0.0f && in->radii[1] == 0.0f && in->radii[2] == 0.0f &&
+            in->radii[3] == 0.0f) {
+            return UMBER_PIPE_TEXTURED;
+        }
+    }
+    return p;
+}
+
+static uint32_t build_batch_nodes(const umber *g, bool split, bool compact_batch, uint32_t start, uint32_t end,
+                                  batch_node *nodes, uint32_t *switches_out) {
+    const umber_instance *insts = g->opt_instances;
+    const uint8_t *kinds = g->opt_kinds;
     uint32_t count = 0;
     uint32_t switches = 0;
     uint32_t i = start;
-    umber_pipeline cur_p = i < end ? pipe_of_stat(split, g->opt_kinds[i], &g->opt_instances[i]) : UMBER_PIPE_FLAT;
+    umber_pipeline cur_p = i < end ? batch_bucket_of(split, compact_batch, kinds[i], &insts[i]) : UMBER_PIPE_FLAT;
     while (i < end && count < BATCH_NODES) {
-        const umber_instance *in = &g->opt_instances[i];
+        const umber_instance *in = &insts[i];
         umber_pipeline p = cur_p;
-        batch_node nd = {.first = i, .count = 1, .pipe = p};
-        memcpy(nd.bbox, in->quad, sizeof nd.bbox);
+        uint32_t ik = in->meta[0];
+        float bx0 = in->quad[0], by0 = in->quad[1], bx1 = in->quad[2], by1 = in->quad[3];
         uint32_t j = i + 1;
-        while (j < end) {
-            const umber_instance *nxt = &g->opt_instances[j];
-            umber_pipeline nxt_p = pipe_of_stat(split, g->opt_kinds[j], nxt);
-            if (nxt_p != p) {
-                cur_p = nxt_p;
-                break;
+        if (ik == UMBER_I_GLYPH) {
+            while (j < end) {
+                const umber_instance *nxt = &insts[j];
+                if (kinds[j] != UMBER_STAT_GLYPH) {
+                    cur_p = batch_bucket_of(split, compact_batch, kinds[j], nxt);
+                    break;
+                }
+                umber_pipeline nxt_p = batch_bucket_of(split, compact_batch, UMBER_STAT_GLYPH, nxt);
+                if (nxt_p != p) {
+                    cur_p = nxt_p;
+                    break;
+                }
+                bx0 = fast_minf(bx0, nxt->quad[0]);
+                by0 = fast_minf(by0, nxt->quad[1]);
+                bx1 = fast_maxf(bx1, nxt->quad[2]);
+                by1 = fast_maxf(by1, nxt->quad[3]);
+                j++;
             }
-            bool merge = (in->meta[0] == UMBER_I_GLYPH && nxt->meta[0] == UMBER_I_GLYPH) || same_shadow_group(in, nxt);
-            if (!merge) {
-                cur_p = nxt_p;
-                break;
+        } else if (ik == UMBER_I_SHADOW) {
+            while (j < end) {
+                const umber_instance *nxt = &insts[j];
+                umber_pipeline nxt_p = batch_bucket_of(split, compact_batch, kinds[j], nxt);
+                if (nxt_p != p || !same_shadow_group(in, nxt)) {
+                    cur_p = nxt_p;
+                    break;
+                }
+                bx0 = fast_minf(bx0, nxt->quad[0]);
+                by0 = fast_minf(by0, nxt->quad[1]);
+                bx1 = fast_maxf(bx1, nxt->quad[2]);
+                by1 = fast_maxf(by1, nxt->quad[3]);
+                j++;
             }
-            nd.bbox[0] = fminf(nd.bbox[0], nxt->quad[0]);
-            nd.bbox[1] = fminf(nd.bbox[1], nxt->quad[1]);
-            nd.bbox[2] = fmaxf(nd.bbox[2], nxt->quad[2]);
-            nd.bbox[3] = fmaxf(nd.bbox[3], nxt->quad[3]);
-            nd.count++;
-            j++;
+        } else {
+            while (j < end) {
+                const umber_instance *nxt = &insts[j];
+                umber_pipeline nxt_p = batch_bucket_of(split, compact_batch, kinds[j], nxt);
+                if (nxt_p != p ||
+                    !(nxt->quad[0] >= bx0 && nxt->quad[1] >= by0 && nxt->quad[2] <= bx1 && nxt->quad[3] <= by1)) {
+                    cur_p = nxt_p;
+                    break;
+                }
+                j++;
+            }
         }
         if (count > 0 && nodes[count - 1].pipe != p) {
             switches++;
         }
-        nodes[count++] = nd;
+        nodes[count++] = (batch_node){.first = i, .count = j - i, .pipe = p, .bbox = {bx0, by0, bx1, by1}};
         i = j;
     }
     *switches_out = switches;
@@ -3883,10 +4105,10 @@ static bool build_batch_edges(const batch_node *nodes, uint32_t n, uint32_t word
         x1[i] = b[2];
         y1[i] = b[3];
         uint32_t s = i >> 4;
-        sx0[s] = fminf(sx0[s], b[0]);
-        sy0[s] = fminf(sy0[s], b[1]);
-        sx1[s] = fmaxf(sx1[s], b[2]);
-        sy1[s] = fmaxf(sy1[s], b[3]);
+        sx0[s] = fast_minf(sx0[s], b[0]);
+        sy0[s] = fast_minf(sy0[s], b[1]);
+        sx1[s] = fast_maxf(sx1[s], b[2]);
+        sy1[s] = fast_maxf(sy1[s], b[3]);
     }
     bool any_edge = false;
     for (uint32_t i = 0; i + 1u < n; i++) {
@@ -4006,7 +4228,7 @@ static uint32_t schedule_batch_nodes(const batch_node *nodes, uint32_t n, uint32
     return moved;
 }
 
-static bool batch_chunk(umber *g, const batch_node *nodes, uint32_t n) {
+static bool batch_chunk(umber *g, const batch_node *nodes, uint32_t n, uint32_t stretch_start, uint32_t total_out) {
     uint16_t blockers[BATCH_NODES] = {0};
     uint64_t edges[BATCH_NODES][BATCH_WORDS];
     uint16_t order[BATCH_NODES];
@@ -4026,46 +4248,51 @@ static bool batch_chunk(umber *g, const batch_node *nodes, uint32_t n) {
     uint32_t copy_first = nodes[first_diff].first;
     uint32_t copy_end = nodes[last_diff - 1u].first + nodes[last_diff - 1u].count;
     uint32_t total = copy_end - copy_first;
-    if (!ensure_batch_tmp(g, total)) {
+    bool swap_whole = stretch_start == 0 && copy_end == total_out && copy_first < total;
+    if (!ensure_batch_tmp(g, swap_whole ? total_out : total)) {
         return false;
     }
     uint32_t out = 0;
+    if (swap_whole && copy_first > 0) {
+        memcpy(g->batch_tmp, g->opt_instances, (size_t)copy_first * sizeof *g->batch_tmp);
+        memcpy(g->batch_kinds, g->opt_kinds, (size_t)copy_first * sizeof *g->batch_kinds);
+        out = copy_first;
+    }
     for (uint32_t step = first_diff; step < last_diff; step++) {
         const batch_node *nd = &nodes[order[step]];
         memcpy(g->batch_tmp + out, g->opt_instances + nd->first, nd->count * sizeof *g->batch_tmp);
         memcpy(g->batch_kinds + out, g->opt_kinds + nd->first, nd->count * sizeof *g->batch_kinds);
         out += nd->count;
     }
+    if (swap_whole) {
+        umber_instance *ti = g->opt_instances;
+        g->opt_instances = g->batch_tmp;
+        g->batch_tmp = ti;
+        uint8_t *tk = g->opt_kinds;
+        g->opt_kinds = g->batch_kinds;
+        g->batch_kinds = tk;
+        uint32_t tc = g->opt_instance_capacity;
+        g->opt_instance_capacity = g->batch_tmp_capacity;
+        g->batch_tmp_capacity = tc;
+        return true;
+    }
     memcpy(g->opt_instances + copy_first, g->batch_tmp, total * sizeof *g->batch_tmp);
     memcpy(g->opt_kinds + copy_first, g->batch_kinds, total * sizeof *g->batch_kinds);
     return true;
 }
 
-static bool batch_stretch_instances(umber *g, bool split, uint32_t start, uint32_t end) {
+static bool batch_stretch_instances(umber *g, bool split, uint32_t stretch_start, uint32_t start, uint32_t end) {
     if (end <= start + 2) {
         return true;
     }
-    uint32_t switches = 0;
-    uint32_t last_sw = start;
-    umber_pipeline prev = pipe_of_stat(split, g->opt_kinds[start], &g->opt_instances[start]);
-    for (uint32_t i = start + 1; i < end; i++) {
-        umber_pipeline next = pipe_of_stat(split, g->opt_kinds[i], &g->opt_instances[i]);
-        if (next != prev) {
-            switches++;
-            last_sw = i;
-            prev = next;
-        }
-    }
-    if (switches < 2) {
-        return true;
-    }
+    bool compact_batch = g->backend != NULL && g->backend->compact_batch && !split;
     batch_node nodes[BATCH_NODES];
     uint32_t pos = start;
-    while (pos < last_sw) {
+    while (pos < end) {
         uint32_t chunk_switches = 0;
-        uint32_t n = build_batch_nodes(g, split, pos, end, nodes, &chunk_switches);
+        uint32_t n = build_batch_nodes(g, split, compact_batch, pos, end, nodes, &chunk_switches);
         uint32_t chunk_end = nodes[n - 1].first + nodes[n - 1].count;
-        if (n >= 3 && chunk_switches >= 2 && !batch_chunk(g, nodes, n)) {
+        if (n >= 3 && chunk_switches >= 2 && !batch_chunk(g, nodes, n, stretch_start, end)) {
             return false;
         }
         pos = chunk_end;
@@ -4145,47 +4372,120 @@ static bool occlude_stretch_reverse(umber *g, const clear_fold *cf, uint32_t s_b
     return true;
 }
 
+static bool ensure_skip_zeroed(umber *g, uint32_t s_begin, uint32_t s_end, bool *skip_ready) {
+    if (*skip_ready) {
+        return true;
+    }
+    if (!ensure_opt_skip(g, s_end)) {
+        return false;
+    }
+    memset(g->opt_skip + s_begin, 0, (s_end - s_begin) * sizeof *g->opt_skip);
+    *skip_ready = true;
+    return true;
+}
+
+static bool copy_occluded_stretch(umber *g, uint32_t s_begin, uint32_t s_end, bool any_skip, const occ_patch *patches,
+                                  uint32_t patch_count, uint32_t extra_pieces, uint32_t *out_count) {
+    uint32_t len = s_end - s_begin;
+    uint32_t worst = 0;
+    if (!umber_base_add_u32(*out_count, len, &worst) || !umber_base_add_u32(worst, extra_pieces, &worst) ||
+        !ensure_opt_instances(g, worst)) {
+        return false;
+    }
+    uint32_t out = *out_count;
+    umber_instance *dst = g->opt_instances;
+    uint8_t *dst_k = g->opt_kinds;
+    const umber_instance *src = g->instances;
+    const uint8_t *src_k = g->inst_kinds;
+    if (!any_skip && patch_count == 0) {
+        memcpy(dst + out, src + s_begin, (size_t)len * sizeof *dst);
+        memcpy(dst_k + out, src_k + s_begin, (size_t)len * sizeof *dst_k);
+        *out_count = out + len;
+        return true;
+    }
+    uint32_t pi = patch_count;
+    const uint8_t *skip = g->opt_skip;
+    uint32_t idx = s_begin;
+    while (idx < s_end) {
+        uint8_t flag = skip[idx];
+        if (flag == 0) {
+            uint32_t run_start = idx++;
+            while (idx < s_end && skip[idx] == 0) {
+                idx++;
+            }
+            uint32_t run_len = idx - run_start;
+            memcpy(dst + out, src + run_start, (size_t)run_len * sizeof *dst);
+            memcpy(dst_k + out, src_k + run_start, (size_t)run_len * sizeof *dst_k);
+            out += run_len;
+        } else if (flag == 2) {
+            const occ_patch *pt = &patches[--pi];
+            assert(pt->idx == idx);
+            for (uint32_t p = pt->count; p > 0; p--) {
+                dst[out] = src[idx];
+                memcpy(dst[out].quad, pt->pieces[p - 1], sizeof dst[out].quad);
+                dst_k[out] = src_k[idx];
+                out++;
+            }
+            idx++;
+        } else {
+            idx++;
+        }
+    }
+    *out_count = out;
+    return true;
+}
+
 static bool occlude_stretch(umber *g, const clear_fold *cf, uint32_t s_begin, uint32_t s_end, bool first_stretch,
                             uint32_t *out_count) {
+    bool skip_ready = false;
+    bool any_skip = false;
     if (first_stretch) {
-        if (!mark_clear_fills(g, s_begin, s_end, cf)) {
+        if (!mark_clear_fills(g, s_begin, s_end, cf, &any_skip)) {
             return false;
         }
-    } else {
-        if (!ensure_opt_skip(g, s_end)) {
-            return false;
-        }
-        memset(g->opt_skip + s_begin, 0, (s_end - s_begin) * sizeof *g->opt_skip);
+        skip_ready = any_skip;
     }
     uint32_t occ_count = 0;
     float occ_bbox[4] = {0};
     occ_patch patches[OCC_PATCH_CAP];
     uint32_t patch_count = 0;
     uint32_t extra_pieces = 0;
+    const uint8_t *kinds = g->inst_kinds;
     for (uint32_t rev = s_end; rev > s_begin; rev--) {
         uint32_t idx = rev - 1;
-        if (g->opt_skip[idx]) {
+        uint8_t kind = kinds[idx];
+        if (kind == UMBER_STAT_GLYPH || kind == UMBER_STAT_BORDER || kind == UMBER_STAT_ARC ||
+            kind == UMBER_STAT_PUNCH) {
+            continue;
+        }
+        if (skip_ready && g->opt_skip[idx]) {
             continue;
         }
         const umber_instance *in = &g->instances[idx];
-        uint8_t kind = g->inst_kinds[idx];
-        if (instance_can_punch(in, kind, cf, idx) && occ_count > 0 && quads_overlap(in->quad, occ_bbox)) {
+        if (occ_count > 0 && instance_can_punch(in, kind, cf, idx) && quads_overlap(in->quad, occ_bbox)) {
             float pieces[4][4];
             uint32_t np = 0;
             punch_quad_by_occs(in, g->opt_occs, occ_count, pieces, &np);
             if (np == 0) {
+                if (!ensure_skip_zeroed(g, s_begin, s_end, &skip_ready)) {
+                    return false;
+                }
                 g->opt_skip[idx] = 1;
+                any_skip = true;
             } else if (np != 1 || memcmp(pieces[0], in->quad, sizeof pieces[0]) != 0) {
                 if (patch_count == OCC_PATCH_CAP) {
-                    for (uint32_t k = s_begin; k < s_end; k++) {
-                        if (g->opt_skip[k] == 2) {
-                            g->opt_skip[k] = 0;
-                        }
+                    if (!ensure_opt_skip(g, s_end)) {
+                        return false;
                     }
-                    if (first_stretch && !mark_clear_fills(g, s_begin, s_end, cf)) {
+                    memset(g->opt_skip + s_begin, 0, (s_end - s_begin) * sizeof *g->opt_skip);
+                    bool dummy_skip = false;
+                    if (first_stretch && !mark_clear_fills(g, s_begin, s_end, cf, &dummy_skip)) {
                         return false;
                     }
                     return occlude_stretch_reverse(g, cf, s_begin, s_end, first_stretch, out_count);
+                }
+                if (!ensure_skip_zeroed(g, s_begin, s_end, &skip_ready)) {
+                    return false;
                 }
                 patches[patch_count].idx = idx;
                 patches[patch_count].count = np;
@@ -4200,37 +4500,7 @@ static bool occlude_stretch(umber *g, const clear_fold *cf, uint32_t s_begin, ui
             return false;
         }
     }
-    uint32_t worst = 0;
-    if (!umber_base_add_u32(*out_count, s_end - s_begin, &worst) || !umber_base_add_u32(worst, extra_pieces, &worst) ||
-        !ensure_opt_instances(g, worst)) {
-        return false;
-    }
-    uint32_t out = *out_count;
-    uint32_t pi = patch_count;
-    umber_instance *dst = g->opt_instances;
-    uint8_t *dst_k = g->opt_kinds;
-    const umber_instance *src = g->instances;
-    const uint8_t *src_k = g->inst_kinds;
-    const uint8_t *skip = g->opt_skip;
-    for (uint32_t idx = s_begin; idx < s_end; idx++) {
-        uint8_t flag = skip[idx];
-        if (flag == 0) {
-            dst[out] = src[idx];
-            dst_k[out] = src_k[idx];
-            out++;
-        } else if (flag == 2) {
-            const occ_patch *pt = &patches[--pi];
-            assert(pt->idx == idx);
-            for (uint32_t p = pt->count; p > 0; p--) {
-                dst[out] = src[idx];
-                memcpy(dst[out].quad, pt->pieces[p - 1], sizeof dst[out].quad);
-                dst_k[out] = src_k[idx];
-                out++;
-            }
-        }
-    }
-    *out_count = out;
-    return true;
+    return copy_occluded_stretch(g, s_begin, s_end, any_skip, patches, patch_count, extra_pieces, out_count);
 }
 
 static bool optimize_stretch(umber *g, bool split, const clear_fold *cf, uint32_t s_begin, uint32_t s_end,
@@ -4259,7 +4529,7 @@ static bool optimize_stretch(umber *g, bool split, const clear_fold *cf, uint32_
     if (do_batch) {
         uint64_t tb0 = now_ns();
         uint32_t batch_start = (first_stretch && cf->defer && stretch_start == 0) ? 1u : stretch_start;
-        if (!batch_stretch_instances(g, split, batch_start, *out_count)) {
+        if (!batch_stretch_instances(g, split, stretch_start, batch_start, *out_count)) {
             return false;
         }
         if (diag != NULL) {
@@ -4671,6 +4941,7 @@ static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record 
         .fold_first_fill = cf->defer,
         .fold_cover = {cf->cover[0], cf->cover[1]},
         .instances = g->instances,
+        .inst_kinds = g->inst_kinds,
         .instance_count = g->instance_count,
         .ops = g->ops,
         .op_count = g->op_count,
