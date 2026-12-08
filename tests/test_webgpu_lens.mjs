@@ -17,6 +17,8 @@ function makeMockDevice(maxTextureDimension2D = 4096) {
     textureWrites: [],
     viewports: [],
     scissors: [],
+    passes: [],
+    lensSources: [],
     lastTextures: [],
   };
 
@@ -66,11 +68,20 @@ function makeMockDevice(maxTextureDimension2D = 4096) {
     },
     createBindGroup(desc) {
       stats.bindGroupsCreated++;
+      if (desc.entries?.length === 3 && desc.entries[0]?.resource?.texId !== undefined) {
+        stats.lensSources.push(desc.entries[0].resource.texId);
+      }
       return { id: stats.bindGroupsCreated, desc };
     },
     createCommandEncoder() {
       return {
-        beginRenderPass() {
+        beginRenderPass(desc) {
+          const att = desc.colorAttachments?.[0];
+          stats.passes.push({
+            viewTexId: att?.view?.texId,
+            loadOp: att?.loadOp,
+            clearValue: att?.clearValue,
+          });
           return {
             setViewport(x, y, w, h, minD, maxD) { stats.viewports.push([x, y, w, h, minD, maxD]); },
             setScissorRect(x, y, w, h) { stats.scissors.push([x, y, w, h]); },
@@ -524,5 +535,114 @@ assert.equal(imp.frame(argsPtr), 1);
 assert.equal(gpu.rimLenses[0], undefined);
 assert.equal(stats.texturesDestroyed, rimDestBefore + 2);
 
+// 5. Screen-space backdrop compose prelude: COMPOSE_STEP, scissor area, scratchClear, lazy target.scratch, TAKE_SCRATCH.
+const COMPOSE_STEP = 0x40000000;
+const TAKE_SCRATCH = 16;
+const compDrawsPtr = 45056;
+const compUniformsPtr = 49152;
+const compTakesPtr = 53248;
+const compStepsPtr = 53504;
+const compAreasPtr = 53760;
+
+// Draw 0 (flat member draw in compose block), Draw 1 (lens draw in main pass).
+dv.setUint32(compDrawsPtr + 0, 0, true);
+dv.setUint32(compDrawsPtr + 4, 1, true);
+dv.setUint32(compDrawsPtr + 8, 0, true);
+for (let k = 0; k < 16; k++) dv.setUint32(compDrawsPtr + 12 + 4 * k, NO_SLOT, true);
+
+dv.setUint32(compDrawsPtr + 76 + 0, 1, true);
+dv.setUint32(compDrawsPtr + 76 + 4, 1, true);
+dv.setUint32(compDrawsPtr + 76 + 8, 3, true);
+for (let k = 0; k < 16; k++) dv.setUint32(compDrawsPtr + 76 + 12 + 4 * k, k === 0 ? LENS_BASE + 0 : NO_SLOT, true);
+
+// Take 0: scratch copy-only take (uniform block 2), Take 1: main copy-only take (uniform block 5).
+dv.setUint32(compTakesPtr + 0, 0, true);
+dv.setUint32(compTakesPtr + 4, 120, true);
+dv.setUint32(compTakesPtr + 8, 80, true);
+dv.setUint32(compTakesPtr + 12, 2, true);
+dv.setUint32(compTakesPtr + 16, 70, true);
+dv.setUint32(compTakesPtr + 20, TAKE_COPY_ONLY | TAKE_SCRATCH, true);
+dv.setUint32(compTakesPtr + 24, 0, true);
+dv.setUint32(compTakesPtr + 28, 0, true);
+
+dv.setUint32(compTakesPtr + 32 + 0, 1, true);
+dv.setUint32(compTakesPtr + 32 + 4, 80, true);
+dv.setUint32(compTakesPtr + 32 + 8, 60, true);
+dv.setUint32(compTakesPtr + 32 + 12, 5, true);
+dv.setUint32(compTakesPtr + 32 + 16, 71, true);
+dv.setUint32(compTakesPtr + 32 + 20, TAKE_COPY_ONLY, true);
+dv.setUint32(compTakesPtr + 32 + 24, 0, true);
+dv.setUint32(compTakesPtr + 32 + 28, 0, true);
+
+new Uint8Array(mem.buffer, compUniformsPtr, 8 * 256).fill(0);
+dv.setInt32(compAreasPtr + 0, 16, true);
+dv.setInt32(compAreasPtr + 4, 24, true);
+dv.setInt32(compAreasPtr + 8, 140, true);
+dv.setInt32(compAreasPtr + 12, 96, true);
+
+// Prelude steps [0..2]: COMPOSE_STEP|0, draw 0, TAKE_STEP|0. Main steps [3..4]: TAKE_STEP|1, draw 1.
+dv.setUint32(compStepsPtr + 0, COMPOSE_STEP | 0, true);
+dv.setUint32(compStepsPtr + 4, 0, true);
+dv.setUint32(compStepsPtr + 8, 0x80000000 | 0, true);
+dv.setUint32(compStepsPtr + 12, 0x80000000 | 1, true);
+dv.setUint32(compStepsPtr + 16, 1, true);
+
+dv.setUint32(argsPtr + 16, 2, true); // instance_count
+dv.setUint32(argsPtr + 20, compDrawsPtr, true);
+dv.setUint32(argsPtr + 24, compUniformsPtr, true);
+dv.setUint32(argsPtr + 28, 2, true); // draw_count
+dv.setFloat32(argsPtr + 32, 0.9, true); // clear.r
+dv.setFloat32(argsPtr + 36, 0.1, true); // clear.g
+dv.setFloat32(argsPtr + 40, 0.1, true); // clear.b
+dv.setFloat32(argsPtr + 44, 1.0, true); // clear.a
+dv.setUint32(argsPtr + 104, compStepsPtr, true);
+dv.setUint32(argsPtr + 108, 5, true); // step_count
+dv.setUint32(argsPtr + 112, compTakesPtr, true);
+dv.setUint32(argsPtr + 116, 2, true); // take_count
+dv.setUint32(argsPtr + 136, 0, true); // has_materials = 0
+dv.setUint32(argsPtr + 148, 3, true); // compose_steps = 3
+dv.setUint32(argsPtr + 152, compAreasPtr, true); // compose_areas
+dv.setFloat32(argsPtr + 156, 0.1, true); // scratch_clear.r
+dv.setFloat32(argsPtr + 160, 0.2, true); // scratch_clear.g
+dv.setFloat32(argsPtr + 164, 0.8, true); // scratch_clear.b
+dv.setFloat32(argsPtr + 168, 1.0, true); // scratch_clear.a
+
+const tgt = gpu.targets.get(1);
+assert.equal(tgt.scratch, null);
+// First warm lens[0]/lens[1] sizes without compose steps so memory delta isolates tgt.scratch exactly.
+dv.setUint32(argsPtr + 104, compStepsPtr + 8, true);
+dv.setUint32(argsPtr + 108, 3, true);
+dv.setUint32(argsPtr + 148, 0, true);
+assert.equal(imp.frame(argsPtr), 1);
+assert.equal(tgt.scratch, null);
+const memBeforeScratch = imp.memory();
+dv.setUint32(argsPtr + 104, compStepsPtr, true);
+dv.setUint32(argsPtr + 108, 5, true);
+dv.setUint32(argsPtr + 148, 3, true); // compose_steps = 3
+stats.passes.length = 0;
+stats.scissors.length = 0;
+stats.lensSources.length = 0;
+assert.equal(imp.frame(argsPtr), 1);
+
+assert.ok(tgt.scratch !== null);
+assert.deepEqual(tgt.scratch.size, [400, 300]);
+assert.equal(imp.memory(), memBeforeScratch + 400 * 300 * 4);
+// Pass 0 is compose pass into scratch with scratchClear and scissor [16, 24, 140, 96].
+assert.equal(stats.passes[0].viewTexId, tgt.scratch.id);
+assert.equal(stats.passes[0].loadOp, "clear");
+assert.ok(Math.abs(stats.passes[0].clearValue.b - 0.8) < 1e-6);
+assert.deepEqual(stats.scissors[0], [16, 24, 140, 96]);
+// First take sampled tgt.scratch, second take sampled tgt.texture!
+assert.equal(stats.lensSources[0], tgt.scratch.id);
+assert.equal(stats.lensSources[1], tgt.texture.id);
+// Reuse scratch across frames without reallocation; destroy scratch on target resize.
+const scratchTexId = tgt.scratch.id;
+assert.equal(imp.frame(argsPtr), 1);
+assert.equal(gpu.targets.get(1).scratch.id, scratchTexId);
+const destBeforeResize = stats.texturesDestroyed;
+assert.equal(imp.target(1, 320, 240), 1);
+assert.equal(stats.texturesDestroyed, destBeforeResize + 2); // destroyed both old target & old scratch
+assert.equal(gpu.targets.get(1).scratch, null);
+
 imp.destroy();
-console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 separable_downMid=64x256 rim_soft=5pass atlas_writes=2 (724B) OK");
+console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 separable_downMid=64x256 rim_soft=5pass atlas_writes=2 (724B) compose_scratch=OK");

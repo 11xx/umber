@@ -46,9 +46,10 @@ browser on WebGPU, compiled to WebAssembly. It is released into the public domai
 ## Drawing
 
 A command is a fill, gradient, border, arc, shadow, text run, image, lens or punch over a box with
-per-corner radii, in an optional clip rectangle, and carries the id of the element that drew it. A
-lens's parameters are not in its command: the frame holds a table of lenses, and a lens command
-names its entry by index, so every command is 80 bytes.
+per-corner radii, in an optional clip rectangle, and carries the id of the element that drew it,
+its elevation `plane`, and its `reflect` group. A lens's parameters are not in its command: the
+frame holds a table of lenses, and a lens command names its entry by index, keeping commands
+compact and fixed-size.
 
 A turn (`UMBER_TURN`) draws the commands after it, as many as its `ref`, turned `p[0]` degrees
 clockwise about its box's centre: the fills, gradients, borders, arcs, shadows, images and punches
@@ -224,7 +225,38 @@ context, so the resulting text fits without a guarantee that it retains the most
 A lens takes what the frame holds when its backdrop command is about to draw: the frame's pass
 breaks, the region around the lens is averaged down by a tent to a texel every `factor` pixels (the
 largest power of two up to 16 that keeps the blur at least three texels deep), blurred by a
-separable Gaussian across and along, and the pass resumes. The lens composites as an instance like
+separable Gaussian across and along, and the pass resumes. On Vulkan, any consecutive burst of
+backdrop takes reading the same source image executes in waves (downsamples, horizontal blurs,
+vertical blurs) separated by batched image barriers rather than per-lens barriers.
+
+Setting `umber_lens.backdrop` or `umber_material_placement.backdrop` to `UMBER_BACKDROP_SCREEN`
+(`UINT32_MAX`) enables order-independent screen-space backdrop composition. A command `c` belongs
+to the backdrop of a screen-space glass surface on `plane P` with bitmask `reflect_sources = S`
+when all of the following hold: `c.plane < P`, `c.reflect < 32` (`UMBER_UNREFLECTED` = `255` and
+reserved values `32..254` are excluded from all glass), `S == 0 || (S & (1u << c.reflect)) != 0`,
+and `c` is not a command-indexed glass or part of a command-indexed glass's fallback span. Commands
+inside a glass fallback span inherit that glass's `plane` and `reflect` group, and an elevated
+glass shadow emitted from a glass command inherits that command's `plane` so it is excluded from
+its own backdrop while remaining visible to higher-plane glass. Screen-space lenses with equal
+`(plane, reflect_sources)` coalesce into one group unless `UMBER_OPT_NO_COALESCE` is set. When a
+group's exact member set equals the paint-producing commands in a prefix `[0, x)` (`UMBER_TURN` and
+skipped fallback spans exempt) and none of its lenses are required by a side compose block, the
+planner resolves the group in place at command `x` (`umber_lens_row.backdrop = x`,
+`backdrop_passes = 0`). Otherwise, the planner demotes any lower-plane glass referenced by a side
+block to a side block as well (iterating to a fixed point) and schedules side compose blocks in
+ascending plane order before the main pass. Each side block clears a target-owned `RGBA8_UNORM`
+scratch image over the clamped bounding area of its takes (widened by the block's largest
+downsample factor) with premultiplied `frame.clear`, draws only member instances overlapping at
+least one widened take region in source order (synthesizing a reflected clear-folded fill when
+needed), and runs its takes from the scratch image. The scratch image is created lazily per target,
+resized and freed with its target, counted in `memory_allocated`, and excluded from the 128 MiB
+lens blur texture budget. `umber_record.backdrop_passes` and `umber_record.backdrop_instances`
+report side compose blocks and their drawn instances separately from main-pass `instances`,
+`pass_breaks`, kind counts, and element costs; `umber_lens_row.backdrop` (also appended to each
+`lens_rows` JSON tuple) reports either the resolved in-place command index or
+`UMBER_BACKDROP_SCREEN`.
+
+The lens composites as an instance like
 any other: its rim bends and scatters what it shows, its blur is drawn more saturated, the tint
 lies over it, and the result is dithered to the 8-bit target. Its region reaches past the lens by
 as far as its rim may read there, and by the blur's own taps. The rim reads outward by its reach where

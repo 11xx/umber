@@ -22,10 +22,12 @@ enum {
 
 static const uint32_t NO_SLOT = 0xffffffffu;
 static const uint32_t TAKE_STEP = 0x80000000u;
+static const uint32_t COMPOSE_STEP = 0x40000000u;
 static const uint32_t TAKE_COPY_ONLY = 1u;
 static const uint32_t TAKE_SEPARABLE = 2u;
 static const uint32_t TAKE_HAS_RIM = 4u;
 static const uint32_t TAKE_RIM_SEPARABLE = 8u;
+static const uint32_t TAKE_SCRATCH = 16u;
 
 typedef struct uniform {
     float viewport[2];
@@ -87,6 +89,9 @@ typedef struct frame_args {
     uint32_t has_materials;
     const int32_t *dirty_rects;
     uint32_t dirty_count;
+    uint32_t compose_steps;
+    const int32_t *compose_areas;
+    float scratch_clear[4];
 } frame_args;
 
 /* Verified mechanically against web/umber-webgpu.mjs LAYOUT by scripts/check-style.py. */
@@ -135,6 +140,9 @@ _Static_assert(offsetof(frame_args, studio) == 132, "frame_args.studio");
 _Static_assert(offsetof(frame_args, has_materials) == 136, "frame_args.has_materials");
 _Static_assert(offsetof(frame_args, dirty_rects) == 140, "frame_args.dirty_rects");
 _Static_assert(offsetof(frame_args, dirty_count) == 144, "frame_args.dirty_count");
+_Static_assert(offsetof(frame_args, compose_steps) == 148, "frame_args.compose_steps");
+_Static_assert(offsetof(frame_args, compose_areas) == 152, "frame_args.compose_areas");
+_Static_assert(offsetof(frame_args, scratch_clear) == 156, "frame_args.scratch_clear");
 _Static_assert(sizeof(void *) == 4, "wasm32 pointer size");
 
 IMPORT(open) int wg_open(char *why, size_t why_size, char *described, size_t described_size);
@@ -168,6 +176,7 @@ typedef struct wg {
     uint32_t *steps;
     uint32_t step_capacity;
     take takes[UMBER_MAX_LENSES];
+    int32_t compose_areas[UMBER_MAX_LENSES * 4];
 } wg;
 
 typedef struct target {
@@ -434,11 +443,30 @@ static bool rim_uses_separable(const umber_take *t) {
     return t->has_rim && factor_uses_separable(t->aliased, t->linear_light, t->rim_factor);
 }
 
-static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps, uint32_t *takes) {
+static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps, uint32_t *takes,
+                 uint32_t *compose_steps_out) {
     uint32_t n = 0;
     uint32_t s = 0;
     uint32_t t = 0;
-    for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
+    uint32_t c = 0;
+    uint32_t compose_steps = 0;
+    for (uint32_t op_i = 0; op_i < plan->op_count; op_i++) {
+        if (op_i == plan->main_op) {
+            compose_steps = s;
+        }
+        const umber_op *o = &plan->ops[op_i];
+        if (o->kind == UMBER_OP_COMPOSE) {
+            uint32_t next_s = 0;
+            if (c == UMBER_MAX_LENSES || !umber_base_add_u32(s, 1u, &next_s) ||
+                !fit((void **)&w->steps, &w->step_capacity, next_s, sizeof *w->steps)) {
+                snprintf(w->error, sizeof w->error, "the frame's compose steps: no memory");
+                return 0;
+            }
+            memcpy(&w->compose_areas[4 * c], o->area, 4 * sizeof(int32_t));
+            w->steps[s++] = COMPOSE_STEP | c;
+            c++;
+            continue;
+        }
         if (o->kind == UMBER_OP_TAKE) {
             if (w->base.no_lenses || (w->base.no_blur && (!o->take.copy_only || o->take.has_rim)) ||
                 t == UMBER_MAX_LENSES) {
@@ -455,7 +483,8 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
             w->takes[t].lens = o->take.lens;
             w->takes[t].flags =
                 (o->take.copy_only ? TAKE_COPY_ONLY : 0u) | (take_uses_separable(&o->take) ? TAKE_SEPARABLE : 0u) |
-                (o->take.has_rim ? TAKE_HAS_RIM : 0u) | (rim_uses_separable(&o->take) ? TAKE_RIM_SEPARABLE : 0u);
+                (o->take.has_rim ? TAKE_HAS_RIM : 0u) | (rim_uses_separable(&o->take) ? TAKE_RIM_SEPARABLE : 0u) |
+                (o->take.scratch ? TAKE_SCRATCH : 0u);
             t++;
             continue;
         }
@@ -500,9 +529,13 @@ static int paged(wg *w, const umber_plan *plan, uint32_t *count, uint32_t *steps
             start = i;
         }
     }
+    if (plan->main_op >= plan->op_count) {
+        compose_steps = s;
+    }
     *count = n;
     *steps = s;
     *takes = t;
+    *compose_steps_out = compose_steps;
     return 1;
 }
 
@@ -587,7 +620,8 @@ static void fill_uniforms(wg *w, const target *t, const umber_plan *plan, uint32
         k->uniform = cursor;
         k->element = o->take.element;
         k->flags = (o->take.copy_only ? TAKE_COPY_ONLY : 0u) | (sep ? TAKE_SEPARABLE : 0u) |
-                   (o->take.has_rim ? TAKE_HAS_RIM : 0u) | (rsep ? TAKE_RIM_SEPARABLE : 0u);
+                   (o->take.has_rim ? TAKE_HAS_RIM : 0u) | (rsep ? TAKE_RIM_SEPARABLE : 0u) |
+                   (o->take.scratch ? TAKE_SCRATCH : 0u);
         lens_pass p[4];
         uint32_t np =
             build_pass_group(o->take.region, o->take.factor, o->take.sigma, o->take.radius, o->take.linear_light,
@@ -630,10 +664,10 @@ static uint32_t count_draws(const wg *w, uint32_t count, uint32_t take_passes_to
     return total;
 }
 
-static uint32_t count_pass_breaks(const wg *w, uint32_t steps) {
+static uint32_t count_pass_breaks(const wg *w, uint32_t compose_steps, uint32_t steps) {
     uint32_t breaks = 0;
-    for (uint32_t s = 0; s < steps; s++) {
-        if ((w->steps[s] & TAKE_STEP) && (s == 0 || !(w->steps[s - 1] & TAKE_STEP))) {
+    for (uint32_t s = compose_steps; s < steps; s++) {
+        if ((w->steps[s] & TAKE_STEP) && (s == compose_steps || !(w->steps[s - 1] & TAKE_STEP))) {
             breaks++;
         }
     }
@@ -645,7 +679,7 @@ static uint32_t count_pipeline_binds(const wg *w, uint32_t steps, uint32_t take_
     bool bound = false;
     uint32_t last_pipe = 0;
     for (uint32_t s = 0; s < steps; s++) {
-        if (w->steps[s] & TAKE_STEP) {
+        if (w->steps[s] & (TAKE_STEP | COMPOSE_STEP)) {
             bound = false;
             continue;
         }
@@ -686,7 +720,8 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     uint32_t count = 0;
     uint32_t steps = 0;
     uint32_t takes = 0;
-    if (!paged(w, plan, &count, &steps, &takes)) {
+    uint32_t compose_steps = 0;
+    if (!paged(w, plan, &count, &steps, &takes, &compose_steps)) {
         return 0;
     }
     uint32_t take_uniforms = 0;
@@ -731,9 +766,12 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         .has_materials = plan->has_materials ? 1u : 0u,
         .dirty_rects = plan->atlas_dirty_count > 0 ? &plan->atlas_dirty_rects[0][0] : NULL,
         .dirty_count = plan->atlas_dirty_count,
+        .compose_steps = compose_steps,
+        .compose_areas = compose_steps > 0 ? w->compose_areas : NULL,
     };
     memcpy(a.clear, plan->clear, sizeof a.clear);
     memcpy(a.dirty, plan->atlas_dirty, sizeof a.dirty);
+    memcpy(a.scratch_clear, plan->scratch_clear, sizeof a.scratch_clear);
     if (!wg_frame(&a)) {
         return failed(w, "drawing the frame");
     }
@@ -766,7 +804,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     w->image_bytes = 0;
     uint32_t take_passes_total = count_take_passes(w, takes);
     rec->draws = count_draws(w, count, take_passes_total);
-    rec->pass_breaks = count_pass_breaks(w, steps);
+    rec->pass_breaks = count_pass_breaks(w, compose_steps, steps);
     rec->descriptor_binds = count_descriptor_binds(w, count, take_passes_total);
     rec->pipeline_binds = count_pipeline_binds(w, steps, take_passes_total);
     rec->cpu_ns[UMBER_SPAN_UPLOAD] = (uint64_t)(a.spans_ms[0] * 1e6);
@@ -795,7 +833,8 @@ static int op_finish(umber_backend *b, umber_record *rec) {
                 bool lens = passes[3 * p + 2] >= 0;
                 uint64_t tag = lens ? (uint64_t)passes[3 * p + 2] : 0;
                 uint32_t sub = (uint32_t)(tag >> 32);
-                const char *name = lens ? LENS_PASS_NAMES[sub < TAKE_PASSES ? sub : 0] : "main";
+                const char *name = lens ? LENS_PASS_NAMES[sub < TAKE_PASSES ? sub : 0]
+                                        : (passes[3 * p + 2] < -1.5 ? "backdrop" : "main");
                 snprintf(into->name, sizeof into->name, "%s", name);
                 into->element = lens ? (uint32_t)(tag & 0xffffffffu) : 0;
                 double end = p + 1 < n ? passes[3 * (p + 1)] : passes[3 * p + 1];

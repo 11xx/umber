@@ -336,6 +336,7 @@ def check_webgpu_layout(errors: list[str]) -> None:
     )
     expected["NO_SLOT"] = need_match(r"\bNO_SLOT\s*=\s*(0x[0-9a-fA-F]+u?|\d+u?)", webgpu_c, "NO_SLOT")
     expected["TAKE_STEP"] = need_match(r"\bTAKE_STEP\s*=\s*(0x[0-9a-fA-F]+u?|\d+u?)", webgpu_c, "TAKE_STEP")
+    expected["COMPOSE_STEP"] = need_match(r"\bCOMPOSE_STEP\s*=\s*(0x[0-9a-fA-F]+u?|\d+u?)", webgpu_c, "COMPOSE_STEP")
     expected["DRAW_BYTES"] = need_match(r"sizeof\s*\(\s*draw\s*\)\s*==\s*(\d+)", webgpu_c, "sizeof(draw)")
     expected["TAKE_BYTES"] = need_match(r"sizeof\s*\(\s*take\s*\)\s*==\s*(\d+)", webgpu_c, "sizeof(take)")
     expected["PASS_BYTES"] = need_match(r"sizeof\s*\(\s*lens_pass\s*\)\s*==\s*(\d+)", webgpu_c, "sizeof(lens_pass)")
@@ -378,6 +379,9 @@ def check_webgpu_layout(errors: list[str]) -> None:
         ("frame_args", "has_materials"): "ARGS_HAS_MATERIALS",
         ("frame_args", "dirty_rects"): "ARGS_DIRTY_RECTS",
         ("frame_args", "dirty_count"): "ARGS_DIRTY_COUNT",
+        ("frame_args", "compose_steps"): "ARGS_COMPOSE_STEPS",
+        ("frame_args", "compose_areas"): "ARGS_COMPOSE_AREAS",
+        ("frame_args", "scratch_clear"): "ARGS_SCRATCH_CLEAR",
     }
     for (struct_name, field_name), key in field_map.items():
         expected[key] = need_match(

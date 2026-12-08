@@ -41,6 +41,12 @@ enum {
     UMBER_BORDER_SPECULAR = 2, /* symmetric rim: colour to colour2 (0..0.38..0.62) to lerp(colour2, colour, p[3]) */
 };
 
+#define UMBER_BACKDROP_SCREEN UINT32_MAX
+
+enum {
+    UMBER_UNREFLECTED = 255, /* command.reflect value excluded from every glass backdrop */
+};
+
 /* Lens parameters referenced by UMBER_LENS; fallbacks follow the lens command. */
 typedef struct umber_lens {
     float deviation, reach, band, scatter, vivid, opacity;
@@ -49,6 +55,7 @@ typedef struct umber_lens {
     uint32_t backdrop;
     uint32_t fallbacks;
     float rim_curve; /* 0: uniform k^2 rim; (0..1]: convex meniscus with straight-edge taper */
+    uint32_t reflect_sources; /* bitmask over command.reflect groups 0..31; 0 selects all */
 } umber_lens;
 
 enum {
@@ -141,6 +148,7 @@ typedef struct umber_material_placement {
     float rim_light_colour[4];
     float rim_light_colour2[4];
     float rim_light_angle;
+    uint32_t reflect_sources; /* bitmask over command.reflect groups 0..31; 0 selects all */
 } umber_material_placement;
 
 /* One drawing command; positions are target pixels, colours straight RGBA (red low). */
@@ -155,6 +163,9 @@ typedef struct umber_command {
     uint32_t ref; /* image slot, font family, lens/placement index, or turn count */
     uint32_t length; /* byte length of text */
     const char *text; /* UTF-8 text; borrowed until umber_draw returns */
+    uint16_t plane; /* elevation plane; screen-space glass reads commands with plane < glass.plane */
+    uint8_t reflect; /* source group 0..31; UMBER_UNREFLECTED (255) and 32..254 are unreflected */
+    uint8_t reserved;
 } umber_command;
 
 /* Frame command list; all arrays are borrowed until umber_draw / umber_prepare returns. */
@@ -272,6 +283,7 @@ typedef struct umber_lens_row {
     uint32_t outcome; /* umber_lens_outcome */
     float box[4]; /* x, y, width, height */
     int32_t region[4];
+    uint32_t backdrop; /* resolved command index when taken in place, or UMBER_BACKDROP_SCREEN */
 } umber_lens_row;
 
 /* Per-frame timing and counts (times in nanoseconds); GPU times fill on umber_finish. */
@@ -298,6 +310,7 @@ typedef struct umber_record {
     uint64_t memory_allocated;
     uint32_t overlay_commands, overlay_instances;
     uint64_t overlay_ns;
+    uint32_t backdrop_passes, backdrop_instances;
     uint32_t pass_count;
     uint32_t lens_row_count;
     uint32_t element_count;

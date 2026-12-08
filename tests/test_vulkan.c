@@ -9075,6 +9075,345 @@ static void test_material_rim_softness(const char *font) {
     umber_backend_close(b);
 }
 
+static void test_screen_space_backdrops(void) {
+    enum { W = 192, H = 128 };
+    const size_t bytes = (size_t)W * (size_t)H * 4;
+    char why[256] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 1,
+                                 .cpu = test_profile == NATIVE,
+                                 .cpu_lenses = true,
+                                 .get_instance_proc_addr = test_vk_proc,
+                                 .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS | UMBER_RECORD_PASSES);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+
+    umber_record *rec = calloc(1, sizeof *rec);
+    uint8_t *px_a = calloc(bytes, 1);
+    uint8_t *px_b = calloc(bytes, 1);
+    uint8_t *px_c = calloc(bytes, 1);
+    assert(rec && px_a && px_b && px_c);
+
+    umber_material glass = umber_default_material();
+    glass.studio_gain = 0.0f;
+    glass.transmission = 1.0f;
+    glass.frost = 2.0f;
+    glass.frost_space = UMBER_FROST_EXACT;
+    glass.refraction = -12.0f;
+    glass.rim_band = 14.0f;
+    glass.rim_scatter = 2.0f;
+    glass.tint[3] = 0.0f;
+
+    /* 1 & 4 & 10. Order independence, prefix fast-path parity, and negative control fault. */
+    umber_material_placement pl_screen = umber_default_placement(0);
+    pl_screen.backdrop = UMBER_BACKDROP_SCREEN;
+    umber_material_placement pl_legacy_before = umber_default_placement(0);
+    pl_legacy_before.backdrop = 2; /* captures bg + row */
+    umber_material_placement pl_legacy_fault = umber_default_placement(0);
+    pl_legacy_fault.backdrop = 1; /* negative control: misses later row */
+
+    umber_command cmds_before[] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(16, 20, 28, 255), .plane = 0},
+        {.kind = UMBER_FILL, .element = 2, .x = 104, .y = 20, .w = 60, .h = 88, .colour = RGBA(240, 60, 20, 255), .plane = 0},
+        {.kind = UMBER_MATERIAL, .element = 3, .x = 24, .y = 24, .w = 80, .h = 80, .radii = {12, 12, 12, 12}, .ref = 0, .plane = 1},
+    };
+    umber_command cmds_after[] = {
+        cmds_before[0],
+        cmds_before[2],
+        cmds_before[1],
+    };
+    umber_frame fr_legacy = {.commands = cmds_before, .count = 3, .clear = RGBA(0, 0, 0, 255),
+                             .materials = &glass, .material_count = 1, .placements = &pl_legacy_before, .placement_count = 1};
+    umber_frame fr_prefix = {.commands = cmds_before, .count = 3, .clear = RGBA(0, 0, 0, 255),
+                             .materials = &glass, .material_count = 1, .placements = &pl_screen, .placement_count = 1};
+    umber_frame fr_side = {.commands = cmds_after, .count = 3, .clear = RGBA(0, 0, 0, 255),
+                           .materials = &glass, .material_count = 1, .placements = &pl_screen, .placement_count = 1};
+    umber_frame fr_fault = {.commands = cmds_after, .count = 3, .clear = RGBA(0, 0, 0, 255),
+                            .materials = &glass, .material_count = 1, .placements = &pl_legacy_fault, .placement_count = 1};
+
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_legacy, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_prefix, rec) && umber_finish(g, rec) && umber_target_read(t, px_b, bytes));
+    assert(rec->backdrop_passes == 0 && rec->backdrop_instances == 0);
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].outcome == UMBER_LENS_GLASS && rec->lens_rows[0].backdrop == 2);
+    assert(memcmp(px_a, px_b, bytes) == 0);
+    char json[8192];
+    size_t jlen = umber_record_json(rec, json, sizeof json);
+    assert(jlen < sizeof json && strstr(json, "\"backdrop_passes\":0,\"backdrop_instances\":0") != NULL);
+
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_side, rec) && umber_finish(g, rec) && umber_target_read(t, px_c, bytes));
+    assert(rec->backdrop_passes == 1 && rec->backdrop_instances >= 1 && rec->pass_breaks == 0);
+    assert(rec->lens_row_count == 1 && rec->lens_rows[0].backdrop == UMBER_BACKDROP_SCREEN);
+    /* Right rim of glass (x=96..103, y=40..88) reflects later red row identically to prefix order. */
+    for (int y = 36; y < 92; y++) {
+        for (int x = 28; x < 103; x++) {
+            assert(memcmp(px(px_b, W, x, y), px(px_c, W, x, y), 4) == 0);
+        }
+    }
+    /* Negative control: reading from main target before the later row misses the red rim reflection. */
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_fault, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+    int max_fault_diff = 0;
+    for (int y = 40; y < 88; y++) {
+        for (int x = 90; x < 103; x++) {
+            int dr = abs((int)px(px_c, W, x, y)[0] - (int)px(px_a, W, x, y)[0]);
+            if (dr > max_fault_diff) {
+                max_fault_diff = dr;
+            }
+        }
+    }
+    assert(max_fault_diff > 40);
+
+    /* 2. Same-plane child excluded from G1, while higher-plane G2 sees both G1 (demoted) and the child. */
+    umber_material_placement pl_two[2] = {pl_screen, pl_screen};
+    umber_command cmds_planes[] = {
+        {.kind = UMBER_FILL, .element = 10, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(12, 16, 20, 255), .plane = 0},
+        {.kind = UMBER_MATERIAL, .element = 11, .x = 20, .y = 20, .w = 80, .h = 80, .radii = {8, 8, 8, 8}, .ref = 0, .plane = 1},
+        {.kind = UMBER_FILL, .element = 12, .x = 102, .y = 28, .w = 32, .h = 64, .colour = RGBA(0, 240, 240, 255), .plane = 1},
+        {.kind = UMBER_MATERIAL, .element = 13, .x = 92, .y = 24, .w = 64, .h = 72, .radii = {8, 8, 8, 8}, .ref = 1, .plane = 2},
+    };
+    umber_frame fr_planes = {.commands = cmds_planes, .count = 4, .clear = RGBA(0, 0, 0, 255),
+                             .materials = &glass, .material_count = 1, .placements = pl_two, .placement_count = 2};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_planes, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+    /* A trailing plane-0 fill puts G2 off the prefix fast-path, forcing iterative demotion of G1 too. */
+    umber_command cmds_demote[] = {
+        cmds_planes[0],
+        cmds_planes[1],
+        cmds_planes[2],
+        cmds_planes[3],
+        {.kind = UMBER_FILL, .element = 14, .x = 164, .y = 10, .w = 20, .h = 20, .colour = RGBA(240, 240, 0, 255), .plane = 0},
+    };
+    umber_frame fr_demote = {.commands = cmds_demote, .count = 5, .clear = RGBA(0, 0, 0, 255),
+                             .materials = &glass, .material_count = 1, .placements = pl_two, .placement_count = 2};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_demote, rec) && umber_finish(g, rec) && umber_target_read(t, px_b, bytes));
+    assert(rec->backdrop_passes == 2 && rec->pass_breaks == 0);
+    assert(rec->lens_rows[0].backdrop == UMBER_BACKDROP_SCREEN && rec->lens_rows[1].backdrop == UMBER_BACKDROP_SCREEN);
+    /* G1 right rim (x=88, y=60) must NOT reflect cyan same-plane child; G2 interior (x=116, y=60) MUST show cyan. */
+    assert(px(px_b, W, 88, 60)[1] < 40 && px(px_b, W, 88, 60)[2] < 45);
+    assert(px(px_b, W, 116, 60)[1] > 180 && px(px_b, W, 116, 60)[2] > 180);
+
+    /* 3. UMBER_UNREFLECTED opt-out, reserved reflect values (32..254), and reflect_sources masks. */
+    umber_material clear_glass = glass;
+    clear_glass.frost = 0.0f;
+    clear_glass.refraction = 0.0f;
+    clear_glass.rim_band = 0.0f;
+    umber_material_placement pl_groups[3] = {pl_screen, pl_screen, pl_screen};
+    pl_groups[0].reflect_sources = 1u << 0;
+    pl_groups[1].reflect_sources = 1u << 1;
+    pl_groups[2].reflect_sources = 0u; /* all reflectable groups */
+    umber_command cmds_groups[] = {
+        {.kind = UMBER_FILL, .element = 20, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(10, 10, 10, 255), .plane = 0, .reflect = UMBER_UNREFLECTED},
+        {.kind = UMBER_FILL, .element = 21, .x = 8, .y = 8, .w = 48, .h = 48, .colour = RGBA(240, 20, 20, 255), .plane = 0, .reflect = UMBER_UNREFLECTED},
+        {.kind = UMBER_FILL, .element = 22, .x = 8, .y = 8, .w = 48, .h = 48, .colour = RGBA(20, 240, 20, 255), .plane = 0, .reflect = 42},
+        {.kind = UMBER_FILL, .element = 23, .x = 64, .y = 8, .w = 48, .h = 48, .colour = RGBA(20, 220, 40, 255), .plane = 0, .reflect = 0},
+        {.kind = UMBER_FILL, .element = 24, .x = 64, .y = 8, .w = 48, .h = 48, .colour = RGBA(20, 40, 220, 255), .plane = 0, .reflect = 1},
+        {.kind = UMBER_MATERIAL, .element = 25, .x = 8, .y = 8, .w = 48, .h = 48, .ref = 2, .plane = 1},
+        {.kind = UMBER_MATERIAL, .element = 26, .x = 64, .y = 8, .w = 48, .h = 48, .ref = 0, .plane = 1},
+        {.kind = UMBER_MATERIAL, .element = 27, .x = 64, .y = 64, .w = 48, .h = 48, .ref = 1, .plane = 1},
+        {.kind = UMBER_FILL, .element = 28, .x = 64, .y = 64, .w = 48, .h = 48, .colour = RGBA(20, 40, 220, 255), .plane = 0, .reflect = 1},
+    };
+    umber_frame fr_groups = {.commands = cmds_groups, .count = 9, .clear = RGBA(30, 30, 30, 255),
+                             .materials = &clear_glass, .material_count = 1, .placements = pl_groups, .placement_count = 3};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_groups, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+    /* Glass at (8,8) sees neither UMBER_UNREFLECTED red nor reserved-42 green -> sees scratch clear (30,30,30). */
+    assert(abs((int)px(px_a, W, 32, 32)[0] - 30) <= 1 && abs((int)px(px_a, W, 32, 32)[1] - 30) <= 1);
+    /* Glass at (64,8) has reflect_sources = group 0 -> sees green (20,220,40), NOT group-1 blue! */
+    assert(px(px_a, W, 88, 32)[1] > 200 && px(px_a, W, 88, 32)[2] < 60);
+    /* Glass at (64,64) has reflect_sources = group 1 -> sees later group-1 blue (20,40,220)! */
+    assert(px(px_a, W, 88, 88)[2] > 200 && px(px_a, W, 88, 88)[1] < 60);
+
+    /* 5. Elevated glass shadow excluded from own backdrop and visible to higher-plane glass. */
+    umber_material elev_glass = clear_glass;
+    elev_glass.elevation = 8.0f;
+    umber_studio st_dark = umber_default_studio();
+    st_dark.shadow_dir[0] = 2.0f;
+    st_dark.shadow_dir[1] = 0.0f;
+    st_dark.shadow_blur_scale = 0.5f;
+    st_dark.shadow_alpha = 0.8f;
+    umber_studio st_none = st_dark;
+    st_none.shadow_alpha = 0.0f;
+    umber_command cmds_shadow[] = {
+        {.kind = UMBER_FILL, .element = 30, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(240, 240, 240, 255), .plane = 0},
+        {.kind = UMBER_MATERIAL, .element = 31, .x = 20, .y = 20, .w = 48, .h = 48, .ref = 0, .plane = 1},
+        {.kind = UMBER_MATERIAL, .element = 32, .x = 70, .y = 20, .w = 24, .h = 48, .ref = 1, .plane = 2},
+        {.kind = UMBER_FILL, .element = 33, .x = 150, .y = 20, .w = 20, .h = 20, .colour = RGBA(240, 240, 240, 255), .plane = 0},
+    };
+    umber_frame fr_sh_on = {.commands = cmds_shadow, .count = 4, .clear = RGBA(240, 240, 240, 255),
+                            .materials = &elev_glass, .material_count = 1, .placements = pl_two, .placement_count = 2, .studio = &st_dark};
+    umber_frame fr_sh_off = fr_sh_on;
+    fr_sh_off.studio = &st_none;
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_sh_on, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_sh_off, rec) && umber_finish(g, rec) && umber_target_read(t, px_b, bytes));
+    /* G1 interior at (56, 44) overlaps its own right-shifted shadow (x=36..84), yet G1's backdrop excludes it! */
+    assert(memcmp(px(px_a, W, 56, 44), px(px_b, W, 56, 44), 4) == 0);
+    /* G2 at plane 2 over (76, 44) sees G1's shadow darkened cleanly. */
+    assert(px(px_a, W, 76, 44)[0] + 80 < px(px_b, W, 76, 44)[0]);
+
+    /* 6. UMBER_PUNCH see-through parity in scratch B vs main target. */
+    umber_command cmds_punch_prefix[] = {
+        {.kind = UMBER_FILL, .element = 40, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(220, 40, 40, 255), .plane = 0},
+        {.kind = UMBER_PUNCH, .element = 41, .x = 40, .y = 32, .w = 40, .h = 40, .colour = UINT32_MAX, .plane = 0},
+        {.kind = UMBER_MATERIAL, .element = 42, .x = 24, .y = 20, .w = 72, .h = 64, .ref = 0, .plane = 1},
+    };
+    umber_command cmds_punch_side[] = {cmds_punch_prefix[0], cmds_punch_prefix[2], cmds_punch_prefix[1]};
+    umber_frame fr_pp = {.commands = cmds_punch_prefix, .count = 3, .clear = RGBA(0, 0, 0, 0),
+                         .materials = &clear_glass, .material_count = 1, .placements = &pl_screen, .placement_count = 1};
+    umber_frame fr_ps = {.commands = cmds_punch_side, .count = 3, .clear = RGBA(0, 0, 0, 0),
+                         .materials = &clear_glass, .material_count = 1, .placements = &pl_screen, .placement_count = 1};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_pp, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_ps, rec) && umber_finish(g, rec) && umber_target_read(t, px_b, bytes));
+    assert(rec->backdrop_passes == 1);
+    for (int y = 24; y < 80; y++) {
+        for (int x = 28; x < 92; x++) {
+            assert(memcmp(px(px_a, W, x, y), px(px_b, W, x, y), 4) == 0);
+        }
+    }
+    assert(px(px_b, W, 60, 52)[3] == 0);
+
+    /* 7. Clear-fold fill honoured when reflected and falls back to frame.clear when unreflected. */
+    umber_command cmds_cf_ref[] = {
+        {.kind = UMBER_FILL, .element = 50, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(220, 40, 20, 255), .plane = 0, .reflect = 0},
+        {.kind = UMBER_MATERIAL, .element = 51, .x = 20, .y = 20, .w = 48, .h = 48, .ref = 0, .plane = 1},
+        {.kind = UMBER_FILL, .element = 52, .x = 140, .y = 20, .w = 24, .h = 24, .colour = RGBA(20, 220, 40, 255), .plane = 0},
+    };
+    umber_command cmds_cf_unref[] = {cmds_cf_ref[0], cmds_cf_ref[1], cmds_cf_ref[2]};
+    cmds_cf_unref[0].reflect = UMBER_UNREFLECTED;
+    umber_frame fr_cfr = {.commands = cmds_cf_ref, .count = 3, .clear = RGBA(20, 40, 220, 255),
+                          .materials = &clear_glass, .material_count = 1, .placements = &pl_screen, .placement_count = 1};
+    umber_frame fr_cfu = {.commands = cmds_cf_unref, .count = 3, .clear = RGBA(20, 40, 220, 255),
+                          .materials = &clear_glass, .material_count = 1, .placements = &pl_screen, .placement_count = 1};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_cfr, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+    assert(px(px_a, W, 40, 40)[0] > 200 && px(px_a, W, 40, 40)[2] < 40);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_cfu, rec) && umber_finish(g, rec) && umber_target_read(t, px_b, bytes));
+    assert(px(px_b, W, 40, 40)[2] > 200 && px(px_b, W, 40, 40)[0] < 40);
+    assert(px(px_b, W, 100, 100)[0] > 200 && px(px_b, W, 100, 100)[2] < 40);
+
+    /* 8. UMBER_OPT_NO_COALESCE pixel parity (1 coalesced side block vs 2 separate blocks). */
+    umber_command cmds_coal[] = {
+        {.kind = UMBER_FILL, .element = 60, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(18, 24, 34, 255), .plane = 0},
+        {.kind = UMBER_MATERIAL, .element = 61, .x = 16, .y = 20, .w = 56, .h = 80, .radii = {10, 10, 10, 10}, .ref = 0, .plane = 1},
+        {.kind = UMBER_MATERIAL, .element = 62, .x = 112, .y = 20, .w = 56, .h = 80, .radii = {10, 10, 10, 10}, .ref = 1, .plane = 1},
+        {.kind = UMBER_FILL, .element = 63, .x = 76, .y = 24, .w = 32, .h = 72, .colour = RGBA(240, 160, 20, 255), .plane = 0},
+    };
+    umber_frame fr_coal = {.commands = cmds_coal, .count = 4, .clear = RGBA(0, 0, 0, 255),
+                           .materials = &glass, .material_count = 1, .placements = pl_two, .placement_count = 2};
+    umber_optimizer(g, 0);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_coal, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+    assert(rec->backdrop_passes == 1 && rec->lenses == 2);
+    umber_optimizer(g, UMBER_OPT_NO_COALESCE);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_coal, rec) && umber_finish(g, rec) && umber_target_read(t, px_b, bytes));
+    assert(rec->backdrop_passes == 2 && rec->lenses == 2);
+    assert(memcmp(px_a, px_b, bytes) == 0);
+    umber_optimizer(g, 0);
+
+    /* 9. umber_prepare + target resize with screen-space compose block. */
+    assert(umber_prepare(g, &fr_coal));
+    assert(umber_target_resize(t, 224, 144));
+    uint8_t *px_rs = calloc(224u * 144u * 4u, 1);
+    assert(px_rs != NULL);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_coal, rec) && umber_finish(g, rec) && umber_target_read(t, px_rs, 224u * 144u * 4u));
+    assert(rec->backdrop_passes == 1 && rec->lenses == 2);
+    free(px_rs);
+    assert(umber_target_resize(t, W, H));
+
+    /* 11. Folded-SDF GPU vs umber_ref parity across smooth (guards active) and steep folds. */
+    const float fold_cases[2][3] = {
+        {64.0f, 8.0f, 32.0f},  /* smooth: waist/span = 0.25 (span + Lipschitz + peak-skip active) */
+        {64.0f, 22.0f, 10.0f}, /* steep: waist/span = 2.2 (peak root + scalar FoldedCrit selector) */
+    };
+    umber_material fold_mat = glass;
+    fold_mat.frost = 0.0f;
+    fold_mat.refraction = -6.0f;
+    fold_mat.rim_band = 10.0f;
+    fold_mat.rim_scatter = 1.0f;
+    umber_ref_material ref_mat = umber_ref_default_material();
+    ref_mat.studio_gain = 0.0f;
+    ref_mat.transmission = 1.0f;
+    ref_mat.frost = 0.0f;
+    ref_mat.frost_space = UMBER_REF_FROST_EXACT;
+    ref_mat.refraction = -6.0f;
+    ref_mat.rim_band = 10.0f;
+    ref_mat.rim_scatter = 1.0f;
+    ref_mat.tint[3] = 0.0f;
+    ref_mat.dither = 0.0f;
+    umber_ref_studio ref_studio = umber_ref_default_studio();
+    for (int ci = 0; ci < 2; ci++) {
+        umber_material_placement fp = umber_default_placement(0);
+        fp.backdrop = UMBER_BACKDROP_SCREEN;
+        fp.fold = fold_cases[ci][0];
+        fp.waist = fold_cases[ci][1];
+        fp.span = fold_cases[ci][2];
+        umber_command fbg[] = {
+            {.kind = UMBER_FILL, .element = 70, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(24, 32, 48, 255), .plane = 0},
+            {.kind = UMBER_FILL, .element = 71, .x = 12, .y = 12, .w = 168, .h = 104, .colour = RGBA(180, 70, 90, 255), .plane = 0},
+            {.kind = UMBER_FILL, .element = 73, .x = 40, .y = 48, .w = 112, .h = 32, .colour = RGBA(40, 210, 190, 255), .plane = 0},
+        };
+        umber_command fcmds[] = {
+            fbg[0],
+            fbg[1],
+            fbg[2],
+            {.kind = UMBER_MATERIAL, .element = 72, .x = 40, .y = 16, .w = 112, .h = 96, .radii = {14, 14, 14, 14}, .ref = 0, .plane = 1},
+        };
+        umber_frame fbg_fr = {.commands = fbg, .count = 3, .clear = RGBA(0, 0, 0, 255)};
+        umber_frame f_fr = {.commands = fcmds, .count = 4, .clear = RGBA(0, 0, 0, 255),
+                            .materials = &fold_mat, .material_count = 1, .placements = &fp, .placement_count = 1};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fbg_fr, rec) && umber_finish(g, rec) && umber_target_read(t, px_a, bytes));
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &f_fr, rec) && umber_finish(g, rec) && umber_target_read(t, px_b, bytes));
+        umber_ref_placement rp = {
+            .box = {40, 16, 112, 96},
+            .radii = {14, 14, 14, 14},
+            .fold = fp.fold,
+            .waist = fp.waist,
+            .span = fp.span,
+            .opacity = 1.0f,
+            .viewport = {W, H},
+        };
+        memcpy(px_c, px_a, bytes);
+        assert(umber_ref_composite_rgba8(px_c, W, H, px_a, &ref_mat, &ref_studio, &rp, false) == 1);
+        int worst = 0;
+        for (size_t i = 0; i < bytes; i++) {
+            int d = abs((int)px_b[i] - (int)px_c[i]);
+            if (d > worst) {
+                worst = d;
+            }
+        }
+        assert(worst <= 1);
+    }
+
+    uint32_t errs = 0, warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    assert(errs == 0 && warns == 0);
+    printf("screen_space_backdrops (%s): OK\n", test_profile == NOTE_10 ? "vk11" : "vk13");
+    umber_forget_record(g, rec);
+    free(rec);
+    free(px_a);
+    free(px_b);
+    free(px_c);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -9123,6 +9462,7 @@ int main(int argc, char **argv) {
     test_p2c_atlas_clip_bg_and_selective_uploads(argv[1]);
     test_p2a_separable_linear_backdrop();
     test_p2b_compact_instances_and_fast_pipelines(argv[1]);
+    test_screen_space_backdrops();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -9171,6 +9511,7 @@ int main(int argc, char **argv) {
     test_p2c_atlas_clip_bg_and_selective_uploads(argv[1]);
     test_p2a_separable_linear_backdrop();
     test_p2b_compact_instances_and_fast_pipelines(argv[1]);
+    test_screen_space_backdrops();
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);

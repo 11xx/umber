@@ -104,6 +104,7 @@ typedef struct umber_take {
     bool copy_only;
     bool linear_light;
     bool has_rim;
+    bool scratch;
     int32_t rim_region[4];
     int rim_factor;
     float rim_sigma;
@@ -124,9 +125,10 @@ typedef enum umber_pipeline {
 } umber_pipeline;
 
 typedef struct umber_op {
-    enum { UMBER_OP_DRAW, UMBER_OP_TAKE } kind;
+    enum { UMBER_OP_DRAW, UMBER_OP_TAKE, UMBER_OP_COMPOSE } kind;
     uint32_t first, count;
     umber_pipeline pipe;
+    int32_t area[4];
     umber_take take;
 } umber_op;
 
@@ -150,8 +152,10 @@ typedef struct umber_plan {
     uint32_t instance_count;
     const umber_op *ops;
     uint32_t op_count;
+    uint32_t main_op;
     float clear[4]; /* premultiplied RGBA */
     float folded_clear[4]; /* premultiplied RGBA when instance 0 folds into clear */
+    float scratch_clear[4]; /* premultiplied RGBA for screen-space backdrop scratch clears */
     float fold_cover[2]; /* max [x1, y1] extent covered by instance 0 and its clip */
     const uint8_t *atlas; /* R8, UMBER_ATLAS_SIDE bytes per row */
     int32_t atlas_dirty[4];

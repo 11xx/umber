@@ -22,6 +22,7 @@ const LAYOUT = Object.freeze({
   LENS_BASE: 2049,
   MAX_LENSES: 64,
   TAKE_STEP: 0x80000000,
+  COMPOSE_STEP: 0x40000000,
   TAKE_BYTES: 32,
   TAKE_LENS: 0,
   TAKE_WIDTH: 4,
@@ -57,6 +58,9 @@ const LAYOUT = Object.freeze({
   ARGS_HAS_MATERIALS: 136,
   ARGS_DIRTY_RECTS: 140,
   ARGS_DIRTY_COUNT: 144,
+  ARGS_COMPOSE_STEPS: 148,
+  ARGS_COMPOSE_AREAS: 152,
+  ARGS_SCRATCH_CLEAR: 156,
 });
 
 const LENS_FORMAT = "rgba16float";
@@ -64,6 +68,7 @@ const TAKE_COPY_ONLY = 1;
 const TAKE_SEPARABLE = 2;
 const TAKE_HAS_RIM = 4;
 const TAKE_RIM_SEPARABLE = 8;
+const TAKE_SCRATCH = 16;
 const RIM_BASE = LAYOUT.LENS_BASE + LAYOUT.MAX_LENSES;
 const QUERIES = 2 * (4 * LAYOUT.MAX_LENSES + 1);
 
@@ -384,6 +389,7 @@ export class UmberWebGPU {
     for (const t of this.textures.values()) t.texture.destroy();
     for (const t of this.targets.values()) {
       t.texture.destroy();
+      t.scratch?.destroy();
       this.drop(t.readback);
     }
     for (const l of this.lenses) {
@@ -602,6 +608,7 @@ export class UmberWebGPU {
       return this.scoped(`target ${id}`, () => {
         const held = this.targets.get(id);
         held?.texture.destroy();
+        held?.scratch?.destroy();
         const texture = this.device.createTexture({
           size: [w, h],
           format: "rgba8unorm",
@@ -610,6 +617,8 @@ export class UmberWebGPU {
         this.targets.set(id, {
           texture,
           view: texture.createView(),
+          scratch: null,
+          scratchView: null,
           w,
           h,
           readback: held?.readback ?? null,
@@ -651,7 +660,7 @@ export class UmberWebGPU {
 
   memoryImport() {
     const tex = [...this.textures.values()].reduce((n, t) => n + t.bytes, 0);
-    const tgt = [...this.targets.values()].reduce((n, t) => n + t.w * t.h * 4, 0);
+    const tgt = [...this.targets.values()].reduce((n, t) => n + t.w * t.h * 4 * (t.scratch !== null ? 2 : 1), 0);
     const poolBytes = (pool) => pool.reduce(
       (n, l) => n + (l ? (l.other !== null ? 2 : 1) * l.allocW * l.allocH * 8 : 0),
       0,
@@ -696,6 +705,7 @@ export class UmberWebGPU {
         const t = g.targets.get(id);
         if (t === undefined) return;
         t.texture.destroy();
+        t.scratch?.destroy();
         g.drop(t.readback);
         g.targets.delete(id);
       },
@@ -766,6 +776,14 @@ export class UmberWebGPU {
       hasMaterials: u32(LAYOUT.ARGS_HAS_MATERIALS) !== 0,
       dirtyRects: u32(LAYOUT.ARGS_DIRTY_RECTS),
       dirtyCount: u32(LAYOUT.ARGS_DIRTY_COUNT),
+      composeSteps: u32(LAYOUT.ARGS_COMPOSE_STEPS),
+      composeAreas: u32(LAYOUT.ARGS_COMPOSE_AREAS),
+      scratchClear: {
+        r: f32(LAYOUT.ARGS_SCRATCH_CLEAR),
+        g: f32(LAYOUT.ARGS_SCRATCH_CLEAR + 4),
+        b: f32(LAYOUT.ARGS_SCRATCH_CLEAR + 8),
+        a: f32(LAYOUT.ARGS_SCRATCH_CLEAR + 12),
+      },
     };
   }
 
@@ -909,6 +927,7 @@ export class UmberWebGPU {
         separable,
         hasRim,
         rimSeparable,
+        scratch: (flags & TAKE_SCRATCH) !== 0,
         midH,
         rimMidH,
       };
@@ -999,22 +1018,34 @@ export class UmberWebGPU {
     return wanted;
   }
 
-  encodeDown(encoder, target, lens, uniform, separable, midH, beginStamp, endStamp, writes) {
+  ensureScratch(target) {
+    if (target.scratch !== null) return target.scratchView;
+    const scratch = this.device.createTexture({
+      size: [target.w, target.h],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    target.scratch = scratch;
+    target.scratchView = scratch.createView();
+    return target.scratchView;
+  }
+
+  encodeDown(encoder, source, lens, uniform, separable, midH, beginStamp, endStamp, writes) {
     if (separable) {
-      this.lensPass(encoder, this.down, target.view, this.downMid.view, uniform, lens.w, midH, writes(beginStamp, null));
+      this.lensPass(encoder, this.down, source.view, this.downMid.view, uniform, lens.w, midH, writes(beginStamp, null));
       this.lensPass(encoder, this.down, this.downMid.view, lens.lowView, uniform + 1, lens.w, lens.h, writes(null, endStamp));
     } else {
-      this.lensPass(encoder, this.down, target.view, lens.lowView, uniform, lens.w, lens.h, writes(beginStamp, endStamp));
+      this.lensPass(encoder, this.down, source.view, lens.lowView, uniform, lens.w, lens.h, writes(beginStamp, endStamp));
     }
   }
 
-  encodeTake(encoder, target, take, timing, writes) {
+  encodeTake(encoder, source, take, timing, writes) {
     const { lens, rimLens, uniform, rimUniform, element, copyOnly, separable, hasRim, rimSeparable, midH, rimMidH } = take;
     const k0 = timing(element);
     const k0End = k0 === null ? null : k0 + 1;
-    this.encodeDown(encoder, target, lens, uniform, separable, midH, k0, hasRim ? null : k0End, writes);
+    this.encodeDown(encoder, source, lens, uniform, separable, midH, k0, hasRim ? null : k0End, writes);
     if (hasRim) {
-      this.encodeDown(encoder, target, rimLens, rimUniform, rimSeparable, rimMidH, null, k0End, writes);
+      this.encodeDown(encoder, source, rimLens, rimUniform, rimSeparable, rimMidH, null, k0End, writes);
     }
     if (copyOnly && !hasRim) return;
     const blurBase = uniform + (separable ? 2 : 1);
@@ -1039,13 +1070,58 @@ export class UmberWebGPU {
     }
   }
 
+  clampArea(v, ptr, w, h) {
+    let ax = Math.max(0, v.getInt32(ptr, true));
+    let ay = Math.max(0, v.getInt32(ptr + 4, true));
+    let aw = v.getInt32(ptr + 8, true);
+    let ah = v.getInt32(ptr + 12, true);
+    if (ax >= w || ay >= h || aw <= 0 || ah <= 0) return [0, 0, Math.min(1, w), Math.min(1, h)];
+    aw = Math.min(aw, w - ax);
+    ah = Math.min(ah, h - ay);
+    return [ax, ay, aw, ah];
+  }
+
+  encodePrelude(encoder, f, target, taken, timing, writes, passStamps) {
+    const v = this.view();
+    const scratchView = this.ensureScratch(target);
+    const scratchSrc = { view: scratchView, width: f.width, height: f.height };
+    let wroteBegin = false;
+    for (let s = 0; s < f.composeSteps; s++) {
+      const step = v.getUint32(f.steps + 4 * s, true);
+      if (step >= LAYOUT.TAKE_STEP) {
+        this.encodeTake(encoder, scratchSrc, taken[step - LAYOUT.TAKE_STEP], timing, writes);
+        continue;
+      }
+      if (step < LAYOUT.COMPOSE_STEP) continue;
+      const c = step - LAYOUT.COMPOSE_STEP;
+      const [ax, ay, aw, ah] = this.clampArea(v, f.composeAreas + 16 * c, f.width, f.height);
+      const stamp = passStamps
+        ? (() => { const k = timing(-2); return writes(k, k + 1); })()
+        : this.timestamps && !wroteBegin ? (wroteBegin = true, writes(0, null)) : {};
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{ view: scratchView, clearValue: f.scratchClear, loadOp: "clear", storeOp: "store" }],
+        ...stamp,
+      });
+      pass.setScissorRect(ax, ay, aw, ah);
+      let bound = null;
+      while (s + 1 < f.composeSteps) {
+        const next = v.getUint32(f.steps + 4 * (s + 1), true);
+        if (next >= LAYOUT.COMPOSE_STEP) break;
+        s++;
+        bound = this.drawStep(pass, f, next, bound);
+      }
+      pass.end();
+    }
+    return wroteBegin;
+  }
+
   encodeFrame(f, target, taken, row) {
     const d = this.device;
     const v = this.view();
     const encoder = d.createCommandEncoder();
     const timed = [];
     const passStamps = this.timestamps && f.recordPasses;
-    let takesLeft = f.takeCount;
+    let takesLeft = taken.reduce((n, t) => n + (t.scratch ? 0 : 1), 0);
     const timing = (element) => (passStamps ? 2 * timed.push(element) - 2 : null);
     const writes = (begin, end) => (begin === null && end === null ? {} : {
       timestampWrites: {
@@ -1061,15 +1137,17 @@ export class UmberWebGPU {
     const frameStamp = (begin, end) => (passStamps ? (() => { const k = timing(-1); return writes(k, k + 1); })()
       : this.timestamps ? writes(begin, end) : {});
     if (this.timestamps && !f.recordPasses) timed.push(-1);
-    let pass = drawing("clear", frameStamp(0, takesLeft === 0 ? 1 : null));
+    const wroteBegin = f.composeSteps > 0 ? this.encodePrelude(encoder, f, target, taken, timing, writes, passStamps) : false;
+    const mainSrc = { view: target.view, width: f.width, height: f.height };
+    let pass = drawing("clear", frameStamp(wroteBegin ? null : 0, takesLeft === 0 ? 1 : null));
     let bound = null;
-    for (let s = 0; s < f.stepCount; s++) {
+    for (let s = f.composeSteps; s < f.stepCount; s++) {
       let step = v.getUint32(f.steps + 4 * s, true);
       if (step >= LAYOUT.TAKE_STEP) {
         pass.end();
         for (;;) {
           takesLeft--;
-          this.encodeTake(encoder, target, taken[step - LAYOUT.TAKE_STEP], timing, writes);
+          this.encodeTake(encoder, mainSrc, taken[step - LAYOUT.TAKE_STEP], timing, writes);
           if (s + 1 < f.stepCount && v.getUint32(f.steps + 4 * (s + 1), true) >= LAYOUT.TAKE_STEP) {
             s++;
             step = v.getUint32(f.steps + 4 * s, true);
