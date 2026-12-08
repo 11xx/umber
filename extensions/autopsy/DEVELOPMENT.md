@@ -16,7 +16,7 @@ floats are little-endian IEEE 754 `binary32`.
 | Offset | Type | Field | Constraints |
 | --- | --- | --- | --- |
 | 0 | `char[4]` | `magic` | `"UMBF"` |
-| 4 | `uint32_t` | `version` | `1`, `2`, or `3` (`3` when any frame carries materials, placements, a studio rig, or `UMBER_MATERIAL`; else `2` when any lens carries non-zero `rim_curve` or any `UMBER_BORDER` has non-zero `p[2]`; else `1`) |
+| 4 | `uint32_t` | `version` | `1`, `2`, `3`, or `4` (`4` when any frame carries screen-space reflection fields: `UMBER_BACKDROP_SCREEN`, non-zero `lens.reflect_sources` or `placement.reflect_sources`, or non-zero `command.plane` or `command.reflect`; else `3` when any frame carries materials, placements, a studio rig, or `UMBER_MATERIAL`; else `2` when any lens carries non-zero `rim_curve` or any `UMBER_BORDER` has non-zero `p[2]`; else `1`) |
 | 8 | `uint32_t` | `flags` | `0` |
 | 12 | `uint32_t` | `width` | `1..65536` target pixel width |
 | 16 | `uint32_t` | `height` | `1..65536` target pixel height |
@@ -29,14 +29,14 @@ floats are little-endian IEEE 754 `binary32`.
 
 ### Sections
 
-In v3 captures, a self-describing **v3 metadata section** immediately follows the 48-byte header
+In v3 and v4 captures, a self-describing **metadata section** immediately follows the 48-byte header
 (covered by `payload_fnv`):
 
 - `uint32_t meta_bytes` — exact byte length of the remaining metadata fields (`36 + (ref_family_count + ref_image_count) * 4`).
 - Semantic Umber API version tags: `uint32_t api_major`, `api_minor`, `api_patch`, `api_tweak`.
 - Serialized wire record sizes: `uint32_t material_record_bytes` (`196` when all materials have
   `rim_softness == 0`, or `200` when any material has `rim_softness > 0`), `uint32_t placement_record_bytes`
-  (`84`), and `uint32_t studio_record_bytes` (`232`).
+  (`84` in v3, `88` in v4), and `uint32_t studio_record_bytes` (`232`).
 - Referenced resource ID tables (strictly ascending unique IDs matching all frames in the capture):
   - `uint32_t ref_family_count`, followed by `ref_family_count` `uint32_t` font family IDs referenced
     by `UMBER_TEXT` commands (`0 <= family < INT_MAX`).
@@ -60,18 +60,22 @@ Four data sections follow in order, ending at exact EOF:
      `uint32_t lens_count`, `uint32_t text_pool_bytes`.
    - Clips: `clip_count * 4` `int32_t` tuples (`x, y, w, h`).
    - Lenses: `lens_count` records — 60 bytes in v1 (`deviation`, `reach`, `band`, `scatter`,
-     `vivid`, `opacity`, `fold`, `waist`, `span`, `tint[4]`, `backdrop`, `fallbacks`), or 64 bytes
-     in v2/v3 adding `float rim_curve` (`0..1`, defaulting to `0` in v1).
-   - Commands: `command_count` 76-byte records (`uint16_t kind`, `uint16_t clip`,
+     `vivid`, `opacity`, `fold`, `waist`, `span`, `tint[4]`, `backdrop`, `fallbacks`), 64 bytes
+     in v2/v3 adding `float rim_curve` (`0..1`, defaulting to `0` in v1), or 68 bytes in v4
+     adding `uint32_t reflect_sources` (defaulting to `0` in v1..v3). `backdrop == UMBER_BACKDROP_SCREEN`
+     is valid in v4 captures and rejected in v1..v3 captures.
+   - Commands: `command_count` records — 76 bytes in v1..v3 (`uint16_t kind`, `uint16_t clip`,
      `uint32_t element`, `float x, y, w, h`, `float radii[4]`, `uint32_t colour, colour2`,
-     `float p[4]`, `uint32_t ref`, `uint32_t length`, `uint32_t text_offset`). When reading a v1
-     capture, `UMBER_BORDER` commands clear `p[1..3]` to `0` so legacy captures retain flat-border
-     semantics. `UMBER_MATERIAL` commands are valid in v3 captures and rejected in v1/v2 captures.
+     `float p[4]`, `uint32_t ref`, `uint32_t length`, `uint32_t text_offset`), or 80 bytes in v4
+     adding `uint16_t plane`, `uint8_t reflect`, and `uint8_t reserved` (`0`; non-zero rejected on
+     read; `plane` and `reflect` default to `0` in v1..v3). When reading a v1 capture,
+     `UMBER_BORDER` commands clear `p[1..3]` to `0` so legacy captures retain flat-border
+     semantics. `UMBER_MATERIAL` commands are valid in v3/v4 captures and rejected in v1/v2 captures.
    - Text pool: `text_pool_bytes` UTF-8 bytes. Every command with `length > 0` satisfies
      `text_offset + length <= text_pool_bytes`.
-   - **Material section (v3 only):**
+   - **Material section (v3 and v4):**
      - `uint32_t material_section_bytes` — exact byte length of the remaining material section
-       (`12 + material_count * material_record_bytes + placement_count * 84 + (has_studio ? 232 : 0)`).
+       (`12 + material_count * material_record_bytes + placement_count * placement_record_bytes + (has_studio ? 232 : 0)`).
      - `uint32_t material_count` (`0..65536`), `uint32_t placement_count` (`0..65536`),
        `uint32_t has_studio` (`0` or `1`).
      - `material_count` fixed little-endian `umber_material` records (`196` or `200` bytes as
@@ -83,9 +87,11 @@ Four data sections follow in order, ending at exact EOF:
        `rim_light_tail`, `studio_gain`, `elevation`, `bulge`, `fallback_colour[4]`,
        `uint32_t flags`, followed by `float rim_softness` (`0..4096`) when
        `material_record_bytes == 200` (defaulting to `0` when reading `196`-byte records).
-     - `placement_count` fixed 84-byte little-endian `umber_material_placement` records
-       (`material`, `backdrop`, `fallbacks`, `flags`, `opacity`, `fold`, `waist`, `span`,
-       `tint[4]`, `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_angle`).
+     - `placement_count` fixed little-endian `umber_material_placement` records (`84` bytes in v3,
+       `88` bytes in v4): `material`, `backdrop`, `fallbacks`, `flags`, `opacity`, `fold`, `waist`,
+       `span`, `tint[4]`, `rim_light_colour[4]`, `rim_light_colour2[4]`, `rim_light_angle`,
+       followed by `uint32_t reflect_sources` in v4 (defaulting to `0` in v3).
+       `backdrop == UMBER_BACKDROP_SCREEN` is valid in v4 captures and rejected in v3 captures.
      - Optional fixed 232-byte little-endian `umber_studio` record when `has_studio == 1`
        (`light_count`, four 44-byte `umber_material_light` records, `ambient_zenith[3]`,
        `ambient_horizon[3]`, `ambient_nadir[3]`, `shadow_dir[2]`, `shadow_blur_scale`,
@@ -168,11 +174,12 @@ if (umber_capture_read("frame.umbf", &loaded, why, sizeof why)) {
      `placement.fallbacks` commands (without recursively expanding fallback spans of nested commands
      dropped only because they lie inside an outer dropped span) so fallback fills or fallback turns
      do not substitute for or outlive the ablated surface.
-   - Keeping a `UMBER_LENS` or `UMBER_MATERIAL` remaps `backdrop` and `fallbacks` to the surviving
-     command indices and allocates an independent lens or placement entry per kept command while
-     preserving `frame->materials` and `frame->studio`. When filtering removes every command inside
-     a kept transmissive `UMBER_MATERIAL`'s non-empty fallback span, an inert zero-area fallback
-     sentinel command sharing the parent `UMBER_MATERIAL`'s element tag is emitted (`fallbacks = 1`)
+   - Keeping a `UMBER_LENS` or `UMBER_MATERIAL` remaps indexed `backdrop` values and `fallbacks` to
+     the surviving command indices (leaving `UMBER_BACKDROP_SCREEN` untouched) and allocates an
+     independent lens or placement entry per kept command while preserving `frame->materials` and
+     `frame->studio`. When filtering removes every command inside a kept transmissive
+     `UMBER_MATERIAL`'s non-empty fallback span, an inert zero-area unreflected fallback sentinel
+     command sharing the parent `UMBER_MATERIAL`'s element tag and plane is emitted (`fallbacks = 1`)
      so scoped-fallback semantics are preserved without activating intrinsic `fallback_colour` or
      consuming an extra element recording slot; synthetic sentinels are excluded from reported
      baseline and per-element command counts.

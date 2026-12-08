@@ -1053,6 +1053,37 @@ def main() -> int:
         assert docmp["runs"][0]["optimizer_disable"] == 0 and docmp["runs"][0]["optimizer_pixels_verified"] is False
         assert [r["optimizer_disable"] for r in docmp["runs"][1:]] == [1, 2, 4, 8]
         assert all(r["optimizer_pixels_verified"] is True for r in docmp["runs"][1:])
+
+        # UMBF v4 screen-space reflection capture: standalone CLI run + vk13/vk11 compare.
+        v4_cap = autopsy_dir / "v4_screen_space.umbf"
+        assert v4_cap.is_file(), f"missing UMBF v4 fixture {v4_cap}"
+        v4_run_json = autopsy_dir / "v4-run.json"
+        res_v4 = subprocess.run([
+            str(cli), "run", "--cpu", "--cpu-lenses", "--validation",
+            "--rounds", "2", "--warmup", "0", "--no-elements",
+            "--json", str(v4_run_json), str(v4_cap),
+        ], env=vk_env, capture_output=True, text=True, timeout=30)
+        assert res_v4.returncode == 0, f"v4 CLI run failed: {res_v4.stderr}"
+        assert not re.search(r"umber: validation (?:error|warning):", res_v4.stderr), res_v4.stderr
+        dv4 = json.loads(v4_run_json.read_text())
+        assert dv4["format"] == "umber-autopsy/2" and dv4["gpu_available"] is True
+        v4_counts = dv4["full"]["counts"]
+        assert v4_counts["lenses"] == 3 and v4_counts["lens_fallbacks"] == 0 and v4_counts["pass_breaks"] == 0
+
+        v4_cmp_json = autopsy_dir / "v4-compare.json"
+        res_v4_cmp = subprocess.run([
+            str(cli), "compare", "--cpu", "--cpu-lenses", "--validation",
+            "--profiles", "vk13,vk11", "--rounds", "2", "--warmup", "0",
+            "--no-elements", "--no-primitives",
+            "--json", str(v4_cmp_json), str(v4_cap),
+        ], env=vk_env, capture_output=True, text=True, timeout=60)
+        assert res_v4_cmp.returncode == 0, f"v4 CLI compare failed: {res_v4_cmp.stderr}"
+        assert not re.search(r"umber: validation (?:error|warning):", res_v4_cmp.stderr), res_v4_cmp.stderr
+        dv4_cmp = json.loads(v4_cmp_json.read_text())
+        assert dv4_cmp["format"] == "umber-autopsy-compare/2" and len(dv4_cmp["runs"]) == 2
+        for r in dv4_cmp["runs"]:
+            rc = r["full"]["counts"]
+            assert rc["lenses"] == 3 and rc["lens_fallbacks"] == 0 and rc["pass_breaks"] == 0, r["profile"]
         print("umber-autopsy CLI OK")
 
     print("ALL TESTS OK")
