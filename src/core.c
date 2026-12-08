@@ -3724,11 +3724,23 @@ static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const c
     float clear_c[4];
     straight(eff_rgba, clear_c);
     uint32_t prev_start = cf->defer && s_begin == 0 ? 1u : s_begin;
+    uint32_t scan_end = prev_start;
+    for (uint32_t i = s_end; i > prev_start; i--) {
+        const umber_instance *in = &g->instances[i - 1u];
+        if (in->meta[0] == UMBER_I_FILL && in->c0[0] == clear_c[0] && in->c0[1] == clear_c[1] &&
+            in->c0[2] == clear_c[2] && in->c0[3] == clear_c[3]) {
+            scan_end = i;
+            break;
+        }
+    }
+    if (scan_end == prev_start) {
+        return true;
+    }
     uint32_t surv[CLEAR_SURV_LIMIT];
     uint32_t surv_count = 0;
     float surv_bbox[4] = {0};
     bool surv_unbounded = false;
-    for (uint32_t i = prev_start; i < s_end; i++) {
+    for (uint32_t i = prev_start; i < scan_end; i++) {
         const umber_instance *in = &g->instances[i];
         bool candidate = g->inst_kinds[i] != UMBER_STAT_PUNCH && in->meta[0] == UMBER_I_FILL &&
                          (in->meta[3] & UMBER_TURNED) == 0 && finite_safe_box(in) && in->c0[0] == clear_c[0] &&
@@ -3789,19 +3801,23 @@ static uint32_t build_batch_nodes(const umber *g, bool split, uint32_t start, ui
     uint32_t count = 0;
     uint32_t switches = 0;
     uint32_t i = start;
+    umber_pipeline cur_p = i < end ? pipe_of_stat(split, g->opt_kinds[i], &g->opt_instances[i]) : UMBER_PIPE_FLAT;
     while (i < end && count < BATCH_NODES) {
         const umber_instance *in = &g->opt_instances[i];
-        umber_pipeline p = pipe_of_stat(split, g->opt_kinds[i], in);
+        umber_pipeline p = cur_p;
         batch_node nd = {.first = i, .count = 1, .pipe = p};
         memcpy(nd.bbox, in->quad, sizeof nd.bbox);
         uint32_t j = i + 1;
         while (j < end) {
             const umber_instance *nxt = &g->opt_instances[j];
-            if (pipe_of_stat(split, g->opt_kinds[j], nxt) != p) {
+            umber_pipeline nxt_p = pipe_of_stat(split, g->opt_kinds[j], nxt);
+            if (nxt_p != p) {
+                cur_p = nxt_p;
                 break;
             }
             bool merge = (in->meta[0] == UMBER_I_GLYPH && nxt->meta[0] == UMBER_I_GLYPH) || same_shadow_group(in, nxt);
             if (!merge) {
+                cur_p = nxt_p;
                 break;
             }
             nd.bbox[0] = fminf(nd.bbox[0], nxt->quad[0]);
@@ -3990,7 +4006,7 @@ static uint32_t schedule_batch_nodes(const batch_node *nodes, uint32_t n, uint32
     return moved;
 }
 
-static bool batch_chunk(umber *g, const batch_node *nodes, uint32_t n, uint32_t chunk_first, uint32_t chunk_end) {
+static bool batch_chunk(umber *g, const batch_node *nodes, uint32_t n) {
     uint16_t blockers[BATCH_NODES] = {0};
     uint64_t edges[BATCH_NODES][BATCH_WORDS];
     uint16_t order[BATCH_NODES];
@@ -3999,19 +4015,29 @@ static bool batch_chunk(umber *g, const batch_node *nodes, uint32_t n, uint32_t 
     if (schedule_batch_nodes(nodes, n, words, edges, blockers, any_edge, order) == 0u) {
         return true;
     }
-    uint32_t total = chunk_end - chunk_first;
+    uint32_t first_diff = 0u;
+    while (first_diff < n && order[first_diff] == first_diff) {
+        first_diff++;
+    }
+    uint32_t last_diff = n;
+    while (last_diff > first_diff && order[last_diff - 1u] == last_diff - 1u) {
+        last_diff--;
+    }
+    uint32_t copy_first = nodes[first_diff].first;
+    uint32_t copy_end = nodes[last_diff - 1u].first + nodes[last_diff - 1u].count;
+    uint32_t total = copy_end - copy_first;
     if (!ensure_batch_tmp(g, total)) {
         return false;
     }
     uint32_t out = 0;
-    for (uint32_t step = 0; step < n; step++) {
+    for (uint32_t step = first_diff; step < last_diff; step++) {
         const batch_node *nd = &nodes[order[step]];
         memcpy(g->batch_tmp + out, g->opt_instances + nd->first, nd->count * sizeof *g->batch_tmp);
         memcpy(g->batch_kinds + out, g->opt_kinds + nd->first, nd->count * sizeof *g->batch_kinds);
         out += nd->count;
     }
-    memcpy(g->opt_instances + chunk_first, g->batch_tmp, total * sizeof *g->batch_tmp);
-    memcpy(g->opt_kinds + chunk_first, g->batch_kinds, total * sizeof *g->batch_kinds);
+    memcpy(g->opt_instances + copy_first, g->batch_tmp, total * sizeof *g->batch_tmp);
+    memcpy(g->opt_kinds + copy_first, g->batch_kinds, total * sizeof *g->batch_kinds);
     return true;
 }
 
@@ -4020,11 +4046,13 @@ static bool batch_stretch_instances(umber *g, bool split, uint32_t start, uint32
         return true;
     }
     uint32_t switches = 0;
+    uint32_t last_sw = start;
     umber_pipeline prev = pipe_of_stat(split, g->opt_kinds[start], &g->opt_instances[start]);
     for (uint32_t i = start + 1; i < end; i++) {
         umber_pipeline next = pipe_of_stat(split, g->opt_kinds[i], &g->opt_instances[i]);
         if (next != prev) {
             switches++;
+            last_sw = i;
             prev = next;
         }
     }
@@ -4033,11 +4061,11 @@ static bool batch_stretch_instances(umber *g, bool split, uint32_t start, uint32
     }
     batch_node nodes[BATCH_NODES];
     uint32_t pos = start;
-    while (pos < end) {
+    while (pos < last_sw) {
         uint32_t chunk_switches = 0;
         uint32_t n = build_batch_nodes(g, split, pos, end, nodes, &chunk_switches);
         uint32_t chunk_end = nodes[n - 1].first + nodes[n - 1].count;
-        if (n >= 3 && chunk_switches >= 2 && !batch_chunk(g, nodes, n, pos, chunk_end)) {
+        if (n >= 3 && chunk_switches >= 2 && !batch_chunk(g, nodes, n)) {
             return false;
         }
         pos = chunk_end;
