@@ -57,5 +57,8 @@ typedef struct umber_text_stats {
 void umber_text_take(umber_text *t, umber_record *record);
 void umber_text_take_measuring(umber_text *t, umber_record *record);
 void umber_text_stats_get(const umber_text *t, umber_text_stats *out);
+uint64_t umber_text_run_epoch(const umber_text *t);
+bool umber_text_frame_cache_info(const umber_text *t, uint16_t *tile_mask, uint32_t *atlas_hits, uint32_t *run_hits);
+void umber_text_reuse_frame(umber_text *t, uint16_t tile_mask, uint32_t atlas_hits, uint32_t run_hits);
 
 #endif

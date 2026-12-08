@@ -2543,3 +2543,43 @@ void umber_text_stats_get(const umber_text *t, umber_text_stats *out) {
     }
     *out = t->stats;
 }
+
+uint64_t umber_text_run_epoch(const umber_text *t) {
+    return t->stats.run_nursery_resets + t->stats.run_hot_rotations;
+}
+
+bool umber_text_frame_cache_info(const umber_text *t, uint16_t *tile_mask, uint32_t *atlas_hits, uint32_t *run_hits) {
+    _Static_assert(TILE_COUNT <= 16, "tile_mask must fit every atlas tile");
+    if (t->evictions != 0 || t->error[0] != '\0') {
+        return false;
+    }
+    uint16_t mask = 0;
+    for (int i = 0; i < TILE_COUNT; i++) {
+        if (t->tiles[i].frame == t->frame) {
+            mask |= (uint16_t)(1u << i);
+        }
+    }
+    *tile_mask = mask;
+    *atlas_hits = t->hits + t->misses;
+    *run_hits = t->run_hits + t->shaped;
+    return true;
+}
+
+void umber_text_reuse_frame(umber_text *t, uint16_t tile_mask, uint32_t atlas_hits, uint32_t run_hits) {
+    t->frame++;
+    for (int i = 0; i < TILE_COUNT; i++) {
+        if ((tile_mask & (uint16_t)(1u << i)) != 0) {
+            t->tiles[i].used = ++t->clock;
+            t->tiles[i].frame = t->frame;
+        }
+    }
+    t->hits = atlas_hits;
+    t->run_hits = run_hits;
+    t->misses = 0;
+    t->evictions = 0;
+    t->shaped = 0;
+    t->shaped_glyphs = 0;
+    t->placing_frame = false;
+    t->frame_full = false;
+    t->retry_tile = 0;
+}

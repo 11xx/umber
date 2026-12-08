@@ -140,6 +140,72 @@ typedef struct cmd_meta {
     int8_t lens_idx;
 } cmd_meta;
 
+_Static_assert(offsetof(umber_command, text) == 72, "umber_command prefix must be 72 padding-free bytes");
+_Static_assert(sizeof(umber_lens) == 68, "umber_lens must have no padding");
+_Static_assert(sizeof(umber_material_light) == 44, "umber_material_light must have no padding");
+_Static_assert(sizeof(umber_studio) == 232, "umber_studio must have no padding");
+_Static_assert(sizeof(umber_material) == 200 && offsetof(umber_material, flags) == 196,
+               "umber_material must have no padding");
+_Static_assert(sizeof(umber_material_placement) == 88, "umber_material_placement must have no padding");
+
+typedef struct clear_fold {
+    uint32_t orig_clear_rgba;
+    uint32_t clear_rgba;
+    uint32_t folded_cmd;
+    bool folded_eager;
+    bool defer;
+    uint32_t deferred_rgba;
+    float cover[2];
+    umber_element_cost *ec;
+    uint64_t other_fill_pixels;
+    uint64_t other_fill_vp_pixels;
+    uint64_t other_ec_pixels;
+} clear_fold;
+
+typedef struct plan_cache {
+    bool valid;
+    uint64_t h0;
+    uint64_t h1;
+    uint32_t cmd_count;
+    uint32_t clip_count;
+    uint32_t lens_count;
+    uint32_t mat_count;
+    uint32_t pl_count;
+    uint32_t clear_rgba;
+    bool has_studio;
+    uint64_t atlas_gen;
+    uint64_t run_epoch;
+    uint64_t images_gen;
+    umber_glass glass;
+    uint32_t faults;
+    uint32_t opt_disable;
+    uint32_t max_w;
+    uint32_t max_h;
+    int tw;
+    int th;
+    bool split;
+    bool no_lenses;
+    bool no_blur;
+    bool compact_batch;
+    bool dynamic_extent;
+    bool background;
+    clear_fold cf;
+    uint32_t own_instances;
+    uint32_t instances;
+    uint32_t backdrop_passes;
+    uint32_t backdrop_instances;
+    uint32_t lenses;
+    uint32_t lens_fallbacks;
+    uint32_t texts_past_box;
+    uint32_t glyphs_drawn;
+    uint32_t instances_before_opt;
+    uint32_t instances_after_opt;
+    uint16_t tile_mask;
+    uint32_t atlas_hits;
+    uint32_t run_hits;
+    uint64_t plan_generation;
+} plan_cache;
+
 struct umber {
     uint64_t id;
     umber_backend *backend;
@@ -182,7 +248,10 @@ struct umber {
     bool images[UMBER_IMAGES + 1];
     bool image_opaque[UMBER_IMAGES + 1];
     uint64_t image_bytes; /* uploaded since the last visible frame */
+    uint64_t images_generation;
     uint64_t atlas_generation;
+    uint64_t plan_gen_seq;
+    plan_cache plan_cache;
     umber_glass glass;
     uint32_t recording;
     uint32_t faults;
@@ -248,6 +317,7 @@ int umber_faces(umber *g, const umber_face *faces, int face_count) {
     }
     umber_text_close(g->text);
     g->text = t;
+    g->plan_cache.valid = false;
     g->atlas_generation = umber_text_atlas_generation(t);
     if (g->backend != NULL) {
         g->backend->atlas_generation++;
@@ -448,6 +518,7 @@ int umber_rect_contains_pixel(umber_rect rect, float px, float py) {
 void umber_glass_mode(umber *g, umber_glass mode) {
     if (mode == UMBER_GLASS_FULL || mode == UMBER_GLASS_REDUCED || mode == UMBER_GLASS_FALLBACK) {
         g->glass = mode;
+        g->plan_cache.valid = false;
     }
 }
 
@@ -458,11 +529,13 @@ void umber_recording(umber *g, uint32_t what) {
 
 void umber_faults(umber *g, uint32_t faults) {
     g->faults = faults & (UMBER_FAULT_UNDITHERED | UMBER_FAULT_COARSE | UMBER_FAULT_ALIASED | UMBER_FAULT_UNBLURRED);
+    g->plan_cache.valid = false;
 }
 
 void umber_optimizer(umber *g, uint32_t disable_mask) {
     if (g != NULL) {
         g->opt_disable = disable_mask & UMBER_OPT_ALL_DISABLE;
+        g->plan_cache.valid = false;
     }
 }
 
@@ -585,6 +658,8 @@ int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
         snprintf(g->error, sizeof g->error, "image %u: %s", ref, g->backend->ops->error(g->backend));
         g->images[ref] = false; /* a failed replacement leaves the slot empty */
         g->image_opaque[ref] = false;
+        g->images_generation++;
+        g->plan_cache.valid = false;
         return 0;
     }
     bool opaque = true;
@@ -597,6 +672,8 @@ int umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
     g->images[ref] = true;
     g->image_opaque[ref] = opaque;
     g->image_bytes += (uint64_t)rgba_bytes;
+    g->images_generation++;
+    g->plan_cache.valid = false;
     return 1;
 }
 
@@ -611,6 +688,8 @@ void umber_image_drop(umber *g, uint32_t ref) {
     g->backend->ops->drop_image(g->backend, ref);
     g->images[ref] = false;
     g->image_opaque[ref] = false;
+    g->images_generation++;
+    g->plan_cache.valid = false;
 }
 
 static bool text_size(float size) {
@@ -1070,20 +1149,6 @@ static uint64_t instance_viewport_pixels(const umber_instance *i, int vp_w, int 
     uint64_t h = span_clamped_u64(i->quad[1], i->quad[3], vp_h);
     return w > 0 && h > UINT64_MAX / w ? UINT64_MAX : w * h;
 }
-
-typedef struct clear_fold {
-    uint32_t orig_clear_rgba;
-    uint32_t clear_rgba;
-    uint32_t folded_cmd;
-    bool folded_eager;
-    bool defer;
-    uint32_t deferred_rgba;
-    float cover[2];
-    umber_element_cost *ec;
-    uint64_t other_fill_pixels;
-    uint64_t other_fill_vp_pixels;
-    uint64_t other_ec_pixels;
-} clear_fold;
 
 static const double DOME_SLOPE_K = 1.53960071783900203869; /* 8 / (3 * sqrt(3)) */
 
@@ -4901,14 +4966,22 @@ static intake_status intake(umber *g, const umber_frame *frame, umber_record *r,
 
 static int intake_whole(umber *g, const umber_frame *frame, umber_record *r, overflow_set *ov, frame_overlay *over,
                         bool reset_text_counters, bool split, int tw, int th, bool preparing, bool defer_fold,
-                        clear_fold *cf, uint32_t *own_instances_out, intake_diag *diag) {
+                        clear_fold *cf, uint32_t *own_instances_out, intake_diag *diag, bool *retried_out) {
     g->frame_placement_ns = 0;
     umber_text_begin(g->text, reset_text_counters);
     intake_status taken;
-    do {
+    bool retried = false;
+    for (;;) {
         taken = intake(g, frame, r, ov, over, split, tw, th, preparing, defer_fold, cf, own_instances_out, diag);
-    } while (taken == INTAKE_FAILED && umber_text_retry(g->text));
+        if (taken != INTAKE_FAILED || !umber_text_retry(g->text)) {
+            break;
+        }
+        retried = true;
+    }
     umber_text_end(g->text);
+    if (retried_out != NULL) {
+        *retried_out = retried;
+    }
     if (diag != NULL) {
         diag->placement_ns += g->frame_placement_ns;
     }
@@ -4979,6 +5052,115 @@ static void omit_folded_fill(umber_record *r, const clear_fold *cf) {
     }
 }
 
+typedef struct fp_acc {
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+    uint64_t d;
+} fp_acc;
+
+static inline uint64_t fp_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static inline void fp_init(fp_acc *s) {
+    s->a = UINT64_C(0x243f6a8885a308d3);
+    s->b = UINT64_C(0x13198a2e03707344);
+    s->c = UINT64_C(0xa4093822299f31d0);
+    s->d = UINT64_C(0x082efa98ec4e6c89);
+}
+
+static inline void fp_u64x4(fp_acc *s, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {
+    uint64_t a = (s->a ^ w0) * UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t b = (s->b ^ w1) * UINT64_C(0xbf58476d1ce4e5b9);
+    uint64_t c = (s->c ^ w2) * UINT64_C(0x94d049bb133111eb);
+    uint64_t d = (s->d ^ w3) * UINT64_C(0xa0761d6478bd642f);
+    s->a = (a << 27) | (a >> 37);
+    s->b = (b << 31) | (b >> 33);
+    s->c = (c << 29) | (c >> 35);
+    s->d = (d << 33) | (d >> 31);
+}
+
+static void fp_bytes(fp_acc *s, const void *data, size_t bytes) {
+    const uint8_t *p = data;
+    s->a ^= (uint64_t)bytes;
+    size_t i = 0;
+    for (; i + 32 <= bytes; i += 32) {
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        memcpy(&w0, p + i, 8);
+        memcpy(&w1, p + i + 8, 8);
+        memcpy(&w2, p + i + 16, 8);
+        memcpy(&w3, p + i + 24, 8);
+        fp_u64x4(s, w0, w1, w2, w3);
+    }
+    if (i < bytes) {
+        uint8_t tail[32] = {0};
+        memcpy(tail, p + i, bytes - i);
+        uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        memcpy(&w0, tail, 8);
+        memcpy(&w1, tail + 8, 8);
+        memcpy(&w2, tail + 16, 8);
+        memcpy(&w3, tail + 24, 8);
+        fp_u64x4(s, w0, w1, w2, w3);
+    }
+}
+
+static bool fingerprint_frame_inputs(const umber_frame *frame, uint64_t *h0_out, uint64_t *h1_out) {
+    if (frame->count > 0 && frame->commands == NULL) {
+        return false;
+    }
+    uint32_t clip_n = frame->clips != NULL ? frame->clip_count : 0u;
+    uint32_t lens_n = frame->lenses != NULL ? frame->lens_count : 0u;
+    uint32_t mat_n = frame->materials != NULL ? frame->material_count : 0u;
+    uint32_t pl_n = frame->placements != NULL ? frame->placement_count : 0u;
+    fp_acc s;
+    fp_init(&s);
+    fp_u64x4(&s, ((uint64_t)frame->count << 32) | clip_n, ((uint64_t)lens_n << 32) | mat_n,
+             ((uint64_t)pl_n << 32) | frame->clear, frame->studio != NULL ? 1u : 0u);
+    if (clip_n > 0) {
+        fp_bytes(&s, frame->clips, (size_t)clip_n * 4u * sizeof *frame->clips);
+    }
+    if (lens_n > 0) {
+        fp_bytes(&s, frame->lenses, (size_t)lens_n * sizeof *frame->lenses);
+    }
+    if (mat_n > 0) {
+        fp_bytes(&s, frame->materials, (size_t)mat_n * sizeof *frame->materials);
+    }
+    if (pl_n > 0) {
+        fp_bytes(&s, frame->placements, (size_t)pl_n * sizeof *frame->placements);
+    }
+    if (frame->studio != NULL) {
+        fp_bytes(&s, frame->studio, sizeof *frame->studio);
+    }
+    for (uint32_t i = 0; i < frame->count; i++) {
+        const umber_command *c = &frame->commands[i];
+        const uint8_t *b = (const uint8_t *)c;
+        uint64_t w[9];
+        memcpy(w, b, 72);
+        uint64_t tail = (uint64_t)c->plane | ((uint64_t)c->reflect << 16) |
+                        ((c->kind == UMBER_TEXT && c->text != NULL) ? (UINT64_C(1) << 24) : 0u);
+        fp_u64x4(&s, w[0], w[1], w[2], w[3]);
+        fp_u64x4(&s, w[4], w[5], w[6], w[7]);
+        fp_u64x4(&s, w[8], tail, (uint64_t)i, 0u);
+        if (c->kind == UMBER_TEXT && c->text != NULL && c->length > 0) {
+            fp_bytes(&s, c->text, c->length);
+        }
+    }
+    *h0_out = fp_mix64(s.a ^ (s.b >> 17) ^ (s.c << 13));
+    *h1_out = fp_mix64(s.b ^ (s.a >> 23) ^ (s.d << 11) ^ UINT64_C(0xa0761d6478bd642f));
+    return true;
+}
+
+static uint64_t next_plan_generation(umber *g) {
+    g->plan_gen_seq++;
+    uint64_t gen = ((g->id & UINT64_C(0xFFFFF)) << 44) | (g->plan_gen_seq & ((UINT64_C(1) << 44) - 1u));
+    return gen != 0 ? gen : 1u;
+}
+
 typedef struct live_plan_state {
     umber *g;
     umber_target *target;
@@ -4995,26 +5177,149 @@ typedef struct live_plan_state {
     intake_diag diag;
     uint64_t atlas_dirty_texels;
     bool replan_failed;
+    bool cache_candidate;
+    plan_cache cand;
 } live_plan_state;
 
 static bool replan_live_plan(void *data, umber_plan *out);
 
+static bool plan_cache_matches(const plan_cache *pc, const umber *g, const umber_frame *frame, uint64_t h0, uint64_t h1,
+                               uint64_t atlas_gen, uint64_t run_epoch, int tw, int th, bool no_lenses, bool no_blur,
+                               bool split, bool compact_batch, uint32_t max_w, uint32_t max_h, bool dynamic_extent,
+                               bool background) {
+    uint32_t clip_n = frame->clips != NULL ? frame->clip_count : 0u;
+    uint32_t lens_n = frame->lenses != NULL ? frame->lens_count : 0u;
+    uint32_t mat_n = frame->materials != NULL ? frame->material_count : 0u;
+    uint32_t pl_n = frame->placements != NULL ? frame->placement_count : 0u;
+    return pc->valid && pc->h0 == h0 && pc->h1 == h1 && pc->cmd_count == frame->count && pc->clip_count == clip_n &&
+           pc->lens_count == lens_n && pc->mat_count == mat_n && pc->pl_count == pl_n &&
+           pc->clear_rgba == frame->clear && pc->has_studio == (frame->studio != NULL) && pc->atlas_gen == atlas_gen &&
+           pc->run_epoch == run_epoch && pc->images_gen == g->images_generation && pc->glass == g->glass &&
+           pc->faults == g->faults && pc->opt_disable == g->opt_disable && pc->max_w == max_w && pc->max_h == max_h &&
+           pc->tw == tw && pc->th == th && pc->split == split && pc->no_lenses == no_lenses && pc->no_blur == no_blur &&
+           pc->compact_batch == compact_batch && pc->dynamic_extent == dynamic_extent && pc->background == background;
+}
+
+static void apply_plan_cache_hit(live_plan_state *st, bool no_lenses, bool no_blur, bool split, uint32_t max_w,
+                                 uint32_t max_h, uint64_t t0, umber_plan *out) {
+    umber *g = st->g;
+    const plan_cache *pc = &g->plan_cache;
+    overflow_reset(&g->overflow_staging);
+    st->cf = pc->cf;
+    st->cf.ec = NULL;
+    st->own_instances = pc->own_instances;
+    st->r->instances = pc->instances;
+    st->r->backdrop_passes = pc->backdrop_passes;
+    st->r->backdrop_instances = pc->backdrop_instances;
+    st->r->lenses = pc->lenses;
+    st->r->lens_fallbacks = pc->lens_fallbacks;
+    st->r->texts_past_box = pc->texts_past_box;
+    st->r->glyphs_drawn = pc->glyphs_drawn;
+    st->diag.instances_before_optimization = pc->instances_before_opt;
+    st->diag.instances_after_optimization = pc->instances_after_opt;
+    if (!pc->background) {
+        umber_text_reuse_frame(g->text, pc->tile_mask, pc->atlas_hits, pc->run_hits);
+    }
+    *out = frame_plan(g, &st->cf, st->r, pc->background, no_lenses, no_blur, split, max_w, max_h);
+    out->plan_generation = pc->plan_generation;
+    out->replan = replan_live_plan;
+    out->replan_data = st;
+    st->atlas_dirty_texels = 0;
+    st->r->cpu_ns[UMBER_SPAN_INTAKE] += now_ns() - t0;
+}
+
+static void capture_plan_cache_candidate(live_plan_state *st, uint64_t h0, uint64_t h1, uint64_t atlas_gen,
+                                         uint64_t run_epoch, uint64_t plan_gen, bool no_lenses, bool no_blur,
+                                         bool split, uint32_t max_w, uint32_t max_h, bool background) {
+    const umber *g = st->g;
+    const umber_frame *f = st->frame;
+    clear_fold cf = st->cf;
+    cf.ec = NULL;
+    st->cand = (plan_cache){
+        .h0 = h0,
+        .h1 = h1,
+        .cmd_count = f->count,
+        .clip_count = f->clips != NULL ? f->clip_count : 0u,
+        .lens_count = f->lenses != NULL ? f->lens_count : 0u,
+        .mat_count = f->materials != NULL ? f->material_count : 0u,
+        .pl_count = f->placements != NULL ? f->placement_count : 0u,
+        .clear_rgba = f->clear,
+        .has_studio = f->studio != NULL,
+        .atlas_gen = atlas_gen,
+        .run_epoch = run_epoch,
+        .images_gen = g->images_generation,
+        .glass = g->glass,
+        .faults = g->faults,
+        .opt_disable = g->opt_disable,
+        .max_w = max_w,
+        .max_h = max_h,
+        .tw = st->tw,
+        .th = st->th,
+        .split = split,
+        .no_lenses = no_lenses,
+        .no_blur = no_blur,
+        .compact_batch = g->backend->compact_batch,
+        .dynamic_extent = st->target->dynamic_extent,
+        .background = background,
+        .cf = cf,
+        .own_instances = st->own_instances,
+        .instances = st->r->instances,
+        .backdrop_passes = st->r->backdrop_passes,
+        .backdrop_instances = st->r->backdrop_instances,
+        .lenses = st->r->lenses,
+        .lens_fallbacks = st->r->lens_fallbacks,
+        .texts_past_box = st->r->texts_past_box,
+        .glyphs_drawn = st->r->glyphs_drawn,
+        .instances_before_opt = st->diag.instances_before_optimization,
+        .instances_after_opt = st->diag.instances_after_optimization,
+        .plan_generation = plan_gen,
+    };
+    st->cache_candidate = true;
+}
+
+static void commit_plan_cache(umber *g, const live_plan_state *st) {
+    plan_cache pc = st->cand;
+    if (!pc.background) {
+        if (!umber_text_frame_cache_info(g->text, &pc.tile_mask, &pc.atlas_hits, &pc.run_hits)) {
+            return;
+        }
+        if (umber_text_atlas_generation(g->text) != pc.atlas_gen || umber_text_run_epoch(g->text) != pc.run_epoch) {
+            return;
+        }
+    }
+    pc.valid = true;
+    g->plan_cache = pc;
+}
+
 static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan *out) {
     umber *g = st->g;
-    bool no_lenses = g->backend->no_lenses;
-    bool no_blur = g->backend->no_blur;
-    bool split = g->backend->split_pipelines;
-    uint32_t max_w = g->backend->max_render_width;
-    uint32_t max_h = g->backend->max_render_height;
+    bool no_lenses = g->backend->no_lenses, no_blur = g->backend->no_blur, split = g->backend->split_pipelines;
+    bool background = st->target->background != 0;
+    uint32_t max_w = g->backend->max_render_width, max_h = g->backend->max_render_height;
     uint64_t t0 = now_ns();
-    overflow_set *ov = st->preparing ? NULL : &g->overflow_staging;
     st->cf = (clear_fold){0};
     st->own_instances = 0;
-    st->tallied_vp_w = 0;
-    st->tallied_vp_h = 0;
+    st->tallied_vp_w = st->tallied_vp_h = 0;
+    st->cache_candidate = false;
+    bool can_reuse = first_attempt && !st->preparing && st->over == NULL &&
+                     (st->r->recorded & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_LENSES | UMBER_RECORD_KINDS |
+                                         UMBER_RECORD_VIEWPORT_AREA | UMBER_RECORD_DIAGNOSTICS)) == 0;
+    uint64_t h0 = 0, h1 = 0;
+    uint64_t atlas_gen = umber_text_atlas_generation(g->text);
+    uint64_t run_epoch = umber_text_run_epoch(g->text);
+    bool fp_ok = can_reuse && fingerprint_frame_inputs(st->frame, &h0, &h1);
+    if (fp_ok && plan_cache_matches(&g->plan_cache, g, st->frame, h0, h1, atlas_gen, run_epoch, st->tw, st->th,
+                                    no_lenses, no_blur, split, g->backend->compact_batch, max_w, max_h,
+                                    st->target->dynamic_extent, background)) {
+        apply_plan_cache_hit(st, no_lenses, no_blur, split, max_w, max_h, t0, out);
+        return true;
+    }
+    g->plan_cache.valid = false;
+    overflow_set *ov = st->preparing ? NULL : &g->overflow_staging;
     intake_diag pass_diag = {0};
+    bool retried = false;
     if (!intake_whole(g, st->frame, st->r, ov, st->over, first_attempt, split, st->tw, st->th, st->preparing,
-                      st->target->dynamic_extent, &st->cf, &st->own_instances, &pass_diag)) {
+                      st->target->dynamic_extent, &st->cf, &st->own_instances, &pass_diag, &retried)) {
         return false;
     }
     if (!st->preparing && (st->r->recorded & UMBER_RECORD_VIEWPORT_AREA) != 0 && st->tw > 0 && st->th > 0) {
@@ -5022,7 +5327,8 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
         st->tallied_vp_h = st->th;
     }
     uint64_t t1 = now_ns();
-    *out = frame_plan(g, &st->cf, st->r, st->target->background != 0, no_lenses, no_blur, split, max_w, max_h);
+    *out = frame_plan(g, &st->cf, st->r, background, no_lenses, no_blur, split, max_w, max_h);
+    out->plan_generation = next_plan_generation(g);
     out->replan = replan_live_plan;
     out->replan_data = st;
     uint64_t t2 = now_ns();
@@ -5051,6 +5357,10 @@ static bool build_live_plan(live_plan_state *st, bool first_attempt, umber_plan 
         }
     }
     st->atlas_dirty_texels = dirty_texels;
+    if (fp_ok && !retried && umber_text_run_epoch(g->text) == run_epoch) {
+        capture_plan_cache_candidate(st, h0, h1, umber_text_atlas_generation(g->text), run_epoch, out->plan_generation,
+                                     no_lenses, no_blur, split, max_w, max_h, background);
+    }
     if (st->over != NULL && first_attempt) {
         st->over->waited_ns = overlay_before_frame(g, st->target, &st->over->polled_ns);
     }
@@ -5142,6 +5452,9 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
             return 0;
         }
         if (drawn != UMBER_FRAME_REPLAN) {
+            if (umber_frame_submitted(drawn) && st.cache_candidate) {
+                commit_plan_cache(g, &st);
+            }
             bool folded = st.cf.defer && umber_frame_submitted(drawn) && target->folded_clear;
             if (folded) {
                 omit_folded_fill(r, &st.cf);
@@ -5274,6 +5587,7 @@ int umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_r
 }
 
 int umber_prepare(umber *g, const umber_frame *frame) {
+    g->plan_cache.valid = false;
     umber_record *scratch = calloc(1, sizeof *scratch);
     if (scratch == NULL) {
         snprintf(g->error, sizeof g->error, "preparing: no memory");
@@ -5281,7 +5595,7 @@ int umber_prepare(umber *g, const umber_frame *frame) {
     }
     if (g->backend == NULL || g->backend->ops->prepare == NULL) {
         clear_fold cf = {0};
-        int made = intake_whole(g, frame, scratch, NULL, NULL, true, false, 0, 0, true, false, &cf, NULL, NULL);
+        int made = intake_whole(g, frame, scratch, NULL, NULL, true, false, 0, 0, true, false, &cf, NULL, NULL, NULL);
         umber_text_take(g->text, scratch);
         g->instance_count = 0;
         g->op_count = 0;

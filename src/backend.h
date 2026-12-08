@@ -134,6 +134,7 @@ typedef struct umber_op {
 
 typedef struct umber_plan {
     uint64_t frame;
+    uint64_t plan_generation; /* non-zero monotonic id for live core plans; 0 for external/replay/prepare */
     uint32_t recording;
     bool no_lenses; /* capability used when planning a live frame */
     bool no_blur; /* blur capability used when planning a live frame */

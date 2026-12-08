@@ -9414,6 +9414,411 @@ static void test_screen_space_backdrops(void) {
     umber_backend_close(b);
 }
 
+static int count_named_pass(const umber_record *rec, const char *name) {
+    int n = 0;
+    for (uint32_t i = 0; i < rec->pass_count; i++) {
+        if (strcmp(rec->passes[i].name, name) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void draw_and_read(umber *g, umber_target *t, const umber_frame *fr, umber_record *rec, uint8_t *out,
+                          size_t bytes) {
+    umber_target_capture(t);
+    assert(umber_draw(g, t, fr, rec) == 1 && umber_finish(g, rec) == 1 && umber_target_read(t, out, bytes) == 1);
+}
+
+static void test_temporal_screen_and_partial(umber *g, umber_target *t, umber *ref_g, umber_target *ref_t,
+                                             umber_record *rec, umber_record *ref_rec, uint8_t *got, uint8_t *want) {
+    enum { W = 256, H = 128 };
+    const size_t bytes = (size_t)W * (size_t)H * 4;
+    uint8_t img_a[16 * 16 * 4], img_b[16 * 16 * 4];
+    for (size_t i = 0; i < 16 * 16; i++) {
+        img_a[4 * i + 0] = 220;
+        img_a[4 * i + 1] = 40;
+        img_a[4 * i + 2] = 60;
+        img_a[4 * i + 3] = 255;
+        img_b[4 * i + 0] = 30;
+        img_b[4 * i + 1] = 210;
+        img_b[4 * i + 2] = 240;
+        img_b[4 * i + 3] = 255;
+    }
+    assert(umber_image(g, 1, 16, 16, img_a) == 1 && umber_image(ref_g, 1, 16, 16, img_a) == 1);
+
+    umber_material glass = umber_default_material();
+    glass.transmission = 1.0f;
+    glass.frost = 6.0f;
+    glass.frost_space = UMBER_FROST_EXACT;
+    glass.refraction = -10.0f;
+    glass.rim_band = 10.0f;
+    glass.rim_scatter = 2.0f;
+    glass.tint[0] = 0.9f;
+    glass.tint[1] = 0.95f;
+    glass.tint[2] = 1.0f;
+    glass.tint[3] = 0.14f;
+    umber_material_placement pls[2] = {umber_default_placement(0), umber_default_placement(0)};
+    pls[0].backdrop = UMBER_BACKDROP_SCREEN;
+    pls[1].backdrop = UMBER_BACKDROP_SCREEN;
+    const char *txt_a = "Hello glass";
+    const char *txt_b = "Quartz Z9!";
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(18, 22, 30, 255), .plane = 0},
+        {.kind = UMBER_MATERIAL,
+         .element = 2,
+         .x = 12,
+         .y = 16,
+         .w = 96,
+         .h = 92,
+         .radii = {10, 10, 10, 10},
+         .ref = 0,
+         .plane = 1},
+        {.kind = UMBER_MATERIAL,
+         .element = 3,
+         .x = 148,
+         .y = 16,
+         .w = 96,
+         .h = 92,
+         .radii = {10, 10, 10, 10},
+         .ref = 1,
+         .plane = 1},
+        {.kind = UMBER_FILL,
+         .element = 4,
+         .x = 24,
+         .y = 28,
+         .w = 40,
+         .h = 40,
+         .colour = RGBA(240, 80, 30, 255),
+         .plane = 0},
+        {.kind = UMBER_IMAGE,
+         .element = 5,
+         .x = 64,
+         .y = 54,
+         .w = 32,
+         .h = 32,
+         .colour = UINT32_MAX,
+         .ref = 1,
+         .plane = 0},
+        {.kind = UMBER_TEXT,
+         .element = 6,
+         .x = 18,
+         .y = 82,
+         .w = 88,
+         .h = 20,
+         .colour = RGBA(240, 240, 255, 255),
+         .p = {14.0f, 400.0f, 0.0f},
+         .length = (uint32_t)strlen(txt_a),
+         .text = txt_a,
+         .plane = 0},
+        {.kind = UMBER_FILL,
+         .element = 7,
+         .x = 164,
+         .y = 32,
+         .w = 56,
+         .h = 56,
+         .colour = RGBA(40, 210, 120, 255),
+         .plane = 0},
+        {.kind = UMBER_FILL,
+         .element = 8,
+         .x = 28,
+         .y = 24,
+         .w = 20,
+         .h = 12,
+         .colour = RGBA(250, 220, 60, 255),
+         .plane = 2},
+    };
+    umber_frame fr = {.commands = cmds,
+                      .count = (uint32_t)(sizeof cmds / sizeof *cmds),
+                      .clear = RGBA(0, 0, 0, 255),
+                      .materials = &glass,
+                      .material_count = 1,
+                      .placements = pls,
+                      .placement_count = 2};
+
+    /* 1. Static identical frames across 2-slot ring: 0 uploads & 0 backdrop/lens passes once both slots warm. */
+    draw_and_read(ref_g, ref_t, &fr, ref_rec, want, bytes);
+    for (int f = 0; f < 4; f++) {
+        draw_and_read(g, t, &fr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        if (f >= 2) {
+            assert(rec->bytes_uploaded == 0 && rec->instance_bytes == 0 && rec->material_bytes == 0 &&
+                   rec->glyph_bytes == 0);
+            assert(rec->atlas_misses == 0 && rec->runs_shaped == 0 && rec->atlas_hits > 0 && rec->run_hits > 0);
+            assert(count_named_pass(rec, "backdrop") == 0 && count_named_pass(rec, "lens-down") == 0 &&
+                   count_named_pass(rec, "lens-blur-x") == 0 && count_named_pass(rec, "lens-blur-y") == 0);
+        }
+    }
+
+    /* 2a. Optical surface/lighting edits (tint/vivid/edge_gain/rim angle): 0 backdrop/lens passes, pixels update. */
+    uint8_t *prev = malloc(bytes);
+    assert(prev != NULL);
+    memcpy(prev, got, bytes);
+    glass.tint[0] = 0.2f;
+    glass.tint[2] = 0.95f;
+    glass.tint[3] = 0.35f;
+    glass.vivid = 0.25f;
+    glass.edge_gain = 1.4f;
+    glass.rim_light_angle = 135.0f;
+    draw_and_read(ref_g, ref_t, &fr, ref_rec, want, bytes);
+    assert(memcmp(want, prev, bytes) != 0);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &fr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        assert(count_named_pass(rec, "backdrop") == 0 && count_named_pass(rec, "lens-down") == 0 &&
+               count_named_pass(rec, "lens-blur-x") == 0 && count_named_pass(rec, "lens-blur-y") == 0);
+    }
+
+    /* 2b. Refraction widening changes capture region: must invalidate & recompute both lenses with 0-diff parity. */
+    glass.refraction = -18.0f;
+    draw_and_read(ref_g, ref_t, &fr, ref_rec, want, bytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &fr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        assert(count_named_pass(rec, "backdrop") == 1 && count_named_pass(rec, "lens-down") == 2 &&
+               count_named_pass(rec, "lens-blur-x") == 2 && count_named_pass(rec, "lens-blur-y") == 2);
+    }
+
+    /* 3. Moving chrome ABOVE the glass plane: 0 backdrop/lens passes on both ring slots. */
+    cmds[7].x = 166.0f;
+    cmds[7].y = 48.0f;
+    draw_and_read(ref_g, ref_t, &fr, ref_rec, want, bytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &fr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        assert(count_named_pass(rec, "backdrop") == 0 && count_named_pass(rec, "lens-down") == 0 &&
+               count_named_pass(rec, "lens-blur-x") == 0 && count_named_pass(rec, "lens-blur-y") == 0);
+    }
+
+    /* 4. Partial backdrop mutation: mutate behind lens 1 only -> only 1 lens recomputes per slot. */
+    cmds[6].colour = RGBA(240, 30, 210, 255);
+    draw_and_read(ref_g, ref_t, &fr, ref_rec, want, bytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &fr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        assert(count_named_pass(rec, "backdrop") == 1 && count_named_pass(rec, "lens-down") == 1 &&
+               count_named_pass(rec, "lens-blur-x") == 1 && count_named_pass(rec, "lens-blur-y") == 1);
+    }
+
+    /* 6a/b/c. Backdrop fill move, text/atlas upload, and image replacement all invalidate and match 0-diff. */
+    cmds[3].x = 34.0f;
+    cmds[3].colour = RGBA(30, 110, 250, 255);
+    draw_and_read(ref_g, ref_t, &fr, ref_rec, want, bytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &fr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+    }
+    cmds[5].text = txt_b;
+    cmds[5].length = (uint32_t)strlen(txt_b);
+    draw_and_read(ref_g, ref_t, &fr, ref_rec, want, bytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &fr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+    }
+    assert(umber_image(g, 1, 16, 16, img_b) == 1 && umber_image(ref_g, 1, 16, 16, img_b) == 1);
+    draw_and_read(ref_g, ref_t, &fr, ref_rec, want, bytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &fr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+    }
+    free(prev);
+}
+
+static void test_temporal_prefix_nested_resize(umber *g, umber_target *t, umber *ref_g, umber_target *ref_t,
+                                               umber_record *rec, umber_record *ref_rec, uint8_t *got, uint8_t *want) {
+    enum { W = 256, H = 128 };
+    const size_t bytes = (size_t)W * (size_t)H * 4;
+    umber_material glass = umber_default_material();
+    glass.transmission = 1.0f;
+    glass.frost = 5.0f;
+    glass.frost_space = UMBER_FROST_EXACT;
+    glass.refraction = -8.0f;
+    glass.rim_band = 8.0f;
+    glass.tint[3] = 0.12f;
+    umber_material_placement pl = umber_default_placement(0);
+    pl.backdrop = UMBER_BACKDROP_SCREEN;
+
+    /* 5. Prefix fast-path glass: warm slots, then edit tint & overlay -> 0 pass_breaks and 0 lens passes. */
+    umber_command pcmds[] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = W, .h = H, .colour = RGBA(24, 30, 44, 255), .plane = 0},
+        {.kind = UMBER_FILL,
+         .element = 2,
+         .x = 40,
+         .y = 24,
+         .w = 80,
+         .h = 72,
+         .colour = RGBA(240, 120, 40, 255),
+         .plane = 0},
+        {.kind = UMBER_MATERIAL,
+         .element = 3,
+         .x = 24,
+         .y = 16,
+         .w = 120,
+         .h = 92,
+         .radii = {12, 12, 12, 12},
+         .ref = 0,
+         .plane = 1},
+        {.kind = UMBER_FILL,
+         .element = 4,
+         .x = 50,
+         .y = 40,
+         .w = 24,
+         .h = 16,
+         .colour = RGBA(255, 255, 255, 255),
+         .plane = 2},
+    };
+    umber_frame pfr = {.commands = pcmds,
+                       .count = 4,
+                       .clear = RGBA(0, 0, 0, 255),
+                       .materials = &glass,
+                       .material_count = 1,
+                       .placements = &pl,
+                       .placement_count = 1};
+    draw_and_read(ref_g, ref_t, &pfr, ref_rec, want, bytes);
+    for (int f = 0; f < 4; f++) {
+        draw_and_read(g, t, &pfr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        if (f >= 2) {
+            assert(rec->pass_breaks == 0 && count_named_pass(rec, "lens-down") == 0 &&
+                   count_named_pass(rec, "lens-blur-x") == 0 && count_named_pass(rec, "lens-blur-y") == 0);
+        }
+    }
+    glass.tint[0] = 0.85f;
+    glass.tint[1] = 0.25f;
+    glass.tint[3] = 0.30f;
+    pcmds[3].x = 76.0f;
+    draw_and_read(ref_g, ref_t, &pfr, ref_rec, want, bytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &pfr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        assert(rec->pass_breaks == 0 && count_named_pass(rec, "lens-down") == 0 &&
+               count_named_pass(rec, "lens-blur-x") == 0 && count_named_pass(rec, "lens-blur-y") == 0);
+    }
+
+    /* 6e. Nested 2-plane glass: mutating plane-0 under plane-1 invalidates BOTH plane 1 and plane 2. */
+    umber_material_placement pls2[2] = {pl, pl};
+    umber_command ncmds[] = {
+        {.kind = UMBER_FILL,
+         .element = 10,
+         .x = 0,
+         .y = 0,
+         .w = W,
+         .h = H,
+         .colour = RGBA(12, 16, 22, 255),
+         .plane = 0},
+        {.kind = UMBER_MATERIAL,
+         .element = 11,
+         .x = 20,
+         .y = 18,
+         .w = 100,
+         .h = 90,
+         .radii = {8, 8, 8, 8},
+         .ref = 0,
+         .plane = 1},
+        {.kind = UMBER_MATERIAL,
+         .element = 12,
+         .x = 60,
+         .y = 26,
+         .w = 96,
+         .h = 74,
+         .radii = {8, 8, 8, 8},
+         .ref = 1,
+         .plane = 2},
+        {.kind = UMBER_FILL,
+         .element = 13,
+         .x = 28,
+         .y = 32,
+         .w = 48,
+         .h = 56,
+         .colour = RGBA(240, 40, 40, 255),
+         .plane = 0},
+    };
+    umber_frame nfr = {.commands = ncmds,
+                       .count = 4,
+                       .clear = RGBA(0, 0, 0, 255),
+                       .materials = &glass,
+                       .material_count = 1,
+                       .placements = pls2,
+                       .placement_count = 2};
+    draw_and_read(ref_g, ref_t, &nfr, ref_rec, want, bytes);
+    for (int f = 0; f < 4; f++) {
+        draw_and_read(g, t, &nfr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        if (f >= 2) {
+            assert(count_named_pass(rec, "backdrop") == 0 && count_named_pass(rec, "lens-down") == 0);
+        }
+    }
+    ncmds[3].colour = RGBA(40, 240, 60, 255);
+    draw_and_read(ref_g, ref_t, &nfr, ref_rec, want, bytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &nfr, rec, got, bytes);
+        assert(memcmp(got, want, bytes) == 0);
+        assert(count_named_pass(rec, "backdrop") == 2 && count_named_pass(rec, "lens-down") == 2);
+    }
+
+    /* 6d. Target resize invalidates cached plans and lens textures cleanly. */
+    enum { RW = 192, RH = 96 };
+    const size_t rbytes = (size_t)RW * (size_t)RH * 4;
+    assert(umber_target_resize(t, RW, RH) == 1 && umber_target_resize(ref_t, RW, RH) == 1);
+    draw_and_read(ref_g, ref_t, &nfr, ref_rec, want, rbytes);
+    for (int f = 0; f < 2; f++) {
+        draw_and_read(g, t, &nfr, rec, got, rbytes);
+        assert(memcmp(got, want, rbytes) == 0);
+    }
+}
+
+static void test_temporal_coherence_and_backdrop_reuse(const char *font_path) {
+    enum { W = 256, H = 128 };
+    const size_t bytes = (size_t)W * (size_t)H * 4;
+    char why[256] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 2,
+                                 .cpu = test_profile == NATIVE,
+                                 .cpu_lenses = true,
+                                 .get_instance_proc_addr = test_vk_proc,
+                                 .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    umber_backend *ref_b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL && ref_b != NULL);
+    umber_face face = {.path = font_path, .family = 0, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    umber *ref_g = umber_open(ref_b, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    umber_target *ref_t = umber_offscreen_target(ref_b, W, H, why, sizeof why);
+    assert(g && ref_g && t && ref_t);
+    umber_recording(g, UMBER_RECORD_PASSES);
+    umber_recording(ref_g, UMBER_RECORD_ELEMENTS | UMBER_RECORD_LENSES | UMBER_RECORD_PASSES);
+    umber_faults(g, UMBER_FAULT_UNDITHERED);
+    umber_faults(ref_g, UMBER_FAULT_UNDITHERED);
+
+    umber_record *rec = calloc(1, sizeof *rec);
+    umber_record *ref_rec = calloc(1, sizeof *ref_rec);
+    uint8_t *got = calloc(bytes, 1);
+    uint8_t *want = calloc(bytes, 1);
+    assert(rec && ref_rec && got && want);
+
+    test_temporal_screen_and_partial(g, t, ref_g, ref_t, rec, ref_rec, got, want);
+    test_temporal_prefix_nested_resize(g, t, ref_g, ref_t, rec, ref_rec, got, want);
+
+    uint32_t errs = 0, warns = 0, ref_errs = 0, ref_warns = 0;
+    umber_vulkan_validation(b, &errs, &warns);
+    umber_vulkan_validation(ref_b, &ref_errs, &ref_warns);
+    assert(errs == 0 && warns == 0 && ref_errs == 0 && ref_warns == 0);
+    printf("temporal_coherence_and_backdrop_reuse (%s): OK\n", test_profile == NOTE_10 ? "vk11" : "vk13");
+
+    umber_forget_record(g, rec);
+    umber_forget_record(ref_g, ref_rec);
+    free(rec);
+    free(ref_rec);
+    free(got);
+    free(want);
+    umber_target_close(t);
+    umber_target_close(ref_t);
+    umber_close(g);
+    umber_close(ref_g);
+    umber_backend_close(b);
+    umber_backend_close(ref_b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -9463,6 +9868,7 @@ int main(int argc, char **argv) {
     test_p2a_separable_linear_backdrop();
     test_p2b_compact_instances_and_fast_pipelines(argv[1]);
     test_screen_space_backdrops();
+    test_temporal_coherence_and_backdrop_reuse(argv[1]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -9512,6 +9918,7 @@ int main(int argc, char **argv) {
     test_p2a_separable_linear_backdrop();
     test_p2b_compact_instances_and_fast_pipelines(argv[1]);
     test_screen_space_backdrops();
+    test_temporal_coherence_and_backdrop_reuse(argv[1]);
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);

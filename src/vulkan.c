@@ -371,6 +371,16 @@ typedef struct target {
     char described[512];
 } target;
 
+typedef struct buf_fp {
+    uint64_t h0;
+    uint64_t h1;
+} buf_fp;
+
+typedef struct lens_cache_entry {
+    bool valid;
+    buf_fp fp;
+} lens_cache_entry;
+
 typedef struct buffer_stamp {
     uint64_t h0;
     uint64_t h1;
@@ -446,6 +456,7 @@ typedef struct slot {
     buffer compact;
     VkBuffer compact_bound;
     buffer_stamp compact_stamp;
+    uint64_t instances_plan_gen;
     buffer materials;
     VkBuffer materials_bound;
     VkDeviceSize materials_bound_range;
@@ -453,6 +464,7 @@ typedef struct slot {
     buffer studio;
     VkBuffer studio_bound;
     buffer_stamp studio_stamp;
+    uint64_t materials_plan_gen;
     buffer staging;
     VkQueryPool queries;
     uint32_t query_count;
@@ -465,6 +477,7 @@ typedef struct slot {
     image rim_low[UMBER_MAX_LENSES];
     image rim_other[UMBER_MAX_LENSES];
     image down_mid;
+    lens_cache_entry lens_cache[UMBER_MAX_LENSES];
     pending *done;
     uint32_t done_count;
 } slot;
@@ -623,6 +636,21 @@ struct vk {
     umber_instance *full_scratch;
     uint32_t full_count;
     uint32_t full_capacity;
+    bool cached_plan_valid;
+    bool cached_plan_bindless;
+    uint64_t cached_plan_gen;
+    uint64_t atlas_version;
+    bool lens_fp_valid;
+    uint64_t lens_fp_plan_gen;
+    int lens_fp_w;
+    int lens_fp_h;
+    VkFormat lens_fp_scratch_fmt;
+    VkFormat lens_fp_img_fmt;
+    uint64_t lens_fp_atlas_ver;
+    uint64_t lens_fp_images_given;
+    bool lens_fp_main_folded;
+    uint64_t lens_fp_mask;
+    buf_fp lens_fp[UMBER_MAX_LENSES];
 };
 
 static uint64_t now_ns(void) {
@@ -4524,21 +4552,29 @@ static bool fit_lens_pair(vk *v, int s, image *low, image *other, uint32_t tex_s
 static bool fit_lens(vk *v, int s, const umber_take *t) {
     slot *r = &v->slots[s];
     uint32_t l = t->lens;
+    VkImage old_low = r->low[l].image;
+    VkImage old_rim = r->rim_low[l].image;
     if (!fit_lens_pair(v, s, &r->low[l], &r->other[l], lens_base(s) + l, t->region[2] / t->factor,
                        t->region[3] / t->factor, t->copy_only)) {
+        r->lens_cache[l].valid = false;
         return false;
     }
     uint32_t rim_slot = lens_base(s) + UMBER_MAX_LENSES + l;
+    bool ok = true;
     if (!t->has_rim) {
         if (r->rim_low[l].image != VK_NULL_HANDLE) {
             write_texture(v, rim_slot, &v->textures[UMBER_ATLAS], s);
             free_image(v, &r->rim_low[l]);
         }
         free_image(v, &r->rim_other[l]);
-        return true;
+    } else {
+        ok = fit_lens_pair(v, s, &r->rim_low[l], &r->rim_other[l], rim_slot, t->rim_region[2] / t->rim_factor,
+                           t->rim_region[3] / t->rim_factor, false);
     }
-    return fit_lens_pair(v, s, &r->rim_low[l], &r->rim_other[l], rim_slot, t->rim_region[2] / t->rim_factor,
-                         t->rim_region[3] / t->rim_factor, false);
+    if (!ok || r->low[l].image != old_low || r->rim_low[l].image != old_rim) {
+        r->lens_cache[l].valid = false;
+    }
+    return ok;
 }
 
 typedef struct down_slice {
@@ -4691,13 +4727,17 @@ static bool run_sep_down_slices(vk *v, const image *src, int src_w, int src_h, s
 }
 
 static bool take_wave_down(vk *v, const image *src, int src_w, int src_h, slot *r, const umber_plan *plan,
-                           uint32_t first, uint32_t last, bool passes, bool *any_blur, uint32_t *saved_binds_out) {
+                           uint32_t first, uint32_t last, uint64_t cached_mask, bool passes, bool *any_blur,
+                           uint32_t *saved_binds_out) {
     VkImageMemoryBarrier2 barriers[2 * UMBER_MAX_LENSES];
     uint32_t bc = 0;
     *any_blur = false;
     *saved_binds_out = 0;
     for (uint32_t i = first; i <= last; i++) {
         const umber_take *t = &plan->ops[i].take;
+        if ((cached_mask & (UINT64_C(1) << t->lens)) != 0) {
+            continue;
+        }
         add_image_barrier(barriers, &bc, &r->low[t->lens], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                           VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -4706,18 +4746,17 @@ static bool take_wave_down(vk *v, const image *src, int src_w, int src_h, slot *
                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
                               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         }
-        if (!t->copy_only || t->has_rim) {
-            *any_blur = true;
-        }
+        *any_blur |= !t->copy_only || t->has_rim;
     }
     submit_image_barriers(v, r->cmd, barriers, bc);
     down_slice slices[2 * UMBER_MAX_LENSES];
     uint32_t sc = 0;
     for (uint32_t i = first; i <= last; i++) {
         const umber_take *t = &plan->ops[i].take;
-        bool main_sep = take_uses_separable(t);
-        bool rim_sep = rim_uses_separable(t);
-        bool stamped = false;
+        if ((cached_mask & (UINT64_C(1) << t->lens)) != 0) {
+            continue;
+        }
+        bool main_sep = take_uses_separable(t), rim_sep = rim_uses_separable(t), stamped = false;
         if (!main_sep) {
             if (passes && !rim_sep) {
                 stamp(v, r, "lens-down", t->element);
@@ -4730,14 +4769,8 @@ static bool take_wave_down(vk *v, const image *src, int src_w, int src_h, slot *
         } else {
             int py_lo = 0, mid_h = 0;
             region_down_mid_span(t->region, t->factor, src_h, &py_lo, &mid_h);
-            slices[sc++] = (down_slice){.region = t->region,
-                                        .low = &r->low[t->lens],
-                                        .element = t->element,
-                                        .factor = t->factor,
-                                        .py_lo = py_lo,
-                                        .mid_h = mid_h,
-                                        .linear_light = t->linear_light,
-                                        .stamp_here = true};
+            slices[sc++] = (down_slice){t->region, &r->low[t->lens], t->element, t->factor, py_lo, mid_h,
+                                        0,         t->linear_light,  true};
             stamped = true;
         }
         if (t->has_rim && !rim_sep) {
@@ -4748,14 +4781,9 @@ static bool take_wave_down(vk *v, const image *src, int src_w, int src_h, slot *
         } else if (rim_sep) {
             int py_lo = 0, mid_h = 0;
             region_down_mid_span(t->rim_region, t->rim_factor, src_h, &py_lo, &mid_h);
-            slices[sc++] = (down_slice){.region = t->rim_region,
-                                        .low = &r->rim_low[t->lens],
-                                        .element = t->element,
-                                        .factor = t->rim_factor,
-                                        .py_lo = py_lo,
-                                        .mid_h = mid_h,
-                                        .linear_light = t->linear_light,
-                                        .stamp_here = !stamped};
+            slices[sc++] = (down_slice){
+                t->rim_region, &r->rim_low[t->lens], t->element, t->rim_factor, py_lo, mid_h, 0, t->linear_light,
+                !stamped};
         }
     }
     if (sc > 0 && !run_sep_down_slices(v, src, src_w, src_h, r, slices, sc, passes, saved_binds_out)) {
@@ -4764,6 +4792,9 @@ static bool take_wave_down(vk *v, const image *src, int src_w, int src_h, slot *
     bc = 0;
     for (uint32_t i = first; i <= last; i++) {
         const umber_take *t = &plan->ops[i].take;
+        if ((cached_mask & (UINT64_C(1) << t->lens)) != 0) {
+            continue;
+        }
         add_image_barrier(barriers, &bc, &r->low[t->lens], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -4777,12 +4808,12 @@ static bool take_wave_down(vk *v, const image *src, int src_w, int src_h, slot *
     return true;
 }
 
-static bool take_wave_blur_axis(vk *v, slot *r, const umber_plan *plan, uint32_t first, uint32_t last, bool vertical,
-                                bool passes) {
+static bool take_wave_blur_axis(vk *v, slot *r, const umber_plan *plan, uint32_t first, uint32_t last,
+                                uint64_t cached_mask, bool vertical, bool passes) {
     const char *label = vertical ? "lens-blur-y" : "lens-blur-x";
     for (uint32_t i = first; i <= last; i++) {
         const umber_take *t = &plan->ops[i].take;
-        if (t->copy_only && !t->has_rim) {
+        if ((cached_mask & (UINT64_C(1) << t->lens)) != 0 || (t->copy_only && !t->has_rim)) {
             continue;
         }
         if (passes) {
@@ -4822,11 +4853,15 @@ static bool take_wave_blur_axis(vk *v, slot *r, const umber_plan *plan, uint32_t
     return true;
 }
 
-static bool take_wave_blur(vk *v, slot *r, const umber_plan *plan, uint32_t first, uint32_t last, bool passes) {
+static bool take_wave_blur(vk *v, slot *r, const umber_plan *plan, uint32_t first, uint32_t last, uint64_t cached_mask,
+                           bool passes) {
     VkImageMemoryBarrier2 barriers[4 * UMBER_MAX_LENSES];
     uint32_t bc = 0;
     for (uint32_t i = first; i <= last; i++) {
         const umber_take *t = &plan->ops[i].take;
+        if ((cached_mask & (UINT64_C(1) << t->lens)) != 0) {
+            continue;
+        }
         if (!t->copy_only) {
             add_image_barrier(barriers, &bc, &r->other[t->lens], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
@@ -4839,12 +4874,15 @@ static bool take_wave_blur(vk *v, slot *r, const umber_plan *plan, uint32_t firs
         }
     }
     submit_image_barriers(v, r->cmd, barriers, bc);
-    if (!take_wave_blur_axis(v, r, plan, first, last, false, passes)) {
+    if (!take_wave_blur_axis(v, r, plan, first, last, cached_mask, false, passes)) {
         return false;
     }
     bc = 0;
     for (uint32_t i = first; i <= last; i++) {
         const umber_take *t = &plan->ops[i].take;
+        if ((cached_mask & (UINT64_C(1) << t->lens)) != 0) {
+            continue;
+        }
         if (!t->copy_only) {
             add_image_barrier(barriers, &bc, &r->other[t->lens], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -4863,12 +4901,15 @@ static bool take_wave_blur(vk *v, slot *r, const umber_plan *plan, uint32_t firs
         }
     }
     submit_image_barriers(v, r->cmd, barriers, bc);
-    if (!take_wave_blur_axis(v, r, plan, first, last, true, passes)) {
+    if (!take_wave_blur_axis(v, r, plan, first, last, cached_mask, true, passes)) {
         return false;
     }
     bc = 0;
     for (uint32_t i = first; i <= last; i++) {
         const umber_take *t = &plan->ops[i].take;
+        if ((cached_mask & (UINT64_C(1) << t->lens)) != 0) {
+            continue;
+        }
         if (!t->copy_only) {
             add_image_barrier(barriers, &bc, &r->low[t->lens], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -4885,17 +4926,27 @@ static bool take_wave_blur(vk *v, slot *r, const umber_plan *plan, uint32_t firs
 }
 
 static bool take_backdrop_burst(vk *v, const image *src, int src_w, int src_h, slot *r, const umber_plan *plan,
-                                uint32_t first, uint32_t last, bool passes, umber_record *rec) {
+                                uint32_t first, uint32_t last, uint64_t cached_mask, bool passes, umber_record *rec) {
+    for (uint32_t i = first; i <= last; i++) {
+        uint32_t l = plan->ops[i].take.lens;
+        if (l < UMBER_MAX_LENSES && (cached_mask & (UINT64_C(1) << l)) == 0) {
+            r->lens_cache[l].valid = false;
+        }
+    }
     bool any_blur = false;
     uint32_t saved_binds = 0;
-    if (!take_wave_down(v, src, src_w, src_h, r, plan, first, last, passes, &any_blur, &saved_binds)) {
+    if (!take_wave_down(v, src, src_w, src_h, r, plan, first, last, cached_mask, passes, &any_blur, &saved_binds)) {
         return false;
     }
-    if (any_blur && !take_wave_blur(v, r, plan, first, last, passes)) {
+    if (any_blur && !take_wave_blur(v, r, plan, first, last, cached_mask, passes)) {
         return false;
     }
     uint32_t total_steps = 0;
     for (uint32_t i = first; i <= last; i++) {
+        uint32_t l = plan->ops[i].take.lens;
+        if (l < UMBER_MAX_LENSES && (cached_mask & (UINT64_C(1) << l)) != 0) {
+            continue;
+        }
         total_steps += take_pass_steps(&plan->ops[i].take);
     }
     rec->draws += total_steps;
@@ -6371,6 +6422,10 @@ static int unsubmit(vk *v, lane *l, target *t, slot *r, const unsubmitted *u, bo
         }
     }
     r->down_mid.layout = u->down_mid;
+    r->instances_plan_gen = 0;
+    r->materials_plan_gen = 0;
+    memset(r->lens_cache, 0, sizeof r->lens_cache);
+    v->lens_fp_valid = false;
     v->taken_back_latest = u->taken_back_latest;
     for (uint32_t i = 0; i < r->done_count; i++) {
         v->textures[r->done[i].slot].layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -6609,11 +6664,6 @@ static bool fit_readback(vk *v, target *t, bool capture_presented) {
     return !v->abandoned_device && fit_buffer(v, &t->readback, read_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 }
 
-typedef struct buf_fp {
-    uint64_t h0;
-    uint64_t h1;
-} buf_fp;
-
 static uint64_t mix64(uint64_t x) {
     x ^= x >> 30;
     x *= UINT64_C(0xbf58476d1ce4e5b9);
@@ -6685,6 +6735,12 @@ static bool prepare_material_uploads(vk *v, slot *r, const umber_plan *plan, VkD
         *mbytes_out = 0;
         return true;
     }
+    if (plan->plan_generation != 0 && r->materials_plan_gen == plan->plan_generation &&
+        r->materials_bound != VK_NULL_HANDLE && r->studio_bound != VK_NULL_HANDLE) {
+        *mbytes_out = 0;
+        return true;
+    }
+    r->materials_plan_gen = 0;
     VkDeviceSize mbytes = (VkDeviceSize)plan->material_count * sizeof(umber_gpu_material);
     VkDeviceSize alloc_m = mbytes > 0 ? mbytes : sizeof(umber_gpu_material);
     VkDeviceSize sbytes = sizeof(umber_gpu_studio);
@@ -6739,6 +6795,7 @@ static bool prepare_material_uploads(vk *v, slot *r, const umber_plan *plan, VkD
         r->materials_bound_range = bound_range;
         r->studio_bound = r->studio.buffer;
     }
+    r->materials_plan_gen = plan->plan_generation;
     *mbytes_out = uploaded;
     return true;
 }
@@ -7152,12 +7209,20 @@ static bool emit_op_runs(vk *v, uint32_t op_index, uint32_t raw_count) {
 }
 
 static void plan_frame_runs(vk *v, const umber_plan *plan) {
+    if (plan->plan_generation != 0 && v->cached_plan_valid && v->cached_plan_gen == plan->plan_generation &&
+        v->cached_plan_bindless == v->bindless) {
+        return;
+    }
+    v->cached_plan_valid = false;
     v->compact_active = false;
     v->full_contiguous = true;
     v->run_count = 0;
     v->compact_count = 0;
     v->full_count = 0;
     if (plan->instance_count == 0 || plan->op_count == 0) {
+        v->cached_plan_valid = plan->plan_generation != 0;
+        v->cached_plan_gen = plan->plan_generation;
+        v->cached_plan_bindless = v->bindless;
         return;
     }
     for (uint32_t i = 0; i < plan->op_count; i++) {
@@ -7187,6 +7252,9 @@ static void plan_frame_runs(vk *v, const umber_plan *plan) {
         }
     }
     if (v->compact_count == 0) {
+        v->cached_plan_valid = plan->plan_generation != 0;
+        v->cached_plan_gen = plan->plan_generation;
+        v->cached_plan_bindless = v->bindless;
         return;
     }
     if (v->full_count > 0 && !v->full_contiguous) {
@@ -7203,9 +7271,18 @@ static void plan_frame_runs(vk *v, const umber_plan *plan) {
         }
     }
     v->compact_active = true;
+    v->cached_plan_valid = plan->plan_generation != 0;
+    v->cached_plan_gen = plan->plan_generation;
+    v->cached_plan_bindless = v->bindless;
 }
 
 static bool upload_slot_instances(vk *v, slot *r, const umber_plan *plan, VkDeviceSize *uploaded_out) {
+    if (plan->plan_generation != 0 && r->instances_plan_gen == plan->plan_generation &&
+        r->instances_bound != VK_NULL_HANDLE && r->compact_bound != VK_NULL_HANDLE) {
+        *uploaded_out = 0;
+        return true;
+    }
+    r->instances_plan_gen = 0;
     uint32_t full_n = v->compact_active ? v->full_count : plan->instance_count;
     uint32_t compact_n = v->compact_active ? v->compact_count : 0u;
     VkDeviceSize full_bytes = (VkDeviceSize)full_n * sizeof(umber_instance);
@@ -7274,6 +7351,7 @@ static bool upload_slot_instances(vk *v, slot *r, const umber_plan *plan, VkDevi
     if (nw > 0) {
         vkUpdateDescriptorSets(v->device, nw, bw, 0, NULL);
     }
+    r->instances_plan_gen = plan->plan_generation;
     *uploaded_out = uploaded;
     return true;
 }
@@ -7291,6 +7369,9 @@ static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan,
     VkDeviceSize staging_bytes = 0;
     if (!collect_atlas_dirty(v, plan, back, atlas_up, &abytes, &staging_bytes)) {
         return false;
+    }
+    if (abytes > 0) {
+        v->atlas_version++;
     }
     if (staging_bytes > 0) {
         if (!fit_buffer(v, &r->staging, staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
@@ -7951,8 +8032,266 @@ static VkRect2D clamp_compose_area(const int32_t raw[4], int w, int h) {
     return (VkRect2D){{ax, ay}, {(uint32_t)aw, (uint32_t)ah}};
 }
 
+typedef struct lens_fp_ctx {
+    buf_fp fp[UMBER_MAX_LENSES];
+    uint64_t mask;
+    bool reuse_plan_fp;
+    bool allow_cache;
+} lens_fp_ctx;
+
+typedef struct lfp_acc {
+    uint64_t a;
+    uint64_t b;
+} lfp_acc;
+
+static inline void lfp_mix2(lfp_acc *s, uint64_t w0, uint64_t w1) {
+    uint64_t a = (s->a ^ w0) * UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t b = (s->b ^ w1) * UINT64_C(0xbf58476d1ce4e5b9);
+    s->a = (a << 27) | (a >> 37);
+    s->b = (b << 31) | (b >> 33);
+}
+
+static inline buf_fp lfp_finish(const lfp_acc *s) {
+    return (buf_fp){mix64(s->a ^ (s->b >> 17)), mix64(s->b ^ (s->a >> 23) ^ UINT64_C(0xa0761d6478bd642f))};
+}
+
+static void take_capture_bbox(const umber_take *tk, int tw, int th, float box[4]) {
+    int64_t x0 = (int64_t)tk->region[0] - (int64_t)tk->factor;
+    int64_t y0 = (int64_t)tk->region[1] - (int64_t)tk->factor;
+    int64_t x1 = (int64_t)tk->region[0] + (int64_t)tk->region[2] + (int64_t)tk->factor;
+    int64_t y1 = (int64_t)tk->region[1] + (int64_t)tk->region[3] + (int64_t)tk->factor;
+    if (tk->has_rim) {
+        int64_t rx0 = (int64_t)tk->rim_region[0] - (int64_t)tk->rim_factor;
+        int64_t ry0 = (int64_t)tk->rim_region[1] - (int64_t)tk->rim_factor;
+        int64_t rx1 = (int64_t)tk->rim_region[0] + (int64_t)tk->rim_region[2] + (int64_t)tk->rim_factor;
+        int64_t ry1 = (int64_t)tk->rim_region[1] + (int64_t)tk->rim_region[3] + (int64_t)tk->rim_factor;
+        x0 = rx0 < x0 ? rx0 : x0;
+        y0 = ry0 < y0 ? ry0 : y0;
+        x1 = rx1 > x1 ? rx1 : x1;
+        y1 = ry1 > y1 ? ry1 : y1;
+    }
+    x0 = x0 < 0 ? 0 : (x0 > tw ? tw : x0);
+    y0 = y0 < 0 ? 0 : (y0 > th ? th : y0);
+    x1 = x1 < 0 ? 0 : (x1 > tw ? tw : x1);
+    y1 = y1 < 0 ? 0 : (y1 > th ? th : y1);
+    box[0] = (float)x0;
+    box[1] = (float)y0;
+    box[2] = (float)x1;
+    box[3] = (float)y1;
+}
+
+static VkRect2D tighten_compose_area(const umber_plan *plan, uint32_t take_start, uint32_t take_end,
+                                     uint64_t cached_mask, const VkRect2D *base_area, int w, int h) {
+    if (cached_mask == 0) {
+        return *base_area;
+    }
+    int64_t bx0 = base_area->offset.x, by0 = base_area->offset.y;
+    int64_t bx1 = bx0 + base_area->extent.width, by1 = by0 + base_area->extent.height;
+    int64_t ux0 = w, uy0 = h, ux1 = 0, uy1 = 0;
+    for (uint32_t i = take_start; i <= take_end; i++) {
+        const umber_take *tk = &plan->ops[i].take;
+        if (tk->lens < UMBER_MAX_LENSES && (cached_mask & (UINT64_C(1) << tk->lens)) != 0) {
+            continue;
+        }
+        float b[4];
+        take_capture_bbox(tk, w, h, b);
+        int64_t x0 = (int64_t)b[0], y0 = (int64_t)b[1], x1 = (int64_t)b[2], y1 = (int64_t)b[3];
+        ux0 = x0 < ux0 ? x0 : ux0;
+        uy0 = y0 < uy0 ? y0 : uy0;
+        ux1 = x1 > ux1 ? x1 : ux1;
+        uy1 = y1 > uy1 ? y1 : uy1;
+    }
+    ux0 = ux0 < bx0 ? bx0 : ux0;
+    uy0 = uy0 < by0 ? by0 : uy0;
+    ux1 = ux1 > bx1 ? bx1 : ux1;
+    uy1 = uy1 > by1 ? by1 : uy1;
+    if (ux1 <= ux0 || uy1 <= uy0) {
+        return (VkRect2D){{0, 0}, {1u, 1u}};
+    }
+    return (VkRect2D){{(int32_t)ux0, (int32_t)uy0}, {(uint32_t)(ux1 - ux0), (uint32_t)(uy1 - uy0)}};
+}
+
+static lfp_acc seed_take_header(const umber_take *tk, int tw, int th, VkFormat fmt, const float clear[4]) {
+    uint32_t hdr[22] = {0};
+    hdr[0] = (uint32_t)tw;
+    hdr[1] = (uint32_t)th;
+    hdr[2] = (uint32_t)fmt;
+    memcpy(&hdr[3], clear, 4u * sizeof(float));
+    memcpy(&hdr[7], tk->region, 4u * sizeof(int32_t));
+    hdr[11] = (uint32_t)tk->factor;
+    memcpy(&hdr[12], &tk->sigma, sizeof(float));
+    memcpy(&hdr[13], &tk->radius, sizeof(float));
+    hdr[14] =
+        (tk->aliased ? 1u : 0u) | (tk->copy_only ? 2u : 0u) | (tk->linear_light ? 4u : 0u) | (tk->has_rim ? 8u : 0u);
+    if (tk->has_rim) {
+        memcpy(&hdr[15], tk->rim_region, 4u * sizeof(int32_t));
+        hdr[19] = (uint32_t)tk->rim_factor;
+        memcpy(&hdr[20], &tk->rim_sigma, sizeof(float));
+        memcpy(&hdr[21], &tk->rim_radius, sizeof(float));
+    }
+    buf_fp h = fingerprint_bytes(hdr, sizeof hdr);
+    return (lfp_acc){h.h0, h.h1};
+}
+
+static buf_fp hash_backdrop_instance(const vk *v, const umber_plan *plan, umber_pipeline pipe, const umber_instance *in,
+                                     const buf_fp frame_fp[UMBER_MAX_LENSES], uint64_t frame_fp_mask,
+                                     bool *studio_ready, buf_fp *studio_fp, bool *ok_out) {
+    buf_fp fp = fingerprint_bytes(in, sizeof *in);
+    lfp_acc s = {fp.h0, fp.h1};
+    lfp_mix2(&s, (uint64_t)pipe, in->meta[0]);
+    uint32_t kind = in->meta[0];
+    if (kind == UMBER_I_GLYPH) {
+        lfp_mix2(&s, v->atlas_version, 1u);
+    } else if (kind == UMBER_I_IMAGE) {
+        uint32_t ref = in->meta[1];
+        lfp_mix2(&s, ref <= UMBER_IMAGES ? v->given_at[ref] : 0u, ref);
+    } else if (kind == UMBER_I_MATERIAL) {
+        uint32_t midx = in->meta[3] >> 8;
+        if (plan->has_materials && midx < plan->material_count) {
+            buf_fp mf = fingerprint_bytes(&plan->materials[midx], sizeof *plan->materials);
+            if (!*studio_ready) {
+                *studio_fp = fingerprint_bytes(&plan->studio, sizeof plan->studio);
+                *studio_ready = true;
+            }
+            lfp_mix2(&s, mf.h0 ^ studio_fp->h0, mf.h1 ^ studio_fp->h1);
+        }
+        if ((in->meta[3] & UMBER_INST_GLASS) != 0) {
+            uint32_t dep = in->meta[1];
+            if (dep >= UMBER_MAX_LENSES || (frame_fp_mask & (UINT64_C(1) << dep)) == 0) {
+                *ok_out = false;
+            } else {
+                lfp_mix2(&s, frame_fp[dep].h0, frame_fp[dep].h1);
+            }
+        }
+    } else if (kind == UMBER_I_LENS) {
+        uint32_t dep = in->meta[1];
+        if (dep >= UMBER_MAX_LENSES || (frame_fp_mask & (UINT64_C(1) << dep)) == 0) {
+            *ok_out = false;
+        } else {
+            lfp_mix2(&s, frame_fp[dep].h0, frame_fp[dep].h1);
+        }
+    }
+    return lfp_finish(&s);
+}
+
+static void compute_burst_lens_fps(const vk *v, const umber_plan *plan, int tw, int th, VkFormat src_fmt,
+                                   const float clear[4], uint32_t draw_start, uint32_t draw_end, bool skip_first_inst,
+                                   uint32_t take_start, uint32_t take_end, buf_fp frame_fp[UMBER_MAX_LENSES],
+                                   uint64_t *frame_fp_mask) {
+    uint32_t n = take_end - take_start + 1u;
+    if (n == 0 || n > UMBER_MAX_LENSES) {
+        return;
+    }
+    lfp_acc acc[UMBER_MAX_LENSES];
+    float boxes[UMBER_MAX_LENSES][4];
+    uint32_t lid[UMBER_MAX_LENSES];
+    bool ok[UMBER_MAX_LENSES];
+    uint64_t seen = 0;
+    float ubox[4] = {(float)tw, (float)th, 0.0f, 0.0f};
+    for (uint32_t k = 0; k < n; k++) {
+        const umber_take *tk = &plan->ops[take_start + k].take;
+        lid[k] = tk->lens;
+        ok[k] = tk->lens < UMBER_MAX_LENSES && (seen & (UINT64_C(1) << tk->lens)) == 0;
+        if (tk->lens < UMBER_MAX_LENSES) {
+            seen |= UINT64_C(1) << tk->lens;
+        }
+        take_capture_bbox(tk, tw, th, boxes[k]);
+        ubox[0] = boxes[k][0] < ubox[0] ? boxes[k][0] : ubox[0];
+        ubox[1] = boxes[k][1] < ubox[1] ? boxes[k][1] : ubox[1];
+        ubox[2] = boxes[k][2] > ubox[2] ? boxes[k][2] : ubox[2];
+        ubox[3] = boxes[k][3] > ubox[3] ? boxes[k][3] : ubox[3];
+        acc[k] = seed_take_header(tk, tw, th, src_fmt, clear);
+    }
+    bool studio_ready = false;
+    buf_fp studio_fp = {0, 0};
+    for (uint32_t oi = draw_start; oi < draw_end; oi++) {
+        const umber_op *o = &plan->ops[oi];
+        if (o->kind != UMBER_OP_DRAW || o->count == 0) {
+            continue;
+        }
+        uint32_t ii = o->first, iend = o->first + o->count;
+        if (skip_first_inst && oi == draw_start && ii == 0 && iend > 0) {
+            ii = 1u;
+        }
+        for (; ii < iend; ii++) {
+            const umber_instance *in = &plan->instances[ii];
+            const float *q = in->quad;
+            if (q[0] >= ubox[2] || ubox[0] >= q[2] || q[1] >= ubox[3] || ubox[1] >= q[3]) {
+                continue;
+            }
+            uint64_t hits = 0;
+            for (uint32_t k = 0; k < n; k++) {
+                if (!(q[0] >= boxes[k][2] || boxes[k][0] >= q[2] || q[1] >= boxes[k][3] || boxes[k][1] >= q[3])) {
+                    hits |= UINT64_C(1) << k;
+                }
+            }
+            if (hits == 0) {
+                continue;
+            }
+            bool inst_ok = true;
+            buf_fp ifp = hash_backdrop_instance(v, plan, o->pipe, in, frame_fp, *frame_fp_mask, &studio_ready,
+                                                &studio_fp, &inst_ok);
+            while (hits != 0) {
+                uint32_t k = umber_base_ctz64(hits);
+                hits &= hits - 1u;
+                if (!inst_ok) {
+                    ok[k] = false;
+                } else {
+                    lfp_mix2(&acc[k], ifp.h0, ifp.h1);
+                }
+            }
+        }
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        if (lid[k] >= UMBER_MAX_LENSES) {
+            continue;
+        }
+        if (ok[k]) {
+            frame_fp[lid[k]] = lfp_finish(&acc[k]);
+            *frame_fp_mask |= UINT64_C(1) << lid[k];
+        } else {
+            *frame_fp_mask &= ~(UINT64_C(1) << lid[k]);
+        }
+    }
+}
+
+static void eval_burst_cache(const slot *r, const umber_plan *plan, uint32_t take_start, uint32_t take_end,
+                             const lens_fp_ctx *lctx, uint64_t *cached_mask_out, bool *any_miss_out) {
+    uint64_t mask = 0;
+    bool miss = false;
+    for (uint32_t i = take_start; i <= take_end; i++) {
+        const umber_take *tk = &plan->ops[i].take;
+        uint32_t l = tk->lens;
+        bool hit = lctx->allow_cache && l < UMBER_MAX_LENSES && (lctx->mask & (UINT64_C(1) << l)) != 0 &&
+                   r->lens_cache[l].valid && r->lens_cache[l].fp.h0 == lctx->fp[l].h0 &&
+                   r->lens_cache[l].fp.h1 == lctx->fp[l].h1 && r->low[l].image != VK_NULL_HANDLE &&
+                   r->low[l].layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                   (!tk->has_rim || (r->rim_low[l].image != VK_NULL_HANDLE &&
+                                     r->rim_low[l].layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        if (hit) {
+            mask |= UINT64_C(1) << l;
+        } else {
+            miss = true;
+        }
+    }
+    *cached_mask_out = mask;
+    *any_miss_out = miss;
+}
+
+static void commit_burst_cache(slot *r, const umber_plan *plan, uint32_t take_start, uint32_t take_end,
+                               const lens_fp_ctx *lctx, uint64_t cached_mask) {
+    for (uint32_t i = take_start; i <= take_end; i++) {
+        uint32_t l = plan->ops[i].take.lens;
+        if (l >= UMBER_MAX_LENSES || (cached_mask & (UINT64_C(1) << l)) != 0) {
+            continue;
+        }
+        bool ok = lctx->allow_cache && (lctx->mask & (UINT64_C(1) << l)) != 0;
+        r->lens_cache[l] = (lens_cache_entry){.valid = ok, .fp = ok ? lctx->fp[l] : (buf_fp){0, 0}};
+    }
+}
+
 static bool record_compose_prelude(vk *v, target *t, slot *r, const umber_plan *plan, umber_record *rec, bool passes,
-                                   uint32_t *run_idx, draw_state *st) {
+                                   uint32_t *run_idx, draw_state *st, lens_fp_ctx *lctx) {
     uint32_t op_i = 0;
     while (op_i < plan->main_op) {
         const umber_op *co = &plan->ops[op_i];
@@ -7960,7 +8299,37 @@ static bool record_compose_prelude(vk *v, target *t, slot *r, const umber_plan *
             op_i++;
             continue;
         }
+        uint32_t draw_start = op_i + 1u;
+        uint32_t draw_end = draw_start;
+        while (draw_end < plan->main_op && plan->ops[draw_end].kind == UMBER_OP_DRAW) {
+            draw_end++;
+        }
+        uint32_t take_start = draw_end;
+        uint32_t take_end = take_start;
+        while (take_end < plan->main_op && plan->ops[take_end].kind == UMBER_OP_TAKE) {
+            take_end++;
+        }
+        uint64_t cached_mask = 0;
+        bool any_miss = true;
+        if (take_end > take_start) {
+            if (!lctx->reuse_plan_fp && lctx->allow_cache) {
+                compute_burst_lens_fps(v, plan, t->w, t->h, t->scratch.format, plan->scratch_clear, draw_start,
+                                       draw_end, false, take_start, take_end - 1u, lctx->fp, &lctx->mask);
+            }
+            eval_burst_cache(r, plan, take_start, take_end - 1u, lctx, &cached_mask, &any_miss);
+        }
+        if (take_end > take_start && !any_miss) {
+            while (v->compact_active && *run_idx < v->run_count && v->runs[*run_idx].op_index < draw_end) {
+                (*run_idx)++;
+            }
+            op_i = take_end;
+            continue;
+        }
         VkRect2D area = clamp_compose_area(co->area, t->scratch.w, t->scratch.h);
+        if (take_end > take_start && cached_mask != 0) {
+            area =
+                tighten_compose_area(plan, take_start, take_end - 1u, cached_mask, &area, t->scratch.w, t->scratch.h);
+        }
         t->scratch.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         move(v, r->cmd, &t->scratch, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -7975,38 +8344,94 @@ static bool record_compose_prelude(vk *v, target *t, slot *r, const umber_plan *
         st->set0_bound = false;
         st->page_bound = false;
         st->page_used = 0;
-        op_i++;
         bool no_fold = false;
-        while (op_i < plan->main_op && plan->ops[op_i].kind == UMBER_OP_DRAW) {
-            if (!record_op_runs(v, r, plan, op_i, &no_fold, run_idx, st, rec)) {
+        for (uint32_t d = draw_start; d < draw_end; d++) {
+            if (!record_op_runs(v, r, plan, d, &no_fold, run_idx, st, rec)) {
                 end_colour(v, r);
                 return false;
             }
-            op_i++;
         }
         end_colour(v, r);
         move(v, r->cmd, &t->scratch, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        if (op_i < plan->main_op && plan->ops[op_i].kind == UMBER_OP_TAKE) {
-            uint32_t first = op_i;
-            while (op_i + 1 < plan->main_op && plan->ops[op_i + 1].kind == UMBER_OP_TAKE) {
-                op_i++;
-            }
-            if (!take_backdrop_burst(v, &t->scratch, t->w, t->h, r, plan, first, op_i, passes, rec)) {
+        if (take_end > take_start) {
+            if (!take_backdrop_burst(v, &t->scratch, t->w, t->h, r, plan, take_start, take_end - 1u, cached_mask,
+                                     passes, rec)) {
                 return false;
             }
-            op_i++;
+            commit_burst_cache(r, plan, take_start, take_end - 1u, lctx, cached_mask);
         }
+        op_i = take_end;
+    }
+    return true;
+}
+
+static bool record_main_take_burst(vk *v, target *t, slot *r, const umber_plan *plan, umber_record *rec, bool passes,
+                                   const float *main_clear, bool main_folded, uint32_t first, uint32_t last,
+                                   bool *in_pass, draw_state *st, lens_fp_ctx *lctx) {
+    uint64_t cached_mask = 0;
+    bool any_miss = true;
+    if (!lctx->reuse_plan_fp && lctx->allow_cache) {
+        compute_burst_lens_fps(v, plan, t->w, t->h, t->image.format, main_clear, plan->main_op, first, main_folded,
+                               first, last, lctx->fp, &lctx->mask);
+    }
+    eval_burst_cache(r, plan, first, last, lctx, &cached_mask, &any_miss);
+    if (!any_miss) {
+        return true;
+    }
+    if (*in_pass) {
+        end_colour(v, r);
+        *in_pass = false;
+        rec->pass_breaks++;
+        move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+    if (!take_backdrop_burst(v, &t->image, t->w, t->h, r, plan, first, last, cached_mask, passes, rec)) {
+        return false;
+    }
+    commit_burst_cache(r, plan, first, last, lctx, cached_mask);
+    VkRect2D area;
+    if (stretch_bounds(plan, &plan->ops[last] + 1, t->w, t->h, &area)) {
+        move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+        if (passes) {
+            stamp(v, r, "main", 0);
+        }
+        begin_colour(v, r, &t->image, VK_ATTACHMENT_LOAD_OP_LOAD, NULL, &area);
+        *in_pass = true;
+        st->bound = VK_NULL_HANDLE;
+        st->mat_bound_layout = VK_NULL_HANDLE;
+        st->set0_bound = false;
+        st->page_bound = false;
+        st->page_used = 0;
     }
     return true;
 }
 
 static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_plan *plan, umber_record *rec,
                                 bool passes, bool direct, uint32_t swap) {
+    bool fold = plan->fold_first_fill && plan->main_op < plan->op_count &&
+                plan->ops[plan->main_op].kind == UMBER_OP_DRAW && plan->ops[plan->main_op].first == 0 &&
+                plan->ops[plan->main_op].count > 0 && (float)t->w <= plan->fold_cover[0] &&
+                (float)t->h <= plan->fold_cover[1];
+    bool main_folded = fold;
+    const float *main_clear = fold ? plan->folded_clear : plan->clear;
+    bool allow_cache = !plan->replay && (plan->recording & (UMBER_RECORD_ELEMENTS | UMBER_RECORD_LENSES)) == 0;
+    bool reuse_fp = allow_cache && plan->plan_generation != 0 && v->lens_fp_valid &&
+                    v->lens_fp_plan_gen == plan->plan_generation && v->lens_fp_w == t->w && v->lens_fp_h == t->h &&
+                    v->lens_fp_scratch_fmt == t->scratch.format && v->lens_fp_img_fmt == t->image.format &&
+                    v->lens_fp_atlas_ver == v->atlas_version && v->lens_fp_images_given == v->images_given &&
+                    v->lens_fp_main_folded == main_folded;
+    lens_fp_ctx lctx = {.mask = reuse_fp ? v->lens_fp_mask : 0u, .reuse_plan_fp = reuse_fp, .allow_cache = allow_cache};
+    if (reuse_fp) {
+        memcpy(lctx.fp, v->lens_fp, sizeof lctx.fp);
+    }
     uint32_t run_idx = 0;
     draw_state st = {.constants = {.viewport = {(float)t->w, (float)t->h}, .lens_base = lens_base(s)}};
-    if (plan->main_op > 0 && !record_compose_prelude(v, t, r, plan, rec, passes, &run_idx, &st)) {
+    if (plan->main_op > 0 && !record_compose_prelude(v, t, r, plan, rec, passes, &run_idx, &st, &lctx)) {
         return false;
     }
     image sw_target = {.image = direct ? t->swap_images[swap] : VK_NULL_HANDLE,
@@ -8032,12 +8457,8 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
     if (passes) {
         stamp(v, r, "main", 0);
     }
-    bool fold = plan->fold_first_fill && plan->main_op < plan->op_count &&
-                plan->ops[plan->main_op].kind == UMBER_OP_DRAW && plan->ops[plan->main_op].first == 0 &&
-                plan->ops[plan->main_op].count > 0 && (float)t->w <= plan->fold_cover[0] &&
-                (float)t->h <= plan->fold_cover[1];
     t->base.folded_clear = fold;
-    begin_colour(v, r, dest, VK_ATTACHMENT_LOAD_OP_CLEAR, fold ? plan->folded_clear : plan->clear, NULL);
+    begin_colour(v, r, dest, VK_ATTACHMENT_LOAD_OP_CLEAR, main_clear, NULL);
     bool in_pass = true;
     st.bound = VK_NULL_HANDLE;
     st.mat_bound_layout = VK_NULL_HANDLE;
@@ -8059,40 +8480,32 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
             }
             continue;
         }
-        if (in_pass) {
-            end_colour(v, r);
-            in_pass = false;
-            rec->pass_breaks++;
-            move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        }
         uint32_t first = op_i;
         while (op_i + 1 < plan->op_count && plan->ops[op_i + 1].kind == UMBER_OP_TAKE) {
             op_i++;
         }
-        if (!take_backdrop_burst(v, &t->image, t->w, t->h, r, plan, first, op_i, passes, rec)) {
+        if (!record_main_take_burst(v, t, r, plan, rec, passes, main_clear, main_folded, first, op_i, &in_pass, &st,
+                                    &lctx)) {
             return false;
-        }
-        VkRect2D area;
-        if (stretch_bounds(plan, &plan->ops[op_i] + 1, t->w, t->h, &area)) {
-            move(v, r->cmd, &t->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
-            if (passes) {
-                stamp(v, r, "main", 0);
-            }
-            begin_colour(v, r, &t->image, VK_ATTACHMENT_LOAD_OP_LOAD, NULL, &area);
-            in_pass = true;
-            st.bound = VK_NULL_HANDLE;
-            st.mat_bound_layout = VK_NULL_HANDLE;
-            st.set0_bound = false;
-            st.page_bound = false;
-            st.page_used = 0;
         }
     }
     if (in_pass) {
         end_colour(v, r);
+    }
+    if (allow_cache && plan->plan_generation != 0 && !reuse_fp) {
+        v->lens_fp_valid = true;
+        v->lens_fp_plan_gen = plan->plan_generation;
+        v->lens_fp_w = t->w;
+        v->lens_fp_h = t->h;
+        v->lens_fp_scratch_fmt = t->scratch.format;
+        v->lens_fp_img_fmt = t->image.format;
+        v->lens_fp_atlas_ver = v->atlas_version;
+        v->lens_fp_images_given = v->images_given;
+        v->lens_fp_main_folded = main_folded;
+        v->lens_fp_mask = lctx.mask;
+        memcpy(v->lens_fp, lctx.fp, sizeof lctx.fp);
+    } else if (!allow_cache || plan->plan_generation == 0) {
+        v->lens_fp_valid = false;
     }
     return true;
 }
@@ -9465,6 +9878,11 @@ static void reset_device_state(vk *v) {
     v->run_count = 0;
     v->compact_count = 0;
     v->full_count = 0;
+    v->cached_plan_valid = false;
+    v->cached_plan_gen = 0;
+    v->lens_fp_valid = false;
+    v->lens_fp_plan_gen = 0;
+    v->atlas_version++;
     v->cache_seeded_pipes = 0;
     v->cache_made_pipes = 0;
     v->cache_dirty = false;
