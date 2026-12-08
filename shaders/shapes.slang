@@ -1157,6 +1157,102 @@ bool folded_exterior_dist_aa_smooth(float2 p, float2 centre, float2 half_size, f
     return true;
 }
 
+float folded_smooth_glow_half(float d_side, float py, float a0, float b0, float4 fold_info) {
+    if (b0 <= a0) {
+        return folded_smooth_row_dist(d_side, py, a0, fold_info);
+    }
+    float span_ab = b0 - a0;
+    float best_y = a0;
+    float best_d = folded_smooth_row_dist(d_side, py, a0, fold_info);
+    int best_i = 0;
+    for (int k = 1; k <= 4; k++) {
+        float y = a0 + span_ab * (float(k) * 0.25);
+        float d = folded_smooth_row_dist(d_side, py, y, fold_info);
+        if (d < best_d) {
+            best_d = d;
+            best_y = y;
+            best_i = k;
+        }
+    }
+    float a = a0 + span_ab * (float(max(0, best_i - 1)) * 0.25);
+    float b = a0 + span_ab * (float(min(4, best_i + 1)) * 0.25);
+    float y = best_y;
+    float inv_s = 1.0 / fold_info.z;
+    for (int it = 0; it < 5; it++) {
+        float df = y - fold_info.x;
+        float w = 0.0;
+        float wp = 0.0;
+        float wpp = 0.0;
+        if (abs(df) < fold_info.z) {
+            float t = df * inv_s;
+            float omt2 = 1.0 - t * t;
+            w = fold_info.y * omt2 * omt2;
+            wp = -4.0 * fold_info.y * t * omt2 * inv_s;
+            wpp = 4.0 * fold_info.y * (3.0 * t * t - 1.0) * (inv_s * inv_s);
+        }
+        float phi = d_side + w;
+        float g = phi > 0.0 ? (phi * wp + (y - py)) : (y - py);
+        float gp = phi > 0.0 ? (1.0 + wp * wp + phi * wpp) : 1.0;
+        if (g > 0.0) {
+            b = y;
+        } else {
+            a = y;
+        }
+        float yn = gp > 0.2 ? (y - g / gp) : 0.5 * (a + b);
+        y = (yn < a || yn > b) ? 0.5 * (a + b) : yn;
+        best_d = min(best_d, folded_smooth_row_dist(d_side, py, y, fold_info));
+    }
+    return best_d;
+}
+
+// Fast exact exterior distance across the full sidewall for smooth folds (shadow/glow).
+bool folded_exterior_dist_glow_smooth(float2 p, float2 centre, float2 half_size, float4 radii, float4 fold_info,
+                                      out float out_d) {
+    out_d = 1e9;
+    if (!(abs(p.y) < 65536.0 && abs(fold_info.x) < 65536.0 && fold_info.y < half_size.x && fold_info.z >= 1.0 &&
+          8.0 * fold_info.y <= 0.5 * fold_info.z * fold_info.z && 1.54 * fold_info.y <= fold_info.z)) {
+        return false;
+    }
+    float min_h = min(half_size.x, half_size.y);
+    float4 r = clamp(radii, float4(0.0), float4(min_h));
+    float y_top = centre.y - (half_size.y - max(max(r.x, r.y), fold_info.y));
+    float y_bot = centre.y + (half_size.y - max(max(r.z, r.w), fold_info.y));
+    if (y_bot < y_top) {
+        return false;
+    }
+    float d_side = abs(p.x - centre.x) - half_size.x;
+    float y_seed = clamp(p.y, y_top, y_bot);
+    float bound = folded_smooth_row_dist(d_side, p.y, y_seed, fold_info);
+    float lo = max(centre.y - half_size.y, p.y - bound);
+    float hi = min(centre.y + half_size.y, p.y + bound);
+    if (lo < y_top || hi > y_bot) {
+        return false;
+    }
+    float best = bound;
+    float el = fold_info.x - fold_info.z;
+    float eh = fold_info.x + fold_info.z;
+    if (lo <= el) {
+        float y_flat = clamp(p.y, lo, el);
+        best = min(best, length(float2(max(0.0, d_side), y_flat - p.y)));
+    }
+    if (hi >= eh) {
+        float y_flat = clamp(p.y, eh, hi);
+        best = min(best, length(float2(max(0.0, d_side), y_flat - p.y)));
+    }
+    float fl = max(lo, el);
+    float fh = min(hi, eh);
+    if (fl <= fh) {
+        if (fl <= fold_info.x) {
+            best = min(best, folded_smooth_glow_half(d_side, p.y, fl, min(fh, fold_info.x), fold_info));
+        }
+        if (fh >= fold_info.x) {
+            best = min(best, folded_smooth_glow_half(d_side, p.y, max(fl, fold_info.x), fh, fold_info));
+        }
+    }
+    out_d = best;
+    return true;
+}
+
 // Exact exterior Euclidean distance to the folded outline within the 1-px AA strip [py - 0.5, py + 0.5].
 float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 radii, float4 fold_info) {
     float lo = max(centre.y - half_size.y, p.y - 0.5);
@@ -1296,6 +1392,7 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
     float d_box;
     float2 g;
     rounded_box_grad(local, half_size, radii, d_box, g);
+    float2 g_box = g;
     float d_fold = d_box;
     bool d_fold_pos = d_box > 0.0;
     bool has_fold = fold_info.y > 0.0 && fold_info.z > 0.0;
@@ -1383,8 +1480,17 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
         } else if (d_box >= 1e8) {
             out_d = max(d_norm, d_box);
         } else {
-            float d_ext = folded_exterior_dist_glow(p, centre, half_size, radii, fold_info);
-            out_d = d_ext < 1e8 ? d_ext : max(d_norm, d_box);
+            float q_box_y = p.y - d_box * g_box.y;
+            float d_smooth;
+            if (d_box > 0.0 && abs(p.y) < 65536.0 && abs(fold_info.x) < 65536.0 &&
+                abs(q_box_y - fold_info.x) >= fold_info.z + 1e-4) {
+                out_d = d_box;
+            } else if (folded_exterior_dist_glow_smooth(p, centre, half_size, radii, fold_info, d_smooth)) {
+                out_d = d_smooth;
+            } else {
+                float d_ext = folded_exterior_dist_glow(p, centre, half_size, radii, fold_info);
+                out_d = d_ext < 1e8 ? d_ext : max(d_norm, d_box);
+            }
         }
     } else {
         out_d = d_norm;
@@ -1975,6 +2081,10 @@ float4 eval_material_shadow(GpuMaterial m, Instance i, Out input) {
         float4 r_true = clamp(i.radii, float4(0.0), float4(min(half_size.x, half_size.y)));
         float d;
         if (i.c0.y > 0.0 && i.c0.z > 0.0) {
+            float d_box_check = rounded_box_safe(local, half_size, r_true);
+            if (d_box_check >= 4.0 * denom) {
+                return float4(0.0);
+            }
             float2 dummy_u;
             float dummy_h;
             bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;

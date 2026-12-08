@@ -3193,11 +3193,11 @@ static intake_status compose_one_block(umber *g, const umber_frame *frame, const
         }
         uint32_t end = m->inst_first + m->inst_count;
         for (uint32_t idx = m->inst_first; idx < end; idx++) {
-            umber_instance copy = g->instances[idx];
-            uint8_t kind = g->inst_kinds[idx];
-            if (!quad_hits_compose_rects(copy.quad, &cr)) {
+            if (!quad_hits_compose_rects(g->instances[idx].quad, &cr)) {
                 continue;
             }
+            umber_instance copy = g->instances[idx];
+            uint8_t kind = g->inst_kinds[idx];
             bool is_glass = copy.meta[0] == UMBER_I_LENS ||
                             (copy.meta[0] == UMBER_I_MATERIAL && (copy.meta[3] & UMBER_INST_GLASS) != 0);
             if (is_glass) {
@@ -3310,6 +3310,11 @@ static bool finite_safe_box(const umber_instance *in) {
 }
 
 static bool extract_occluder(const umber *g, const umber_instance *in, uint8_t kind, occ_box *out) {
+    uint32_t ik = in->meta[0];
+    if (ik != UMBER_I_FILL && ik != UMBER_I_GRADIENT && ik != UMBER_I_IMAGE && ik != UMBER_I_LENS &&
+        ik != UMBER_I_MATERIAL) {
+        return false;
+    }
     if (kind == UMBER_STAT_PUNCH || (in->meta[3] & UMBER_TURNED) != 0 || !finite_safe_box(in)) {
         return false;
     }
@@ -3608,33 +3613,59 @@ static void punch_quad_by_occs(const umber_instance *in, const occ_box *occs, ui
     *piece_count = n;
 }
 
+static bool ensure_opt_instances(umber *g, uint32_t need) {
+    if (need <= g->opt_instance_capacity) {
+        return true;
+    }
+    uint32_t cap = 0;
+    size_t inst_bytes = 0;
+    size_t kind_bytes = 0;
+    if (!umber_base_grow_cap_u32(g->opt_instance_capacity, need, 4096u, UINT32_MAX, &cap) ||
+        !umber_base_mul_size((size_t)cap, sizeof *g->opt_instances, &inst_bytes) ||
+        !umber_base_mul_size((size_t)cap, sizeof *g->opt_kinds, &kind_bytes)) {
+        return false;
+    }
+    umber_instance *gi = realloc(g->opt_instances, inst_bytes);
+    if (gi == NULL) {
+        return false;
+    }
+    g->opt_instances = gi;
+    uint8_t *gk = realloc(g->opt_kinds, kind_bytes);
+    if (gk == NULL) {
+        return false;
+    }
+    g->opt_kinds = gk;
+    g->opt_instance_capacity = cap;
+    return true;
+}
+
 static bool push_opt_instance(umber *g, uint32_t *out_count, const umber_instance *in, uint8_t kind) {
-    if (*out_count == g->opt_instance_capacity) {
-        uint32_t needed = 0;
-        uint32_t cap = 0;
-        size_t inst_bytes = 0;
-        size_t kind_bytes = 0;
-        if (!umber_base_add_u32(*out_count, 1u, &needed) ||
-            !umber_base_grow_cap_u32(g->opt_instance_capacity, needed, 4096u, UINT32_MAX, &cap) ||
-            !umber_base_mul_size((size_t)cap, sizeof *g->opt_instances, &inst_bytes) ||
-            !umber_base_mul_size((size_t)cap, sizeof *g->opt_kinds, &kind_bytes)) {
-            return false;
-        }
-        umber_instance *gi = realloc(g->opt_instances, inst_bytes);
-        if (gi == NULL) {
-            return false;
-        }
-        g->opt_instances = gi;
-        uint8_t *gk = realloc(g->opt_kinds, kind_bytes);
-        if (gk == NULL) {
-            return false;
-        }
-        g->opt_kinds = gk;
-        g->opt_instance_capacity = cap;
+    uint32_t needed = 0;
+    if (!umber_base_add_u32(*out_count, 1u, &needed) || !ensure_opt_instances(g, needed)) {
+        return false;
     }
     g->opt_instances[*out_count] = *in;
     g->opt_kinds[*out_count] = kind;
     (*out_count)++;
+    return true;
+}
+
+static bool ensure_opt_skip(umber *g, uint32_t s_end) {
+    if (s_end <= g->opt_skip_capacity) {
+        return true;
+    }
+    uint32_t cap = 0;
+    size_t bytes = 0;
+    if (!umber_base_grow_cap_u32(g->opt_skip_capacity, s_end, 4096u, UINT32_MAX, &cap) ||
+        !umber_base_mul_size((size_t)cap, sizeof *g->opt_skip, &bytes)) {
+        return false;
+    }
+    uint8_t *grown = realloc(g->opt_skip, bytes);
+    if (grown == NULL) {
+        return false;
+    }
+    g->opt_skip = grown;
+    g->opt_skip_capacity = cap;
     return true;
 }
 
@@ -3682,19 +3713,8 @@ static bool emit_opt_range_ops(umber *g, uint32_t *out_op_count, bool split, uin
 }
 
 static bool mark_clear_fills(umber *g, uint32_t s_begin, uint32_t s_end, const clear_fold *cf) {
-    if (s_end > g->opt_skip_capacity) {
-        uint32_t cap = 0;
-        size_t bytes = 0;
-        if (!umber_base_grow_cap_u32(g->opt_skip_capacity, s_end, 4096u, UINT32_MAX, &cap) ||
-            !umber_base_mul_size((size_t)cap, sizeof *g->opt_skip, &bytes)) {
-            return false;
-        }
-        uint8_t *grown = realloc(g->opt_skip, bytes);
-        if (grown == NULL) {
-            return false;
-        }
-        g->opt_skip = grown;
-        g->opt_skip_capacity = cap;
+    if (!ensure_opt_skip(g, s_end)) {
+        return false;
     }
     memset(g->opt_skip + s_begin, 0, (s_end - s_begin) * sizeof *g->opt_skip);
     uint32_t eff_rgba = cf->defer ? cf->deferred_rgba : cf->clear_rgba;
@@ -3827,15 +3847,18 @@ static bool ensure_batch_tmp(umber *g, uint32_t need) {
     return true;
 }
 
+enum { BATCH_SUB_COUNT = (BATCH_NODES + 15) / 16 };
+
 static bool build_batch_edges(const batch_node *nodes, uint32_t n, uint32_t words,
                               uint64_t edges[BATCH_NODES][BATCH_WORDS], uint16_t blockers[BATCH_NODES]) {
     float x0[BATCH_NODES], y0[BATCH_NODES], x1[BATCH_NODES], y1[BATCH_NODES];
-    float bx0[BATCH_WORDS], by0[BATCH_WORDS], bx1[BATCH_WORDS], by1[BATCH_WORDS];
-    for (uint32_t w = 0; w < words; w++) {
-        bx0[w] = INFINITY;
-        by0[w] = INFINITY;
-        bx1[w] = -INFINITY;
-        by1[w] = -INFINITY;
+    float sx0[BATCH_SUB_COUNT], sy0[BATCH_SUB_COUNT], sx1[BATCH_SUB_COUNT], sy1[BATCH_SUB_COUNT];
+    uint32_t subs = (n + 15u) >> 4;
+    for (uint32_t s = 0; s < subs; s++) {
+        sx0[s] = INFINITY;
+        sy0[s] = INFINITY;
+        sx1[s] = -INFINITY;
+        sy1[s] = -INFINITY;
     }
     for (uint32_t i = 0; i < n; i++) {
         const float *b = nodes[i].bbox;
@@ -3843,34 +3866,55 @@ static bool build_batch_edges(const batch_node *nodes, uint32_t n, uint32_t word
         y0[i] = b[1];
         x1[i] = b[2];
         y1[i] = b[3];
-        uint32_t w = i >> 6;
-        bx0[w] = fminf(bx0[w], b[0]);
-        by0[w] = fminf(by0[w], b[1]);
-        bx1[w] = fmaxf(bx1[w], b[2]);
-        by1[w] = fmaxf(by1[w], b[3]);
+        uint32_t s = i >> 4;
+        sx0[s] = fminf(sx0[s], b[0]);
+        sy0[s] = fminf(sy0[s], b[1]);
+        sx1[s] = fmaxf(sx1[s], b[2]);
+        sy1[s] = fmaxf(sy1[s], b[3]);
     }
     bool any_edge = false;
     for (uint32_t i = 0; i + 1u < n; i++) {
         float ax0 = x0[i], ay0 = y0[i], ax1 = x1[i], ay1 = y1[i];
         uint32_t w0 = (i + 1u) >> 6;
         for (uint32_t w = w0; w < words; w++) {
-            if (!(ax0 < bx1[w] && bx0[w] < ax1 && ay0 < by1[w] && by0[w] < ay1)) {
-                edges[i][w] = 0u;
-                continue;
-            }
-            uint32_t j_lo = w == w0 ? i + 1u : (w << 6);
-            uint32_t j_hi = (w + 1u) << 6;
-            if (j_hi > n) {
-                j_hi = n;
+            uint32_t s_lo = w == w0 ? ((i + 1u) >> 4) : (w << 2);
+            uint32_t s_hi = (w + 1u) << 2;
+            if (s_hi > subs) {
+                s_hi = subs;
             }
             uint64_t mask = 0u;
-            for (uint32_t j = j_lo; j < j_hi; j++) {
-                uint32_t ov = (uint32_t)((ax0 < x1[j]) & (x0[j] < ax1) & (ay0 < y1[j]) & (y0[j] < ay1));
-                mask |= (uint64_t)ov << (j & 63u);
-                blockers[j] += (uint16_t)ov;
+            for (uint32_t s = s_lo; s < s_hi; s++) {
+                if (!(ax0 < sx1[s] && sx0[s] < ax1 && ay0 < sy1[s] && sy0[s] < ay1)) {
+                    continue;
+                }
+                uint32_t j_lo = s << 4;
+                if (j_lo <= i) {
+                    j_lo = i + 1u;
+                }
+                uint32_t j_hi = (s + 1u) << 4;
+                if (j_hi > n) {
+                    j_hi = n;
+                }
+                uint32_t sub_mask = 0u;
+                for (uint32_t j = j_lo; j < j_hi; j++) {
+                    uint32_t ov = (uint32_t)((ax0 < x1[j]) & (x0[j] < ax1) & (ay0 < y1[j]) & (y0[j] < ay1));
+                    sub_mask |= ov << (j & 15u);
+                }
+                if (sub_mask != 0u) {
+                    mask |= (uint64_t)sub_mask << ((s & 3u) << 4);
+                }
             }
             edges[i][w] = mask;
-            any_edge |= mask != 0u;
+            if (mask != 0u) {
+                any_edge = true;
+                uint64_t tmp = mask;
+                uint32_t base = w << 6;
+                while (tmp != 0u) {
+                    uint32_t bit = umber_base_ctz64(tmp);
+                    tmp &= tmp - 1u;
+                    blockers[base | bit]++;
+                }
+            }
         }
     }
     return any_edge;
@@ -4013,34 +4057,23 @@ typedef struct intake_diag {
     uint32_t instances_after_optimization;
 } intake_diag;
 
-static bool occlude_stretch(umber *g, const clear_fold *cf, uint32_t s_begin, uint32_t s_end, bool first_stretch,
-                            uint32_t *out_count) {
-    if (first_stretch && !mark_clear_fills(g, s_begin, s_end, cf)) {
-        return false;
-    }
-    bool any_occ = false;
-    for (uint32_t rev = s_end; rev > s_begin; rev--) {
-        uint32_t idx = rev - 1;
-        if (first_stretch && g->opt_skip[idx]) {
-            continue;
-        }
-        occ_box probe;
-        if (extract_occluder(g, &g->instances[idx], g->inst_kinds[idx], &probe)) {
-            any_occ = true;
-            break;
-        }
-    }
-    if (!any_occ) {
-        for (uint32_t idx = s_begin; idx < s_end; idx++) {
-            if (first_stretch && g->opt_skip[idx]) {
-                continue;
-            }
-            if (!push_opt_instance(g, out_count, &g->instances[idx], g->inst_kinds[idx])) {
-                return false;
-            }
-        }
-        return true;
-    }
+enum { OCC_PATCH_CAP = 64 };
+
+typedef struct occ_patch {
+    uint32_t idx;
+    uint32_t count;
+    float pieces[4][4];
+} occ_patch;
+
+static bool instance_can_punch(const umber_instance *in, uint8_t kind, const clear_fold *cf, uint32_t idx) {
+    uint32_t ik = in->meta[0];
+    return (ik == UMBER_I_SHADOW || ik == UMBER_I_FILL || ik == UMBER_I_GRADIENT ||
+            (ik == UMBER_I_MATERIAL && (in->meta[3] & UMBER_INST_GLASS) == 0)) &&
+           kind != UMBER_STAT_PUNCH && in->c0[3] > 0.0f && !(cf->defer && idx == 0);
+}
+
+static bool occlude_stretch_reverse(umber *g, const clear_fold *cf, uint32_t s_begin, uint32_t s_end,
+                                    bool first_stretch, uint32_t *out_count) {
     uint32_t occ_count = 0;
     float occ_bbox[4] = {0};
     uint32_t stretch_start = *out_count;
@@ -4051,11 +4084,7 @@ static bool occlude_stretch(umber *g, const clear_fold *cf, uint32_t s_begin, ui
         }
         const umber_instance *in = &g->instances[idx];
         uint8_t kind = g->inst_kinds[idx];
-        bool can_punch =
-            (in->meta[0] == UMBER_I_SHADOW || in->meta[0] == UMBER_I_FILL || in->meta[0] == UMBER_I_GRADIENT ||
-             (in->meta[0] == UMBER_I_MATERIAL && (in->meta[3] & UMBER_INST_GLASS) == 0)) &&
-            kind != UMBER_STAT_PUNCH && in->c0[3] > 0.0f && !(cf->defer && idx == 0);
-        if (can_punch && occ_count > 0 && quads_overlap(in->quad, occ_bbox)) {
+        if (instance_can_punch(in, kind, cf, idx) && occ_count > 0 && quads_overlap(in->quad, occ_bbox)) {
             float pieces[4][4];
             uint32_t np = 0;
             punch_quad_by_occs(in, g->opt_occs, occ_count, pieces, &np);
@@ -4085,6 +4114,94 @@ static bool occlude_stretch(umber *g, const clear_fold *cf, uint32_t s_begin, ui
         g->opt_kinds[hi] = tk;
         lo++;
     }
+    return true;
+}
+
+static bool occlude_stretch(umber *g, const clear_fold *cf, uint32_t s_begin, uint32_t s_end, bool first_stretch,
+                            uint32_t *out_count) {
+    if (first_stretch) {
+        if (!mark_clear_fills(g, s_begin, s_end, cf)) {
+            return false;
+        }
+    } else {
+        if (!ensure_opt_skip(g, s_end)) {
+            return false;
+        }
+        memset(g->opt_skip + s_begin, 0, (s_end - s_begin) * sizeof *g->opt_skip);
+    }
+    uint32_t occ_count = 0;
+    float occ_bbox[4] = {0};
+    occ_patch patches[OCC_PATCH_CAP];
+    uint32_t patch_count = 0;
+    uint32_t extra_pieces = 0;
+    for (uint32_t rev = s_end; rev > s_begin; rev--) {
+        uint32_t idx = rev - 1;
+        if (g->opt_skip[idx]) {
+            continue;
+        }
+        const umber_instance *in = &g->instances[idx];
+        uint8_t kind = g->inst_kinds[idx];
+        if (instance_can_punch(in, kind, cf, idx) && occ_count > 0 && quads_overlap(in->quad, occ_bbox)) {
+            float pieces[4][4];
+            uint32_t np = 0;
+            punch_quad_by_occs(in, g->opt_occs, occ_count, pieces, &np);
+            if (np == 0) {
+                g->opt_skip[idx] = 1;
+            } else if (np != 1 || memcmp(pieces[0], in->quad, sizeof pieces[0]) != 0) {
+                if (patch_count == OCC_PATCH_CAP) {
+                    for (uint32_t k = s_begin; k < s_end; k++) {
+                        if (g->opt_skip[k] == 2) {
+                            g->opt_skip[k] = 0;
+                        }
+                    }
+                    if (first_stretch && !mark_clear_fills(g, s_begin, s_end, cf)) {
+                        return false;
+                    }
+                    return occlude_stretch_reverse(g, cf, s_begin, s_end, first_stretch, out_count);
+                }
+                patches[patch_count].idx = idx;
+                patches[patch_count].count = np;
+                memcpy(patches[patch_count].pieces, pieces, (size_t)np * sizeof pieces[0]);
+                patch_count++;
+                extra_pieces += np;
+                g->opt_skip[idx] = 2;
+            }
+        }
+        occ_box ob;
+        if (extract_occluder(g, in, kind, &ob) && !push_occ(g, &occ_count, occ_bbox, ob)) {
+            return false;
+        }
+    }
+    uint32_t worst = 0;
+    if (!umber_base_add_u32(*out_count, s_end - s_begin, &worst) || !umber_base_add_u32(worst, extra_pieces, &worst) ||
+        !ensure_opt_instances(g, worst)) {
+        return false;
+    }
+    uint32_t out = *out_count;
+    uint32_t pi = patch_count;
+    umber_instance *dst = g->opt_instances;
+    uint8_t *dst_k = g->opt_kinds;
+    const umber_instance *src = g->instances;
+    const uint8_t *src_k = g->inst_kinds;
+    const uint8_t *skip = g->opt_skip;
+    for (uint32_t idx = s_begin; idx < s_end; idx++) {
+        uint8_t flag = skip[idx];
+        if (flag == 0) {
+            dst[out] = src[idx];
+            dst_k[out] = src_k[idx];
+            out++;
+        } else if (flag == 2) {
+            const occ_patch *pt = &patches[--pi];
+            assert(pt->idx == idx);
+            for (uint32_t p = pt->count; p > 0; p--) {
+                dst[out] = src[idx];
+                memcpy(dst[out].quad, pt->pieces[p - 1], sizeof dst[out].quad);
+                dst_k[out] = src_k[idx];
+                out++;
+            }
+        }
+    }
+    *out_count = out;
     return true;
 }
 
