@@ -5527,7 +5527,7 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     if (g->over.draw != NULL && !background && !preparing) {
         uint64_t p0 = now_ns();
         overlay_state.view = (umber_overlay_view){
-            .frame = frame, .record = r, .finished = overlay_finished(g), .width = tw, .height = th};
+            .frame = frame, .record = r, .finished = overlay_finished(g), .width = tw, .height = th, .target = target};
         over = &overlay_state;
         over->polled_ns = now_ns() - p0;
     }

@@ -482,6 +482,7 @@ typedef struct umber_overlay_view {
     const umber_record *record;
     const umber_record *finished; /* newest completed frame record, or NULL */
     int width, height; /* target size in pixels */
+    const umber_target *target; /* target currently being drawn */
 } umber_overlay_view;
 
 typedef struct umber_overlay_sink umber_overlay_sink;
