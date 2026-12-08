@@ -973,12 +973,18 @@ float folded_refine_bracket(float a, float b, float fa, float fb, float px, floa
     return best;
 }
 
+struct FoldedCrit {
+    float c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10;
+    float c11, c12, c13, c14, c15, c16, c17, c18, c19, c20;
+};
+
 // Critical y rows for exact exterior search over [lo, hi].
-void folded_build_crit(float2 p, float lo, float hi, float2 centre, float2 half_size, float4 radii, float4 fold_info,
-                       out float crit[21]) {
+FoldedCrit folded_build_crit(float2 p, float lo, float hi, float2 centre, float2 half_size, float4 radii,
+                             float4 fold_info) {
     float min_h = min(half_size.x, half_size.y);
     float4 r = clamp(radii, float4(0.0), float4(min_h));
-    float2 s_peak = folded_peak_s_dd(fold_info.z, fold_info.y);
+    float2 s_peak = (0.25 * fold_info.z < 0.38490019 * fold_info.y) ? folded_peak_s_dd(fold_info.z, fold_info.y)
+                                                                    : dd_from(0.0);
     float s_width = 0.0;
     if (fold_info.y > half_size.x && half_size.x >= 0.0) {
         float u = sqrt(half_size.x / fold_info.y);
@@ -1015,27 +1021,45 @@ void folded_build_crit(float2 p, float lo, float hi, float2 centre, float2 half_
         dx0_hi = dd_sub(edge_hi, d_dx0).x;
     }
     float sh_y = half_size.y > half_size.x ? half_size.y - half_size.x : 0.0;
-    crit[0] = p.y;
-    crit[1] = centre.y;
-    crit[2] = centre.y - sh_y;
-    crit[3] = centre.y + sh_y;
-    crit[4] = fold_info.x;
-    crit[5] = edge_lo_f;
-    crit[6] = edge_hi_f;
-    crit[7] = fold_info.x - fold_info.z * 0.57735027;
-    crit[8] = fold_info.x + fold_info.z * 0.57735027;
-    crit[9] = peak_lo;
-    crit[10] = peak_hi;
-    crit[11] = width_lo;
-    crit[12] = width_hi;
-    crit[13] = dx0_lo;
-    crit[14] = dx0_hi;
-    crit[15] = centre.y - (half_size.y - r.x);
-    crit[16] = centre.y - (half_size.y - r.y);
-    crit[17] = centre.y + (half_size.y - r.z);
-    crit[18] = centre.y + (half_size.y - r.w);
-    crit[19] = lo;
-    crit[20] = hi;
+    FoldedCrit cr;
+    cr.c0 = p.y;
+    cr.c1 = centre.y;
+    cr.c2 = centre.y - sh_y;
+    cr.c3 = centre.y + sh_y;
+    cr.c4 = fold_info.x;
+    cr.c5 = edge_lo_f;
+    cr.c6 = edge_hi_f;
+    cr.c7 = fold_info.x - fold_info.z * 0.57735027;
+    cr.c8 = fold_info.x + fold_info.z * 0.57735027;
+    cr.c9 = peak_lo;
+    cr.c10 = peak_hi;
+    cr.c11 = width_lo;
+    cr.c12 = width_hi;
+    cr.c13 = dx0_lo;
+    cr.c14 = dx0_hi;
+    cr.c15 = centre.y - (half_size.y - r.x);
+    cr.c16 = centre.y - (half_size.y - r.y);
+    cr.c17 = centre.y + (half_size.y - r.z);
+    cr.c18 = centre.y + (half_size.y - r.w);
+    cr.c19 = lo;
+    cr.c20 = hi;
+    return cr;
+}
+
+float folded_crit_at(FoldedCrit cr, int idx) {
+    if (idx < 10) {
+        if (idx < 5) {
+            return idx == 0 ? cr.c0 : (idx == 1 ? cr.c1 : (idx == 2 ? cr.c2 : (idx == 3 ? cr.c3 : cr.c4)));
+        }
+        return idx == 5 ? cr.c5 : (idx == 6 ? cr.c6 : (idx == 7 ? cr.c7 : (idx == 8 ? cr.c8 : cr.c9)));
+    }
+    if (idx < 15) {
+        return idx == 10 ? cr.c10 : (idx == 11 ? cr.c11 : (idx == 12 ? cr.c12 : (idx == 13 ? cr.c13 : cr.c14)));
+    }
+    if (idx < 18) {
+        return idx == 15 ? cr.c15 : (idx == 16 ? cr.c16 : cr.c17);
+    }
+    return idx == 18 ? cr.c18 : (idx == 19 ? cr.c19 : cr.c20);
 }
 
 float folded_refine_around(float best_y, float best_d, float left_y, float right_y, float2 p, float2 centre,
@@ -1062,14 +1086,13 @@ float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 
     if (hi < lo) {
         return 1e9;
     }
-    float crit[21];
-    folded_build_crit(p, lo, hi, centre, half_size, radii, fold_info, crit);
+    FoldedCrit cr = folded_build_crit(p, lo, hi, centre, half_size, radii, fold_info);
     float best_lo_d = 1e9;
     float best_lo_y = lo;
     float best_hi_d = 1e9;
     float best_hi_y = hi;
     for (int k = 0; k < 38; k++) {
-        float y = k <= 16 ? lo + (hi - lo) * (float(k) / 16.0) : crit[k - 17];
+        float y = k <= 16 ? lo + (hi - lo) * (float(k) / 16.0) : folded_crit_at(cr, k - 17);
         if (y >= lo && y <= hi) {
             float d = folded_row_dist(p.x, p.y, y, centre, half_size, radii, fold_info);
             if (y <= fold_info.x && d < best_lo_d) {
@@ -1095,7 +1118,7 @@ float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 
     float left_hi = lo;
     float right_hi = hi;
     for (int k = 0; k < 38; k++) {
-        float y = k <= 16 ? lo + (hi - lo) * (float(k) / 16.0) : crit[k - 17];
+        float y = k <= 16 ? lo + (hi - lo) * (float(k) / 16.0) : folded_crit_at(cr, k - 17);
         if (y >= lo && y <= hi) {
             left_lo = y < best_lo_y && y > left_lo ? y : left_lo;
             right_lo = y > best_lo_y && y < right_lo ? y : right_lo;
@@ -1123,11 +1146,10 @@ float folded_exterior_dist_glow(float2 p, float2 centre, float2 half_size, float
     if (y_max < y_min) {
         return 1e9;
     }
-    float crit[21];
-    folded_build_crit(p, y_min, y_max, centre, half_size, radii, fold_info, crit);
+    FoldedCrit cr = folded_build_crit(p, y_min, y_max, centre, half_size, radii, fold_info);
     float bound = 1e9;
     for (int k = 0; k < 21; k++) {
-        float y = crit[k];
+        float y = folded_crit_at(cr, k);
         if (y >= y_min && y <= y_max) {
             bound = min(bound, folded_row_dist(p.x, p.y, y, centre, half_size, radii, fold_info));
         }
@@ -1142,7 +1164,7 @@ float folded_exterior_dist_glow(float2 p, float2 centre, float2 half_size, float
     float best_hi_d = 1e9;
     float best_hi_y = hi;
     for (int k = 0; k < 46; k++) {
-        float y = k <= 24 ? lo + (hi - lo) * (float(k) / 24.0) : crit[k - 25];
+        float y = k <= 24 ? lo + (hi - lo) * (float(k) / 24.0) : folded_crit_at(cr, k - 25);
         if (y >= lo && y <= hi) {
             float d = folded_row_dist(p.x, p.y, y, centre, half_size, radii, fold_info);
             if (y <= fold_info.x && d < best_lo_d) {
@@ -1168,7 +1190,7 @@ float folded_exterior_dist_glow(float2 p, float2 centre, float2 half_size, float
     float left_hi = lo;
     float right_hi = hi;
     for (int k = 0; k < 46; k++) {
-        float y = k <= 24 ? lo + (hi - lo) * (float(k) / 24.0) : crit[k - 25];
+        float y = k <= 24 ? lo + (hi - lo) * (float(k) / 24.0) : folded_crit_at(cr, k - 25);
         if (y >= lo && y <= hi) {
             left_lo = y < best_lo_y && y > left_lo ? y : left_lo;
             right_lo = y > best_lo_y && y < right_lo ? y : right_lo;
@@ -1265,8 +1287,16 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
         if (exterior_mode == 0 || fold_empty || (exterior_mode == 1 && d_box >= 0.5)) {
             out_d = max(d_norm, d_box);
         } else if (exterior_mode == 1) {
-            float d_ext = folded_exterior_dist_aa(p, centre, half_size, radii, fold_info);
-            out_d = d_ext < 1e8 ? d_ext : 1.0;
+            float adf = abs(p.y - fold_info.x);
+            float l_w = 1.53960072 * (fold_info.y / fold_info.z);
+            if (abs(p.y) < 65536.0 && abs(fold_info.x) < 65536.0 && adf > fold_info.z && (adf - fold_info.z) >= 0.505) {
+                out_d = d_box;
+            } else if (d_fold >= 0.5005 * (1.0 + l_w)) {
+                out_d = 1.0;
+            } else {
+                float d_ext = folded_exterior_dist_aa(p, centre, half_size, radii, fold_info);
+                out_d = d_ext < 1e8 ? d_ext : 1.0;
+            }
         } else if (d_box >= 1e8) {
             out_d = max(d_norm, d_box);
         } else {

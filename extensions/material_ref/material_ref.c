@@ -650,6 +650,7 @@ static void apply_fold_rim(const umber_ref_placement *place, float py, float d_b
 static void eval_rim(const umber_ref_material *mat, const umber_ref_placement *place, float px, float py, float lx,
                      float ly, float hx, float hy, float rho0, float d_true, const float g_true[2], float n_true,
                      umber_ref_height_sample *out) {
+    (void)px;
     float band_eff = (mat->compat_flags & UMBER_REF_COMPAT_LEGACY_BAND) ? fmaxf(mat->rim_band, 0.0f)
                                                                         : fminf(fmaxf(mat->rim_band, 0.0f), rho0);
     if (band_eff <= 1e-18f) {
