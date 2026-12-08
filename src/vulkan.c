@@ -4441,26 +4441,43 @@ static bool fit_down_mid(vk *v, int s, int w, int h) {
     return made;
 }
 
+enum { DOWN_STRIP_MAX_W = 4096 };
+
 static bool fit_frame_down_mid(vk *v, int s, const umber_plan *plan, int target_h) {
     int max_w = 0, max_h = 0;
-    for (uint32_t i = 0; i < plan->op_count; i++) {
+    int strip_cap =
+        (v->max_render_w > 0 && v->max_render_w < DOWN_STRIP_MAX_W) ? (int)v->max_render_w : DOWN_STRIP_MAX_W;
+    uint32_t i = 0;
+    while (i < plan->op_count) {
         if (plan->ops[i].kind != UMBER_OP_TAKE) {
+            i++;
             continue;
         }
-        const umber_take *t = &plan->ops[i].take;
-        if (take_uses_separable(t)) {
-            int lw = t->region[2] / t->factor;
-            int py_lo = 0, mid_h = 0;
-            region_down_mid_span(t->region, t->factor, target_h, &py_lo, &mid_h);
-            max_w = lw > max_w ? lw : max_w;
-            max_h = mid_h > max_h ? mid_h : max_h;
+        int wave_sum_w = 0;
+        while (i < plan->op_count && plan->ops[i].kind == UMBER_OP_TAKE) {
+            const umber_take *t = &plan->ops[i].take;
+            if (take_uses_separable(t)) {
+                int lw = t->region[2] / t->factor;
+                int py_lo = 0, mid_h = 0;
+                region_down_mid_span(t->region, t->factor, target_h, &py_lo, &mid_h);
+                max_w = lw > max_w ? lw : max_w;
+                max_h = mid_h > max_h ? mid_h : max_h;
+                int add = wave_sum_w > 0 ? lw + 1 : lw;
+                wave_sum_w = wave_sum_w <= strip_cap - add ? wave_sum_w + add : strip_cap;
+            }
+            if (rim_uses_separable(t)) {
+                int lw = t->rim_region[2] / t->rim_factor;
+                int py_lo = 0, mid_h = 0;
+                region_down_mid_span(t->rim_region, t->rim_factor, target_h, &py_lo, &mid_h);
+                max_w = lw > max_w ? lw : max_w;
+                max_h = mid_h > max_h ? mid_h : max_h;
+                int add = wave_sum_w > 0 ? lw + 1 : lw;
+                wave_sum_w = wave_sum_w <= strip_cap - add ? wave_sum_w + add : strip_cap;
+            }
+            i++;
         }
-        if (rim_uses_separable(t)) {
-            int lw = t->rim_region[2] / t->rim_factor;
-            int py_lo = 0, mid_h = 0;
-            region_down_mid_span(t->rim_region, t->rim_factor, target_h, &py_lo, &mid_h);
-            max_w = lw > max_w ? lw : max_w;
-            max_h = mid_h > max_h ? mid_h : max_h;
+        if (wave_sum_w > max_w) {
+            max_w = wave_sum_w;
         }
     }
     return max_w == 0 || fit_down_mid(v, s, max_w, max_h);
@@ -4524,46 +4541,22 @@ static bool fit_lens(vk *v, int s, const umber_take *t) {
                          t->rim_region[3] / t->rim_factor, false);
 }
 
-static bool take_down_pass(vk *v, const image *src, int src_w, int src_h, slot *r, const int32_t region[4], int f,
-                           bool linear_light, bool aliased, image *low) {
+typedef struct down_slice {
+    const int32_t *region;
+    image *low;
+    uint32_t element;
+    int factor;
+    int py_lo;
+    int mid_h;
+    int x_off;
+    bool linear_light;
+    bool stamp_here;
+} down_slice;
+
+static bool take_down_direct(vk *v, const image *src, int src_w, int src_h, slot *r, const int32_t region[4], int f,
+                             bool linear_light, bool aliased, image *low) {
     float W = (float)src_w;
     float H = (float)src_h;
-    if (factor_uses_separable(aliased, linear_light, f)) {
-        int py_lo = 0, mid_h = 0;
-        region_down_mid_span(region, f, src_h, &py_lo, &mid_h);
-        image *mid = &r->down_mid;
-        float mw = (float)mid->w;
-        float mh = (float)mid->h;
-        float down_h[8] = {
-            (float)region[0] / W,
-            (float)py_lo / H,
-            (float)(region[0] + region[2]) / W,
-            (float)(py_lo + mid_h) / H,
-            1.0f / W,
-            0.0f,
-            (float)f,
-            linear_light ? 1.0f : 0.0f,
-        };
-        float down_v[8] = {
-            0.0f,
-            (float)((int64_t)region[1] - (int64_t)py_lo) / mh,
-            (float)low->w / mw,
-            (float)((int64_t)region[1] + (int64_t)region[3] - (int64_t)py_lo) / mh,
-            0.0f,
-            1.0f / mh,
-            (float)f,
-            (float)mid_h,
-        };
-        move(v, r->cmd, mid, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
-             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-        if (!lens_pass_draw(v, r, v->down, src, mid, low->w, mid_h, down_h)) {
-            return false;
-        }
-        move(v, r->cmd, mid, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        return lens_pass_draw(v, r, v->down, mid, low, low->w, low->h, down_v);
-    }
     float down[8] = {
         (float)region[0] / W,
         (float)region[1] / H,
@@ -4577,11 +4570,132 @@ static bool take_down_pass(vk *v, const image *src, int src_w, int src_h, slot *
     return lens_pass_draw(v, r, v->down, src, low, low->w, low->h, down);
 }
 
+static bool run_down_h_strip(vk *v, const image *src, int src_w, int src_h, slot *r, const down_slice *slices,
+                             uint32_t s0, uint32_t s1, int strip_w, int strip_h) {
+    image *mid = &r->down_mid;
+    VkDescriptorImageInfo info = {v->sampler, src->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = {
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstBinding = 0,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &info,
+    };
+    if (!v->push_descriptor) {
+        w.dstSet = draw_set(v, r, v->lens_layout);
+        if (!w.dstSet) {
+            return false;
+        }
+        vkUpdateDescriptorSets(v->device, 1, &w, 0, NULL);
+    }
+    move(v, r->cmd, mid, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0,
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    VkRect2D render_area = {{0, 0}, {(uint32_t)strip_w, (uint32_t)strip_h}};
+    begin_colour(v, r, mid, VK_ATTACHMENT_LOAD_OP_DONT_CARE, NULL, &render_area);
+    vkCmdBindPipeline(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->down);
+    if (v->push_descriptor) {
+        v->push_descriptor(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lens_pipeline_layout, 0, 1, &w);
+    } else {
+        vkCmdBindDescriptorSets(r->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, v->lens_pipeline_layout, 0, 1, &w.dstSet, 0,
+                                NULL);
+    }
+    float W = (float)src_w;
+    float H = (float)src_h;
+    for (uint32_t k = s0; k < s1; k++) {
+        const down_slice *sl = &slices[k];
+        VkViewport vp = {(float)sl->x_off, 0.0f, (float)sl->low->w, (float)sl->mid_h, 0.0f, 1.0f};
+        VkRect2D sc = {{sl->x_off, 0}, {(uint32_t)sl->low->w, (uint32_t)sl->mid_h}};
+        vkCmdSetViewport(r->cmd, 0, 1, &vp);
+        vkCmdSetScissor(r->cmd, 0, 1, &sc);
+        float down_h[8] = {
+            (float)sl->region[0] / W,
+            (float)sl->py_lo / H,
+            (float)(sl->region[0] + sl->region[2]) / W,
+            (float)(sl->py_lo + sl->mid_h) / H,
+            1.0f / W,
+            0.0f,
+            (float)sl->factor,
+            sl->linear_light ? 1.0f : 0.0f,
+        };
+        vkCmdPushConstants(r->cmd, v->lens_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, 32, down_h);
+        vkCmdDraw(r->cmd, 3, 1, 0, 0);
+    }
+    end_colour(v, r);
+    move(v, r->cmd, mid, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return true;
+}
+
+static bool run_down_v_strip(vk *v, slot *r, const down_slice *slices, uint32_t s0, uint32_t s1, bool passes) {
+    image *mid = &r->down_mid;
+    float mw = (float)mid->w;
+    float mh = (float)mid->h;
+    for (uint32_t k = s0; k < s1; k++) {
+        const down_slice *sl = &slices[k];
+        if (passes && sl->stamp_here) {
+            stamp(v, r, "lens-down", sl->element);
+        }
+        float down_v[8] = {
+            (float)sl->x_off / mw,
+            (float)((int64_t)sl->region[1] - (int64_t)sl->py_lo) / mh,
+            (float)(sl->x_off + sl->low->w) / mw,
+            (float)((int64_t)sl->region[1] + (int64_t)sl->region[3] - (int64_t)sl->py_lo) / mh,
+            0.0f,
+            1.0f / mh,
+            (float)sl->factor,
+            (float)sl->mid_h,
+        };
+        if (!lens_pass_draw(v, r, v->down, mid, sl->low, sl->low->w, sl->low->h, down_v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool run_sep_down_slices(vk *v, const image *src, int src_w, int src_h, slot *r, down_slice *slices, uint32_t sc,
+                                bool passes, uint32_t *saved_binds_out) {
+    uint32_t saved = 0;
+    uint32_t pos = 0;
+    while (pos < sc) {
+        int x_off = 0;
+        int strip_h = 0;
+        uint32_t end = pos;
+        while (end < sc) {
+            int need_x = end > pos ? x_off + 1 : x_off;
+            int lw = slices[end].low->w;
+            if (end > pos && need_x + lw > r->down_mid.w) {
+                break;
+            }
+            slices[end].x_off = need_x;
+            x_off = need_x + lw;
+            if (slices[end].mid_h > strip_h) {
+                strip_h = slices[end].mid_h;
+            }
+            end++;
+        }
+        if (passes && slices[pos].stamp_here) {
+            stamp(v, r, "lens-down", slices[pos].element);
+            slices[pos].stamp_here = false;
+        }
+        if (!run_down_h_strip(v, src, src_w, src_h, r, slices, pos, end, x_off, strip_h) ||
+            !run_down_v_strip(v, r, slices, pos, end, passes)) {
+            return false;
+        }
+        saved += (end - pos) - 1u;
+        pos = end;
+    }
+    *saved_binds_out = saved;
+    return true;
+}
+
 static bool take_wave_down(vk *v, const image *src, int src_w, int src_h, slot *r, const umber_plan *plan,
-                           uint32_t first, uint32_t last, bool passes, bool *any_blur) {
+                           uint32_t first, uint32_t last, bool passes, bool *any_blur, uint32_t *saved_binds_out) {
     VkImageMemoryBarrier2 barriers[2 * UMBER_MAX_LENSES];
     uint32_t bc = 0;
     *any_blur = false;
+    *saved_binds_out = 0;
     for (uint32_t i = first; i <= last; i++) {
         const umber_take *t = &plan->ops[i].take;
         add_image_barrier(barriers, &bc, &r->low[t->lens], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -4597,25 +4711,55 @@ static bool take_wave_down(vk *v, const image *src, int src_w, int src_h, slot *
         }
     }
     submit_image_barriers(v, r->cmd, barriers, bc);
-    for (int sep_pass = 0; sep_pass < 2; sep_pass++) {
-        for (uint32_t i = first; i <= last; i++) {
-            const umber_take *t = &plan->ops[i].take;
-            bool uses_sep = take_uses_separable(t) || rim_uses_separable(t);
-            if ((int)uses_sep != sep_pass) {
-                continue;
-            }
-            if (passes) {
+    down_slice slices[2 * UMBER_MAX_LENSES];
+    uint32_t sc = 0;
+    for (uint32_t i = first; i <= last; i++) {
+        const umber_take *t = &plan->ops[i].take;
+        bool main_sep = take_uses_separable(t);
+        bool rim_sep = rim_uses_separable(t);
+        bool stamped = false;
+        if (!main_sep) {
+            if (passes && !rim_sep) {
                 stamp(v, r, "lens-down", t->element);
+                stamped = true;
             }
-            if (!take_down_pass(v, src, src_w, src_h, r, t->region, t->factor, t->linear_light, t->aliased,
-                                &r->low[t->lens])) {
+            if (!take_down_direct(v, src, src_w, src_h, r, t->region, t->factor, t->linear_light, t->aliased,
+                                  &r->low[t->lens])) {
                 return false;
             }
-            if (t->has_rim && !take_down_pass(v, src, src_w, src_h, r, t->rim_region, t->rim_factor, t->linear_light,
-                                              t->aliased, &r->rim_low[t->lens])) {
-                return false;
-            }
+        } else {
+            int py_lo = 0, mid_h = 0;
+            region_down_mid_span(t->region, t->factor, src_h, &py_lo, &mid_h);
+            slices[sc++] = (down_slice){.region = t->region,
+                                        .low = &r->low[t->lens],
+                                        .element = t->element,
+                                        .factor = t->factor,
+                                        .py_lo = py_lo,
+                                        .mid_h = mid_h,
+                                        .linear_light = t->linear_light,
+                                        .stamp_here = true};
+            stamped = true;
         }
+        if (t->has_rim && !rim_sep) {
+            if (!take_down_direct(v, src, src_w, src_h, r, t->rim_region, t->rim_factor, t->linear_light, t->aliased,
+                                  &r->rim_low[t->lens])) {
+                return false;
+            }
+        } else if (rim_sep) {
+            int py_lo = 0, mid_h = 0;
+            region_down_mid_span(t->rim_region, t->rim_factor, src_h, &py_lo, &mid_h);
+            slices[sc++] = (down_slice){.region = t->rim_region,
+                                        .low = &r->rim_low[t->lens],
+                                        .element = t->element,
+                                        .factor = t->rim_factor,
+                                        .py_lo = py_lo,
+                                        .mid_h = mid_h,
+                                        .linear_light = t->linear_light,
+                                        .stamp_here = !stamped};
+        }
+    }
+    if (sc > 0 && !run_sep_down_slices(v, src, src_w, src_h, r, slices, sc, passes, saved_binds_out)) {
+        return false;
     }
     bc = 0;
     for (uint32_t i = first; i <= last; i++) {
@@ -4743,18 +4887,20 @@ static bool take_wave_blur(vk *v, slot *r, const umber_plan *plan, uint32_t firs
 static bool take_backdrop_burst(vk *v, const image *src, int src_w, int src_h, slot *r, const umber_plan *plan,
                                 uint32_t first, uint32_t last, bool passes, umber_record *rec) {
     bool any_blur = false;
-    if (!take_wave_down(v, src, src_w, src_h, r, plan, first, last, passes, &any_blur)) {
+    uint32_t saved_binds = 0;
+    if (!take_wave_down(v, src, src_w, src_h, r, plan, first, last, passes, &any_blur, &saved_binds)) {
         return false;
     }
     if (any_blur && !take_wave_blur(v, r, plan, first, last, passes)) {
         return false;
     }
+    uint32_t total_steps = 0;
     for (uint32_t i = first; i <= last; i++) {
-        uint32_t take_steps = take_pass_steps(&plan->ops[i].take);
-        rec->draws += take_steps;
-        rec->pipeline_binds += take_steps;
-        rec->descriptor_binds += take_steps;
+        total_steps += take_pass_steps(&plan->ops[i].take);
     }
+    rec->draws += total_steps;
+    rec->pipeline_binds += total_steps - saved_binds;
+    rec->descriptor_binds += total_steps - saved_binds;
     return true;
 }
 
@@ -9260,6 +9406,31 @@ static void destroy_device_objects(vk *v) {
     vkDestroyDevice(v->device, NULL);
 }
 
+static void reset_pipeline_handles(vk *v) {
+    v->set_layout = VK_NULL_HANDLE;
+    v->lens_layout = VK_NULL_HANDLE;
+    v->pool = VK_NULL_HANDLE;
+    v->shapes_layout = VK_NULL_HANDLE;
+    v->lens_shape_layout = VK_NULL_HANDLE;
+    v->lens_pipeline_layout = VK_NULL_HANDLE;
+    v->material_pipe_layout = VK_NULL_HANDLE;
+    v->material_opaque_layout = VK_NULL_HANDLE;
+    v->material_glass_layout = VK_NULL_HANDLE;
+    memset(v->pipes, 0, sizeof v->pipes);
+    v->compact_rect_opaque = VK_NULL_HANDLE;
+    v->compact_fast = VK_NULL_HANDLE;
+    v->compact_glyph = VK_NULL_HANDLE;
+    v->material_glass_punch = VK_NULL_HANDLE;
+    v->down = VK_NULL_HANDLE;
+    v->blur = VK_NULL_HANDLE;
+    v->cache = VK_NULL_HANDLE;
+    v->clear_pass = v->load_pass = v->lens_pass = VK_NULL_HANDLE;
+    v->page_layout = VK_NULL_HANDLE;
+    v->lens_image_layout = VK_NULL_HANDLE;
+    v->material_layout = VK_NULL_HANDLE;
+    v->empty_layout = VK_NULL_HANDLE;
+}
+
 static void reset_device_state(vk *v) {
     free(v->pages);
     free(v->pending);
@@ -9288,28 +9459,12 @@ static void reset_device_state(vk *v) {
     v->device = VK_NULL_HANDLE;
     v->device_is_cpu = false;
     v->sampler = VK_NULL_HANDLE;
-    v->set_layout = VK_NULL_HANDLE;
-    v->lens_layout = VK_NULL_HANDLE;
-    v->pool = VK_NULL_HANDLE;
-    v->shapes_layout = VK_NULL_HANDLE;
-    v->lens_shape_layout = VK_NULL_HANDLE;
-    v->lens_pipeline_layout = VK_NULL_HANDLE;
-    v->material_pipe_layout = VK_NULL_HANDLE;
-    v->material_opaque_layout = VK_NULL_HANDLE;
-    v->material_glass_layout = VK_NULL_HANDLE;
-    memset(v->pipes, 0, sizeof v->pipes);
-    v->compact_rect_opaque = VK_NULL_HANDLE;
-    v->compact_fast = VK_NULL_HANDLE;
-    v->compact_glyph = VK_NULL_HANDLE;
-    v->material_glass_punch = VK_NULL_HANDLE;
+    reset_pipeline_handles(v);
     v->compact_active = false;
     v->full_contiguous = false;
     v->run_count = 0;
     v->compact_count = 0;
     v->full_count = 0;
-    v->down = VK_NULL_HANDLE;
-    v->blur = VK_NULL_HANDLE;
-    v->cache = VK_NULL_HANDLE;
     v->cache_seeded_pipes = 0;
     v->cache_made_pipes = 0;
     v->cache_dirty = false;
@@ -9327,11 +9482,6 @@ static void reset_device_state(vk *v) {
     v->barrier2 = NULL;
     v->reset_queries = NULL;
     v->release_images = NULL;
-    v->clear_pass = v->load_pass = v->lens_pass = VK_NULL_HANDLE;
-    v->page_layout = VK_NULL_HANDLE;
-    v->lens_image_layout = VK_NULL_HANDLE;
-    v->material_layout = VK_NULL_HANDLE;
-    v->empty_layout = VK_NULL_HANDLE;
     v->push_descriptor = NULL;
     v->api = 0;
     v->bindless = false;

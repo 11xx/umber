@@ -779,6 +779,9 @@ bool dd_fold_eval(float y, float4 fold_info, out float2 out_w, out float2 out_w1
     out_omt2 = float2(0.0);
     out_abs_t = 0.0;
     out_sgn = 1.0;
+    if (abs(y) < 65536.0 && abs(fold_info.x) < 65536.0 && abs(y - fold_info.x) > fold_info.z + 1.0) {
+        return false;
+    }
     float2 df = dd_sub(dd_from(y), dd_from(fold_info.x));
     bool neg = df.x < 0.0 || (df.x == 0.0 && df.y < 0.0);
     float2 adf = neg ? float2(-df.x, -df.y) : df;
@@ -1777,8 +1780,9 @@ float rim_h_prof(float k, float c, float b) {
 
 // Corrected rim normal gradient, displacement gradient, inward scatter, and bevel height on the optical outline.
 void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, float2 half_size, float rho0,
-                       float4 r_true, float4 fold_info, bool folded, float d_true, out float2 grad_rim,
-                       out float2 disp_rim, out float2 smear, out float out_h_rim, out float out_k) {
+                       float4 r_true, float4 fold_info, bool folded, float d_true, bool has_folded_grad,
+                       float2 folded_u, float folded_h, out float2 grad_rim, out float2 disp_rim, out float2 smear,
+                       out float out_h_rim, out float out_k) {
     grad_rim = float2(0.0);
     disp_rim = float2(0.0);
     smear = float2(0.0);
@@ -1788,31 +1792,40 @@ void eval_material_rim(GpuMaterial m, float2 local, float2 centre, float2 p, flo
     if (band_eff <= 1e-18) {
         return;
     }
-    if (!folded && -d_true >= band_eff) {
+    bool active_fold =
+        folded && !(abs(p.y) < 65536.0 && abs(fold_info.x) < 65536.0 && abs(p.y - fold_info.x) >= fold_info.z + 0.51);
+    if (!active_fold && -d_true >= band_eff) {
         float c = clamp(m.optics.w, 0.0, 1.0);
         out_h_rim = band_eff * ((1.0 - c) / 3.0 + c / 4.0);
         return;
     }
     bool mitred = (m.meta.x & MAT_FLAG_MITRED_CORNERS) != 0;
     float4 r_opt = min(max(r_true, float4(band_eff)), float4(rho0));
-    float d_box;
-    float2 g_box;
-    bool in_smooth_corner;
-    float2 q_corner;
-    float u_corner;
-    float p_corner;
-    smooth_box_grad(local, half_size, r_true, r_opt, band_eff, mitred, d_box, g_box, in_smooth_corner, q_corner,
-                    u_corner, p_corner);
+    bool in_smooth_corner = false;
+    float2 q_corner = float2(0.0);
+    float u_corner = 1.0;
+    float p_corner = 2.0;
     float d_rim;
     float2 n_unit;
     float has_grad;
-    if (fold_info.y > 0.0 && fold_info.z > 0.0) {
-        apply_fold_rim(d_box, g_box, p.y, fold_info, d_rim, n_unit, has_grad);
+    if (active_fold && has_folded_grad && d_true <= 0.0 &&
+        (mitred || (r_true.x >= band_eff && r_true.y >= band_eff && r_true.z >= band_eff && r_true.w >= band_eff))) {
+        d_rim = d_true;
+        n_unit = folded_u;
+        has_grad = folded_h;
     } else {
-        d_rim = d_box;
-        float n_rim = length(g_box);
-        n_unit = n_rim > 1e-7 ? g_box / n_rim : float2(0.0);
-        has_grad = n_rim > 1e-7 ? 1.0 : 0.0;
+        float d_box;
+        float2 g_box;
+        smooth_box_grad(local, half_size, r_true, r_opt, band_eff, mitred, d_box, g_box, in_smooth_corner, q_corner,
+                        u_corner, p_corner);
+        if (active_fold) {
+            apply_fold_rim(d_box, g_box, p.y, fold_info, d_rim, n_unit, has_grad);
+        } else {
+            d_rim = d_box;
+            float n_rim = length(g_box);
+            n_unit = n_rim > 1e-7 ? g_box / n_rim : float2(0.0);
+            has_grad = n_rim > 1e-7 ? 1.0 : 0.0;
+        }
     }
     float s_rim = -d_rim;
     float c = clamp(m.optics.w, 0.0, 1.0);
@@ -2085,10 +2098,15 @@ float4 eval_material_shadow(GpuMaterial m, Instance i, Out input) {
             if (d_box_check >= 4.0 * denom) {
                 return float4(0.0);
             }
-            float2 dummy_u;
-            float dummy_h;
-            bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
-            folded_outline_grad(local, centre, p, half_size, r_true, i.c0, 2, fold_empty, d, dummy_u, dummy_h);
+            if (abs(p.y) < 65536.0 && abs(i.c0.x) < 65536.0 &&
+                abs(p.y - i.c0.x) >= i.c0.z + max(d_box_check, 0.0) + 1.0) {
+                d = d_box_check;
+            } else {
+                float2 dummy_u;
+                float dummy_h;
+                bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
+                folded_outline_grad(local, centre, p, half_size, r_true, i.c0, 2, fold_empty, d, dummy_u, dummy_h);
+            }
         } else {
             d = rounded_box_safe(local, half_size, r_true);
         }
@@ -2118,6 +2136,9 @@ float4 material_opaque_main(Out input) : SV_Target {
     float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
     float d_true;
     float cover;
+    bool has_folded_grad = false;
+    float2 folded_u = float2(0.0);
+    float folded_h = 0.0;
     if (folded) {
         if ((m.meta.x & MAT_FLAG_LEGACY) != 0) {
             d_true = lens_outline(i, p);
@@ -2125,12 +2146,13 @@ float4 material_opaque_main(Out input) : SV_Target {
                               lens_outline(i, p + float2(0.0, 0.5)) - lens_outline(i, p - float2(0.0, 0.5)));
             float n = length(g);
             d_true = n > 0.0 ? d_true / n : d_true;
+        } else if (abs(p.y) < 65536.0 && abs(i.c0.x) < 65536.0 && abs(p.y - i.c0.x) >= i.c0.z + 0.51) {
+            d_true = rounded_box(p - centre, half_size, r_true);
         } else {
-            float2 dummy_u;
-            float dummy_h;
             bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
-            folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, 1, fold_empty, d_true, dummy_u,
-                                dummy_h);
+            folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, 1, fold_empty, d_true, folded_u,
+                                folded_h);
+            has_folded_grad = true;
         }
         cover = clamp(0.5 - d_true, 0.0, 1.0);
     } else {
@@ -2158,8 +2180,8 @@ float4 material_opaque_main(Out input) : SV_Target {
         float h_rim = 0.0;
         float dummy_k = 0.0;
         if (m.optics.z > 0.0 && (has_studio || (force_fallback && has_absorption))) {
-            eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, folded, d_true, grad_rim, dummy_disp,
-                              dummy_smear, h_rim, dummy_k);
+            eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, folded, d_true, has_folded_grad,
+                              folded_u, folded_h, grad_rim, dummy_disp, dummy_smear, h_rim, dummy_k);
         }
         bool need_dome = m.depth_rim.y != 0.0 && (has_studio || (force_fallback && has_absorption));
         float2 dome_n = float2(0.0);
@@ -2225,10 +2247,16 @@ float4 material_glow_main(Out input) : SV_Target {
     float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
     float d;
     if (i.c0.y > 0.0 && i.c0.z > 0.0) {
-        float2 dummy_u;
-        float dummy_h;
-        bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
-        folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, 2, fold_empty, d, dummy_u, dummy_h);
+        float d_box_check = rounded_box(p - centre, half_size, r_true);
+        if (abs(p.y) < 65536.0 && abs(i.c0.x) < 65536.0 &&
+            abs(p.y - i.c0.x) >= i.c0.z + max(d_box_check, 0.0) + 1.0) {
+            d = d_box_check;
+        } else {
+            float2 dummy_u;
+            float dummy_h;
+            bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
+            folded_outline_grad(p - centre, centre, p, half_size, r_true, i.c0, 2, fold_empty, d, dummy_u, dummy_h);
+        }
     } else {
         d = rounded_box(p - centre, half_size, r_true);
     }
@@ -2348,7 +2376,8 @@ float eval_material_glass_cover(Out input) {
     }
     float2 local = p - centre;
     float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
-    if (i.c0.y > 0.0 && i.c0.z > 0.0) {
+    if (i.c0.y > 0.0 && i.c0.z > 0.0 &&
+        !(abs(p.y) < 65536.0 && abs(i.c0.x) < 65536.0 && abs(p.y - i.c0.x) >= i.c0.z + 0.51)) {
         float2 dummy_u;
         float dummy_h;
         bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
@@ -2451,12 +2480,13 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
     float2 local = p - centre;
     float4 r_true = clamp(i.radii, float4(0.0), float4(rho0));
     bool folded = i.c0.y > 0.0 && i.c0.z > 0.0;
+    bool in_fold = folded && !(abs(p.y) < 65536.0 && abs(i.c0.x) < 65536.0 && abs(p.y - i.c0.x) >= i.c0.z + 0.51);
     float d;
-    if (folded) {
-        float2 dummy_u;
-        float dummy_h;
+    float2 folded_u = float2(0.0);
+    float folded_h = 0.0;
+    if (in_fold) {
         bool fold_empty = (i.meta.w & INST_FOLD_EMPTY) != 0;
-        folded_outline_grad(local, centre, p, half_size, r_true, i.c0, 1, fold_empty, d, dummy_u, dummy_h);
+        folded_outline_grad(local, centre, p, half_size, r_true, i.c0, 1, fold_empty, d, folded_u, folded_h);
     } else {
         d = rounded_box(local, half_size, r_true);
     }
@@ -2479,8 +2509,8 @@ void eval_material_glass(Out input, out float4 out_premul, out float out_cover) 
     float rim_soft = asfloat(m.meta.y);
     bool rim_soft_active = (i.meta.w & INST_RIM_SOFT) != 0 && rim_soft > 0.0;
     if (m.optics.z > 0.0 && (m.optics.y != 0.0 || m.grade.y > 0.0 || has_studio || has_absorption || rim_soft_active)) {
-        eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, folded, d, grad_rim, disp_rim, smear,
-                          h_rim, rim_k);
+        eval_material_rim(m, local, centre, p, half_size, rho0, r_true, i.c0, folded, d, in_fold, folded_u, folded_h,
+                          grad_rim, disp_rim, smear, h_rim, rim_k);
     }
     float dome_rb = asfloat(m.meta.z);
     bool need_dome = dome_rb != 0.0 || (m.depth_rim.y != 0.0 && (has_studio || has_absorption));
