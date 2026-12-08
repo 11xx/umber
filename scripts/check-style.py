@@ -19,6 +19,12 @@ C_SOURCES = [
     "extensions/inspector/inspector.c",
     "extensions/autopsy/autopsy.c",
     "extensions/material_ref/material_ref.c",
+    "extensions/studio/studio_core.c",
+    "extensions/studio/studio_panel.c",
+    "extensions/studio/studio_input.c",
+    "extensions/studio/studio_pins.c",
+    "extensions/studio/studio_isolate.c",
+    "extensions/studio/studio_thumb.c",
     "tools/umber-autopsy.c",
 ]
 C_HEADERS = [
@@ -31,6 +37,12 @@ C_HEADERS = [
     "extensions/inspector/inspector.h",
     "extensions/autopsy/autopsy.h",
     "extensions/material_ref/material_ref.h",
+    "extensions/studio/studio.h",
+    "extensions/studio/studio_pins.h",
+    "extensions/studio/studio_isolate.h",
+    "extensions/studio/studio_thumb.h",
+    "extensions/studio/studio_sdl.h",
+    "extensions/studio/studio_internal.h",
 ]
 SLANG_FILES = [
     "shaders/common.slang",

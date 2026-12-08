@@ -610,6 +610,21 @@ def check_symbol_hygiene() -> None:
         for forbidden in ("umber_base", "suhush", "cbase0"):
             if forbidden in text:
                 raise SystemExit(f"{header}: public header leaks '{forbidden}'")
+    studio_archive = OUT / "libumber_studio.a"
+    if studio_archive.is_file():
+        sout = subprocess.check_output(["nm", "-g", "--defined-only", str(studio_archive)], text=True)
+        sbad: list[str] = []
+        for line in sout.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and len(parts[1]) == 1 and parts[1].isalpha():
+                kind, name = parts[1], parts[2]
+                if not name.startswith("umber_studio_"):
+                    sbad.append(f"{kind} {name}")
+        if sbad:
+            raise SystemExit(f"{studio_archive}: unprefixed exported symbols: {', '.join(sbad)}")
+        sundef = subprocess.check_output(["nm", "-u", str(studio_archive)], text=True)
+        if re.search(r"\bSDL_", sundef):
+            raise SystemExit(f"{studio_archive}: forbidden SDL dependency found in core studio archive")
     print(f"symbol_hygiene OK ({len(exported)} exported umber_* symbols)")
 
 
@@ -712,6 +727,54 @@ def main() -> int:
         ])
         vulkan_phase("Snapping unit and Vulkan GPU conformance", [str(snap_bin), driver], vk_env, 60,
                      capture_validation=True)
+
+        studio_scratch = scratch / "studio-scratch"
+        studio_scratch.mkdir()
+        studio_inc = [
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'extensions/inspector'}",
+            f"-I{ROOT / 'extensions/autopsy'}", f"-I{ROOT / 'extensions/studio'}",
+        ]
+        studio_flags = [
+            CC, "-std=c11", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            *vk_cflags, *studio_inc, str(ROOT / "tests/test_studio.c"),
+        ]
+        studio_opt = scratch / "test_studio_opt"
+        run([
+            *studio_flags, "-O2",
+            str(OUT / "libumber_studio.a"), str(OUT / "libumber_inspector.a"),
+            str(OUT / "libumber_autopsy.a"), str(OUT / "libumber.a"),
+            *libs, "-o", str(studio_opt),
+        ])
+        vulkan_phase("Studio extension unit and Vulkan tests (opt)",
+                     [str(studio_opt), str(REGULAR), str(studio_scratch), driver], vk_env, 60, capture_validation=True)
+
+        studio_san = scratch / "test_studio_sanitized"
+        run([
+            *studio_flags, "-O0",
+            str(OUT / "sanitized/libumber_studio.a"), str(OUT / "sanitized/libumber_inspector.a"),
+            str(OUT / "sanitized/libumber_autopsy.a"), str(OUT / "sanitized/libumber.a"),
+            *san_libs, "-o", str(studio_san),
+        ])
+        vulkan_phase("Studio extension unit and Vulkan tests (sanitized)",
+                     [str(studio_san), str(REGULAR), str(studio_scratch), driver], vk_env, 60, capture_validation=True)
+
+        if subprocess.run(["pkg-config", "--exists", "sdl3"]).returncode == 0:
+            sdl_cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "sdl3"], text=True))
+            sdl_src = scratch / "test_studio_sdl_header.c"
+            sdl_obj = scratch / "test_studio_sdl_header.o"
+            sdl_src.write_text(
+                '#include "studio_sdl.h"\n'
+                'int umber_studio_sdl_smoke(umber_studio_sdl_popout *p, umber_studio_ctx *s) {\n'
+                '    return umber_studio_sdl_popout_hidden(p) + umber_studio_active(s);\n'
+                '}\n'
+            )
+            run([
+                CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+                "-Wvla", "-Wno-unused-parameter", "-Werror",
+                *studio_inc, *sdl_cflags, "-c", str(sdl_src), "-o", str(sdl_obj),
+            ])
+            print("studio_sdl_header OK")
 
         cxx = shutil.which("clang++" if "clang" in CC else "g++") or shutil.which("c++")
         if cxx is not None:

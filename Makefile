@@ -24,6 +24,13 @@ OBJECTS = $(SOURCES:src/%.c=$(OUT)/%.o)
 INSPECTOR_OBJ = $(OUT)/inspector.o
 AUTOPSY_OBJ = $(OUT)/autopsy.o
 MATERIAL_REF_OBJ = $(OUT)/material_ref.o
+STUDIO_SOURCES = extensions/studio/studio_core.c extensions/studio/studio_panel.c \
+                 extensions/studio/studio_input.c extensions/studio/studio_pins.c \
+                 extensions/studio/studio_isolate.c extensions/studio/studio_thumb.c
+STUDIO_OBJS = $(STUDIO_SOURCES:extensions/studio/%.c=$(OUT)/%.o)
+STUDIO_HEADERS = extensions/studio/studio.h extensions/studio/studio_pins.h \
+                 extensions/studio/studio_isolate.h extensions/studio/studio_thumb.h \
+                 extensions/studio/studio_internal.h
 AUTOPSY_CLI_OBJ = $(OUT)/umber-autopsy.o
 HEADERS = src/umber_base.h src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
 
@@ -31,7 +38,7 @@ SANITIZERS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-fr
 LDLIBS = $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
 EXT_CFLAGS = $(filter-out -Isrc,$(CFLAGS))
 
-all: $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a $(OUT)/libumber_material_ref.a $(OUT)/umber-autopsy $(OUT)/umber.pc
+all: $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a $(OUT)/libumber_material_ref.a $(OUT)/libumber_studio.a $(OUT)/umber-autopsy $(OUT)/umber.pc
 
 $(OUT)/libumber.a: $(OBJECTS)
 	ar rcs $@ $^
@@ -43,6 +50,9 @@ $(OUT)/libumber_autopsy.a: $(AUTOPSY_OBJ)
 	ar rcs $@ $^
 
 $(OUT)/libumber_material_ref.a: $(MATERIAL_REF_OBJ)
+	ar rcs $@ $^
+
+$(OUT)/libumber_studio.a: $(STUDIO_OBJS)
 	ar rcs $@ $^
 
 $(OUT)/%.o: src/%.c $(HEADERS)
@@ -60,6 +70,10 @@ $(OUT)/autopsy.o: extensions/autopsy/autopsy.c extensions/autopsy/autopsy.h incl
 $(OUT)/material_ref.o: extensions/material_ref/material_ref.c extensions/material_ref/material_ref.h include/umber.h
 	@mkdir -p $(OUT)
 	$(CC) $(EXT_CFLAGS) -Iextensions/material_ref -c $< -o $@
+
+$(OUT)/studio_%.o: extensions/studio/studio_%.c $(STUDIO_HEADERS) include/umber.h extensions/inspector/inspector.h extensions/autopsy/autopsy.h
+	@mkdir -p $(OUT)
+	$(CC) $(EXT_CFLAGS) -Iextensions/inspector -Iextensions/autopsy -Iextensions/studio -c $< -o $@
 
 $(OUT)/umber-autopsy.o: tools/umber-autopsy.c extensions/autopsy/autopsy.h include/umber.h include/umber_vulkan.h
 	@mkdir -p $(OUT)
@@ -82,7 +96,7 @@ libs:
 sanitized:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitized CFLAGS='-O0 -g $(SANITIZERS)' \
 		$(OUT)/sanitized/libumber.a $(OUT)/sanitized/libumber_inspector.a $(OUT)/sanitized/libumber_autopsy.a \
-		$(OUT)/sanitized/libumber_material_ref.a
+		$(OUT)/sanitized/libumber_material_ref.a $(OUT)/sanitized/libumber_studio.a
 
 sanitized-libs:
 	@echo $(SANITIZERS) $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
@@ -93,8 +107,11 @@ install: all
 	install -m 644 extensions/inspector/inspector.h $(DESTDIR)$(INCLUDEDIR)/umber/inspector.h
 	install -m 644 extensions/autopsy/autopsy.h $(DESTDIR)$(INCLUDEDIR)/umber/autopsy.h
 	install -m 644 extensions/material_ref/material_ref.h $(DESTDIR)$(INCLUDEDIR)/umber/material_ref.h
+	install -m 644 extensions/studio/studio.h extensions/studio/studio_pins.h \
+		extensions/studio/studio_isolate.h extensions/studio/studio_thumb.h \
+		extensions/studio/studio_sdl.h $(DESTDIR)$(INCLUDEDIR)/umber/
 	install -m 644 $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a \
-		$(OUT)/libumber_material_ref.a $(DESTDIR)$(LIBDIR)/
+		$(OUT)/libumber_material_ref.a $(OUT)/libumber_studio.a $(DESTDIR)$(LIBDIR)/
 	install -m 644 $(OUT)/umber.pc $(DESTDIR)$(PKGCONFIGDIR)/umber.pc
 
 check-style:
@@ -120,6 +137,10 @@ check-install:
 	  '#include <umber/inspector.h>' \
 	  '#include <umber/autopsy.h>' \
 	  '#include <umber/material_ref.h>' \
+	  '#include <umber/studio.h>' \
+	  '#include <umber/studio_pins.h>' \
+	  '#include <umber/studio_isolate.h>' \
+	  '#include <umber/studio_thumb.h>' \
 	  '#include <string.h>' \
 	  'int main(void) {' \
 	  '  char why[128] = "";' \
@@ -137,11 +158,19 @@ check-install:
 	  '  if (!g) return 3;' \
 	  '  umber_inspector *ins = umber_inspector_open(g, 0, 1.0f);' \
 	  '  if (!ins) { umber_close(g); return 4; }' \
+	  '  umber_studio_config cfg = {.measure_core = g};' \
+	  '  umber_studio_ctx *st = umber_studio_open(&cfg);' \
+	  '  umber_studio_pins *pins = umber_studio_pins_open();' \
+	  '  umber_studio_isolate *iso = umber_studio_isolate_open();' \
+	  '  umber_studio_thumb *th = umber_studio_thumb_open();' \
+	  '  if (!st || !pins || !iso || !th) return 8;' \
+	  '  umber_studio_thumb_close(th); umber_studio_isolate_close(iso);' \
+	  '  umber_studio_pins_close(pins); umber_studio_close(st);' \
 	  '  umber_inspector_close(ins); umber_close(g); return 0;' \
 	  '}' > "$$stage/consumer.c" && \
 	$(CC) -std=c11 -Wall -Wextra -Werror "$$stage/consumer.c" \
 		$$(pkg-config --cflags --static umber) \
-		$$(pkg-config --libs-only-L umber) -lumber_inspector -lumber_autopsy -lumber_material_ref \
+		$$(pkg-config --libs-only-L umber) -lumber_studio -lumber_inspector -lumber_autopsy -lumber_material_ref \
 		$$(pkg-config --static --libs umber) \
 		-o "$$stage/consumer" && \
 	"$$stage/consumer" && \
