@@ -305,6 +305,124 @@ umber_material_placement umber_default_placement(uint32_t material) {
     };
 }
 
+static float scale_axis(float logical, float scale) {
+    if (!isfinite(logical) || !isfinite(scale) || scale <= 0.0f) {
+        return 0.0f;
+    }
+    float px = logical * scale;
+    if (!isfinite(px)) {
+        return 0.0f;
+    }
+    return px == 0.0f ? 0.0f : px;
+}
+
+static int32_t clamp_double_to_i32(double d) {
+    if (!isfinite(d)) {
+        return 0;
+    }
+    if (d <= (double)INT32_MIN) {
+        return INT32_MIN;
+    }
+    if (d >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)d;
+}
+
+static int32_t clamp_span_i64_to_i32(int64_t span) {
+    if (span <= 0) {
+        return 0;
+    }
+    if (span >= (int64_t)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)span;
+}
+
+float umber_snap_edge(float logical, float scale) {
+    if (!isfinite(logical) || !isfinite(scale) || scale <= 0.0f) {
+        return 0.0f;
+    }
+    float scaled = logical * scale;
+    if (!isfinite(scaled)) {
+        return 0.0f;
+    }
+    float shifted = scaled - 0.5f;
+    if (!isfinite(shifted)) {
+        return 0.0f;
+    }
+    float res = ceilf(shifted);
+    return res == 0.0f ? 0.0f : res;
+}
+
+umber_rect umber_snap_rect(float x, float y, float w, float h, float scale_x, float scale_y) {
+    umber_rect empty = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(scale_x) || !isfinite(scale_y) ||
+        scale_x <= 0.0f || scale_y <= 0.0f || w <= 0.0f || h <= 0.0f) {
+        return empty;
+    }
+    float rx = x + w;
+    float by = y + h;
+    if (!isfinite(rx) || !isfinite(by) || !isfinite(x * scale_x) || !isfinite(y * scale_y) || !isfinite(rx * scale_x) ||
+        !isfinite(by * scale_y)) {
+        return empty;
+    }
+    float x0 = umber_snap_edge(x, scale_x);
+    float y0 = umber_snap_edge(y, scale_y);
+    float x1 = umber_snap_edge(rx, scale_x);
+    float y1 = umber_snap_edge(by, scale_y);
+    float sw = x1 - x0;
+    float sh = y1 - y0;
+    if (!isfinite(sw) || !isfinite(sh) || sw <= 0.0f || sh <= 0.0f) {
+        return empty;
+    }
+    return (umber_rect){x0, y0, sw, sh};
+}
+
+void umber_snap_clip(float x, float y, float w, float h, float scale_x, float scale_y, int32_t out_clip[4]) {
+    if (out_clip == NULL) {
+        return;
+    }
+    umber_rect r = umber_snap_rect(x, y, w, h, scale_x, scale_y);
+    if (r.w <= 0.0f || r.h <= 0.0f) {
+        out_clip[0] = 0;
+        out_clip[1] = 0;
+        out_clip[2] = 0;
+        out_clip[3] = 0;
+        return;
+    }
+    int32_t x0 = clamp_double_to_i32((double)r.x);
+    int32_t y0 = clamp_double_to_i32((double)r.y);
+    int32_t x1 = clamp_double_to_i32((double)r.x + (double)r.w);
+    int32_t y1 = clamp_double_to_i32((double)r.y + (double)r.h);
+    out_clip[0] = x0;
+    out_clip[1] = y0;
+    out_clip[2] = clamp_span_i64_to_i32((int64_t)x1 - (int64_t)x0);
+    out_clip[3] = clamp_span_i64_to_i32((int64_t)y1 - (int64_t)y0);
+}
+
+void umber_logical_to_pixel(float logical_x, float logical_y, float scale_x, float scale_y, float *out_x,
+                            float *out_y) {
+    if (out_x != NULL) {
+        *out_x = scale_axis(logical_x, scale_x);
+    }
+    if (out_y != NULL) {
+        *out_y = scale_axis(logical_y, scale_y);
+    }
+}
+
+int umber_rect_contains_pixel(umber_rect rect, float px, float py) {
+    if (!isfinite(rect.x) || !isfinite(rect.y) || !isfinite(rect.w) || !isfinite(rect.h) || !isfinite(px) ||
+        !isfinite(py) || rect.w <= 0.0f || rect.h <= 0.0f) {
+        return 0;
+    }
+    double x0 = (double)rect.x;
+    double y0 = (double)rect.y;
+    double x1 = x0 + (double)rect.w;
+    double y1 = y0 + (double)rect.h;
+    return (double)px >= x0 && (double)px < x1 && (double)py >= y0 && (double)py < y1 ? 1 : 0;
+}
+
 void umber_glass_mode(umber *g, umber_glass mode) {
     if (mode == UMBER_GLASS_FULL || mode == UMBER_GLASS_REDUCED || mode == UMBER_GLASS_FALLBACK) {
         g->glass = mode;

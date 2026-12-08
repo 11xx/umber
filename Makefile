@@ -125,6 +125,12 @@ check-install:
 	  '  char why[128] = "";' \
 	  '  if (strcmp(UMBER_VERSION, "$(VERSION)") != 0) return 2;' \
 	  '  if (strcmp(umber_autopsy_kind_name(UMBER_LENS), "lens") != 0) return 5;' \
+	  '  umber_rect r = umber_snap_rect(10.5f, 0.5f, 75.0f, 10.0f, 1.0f, 1.0f);' \
+	  '  int32_t clip[4] = {0}; float px = 0.0f, py = 0.0f;' \
+	  '  umber_snap_clip(10.5f, 0.5f, 75.0f, 10.0f, 1.0f, 1.0f, clip);' \
+	  '  umber_logical_to_pixel(10.0f, 20.0f, 1.5f, 2.0f, &px, &py);' \
+	  '  if (umber_snap_edge(85.5f, 1.0f) != 85.0f || r.x != 10.0f || clip[2] != 75 || px != 15.0f || py != 40.0f ||' \
+	  '      !umber_rect_contains_pixel(r, 10.0f, 0.0f) || umber_rect_contains_pixel(r, 85.0f, 0.0f)) return 7;' \
 	  '  umber_ref_material mat = umber_ref_default_material();' \
 	  '  if (mat.ior < 1.0f) return 6;' \
 	  '  umber *g = umber_open(NULL, NULL, 0, why, sizeof why);' \

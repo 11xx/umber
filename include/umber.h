@@ -485,6 +485,31 @@ uint16_t umber_overlay_clip(umber_overlay_sink *sink, int32_t x, int32_t y, int3
 /* Copies LENGTH bytes of TEXT into SINK's frame arena; returns NULL on OOM. */
 const char *umber_overlay_text(umber_overlay_sink *sink, const char *text, uint32_t length);
 
+/* Whole device-pixel half-open [x, x + w) x [y, y + h) rectangle. */
+typedef struct umber_rect {
+    float x, y, w, h;
+} umber_rect;
+
+/* Snaps one logical edge at positive finite SCALE to ceilf(logical * scale - 0.5f).
+ * Returns 0.0f on non-finite inputs, SCALE <= 0, or overflow, normalising -0.0f to +0.0f. */
+float umber_snap_edge(float logical, float scale);
+
+/* Snaps [x, x + w) x [y, y + h) independently per edge at positive finite (SCALE_X, SCALE_Y).
+ * Returns {0, 0, 0, 0} on non-finite inputs, non-positive sizes/scales, overflow, or empty result. */
+umber_rect umber_snap_rect(float x, float y, float w, float h, float scale_x, float scale_y);
+
+/* Snaps a logical clip rectangle into int32_t {x, y, w, h} suitable for frame/overlay clips.
+ * Saturates cleanly to INT32_MIN..INT32_MAX without overflow; safe no-op if OUT_CLIP is NULL. */
+void umber_snap_clip(float x, float y, float w, float h, float scale_x, float scale_y, int32_t out_clip[4]);
+
+/* Converts logical coordinates to device pixels with explicit per-axis surface scale (pw/ww, ph/wh).
+ * Writes 0.0f for invalid, non-finite, or overflowing axes; normalises -0.0f; NULL outputs are skipped. */
+void umber_logical_to_pixel(float logical_x, float logical_y, float scale_x, float scale_y, float *out_x, float *out_y);
+
+/* Returns 1 iff RECT and (PX, PY) are finite, RECT has positive extent, and (PX, PY) lies in
+ * [rect.x, rect.x + rect.w) x [rect.y, rect.y + rect.h); returns 0 otherwise. */
+int umber_rect_contains_pixel(umber_rect rect, float px, float py);
+
 /* Formats RECORD as single-line JSON into OUT; returns required length excluding NUL. */
 size_t umber_record_json(const umber_record *record, char *out, size_t capacity);
 

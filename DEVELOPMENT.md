@@ -163,6 +163,26 @@ whatever locale the host runs in, and two hosts shape alike. A right-to-left scr
 drawn in the order HarfBuzz gives them, but runs follow one another left to right in the text's
 order; and a line breaks only at spaces, so a script written without them stays one word however long.
 
+### Coordinates and edge snapping
+
+Drawing commands take device-pixel coordinates whose integer pixels `i` have centres at `i + 0.5`.
+Hosts convert logical window points to device pixels with explicit per-axis surface scales
+`(scale_x, scale_y)` (`pw / ww`, `ph / wh`) via `umber_logical_to_pixel`, avoiding scalar density
+assumptions when fractional scaling makes the two axes differ.
+
+To align logical edges to whole device pixels without 1 px seams or overlaps between adjacent
+boxes, `umber_snap_edge(logical, scale)` applies `ceilf(logical * scale - 0.5f)` (returning `0.0f`
+on non-finite inputs, `scale <= 0`, or float overflow, and normalising `-0.0f` to `+0.0f`). For any
+continuous half-open device interval `[e0, e1)`, integer pixel `i` satisfies `e0 <= i + 0.5 < e1`
+if and only if `ceil(e0 - 0.5) <= i < ceil(e1 - 0.5)`. Adjacent logical intervals `[a, b)` and
+`[b, c)` therefore snap independently per edge to `[snap(a), snap(b))` and `[snap(b), snap(c))`
+even at exact half-integers. `umber_snap_rect` snaps all four edges independently into a half-open
+`umber_rect` `{x, y, w, h}` (returning all zeroes for invalid, overflowing, or empty results), and
+`umber_snap_clip` produces saturated `int32_t[4]` bounds suitable for `umber_frame.clips` and
+`umber_overlay_clip`. `umber_rect_contains_pixel(rect, px, py)` tests the matching half-open
+interval `[rect.x, rect.x + rect.w) x [rect.y, rect.y + rect.h)` so hit-testing agrees with sharp
+pixel-snapped fills, clips, and borders to 0 px.
+
 ## Measuring
 
 `umber_measure(umber, text, length, size, weight, family, wrap, breaks, capacity)` gives a text's

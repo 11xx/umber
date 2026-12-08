@@ -699,6 +699,51 @@ def main() -> int:
         cache_dir.mkdir()
         vulkan_phase("Vulkan offscreen pixel parity", [str(vk_bin), str(REGULAR), str(cache_dir), driver],
                      vk_env, 180, capture_validation=True)
+
+        snap_bin = scratch / "test_snapping"
+        run([
+            CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            *vk_cflags, f"-I{ROOT / 'include'}",
+            str(ROOT / "tests/test_snapping.c"),
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
+            "-o", str(snap_bin),
+        ])
+        vulkan_phase("Snapping unit and Vulkan GPU conformance", [str(snap_bin), driver], vk_env, 60,
+                     capture_validation=True)
+
+        cxx = shutil.which("clang++" if "clang" in CC else "g++") or shutil.which("c++")
+        if cxx is not None:
+            cxx_src = scratch / "test_cpp26_snap.cc"
+            cxx_bin = scratch / "test_cpp26_snap"
+            cxx_src.write_text(
+                '#include <umber.h>\n'
+                '#include <cassert>\n'
+                '#include <cstdint>\n'
+                'int main() {\n'
+                '    assert(umber_snap_edge(85.5f, 1.0f) == 85.0f);\n'
+                '    umber_rect r = umber_snap_rect(10.5f, 0.5f, 75.0f, 10.0f, 1.0f, 1.0f);\n'
+                '    assert(r.x == 10.0f && r.y == 0.0f && r.w == 75.0f && r.h == 10.0f);\n'
+                '    int32_t clip[4] = {};\n'
+                '    umber_snap_clip(10.5f, 0.5f, 75.0f, 10.0f, 1.0f, 1.0f, clip);\n'
+                '    assert(clip[0] == 10 && clip[1] == 0 && clip[2] == 75 && clip[3] == 10);\n'
+                '    float px = 0.0f, py = 0.0f;\n'
+                '    umber_logical_to_pixel(10.0f, 20.0f, 1.5f, 2.0f, &px, &py);\n'
+                '    assert(px == 15.0f && py == 40.0f);\n'
+                '    assert(umber_rect_contains_pixel(r, 10.0f, 0.0f) == 1);\n'
+                '    assert(umber_rect_contains_pixel(r, 85.0f, 0.0f) == 0);\n'
+                '    return 0;\n'
+                '}\n'
+            )
+            run([
+                cxx, "-std=c++26", "-O2", "-Wall", "-Wextra", "-Werror",
+                f"-I{ROOT / 'include'}", str(cxx_src),
+                str(OUT / "libumber.a"), *libs, "-o", str(cxx_bin),
+            ])
+            run([str(cxx_bin)])
+            print("test_cpp26_snap OK")
+
         check_wayland_overlay(scratch, icd, vk_cflags, libs, san_libs)
 
         fs_wraps = [
