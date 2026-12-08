@@ -3,6 +3,10 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.4.0
+
+- Autopsy UMBF v4 capture format (`UMBER_CAPTURE_VERSION_V4` in `extensions/autopsy/autopsy.h`, `extensions/autopsy/autopsy.c`): persists screen-space reflection fields (`UMBER_BACKDROP_SCREEN`, `umber_command.plane`, `umber_command.reflect`, `umber_lens.reflect_sources`, and `umber_material_placement.reflect_sources`) in 68-byte lens, 80-byte command, and 88-byte material-placement records when any screen-space reflection feature is present while keeping v1–v3 captures byte-for-byte unchanged otherwise, rejects forged screen-space backdrop references in v1–v3 captures and non-zero reserved command bytes in v4 captures, and preserves `UMBER_BACKDROP_SCREEN` across autopsy filtering and ablation (`remap_kept_command`) with unreflected parent-plane fallback sentinels.
+
 ## 0.1.3.3
 
 - Universal single-frame CPU optimizations (`src/text.c`, `src/core.c`, `src/vulkan.c`): split the glyph cache into a 64 KiB `uint16_t` index plus dense 32-byte L1-resident glyph pool with cached `run_glyph` slot lookups, precomputed UVs, ratio-independent run clip bounds, and a specialized `place_run_fast` path; added `compact_batch` on bindless Vulkan to keep compact-eligible mono glyphs and sharp fills out of full-shader pipelines, removed redundant batching passes and `opt_instances`/`batch_tmp` copies, skipped non-occluding kinds with bulk `memcpy` compaction in `occlude_stretch`, eliminated double-copies in `compose_one_block`, and added 4-way unrolled buffer fingerprinting and `stale_slots` bitmask tracking.
