@@ -3,6 +3,11 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.3.1
+
+- Folded shadow and outer-glow SDF optimizations (`shaders/shapes.slang`): added far-tail zero-alpha early-out (`d_box >= 4 * denom`) in `eval_material_shadow`, exact `q_box` outside-fold short-circuit for `exterior_mode == 2`, and a smooth-sidewall fold-clamped Newton exterior distance solver (`folded_exterior_dist_glow_smooth`), eliminating the 185-iteration general search on smooth vertical sidewalls.
+- Core CPU intake/batching optimizations (`src/core.c`): check `quad_hits_compose_rects` before copying 160-byte instances in `compose_one_block`, fast-reject non-occluding primitive kinds before `finite_safe_box` in `extract_occluder`, replace backward-copy + in-place struct reversal in `occlude_stretch` with a reverse patch scan and pre-reserved forward copy, and switch `build_batch_edges` to 16-node sub-block bounding boxes with sparse `ctz64` blocker updates.
+
 ## 0.1.3.0
 
 - Order-independent screen-space glass backdrop composition (`UMBER_BACKDROP_SCREEN`, `UMBER_UNREFLECTED`, `umber_command.plane`, `umber_command.reflect`, `umber_lens.reflect_sources`, `umber_material_placement.reflect_sources`, `umber_lens_row.backdrop`, `umber_record.backdrop_passes`, `umber_record.backdrop_instances`, and parallel `lens_backdrops` JSON serialization): screen-space glass reads reflectable commands strictly below its plane across Vulkan 1.3 dynamic rendering, Vulkan 1.1 render passes, device-loss replay, and WebGPU, reusing in-place takes with zero overhead when member sets match a command prefix and composing scissored, target-owned scratch backdrop blocks (outside the 128 MiB lens budget) otherwise.
