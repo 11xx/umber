@@ -3,6 +3,11 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.2.1
+
+- Bounded Vulkan WSI window waits: `umber_window_options.acquire_timeout_ns` (default 100 ms when zero, `UINT64_MAX` for unbounded waiting) shares one deadline across in-flight window frame-slot fence settlement and `vkAcquireNextImageKHR`, returning a non-fatal busy skip (`UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY`, `umber_vulkan_window_presented == 0`, `umber_vulkan_window_busy == 1`) on `VK_TIMEOUT` or `VK_NOT_READY` without marking the surface or backend lost or reusing unsignaled synchronization objects.
+- Bounded retirement and teardown `vkWaitForFences` waits (1 s) so stalled presentation fences defer retirement or abandon unsafe teardown cleanly instead of blocking indefinitely.
+
 ## 0.1.2.0
 
 - Principled 2D material model (`UMBER_MATERIAL`, `umber_material`, `umber_material_placement`) with analytic rim refraction, folded dome bulge, smooth and mitred tight-corner bevels, linear frost transport, copy-only clear takes, studio softbox lighting with anchors and positional rim light, metallic Fresnel, Beer-Lambert absorption, self-emission, additive outer glow, elevation shadows, turned-glass rendering, 2D isotropic rim backdrop softness (`rim_softness`), and the normative C11 `material_ref` scalar reference.
