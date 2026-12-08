@@ -3,6 +3,12 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.3.3
+
+- Universal single-frame CPU optimizations (`src/text.c`, `src/core.c`, `src/vulkan.c`): split the glyph cache into a 64 KiB `uint16_t` index plus dense 32-byte L1-resident glyph pool with cached `run_glyph` slot lookups, precomputed UVs, ratio-independent run clip bounds, and a specialized `place_run_fast` path; added `compact_batch` on bindless Vulkan to keep compact-eligible mono glyphs and sharp fills out of full-shader pipelines, removed redundant batching passes and `opt_instances`/`batch_tmp` copies, skipped non-occluding kinds with bulk `memcpy` compaction in `occlude_stretch`, eliminated double-copies in `compose_one_block`, and added 4-way unrolled buffer fingerprinting and `stale_slots` bitmask tracking.
+- GPU glass pass and shader optimizations (`src/vulkan.c`, `shaders/shapes.slang`, `src/shaders.h`, `shaders/wgsl/shapes.wgsl`): packed separable `down_h` slices side-by-side into one `down_mid` render pass per take wave (eliminating per-slice GPU barriers and pipeline/descriptor binds), and added far-from-fold early-outs plus `(d, u, h)` reuse in `eval_material_rim`.
+- Cross-frame temporal coherence and optical backdrop reuse (`src/core.c`, `src/text.c`, `src/vulkan.c`): added 128-bit padding-free frame input fingerprinting and whole-frame plan reuse with exact text tile LRU preservation (`plan_generation` skips `plan_frame_runs` and buffer fingerprinting/uploads on unchanged frames), plus slot-local per-lens optical backdrop caching (`r->lens_cache`) for both screen-space compose waves and prefix fast-path takes with tightened compose render areas on partial misses and full transitive invalidation across nested glass planes, text/atlas updates, image updates, optical capture-margin edits, and target resizes.
+
 ## 0.1.3.2
 
 - Core CPU clear-fill and batching optimizations (`src/core.c`): reverse-scan for clear-colored fills in `mark_clear_fills` (returning immediately on zero matches and capping the occlusion tracking loop at the last matching fill), carry the lookahead pipeline across iterations in `build_batch_nodes`, trim `batch_chunk` copies to the modified `[first_diff, last_diff)` range while keeping bit-for-bit oracle parity, and stop `batch_stretch_instances` at the final pipeline switch.
