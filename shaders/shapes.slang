@@ -1079,6 +1079,84 @@ float folded_refine_around(float best_y, float best_d, float left_y, float right
     return best;
 }
 
+float folded_smooth_row_dist(float d_side, float py, float y, float4 fold_info) {
+    float df = y - fold_info.x;
+    float w = 0.0;
+    if (abs(df) < fold_info.z) {
+        float t = df / fold_info.z;
+        float omt2 = 1.0 - t * t;
+        w = fold_info.y * omt2 * omt2;
+    }
+    return length(float2(max(0.0, d_side + w), y - py));
+}
+
+float folded_smooth_side(float d_side, float py, float a0, float b0, float4 fold_info) {
+    float a = a0;
+    float b = b0;
+    float y = clamp(py, a0, b0);
+    float inv_s = 1.0 / fold_info.z;
+    for (int it = 0; it < 5; it++) {
+        float df = y - fold_info.x;
+        float w = 0.0;
+        float wp = 0.0;
+        float wpp = 0.0;
+        if (abs(df) < fold_info.z) {
+            float t = df * inv_s;
+            float omt2 = 1.0 - t * t;
+            w = fold_info.y * omt2 * omt2;
+            wp = -4.0 * fold_info.y * t * omt2 * inv_s;
+            wpp = 4.0 * fold_info.y * (3.0 * t * t - 1.0) * (inv_s * inv_s);
+        }
+        float phi = d_side + w;
+        float g = phi > 0.0 ? (phi * wp + (y - py)) : (y - py);
+        float gp = phi > 0.0 ? (1.0 + wp * wp + phi * wpp) : 1.0;
+        if (g > 0.0) {
+            b = y;
+        } else {
+            a = y;
+        }
+        float yn = y - g / max(gp, 0.25);
+        y = (yn < a || yn > b) ? 0.5 * (a + b) : yn;
+    }
+    float d0 = folded_smooth_row_dist(d_side, py, y, fold_info);
+    float da = folded_smooth_row_dist(d_side, py, a0, fold_info);
+    float db = folded_smooth_row_dist(d_side, py, b0, fold_info);
+    return min(d0, min(da, db));
+}
+
+// Fast exact exterior AA distance on smooth vertical sidewalls where D^2(y) is strictly convex per side of fold_info.x.
+bool folded_exterior_dist_aa_smooth(float2 p, float2 centre, float2 half_size, float4 radii, float4 fold_info,
+                                    out float out_d) {
+    out_d = 1.0;
+    if (!(abs(p.y) < 65536.0 && abs(fold_info.x) < 65536.0 && fold_info.y < half_size.x && fold_info.z >= 1.0 &&
+          8.0 * fold_info.y <= 0.5 * fold_info.z * fold_info.z && 1.54 * fold_info.y <= fold_info.z)) {
+        return false;
+    }
+    float lo = max(centre.y - half_size.y, p.y - 0.5);
+    float hi = min(centre.y + half_size.y, p.y + 0.5);
+    if (hi < lo) {
+        out_d = 1.0;
+        return true;
+    }
+    float min_h = min(half_size.x, half_size.y);
+    float4 r = clamp(radii, float4(0.0), float4(min_h));
+    float y_top = centre.y - (half_size.y - max(max(r.x, r.y), fold_info.y));
+    float y_bot = centre.y + (half_size.y - max(max(r.z, r.w), fold_info.y));
+    if (lo < y_top || hi > y_bot) {
+        return false;
+    }
+    float d_side = abs(p.x - centre.x) - half_size.x;
+    float best = 1e9;
+    if (lo <= fold_info.x) {
+        best = min(best, folded_smooth_side(d_side, p.y, lo, min(hi, fold_info.x), fold_info));
+    }
+    if (hi >= fold_info.x) {
+        best = min(best, folded_smooth_side(d_side, p.y, max(lo, fold_info.x), hi, fold_info));
+    }
+    out_d = best < 1e8 ? best : 1.0;
+    return true;
+}
+
 // Exact exterior Euclidean distance to the folded outline within the 1-px AA strip [py - 0.5, py + 0.5].
 float folded_exterior_dist_aa(float2 p, float2 centre, float2 half_size, float4 radii, float4 fold_info) {
     float lo = max(centre.y - half_size.y, p.y - 0.5);
@@ -1294,8 +1372,13 @@ void folded_outline_grad(float2 local, float2 centre, float2 p, float2 half_size
             } else if (d_fold >= 0.5005 * (1.0 + l_w)) {
                 out_d = 1.0;
             } else {
-                float d_ext = folded_exterior_dist_aa(p, centre, half_size, radii, fold_info);
-                out_d = d_ext < 1e8 ? d_ext : 1.0;
+                float d_smooth;
+                if (folded_exterior_dist_aa_smooth(p, centre, half_size, radii, fold_info, d_smooth)) {
+                    out_d = d_smooth;
+                } else {
+                    float d_ext = folded_exterior_dist_aa(p, centre, half_size, radii, fold_info);
+                    out_d = d_ext < 1e8 ? d_ext : 1.0;
+                }
             }
         } else if (d_box >= 1e8) {
             out_d = max(d_norm, d_box);

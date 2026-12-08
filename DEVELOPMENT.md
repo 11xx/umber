@@ -252,8 +252,8 @@ needed), and runs its takes from the scratch image. The scratch image is created
 resized and freed with its target, counted in `memory_allocated`, and excluded from the 128 MiB
 lens blur texture budget. `umber_record.backdrop_passes` and `umber_record.backdrop_instances`
 report side compose blocks and their drawn instances separately from main-pass `instances`,
-`pass_breaks`, kind counts, and element costs; `umber_lens_row.backdrop` (also appended to each
-`lens_rows` JSON tuple) reports either the resolved in-place command index or
+`pass_breaks`, kind counts, and element costs; `umber_lens_row.backdrop` (also serialized in the
+parallel `lens_backdrops` JSON array) reports either the resolved in-place command index or
 `UMBER_BACKDROP_SCREEN`.
 
 The lens composites as an instance like

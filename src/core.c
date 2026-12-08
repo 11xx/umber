@@ -5293,9 +5293,13 @@ static size_t json_write_rows(const umber_record *r, char *out, size_t capacity,
         const umber_lens_row *w = &r->lens_rows[l];
         const char *name =
             w->outcome < sizeof LENS_OUTCOMES / sizeof *LENS_OUTCOMES ? LENS_OUTCOMES[w->outcome] : "unknown";
-        n = json_appendf(out, capacity, n, "%s[%u,%u,\"%s\",%g,%g,%g,%g,%d,%d,%d,%d,%u]", l ? "," : "", w->element,
+        n = json_appendf(out, capacity, n, "%s[%u,%u,\"%s\",%g,%g,%g,%g,%d,%d,%d,%d]", l ? "," : "", w->element,
                          w->command, name, w->box[0], w->box[1], w->box[2], w->box[3], w->region[0], w->region[1],
-                         w->region[2], w->region[3], w->backdrop);
+                         w->region[2], w->region[3]);
+    }
+    n = json_appendf(out, capacity, n, "],\"lens_backdrops\":[");
+    for (uint32_t l = 0; l < r->lens_row_count; l++) {
+        n = json_appendf(out, capacity, n, "%s%u", l ? "," : "", r->lens_rows[l].backdrop);
     }
     return json_appendf(out, capacity, n, "],\"overlay\":{\"commands\":%u,\"instances\":%u,\"cpu_ns\":%llu}}",
                         r->overlay_commands, r->overlay_instances, (unsigned long long)r->overlay_ns);
