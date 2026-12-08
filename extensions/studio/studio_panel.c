@@ -582,21 +582,30 @@ static float draw_inspector_toolbar(umber_studio_ctx *st, const umber_studio_can
             }
             overdraw = (double)vp / ((double)st->last_rec.viewport_width * (double)st->last_rec.viewport_height);
         }
-        snprintf(diag_line, sizeof diag_line, "opt %u->%u | ovd %.2fx | ovf %u | glass %s%s",
+        snprintf(diag_line, sizeof diag_line, "opt %u->%u | ovd %.2fx | ovf %u | %s",
                  st->last_diag.instances_before_optimization, st->last_diag.instances_after_optimization, overdraw,
                  st->last_overflow,
                  st->glass_tier == UMBER_GLASS_FALLBACK  ? "fb"
                  : st->glass_tier == UMBER_GLASS_REDUCED ? "red"
-                                                         : "full",
-                 umber_studio_live_glass_bypassed(st) ? " [live-bypass]" : "");
+                 : umber_studio_live_glass_bypassed(st)  ? "live"
+                                                         : "full");
     } else {
-        snprintf(diag_line, sizeof diag_line, "glass %s%s",
-                 st->glass_tier == UMBER_GLASS_FALLBACK ? "fallback" : "live",
-                 umber_studio_live_glass_bypassed(st) ? " [live-bypass]" : "");
+        snprintf(diag_line, sizeof diag_line, "glass %s",
+                 st->glass_tier == UMBER_GLASS_FALLBACK ? "fallback"
+                 : umber_studio_live_glass_bypassed(st) ? "live"
+                                                        : "full");
     }
     float cap_w = (st->cfg.features & UMBER_STUDIO_FEAT_CAPTURE) != 0 ? roundf(62.0f * d) : 0.0f;
-    ops->text_mono(ops->user, x, cur_y, ch, 10.0f * d, 400, st_rgba(164, 186, 214, 255), diag_line,
-                   (uint32_t)strlen(diag_line));
+    float text_w = w - (cap_w > 0.0f ? cap_w + gap : 0.0f);
+    float adv = fmaxf(1.0f, umber_studio_mono_advance(st, (int)lroundf(10.0f * d), 400));
+    size_t max_chars = text_w > adv ? (size_t)floorf(text_w / adv) : 0;
+    size_t dlen = strlen(diag_line);
+    if (dlen > max_chars) {
+        dlen = max_chars;
+    }
+    if (dlen > 0) {
+        ops->text_mono(ops->user, x, cur_y, ch, 10.0f * d, 400, st_rgba(164, 186, 214, 255), diag_line, (uint32_t)dlen);
+    }
     if (cap_w > 0.0f) {
         draw_chip(st, ops, d, in_popout, (umber_rect){x + w - cap_w, cur_y, cap_w, ch}, ".umbf", 0, 1,
                   ST_HIT_CAPTURE_BTN, 0, 0, "capture", "");
