@@ -1,0 +1,385 @@
+/* Tests for libumber_cpu: shape rasterization, dynamic image slots, text optics parity,
+ * and multi-script text hit/caret/selection geometry.
+ * Usage: test_cpu REGULAR.ttf BOLD.ttf FALLBACK.ttf */
+#include "cpu.h"
+#include "umber.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RGBA(r, g, b, a) ((uint32_t)(r) | ((uint32_t)(g) << 8) | ((uint32_t)(b) << 16) | ((uint32_t)(a) << 24))
+
+static const uint8_t *px_at(const uint8_t *buf, int w, int x, int y) {
+    return buf + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+}
+
+static uint8_t *read_file_bytes(const char *path, size_t *out_size) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long sz = ftell(fp);
+    assert(sz > 0);
+    rewind(fp);
+    uint8_t *buf = malloc((size_t)sz);
+    assert(buf != NULL);
+    assert(fread(buf, 1u, (size_t)sz, fp) == (size_t)sz);
+    fclose(fp);
+    *out_size = (size_t)sz;
+    return buf;
+}
+
+static void test_open_close_and_shapes(void) {
+    char why[128] = "";
+    assert(umber_cpu_open(NULL, -1, why, sizeof why) == NULL && why[0] != '\0');
+    why[0] = '\0';
+    assert(umber_cpu_open(NULL, 1, why, sizeof why) == NULL && why[0] != '\0');
+    umber_cpu_close(NULL);
+
+    umber_cpu *c = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(c != NULL);
+
+    enum { W = 120, H = 96 };
+    /* Intentionally offset buffer by +1 byte to prove strict-aliasing and alignment safety under UBSan. */
+    uint8_t *raw = calloc(1u, (size_t)W * (size_t)H * 4u + 8u);
+    assert(raw != NULL);
+    uint8_t *buf = raw + 1;
+
+    int32_t clips[4] = {0, 0, 110, 90};
+    umber_material mats[2] = {umber_default_material(), umber_default_material()};
+    mats[0].base_colour[0] = 0.0f;
+    mats[0].base_colour[1] = 1.0f;
+    mats[0].base_colour[2] = 0.0f;
+    mats[0].base_colour[3] = 1.0f;
+    mats[1].transmission = 1.0f;
+    mats[1].fallback_colour[0] = 0.0f;
+    mats[1].fallback_colour[1] = 0.0f;
+    mats[1].fallback_colour[2] = 1.0f;
+    mats[1].fallback_colour[3] = 1.0f;
+    umber_material_placement pls[2] = {umber_default_placement(0u), umber_default_placement(1u)};
+    pls[0].fallbacks = 1u;
+
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .x = 4.0f, .y = 4.0f, .w = 24.0f, .h = 20.0f, .colour = RGBA(220, 40, 20, 255)},
+        {.kind = UMBER_GRADIENT,
+         .x = 34.0f,
+         .y = 4.0f,
+         .w = 32.0f,
+         .h = 20.0f,
+         .colour = RGBA(10, 20, 30, 255),
+         .colour2 = RGBA(250, 200, 100, 255),
+         .p = {0.0f}},
+        {.kind = UMBER_BORDER,
+         .x = 72.0f,
+         .y = 4.0f,
+         .w = 24.0f,
+         .h = 24.0f,
+         .colour = RGBA(255, 255, 255, 255),
+         .colour2 = RGBA(0, 128, 255, 255),
+         .p = {3.0f, 0.0f, (float)UMBER_BORDER_SPECULAR, 0.5f}},
+        {.kind = UMBER_ARC,
+         .x = 4.0f,
+         .y = 34.0f,
+         .w = 32.0f,
+         .h = 32.0f,
+         .colour = RGBA(255, 220, 0, 255),
+         .p = {5.0f, 0.0f, 0.25f}},
+        {.kind = UMBER_SHADOW,
+         .x = 46.0f,
+         .y = 40.0f,
+         .w = 20.0f,
+         .h = 20.0f,
+         .colour = RGBA(0, 0, 0, 200),
+         .p = {10.0f}},
+        {.kind = UMBER_PUNCH, .x = 8.0f, .y = 8.0f, .w = 8.0f, .h = 8.0f},
+        {.kind = UMBER_MATERIAL, .x = 76.0f, .y = 38.0f, .w = 16.0f, .h = 16.0f, .ref = 0u},
+        /* Skipped fallback for opaque material above. */
+        {.kind = UMBER_FILL, .x = 76.0f, .y = 38.0f, .w = 16.0f, .h = 16.0f, .colour = RGBA(255, 0, 255, 255)},
+        {.kind = UMBER_MATERIAL, .x = 96.0f, .y = 38.0f, .w = 12.0f, .h = 16.0f, .ref = 1u},
+        /* Clipped fill extending past clip x=110. */
+        {.kind = UMBER_FILL,
+         .clip = 1u,
+         .x = 104.0f,
+         .y = 66.0f,
+         .w = 14.0f,
+         .h = 14.0f,
+         .colour = RGBA(80, 90, 100, 255)},
+        /* Non-finite coordinates must safely no-op. */
+        {.kind = UMBER_FILL, .x = NAN, .y = 0.0f, .w = 10.0f, .h = 10.0f, .colour = RGBA(255, 0, 0, 255)},
+    };
+    umber_frame fr = {
+        .commands = cmds,
+        .count = (uint32_t)(sizeof cmds / sizeof *cmds),
+        .clips = clips,
+        .clip_count = 1u,
+        .clear = RGBA(20, 30, 40, 255),
+        .materials = mats,
+        .material_count = 2u,
+        .placements = pls,
+        .placement_count = 2u,
+    };
+    assert(umber_cpu_draw(c, &fr, buf, W, H));
+
+    /* Clear pixel. */
+    const uint8_t *bg = px_at(buf, W, 0, 0);
+    assert(bg[0] == 20 && bg[1] == 30 && bg[2] == 40 && bg[3] == 255);
+    /* Fill + Punch hole inside fill. */
+    const uint8_t *fill_p = px_at(buf, W, 20, 12);
+    assert(fill_p[0] == 220 && fill_p[1] == 40 && fill_p[2] == 20 && fill_p[3] == 255);
+    const uint8_t *punch_p = px_at(buf, W, 12, 12);
+    assert(punch_p[0] == 0 && punch_p[1] == 0 && punch_p[2] == 0 && punch_p[3] == 0);
+    /* Gradient left vs right. */
+    const uint8_t *gl = px_at(buf, W, 35, 14);
+    const uint8_t *gr = px_at(buf, W, 64, 14);
+    assert(gr[0] > gl[0] + 150 && gr[1] > gl[1] + 100);
+    /* Border edge lit, center untouched. */
+    const uint8_t *be = px_at(buf, W, 73, 16);
+    const uint8_t *bc = px_at(buf, W, 84, 16);
+    assert(be[0] > 100 && bc[0] == 20 && bc[1] == 30 && bc[2] == 40);
+    /* Arc top-right quadrant (0..0.25 turn from 12 o'clock clockwise) lit; bottom-left unlit. */
+    const uint8_t *arc_on = px_at(buf, W, 29, 41);
+    const uint8_t *arc_off = px_at(buf, W, 11, 59);
+    assert(arc_on[0] > 200 && arc_on[1] > 180);
+    assert(arc_off[0] == 20 && arc_off[1] == 30 && arc_off[2] == 40);
+    /* Shadow darkens outside its box. */
+    const uint8_t *sh = px_at(buf, W, 44, 50);
+    assert(sh[2] < 40);
+    /* Opaque material drew green (not magenta fallback); transmissive drew blue fallback. */
+    const uint8_t *om = px_at(buf, W, 82, 46);
+    assert(om[0] == 0 && om[1] == 255 && om[2] == 0);
+    const uint8_t *tm = px_at(buf, W, 102, 46);
+    assert(tm[0] == 0 && tm[1] == 0 && tm[2] == 255);
+    /* Clip boundary at x=110 respected. */
+    const uint8_t *cl_in = px_at(buf, W, 108, 72);
+    const uint8_t *cl_out = px_at(buf, W, 112, 72);
+    assert(cl_in[0] == 80 && cl_out[0] == 20);
+
+    free(raw);
+    umber_cpu_close(c);
+}
+
+static void test_dynamic_image_slots(void) {
+    char why[128] = "";
+    umber_cpu *c = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(c != NULL);
+
+    uint8_t img_a[4 * 4 * 4];
+    uint8_t img_b[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) {
+        img_a[4 * i + 0] = 240u;
+        img_a[4 * i + 1] = 60u;
+        img_a[4 * i + 2] = 20u;
+        img_a[4 * i + 3] = 255u;
+        img_b[4 * i + 0] = 20u;
+        img_b[4 * i + 1] = 210u;
+        img_b[4 * i + 2] = 230u;
+        img_b[4 * i + 3] = 255u;
+    }
+
+    /* Slot bounds and dynamic growth past 256 up to UMBER_MAX_IMAGES. */
+    assert(!umber_cpu_set_image(c, 0u, 4, 4, img_a));
+    assert(!umber_cpu_set_image(c, (uint32_t)UMBER_MAX_IMAGES + 1u, 4, 4, img_a));
+    assert(umber_cpu_set_image(c, 300u, 4, 4, img_a));
+    assert(umber_cpu_set_image(c, (uint32_t)UMBER_MAX_IMAGES, 4, 4, img_b));
+
+    uint8_t buf[32 * 16 * 4];
+    umber_command cmds[2] = {
+        {.kind = UMBER_IMAGE,
+         .x = 2.0f,
+         .y = 2.0f,
+         .w = 10.0f,
+         .h = 10.0f,
+         .colour = RGBA(255, 255, 255, 255),
+         .ref = 300u},
+        {.kind = UMBER_IMAGE,
+         .x = 16.0f,
+         .y = 2.0f,
+         .w = 10.0f,
+         .h = 10.0f,
+         .colour = RGBA(255, 255, 255, 255),
+         .ref = (uint32_t)UMBER_MAX_IMAGES},
+    };
+    umber_frame fr = {.commands = cmds, .count = 2u, .clear = RGBA(0, 0, 0, 255)};
+    assert(umber_cpu_draw(c, &fr, buf, 32, 16));
+    const uint8_t *pa = px_at(buf, 32, 7, 7);
+    const uint8_t *pb = px_at(buf, 32, 21, 7);
+    assert(pa[0] == 240u && pa[1] == 60u && pa[2] == 20u);
+    assert(pb[0] == 20u && pb[1] == 210u && pb[2] == 230u);
+
+    /* Dropping slot 300 leaves it empty while slot UMBER_MAX_IMAGES remains intact. */
+    umber_cpu_drop_image(c, 300u);
+    assert(umber_cpu_draw(c, &fr, buf, 32, 16));
+    assert(px_at(buf, 32, 7, 7)[0] == 0u);
+    assert(px_at(buf, 32, 21, 7)[1] == 210u);
+
+    umber_cpu_close(c);
+}
+
+static void test_text_optics_and_geometry(const char *regular_path, const char *bold_path, const char *fallback_path) {
+    size_t mem_sz = 0u;
+    uint8_t *mem_font = read_file_bytes(regular_path, &mem_sz);
+
+    umber_face faces[3] = {
+        {.data = mem_font, .size = mem_sz, .family = 0, .weight = 400, .group = 0},
+        {.path = bold_path, .family = 0, .weight = 700, .group = 0},
+        {.path = fallback_path, .family = 1, .weight = 400, .group = 0},
+    };
+    char why[128] = "";
+    umber_cpu *c = umber_cpu_open(faces, 3, why, sizeof why);
+    free(mem_font); /* prove umber_cpu_open copied memory font bytes */
+    assert(c != NULL);
+
+    /* Text optics default and clamping parity with umber core. */
+    umber_text_optics def = umber_text_optics_default();
+    umber_text_optics cur = umber_cpu_text_optics_get(c);
+    assert(cur.gamma == def.gamma && cur.contrast == def.contrast);
+    umber_cpu_set_text_optics(c, (umber_text_optics){.gamma = 9.0f, .contrast = -2.0f});
+    cur = umber_cpu_text_optics_get(c);
+    assert(cur.gamma == 3.0f && cur.contrast == 0.0f);
+    umber_cpu_set_text_optics(c, (umber_text_optics){.gamma = NAN, .contrast = NAN});
+    cur = umber_cpu_text_optics_get(c);
+    assert(cur.gamma == def.gamma && cur.contrast == def.contrast);
+
+    /* Verify glyph_gamma_cover invariants matching Vulkan/WebGPU:
+     * 1) Dark-on-light: default is lighter/less bloated than linear {1,0} and denser than {def.gamma,0}.
+     * 2) Light-on-dark: default lifts mid-coverage above linear; pure white is invariant to contrast. */
+    enum { TW = 160, TH = 48 };
+    uint8_t *buf_lin = malloc((size_t)TW * (size_t)TH * 4u);
+    uint8_t *buf_noc = malloc((size_t)TW * (size_t)TH * 4u);
+    uint8_t *buf_opt = malloc((size_t)TW * (size_t)TH * 4u);
+    uint8_t *buf_lgt_lin = malloc((size_t)TW * (size_t)TH * 4u);
+    uint8_t *buf_lgt_noc = malloc((size_t)TW * (size_t)TH * 4u);
+    uint8_t *buf_lgt_opt = malloc((size_t)TW * (size_t)TH * 4u);
+    assert(buf_lin && buf_noc && buf_opt && buf_lgt_lin && buf_lgt_noc && buf_lgt_opt);
+
+    const char *sample = "AgO0Q";
+    umber_command tcmd = {
+        .kind = UMBER_TEXT,
+        .x = 8.0f,
+        .y = 4.0f,
+        .w = 144.0f,
+        .h = 40.0f,
+        .colour = RGBA(16, 16, 16, 255),
+        .p = {24.0f, 400.0f},
+        .ref = 0u,
+        .length = (uint32_t)strlen(sample),
+        .text = sample,
+    };
+    umber_frame tfr = {.commands = &tcmd, .count = 1u, .clear = RGBA(255, 255, 255, 255)};
+
+    umber_cpu_set_text_optics(c, (umber_text_optics){.gamma = 1.0f, .contrast = 0.0f});
+    assert(umber_cpu_draw(c, &tfr, buf_lin, TW, TH));
+    umber_cpu_set_text_optics(c, (umber_text_optics){.gamma = def.gamma, .contrast = 0.0f});
+    assert(umber_cpu_draw(c, &tfr, buf_noc, TW, TH));
+    umber_cpu_set_text_optics(c, def);
+    assert(umber_cpu_draw(c, &tfr, buf_opt, TW, TH));
+
+    int aa_lighter_than_lin = 0;
+    int aa_denser_than_noc = 0;
+    int aa_wrong = 0;
+    for (int i = 0; i < TW * TH; i++) {
+        uint8_t gl = buf_lin[4 * i];
+        uint8_t gn = buf_noc[4 * i];
+        uint8_t go = buf_opt[4 * i];
+        if (gl > 32u && gl < 224u) {
+            if (go > gl) {
+                aa_lighter_than_lin++;
+            } else if (go < gl) {
+                aa_wrong++;
+            }
+            if (go < gn) {
+                aa_denser_than_noc++;
+            } else if (go > gn) {
+                aa_wrong++;
+            }
+        }
+    }
+    assert(aa_lighter_than_lin > 20 && aa_denser_than_noc > 20 && aa_wrong == 0);
+
+    /* Pure white on dark: brighter than linear and bit-exact invariant to contrast at equal gamma. */
+    tcmd.colour = RGBA(255, 255, 255, 255);
+    tfr.clear = RGBA(16, 16, 16, 255);
+    umber_cpu_set_text_optics(c, (umber_text_optics){.gamma = 1.0f, .contrast = 0.0f});
+    assert(umber_cpu_draw(c, &tfr, buf_lgt_lin, TW, TH));
+    umber_cpu_set_text_optics(c, (umber_text_optics){.gamma = def.gamma, .contrast = 0.0f});
+    assert(umber_cpu_draw(c, &tfr, buf_lgt_noc, TW, TH));
+    umber_cpu_set_text_optics(c, def);
+    assert(umber_cpu_draw(c, &tfr, buf_lgt_opt, TW, TH));
+
+    assert(memcmp(buf_lgt_noc, buf_lgt_opt, (size_t)TW * (size_t)TH * 4u) == 0);
+    int aa_brighter = 0;
+    int aa_lgt_wrong = 0;
+    for (int i = 0; i < TW * TH; i++) {
+        uint8_t gl = buf_lgt_lin[4 * i];
+        uint8_t go = buf_lgt_opt[4 * i];
+        if (gl > 32u && gl < 224u) {
+            if (go > gl) {
+                aa_brighter++;
+            } else if (go < gl) {
+                aa_lgt_wrong++;
+            }
+        }
+    }
+    assert(aa_brighter > 20 && aa_lgt_wrong == 0);
+
+    /* Single-line text hit, caret, and selection geometry (ASCII + multi-script UTF-8 fallback). */
+    const char *ascii = "Hello world";
+    uint32_t alen = (uint32_t)strlen(ascii);
+    float prev_x = -1.0f;
+    for (uint32_t off = 0u; off <= alen; off++) {
+        umber_text_caret_rect cr = {0};
+        assert(umber_cpu_text_caret(c, ascii, alen, 16.0f, 400, 0u, off, &cr));
+        assert(cr.height > 10.0f && cr.x > prev_x);
+        prev_x = cr.x;
+    }
+
+    umber_text_caret_rect c2 = {0};
+    umber_text_caret_rect c7 = {0};
+    assert(umber_cpu_text_caret(c, ascii, alen, 16.0f, 400, 0u, 2u, &c2));
+    assert(umber_cpu_text_caret(c, ascii, alen, 16.0f, 400, 0u, 7u, &c7));
+    umber_text_hit_result hit = {0};
+    assert(umber_cpu_text_hit(c, ascii, alen, 16.0f, 400, 0u, c2.x + 1.0f, &hit));
+    assert(hit.byte_offset == 2u && !hit.trailing);
+    assert(umber_cpu_text_hit(c, ascii, alen, 16.0f, 400, 0u, -10.0f, &hit));
+    assert(hit.byte_offset == 0u && hit.caret_x == 0.0f);
+    assert(umber_cpu_text_hit(c, ascii, alen, 16.0f, 400, 0u, 9999.0f, &hit));
+    assert(hit.byte_offset == alen && hit.caret_x > c7.x);
+
+    umber_text_sel_rect sels[4];
+    uint32_t nsel = umber_cpu_text_selection_rects(c, ascii, alen, 16.0f, 400, 0u, 7u, 2u, sels, 4u);
+    assert(nsel == 1u);
+    assert(fabsf(sels[0].x - c2.x) < 0.5f && fabsf(sels[0].width - (c7.x - c2.x)) < 0.5f);
+    assert(umber_cpu_text_selection_rects(c, ascii, alen, 16.0f, 400, 0u, 2u, 7u, NULL, 0u) == 1u);
+
+    /* Multi-script UTF-8 (Latin + Greek + box drawing via fallback face). */
+    const char *multi = "Ab \xce\xb1\xce\xb2 \xe2\x94\x80z";
+    uint32_t mlen = (uint32_t)strlen(multi);
+    umber_text_caret_rect mend = {0};
+    assert(umber_cpu_text_caret(c, multi, mlen, 16.0f, 400, 0u, mlen, &mend));
+    assert(mend.x > 30.0f);
+    assert(umber_cpu_text_selection_rects(c, multi, mlen, 16.0f, 400, 0u, 0u, mlen, sels, 4u) >= 1u);
+
+    /* Invalid inputs preserve out-parameters. */
+    umber_text_hit_result keep_hit = {.byte_offset = 42u};
+    assert(!umber_cpu_text_hit(c, ascii, alen, NAN, 400, 0u, 5.0f, &keep_hit));
+    assert(keep_hit.byte_offset == 42u);
+
+    free(buf_lgt_opt);
+    free(buf_lgt_noc);
+    free(buf_lgt_lin);
+    free(buf_opt);
+    free(buf_noc);
+    free(buf_lin);
+    umber_cpu_close(c);
+}
+
+int main(int argc, char **argv) {
+    assert(argc >= 4);
+    test_open_close_and_shapes();
+    test_dynamic_image_slots();
+    test_text_optics_and_geometry(argv[1], argv[2], argv[3]);
+    printf("test_cpu OK\n");
+    return 0;
+}

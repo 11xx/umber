@@ -6,23 +6,6 @@
 #include <ctype.h>
 #include <errno.h>
 
-typedef enum gp_prop {
-    GP_CR,
-    GP_LF,
-    GP_CTRL,
-    GP_EXTEND,
-    GP_ZWJ,
-    GP_REGIONAL,
-    GP_SPACING,
-    GP_L,
-    GP_V,
-    GP_T,
-    GP_LV,
-    GP_LVT,
-    GP_PICTO,
-    GP_OTHER,
-} gp_prop;
-
 typedef enum pin_way {
     PIN_WAY_DOWN = 0,
     PIN_WAY_UP = 1,
@@ -75,248 +58,44 @@ struct umber_studio_pins {
     float drag_orig_u, drag_orig_v;
 };
 
-/* UAX #29 extended grapheme cluster properties and break rules. */
-static int is_pictographic(uint32_t n) {
-    static const uint32_t RANGES[][2] = {
-        {0x00A9u, 0x00A9u},   {0x00AEu, 0x00AEu},   {0x203Cu, 0x203Cu},   {0x2049u, 0x2049u},   {0x2122u, 0x2122u},
-        {0x2139u, 0x2139u},   {0x2194u, 0x21AAu},   {0x231Au, 0x23FFu},   {0x24C2u, 0x24C2u},   {0x25AAu, 0x25FEu},
-        {0x2600u, 0x27BFu},   {0x2934u, 0x2935u},   {0x2B05u, 0x2B55u},   {0x3030u, 0x3030u},   {0x303Du, 0x303Du},
-        {0x3297u, 0x3299u},   {0x1F000u, 0x1F0FFu}, {0x1F10Du, 0x1F1ADu}, {0x1F201u, 0x1F2FFu}, {0x1F300u, 0x1F3FAu},
-        {0x1F400u, 0x1FAFFu}, {0x1FC00u, 0x1FFFDu},
-    };
-    for (size_t i = 0; i < sizeof RANGES / sizeof *RANGES; i++) {
-        if (n >= RANGES[i][0] && n <= RANGES[i][1]) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int is_extend_cp(uint32_t n) {
-    if ((n >= 0x0300u && n <= 0x036Fu) || (n >= 0x1AB0u && n <= 0x1AFFu) || (n >= 0x1DC0u && n <= 0x1DFFu) ||
-        (n >= 0x20D0u && n <= 0x20FFu) || (n >= 0xFE20u && n <= 0xFE2Fu) || (n >= 0xFE00u && n <= 0xFE0Fu) ||
-        (n >= 0xE0100u && n <= 0xE01EFu) || (n >= 0x1F3FBu && n <= 0x1F3FFu) || (n >= 0xE0020u && n <= 0xE007Fu)) {
-        return 1;
-    }
-    if (n == 0xFF9Eu || n == 0xFF9Fu || n == 0x200Cu || (n >= 0x0591u && n <= 0x05BDu) ||
-        (n >= 0x0610u && n <= 0x061Au) || (n >= 0x064Bu && n <= 0x065Fu) || (n >= 0x0901u && n <= 0x0902u) ||
-        (n >= 0x093Cu && n <= 0x093Cu) || (n >= 0x0941u && n <= 0x0948u) || n == 0x094Du ||
-        (n >= 0x3099u && n <= 0x309Au)) {
-        return 1;
-    }
-    return 0;
-}
-
-static int is_spacing_mark(uint32_t n) {
-    return n == 0x0903u || n == 0x093Bu || (n >= 0x093Eu && n <= 0x0940u) || (n >= 0x0949u && n <= 0x094Cu) ||
-           (n >= 0x094Eu && n <= 0x094Fu) || (n >= 0x0982u && n <= 0x0983u) || (n >= 0x09BEu && n <= 0x09C0u);
-}
-
-static gp_prop grapheme_prop(uint32_t n) {
-    if (n == '\r') {
-        return GP_CR;
-    }
-    if (n == '\n') {
-        return GP_LF;
-    }
-    if (n == 0x200Du) {
-        return GP_ZWJ;
-    }
-    if (n >= 0x1F1E6u && n <= 0x1F1FFu) {
-        return GP_REGIONAL;
-    }
-    if ((n >= 0x1100u && n <= 0x115Fu) || (n >= 0xA960u && n <= 0xA97Cu)) {
-        return GP_L;
-    }
-    if ((n >= 0x1160u && n <= 0x11A7u) || (n >= 0xD7B0u && n <= 0xD7C6u)) {
-        return GP_V;
-    }
-    if ((n >= 0x11A8u && n <= 0x11FFu) || (n >= 0xD7CBu && n <= 0xD7FBu)) {
-        return GP_T;
-    }
-    if (n >= 0xAC00u && n <= 0xD7A3u) {
-        return ((n - 0xAC00u) % 28u == 0u) ? GP_LV : GP_LVT;
-    }
-    if (is_extend_cp(n)) {
-        return GP_EXTEND;
-    }
-    if (is_spacing_mark(n)) {
-        return GP_SPACING;
-    }
-    if (is_pictographic(n)) {
-        return GP_PICTO;
-    }
-    if (n < 0x20u || (n >= 0x7Fu && n <= 0x9Fu) || n == 0x2028u || n == 0x2029u || n == 0x200Bu || n == 0xFEFFu) {
-        return GP_CTRL;
-    }
-    return GP_OTHER;
-}
-
-static int grapheme_joins(int emoji_joined, int regionals, gp_prop a, gp_prop b) {
-    if (a == GP_CR && b == GP_LF) {
-        return 1;
-    }
-    if (a == GP_CR || a == GP_LF || a == GP_CTRL || b == GP_CR || b == GP_LF || b == GP_CTRL) {
-        return 0;
-    }
-    if (a == GP_L && (b == GP_L || b == GP_V || b == GP_LV || b == GP_LVT)) {
-        return 1;
-    }
-    if ((a == GP_LV || a == GP_V) && (b == GP_V || b == GP_T)) {
-        return 1;
-    }
-    if ((a == GP_LVT || a == GP_T) && b == GP_T) {
-        return 1;
-    }
-    if (b == GP_EXTEND || b == GP_ZWJ || b == GP_SPACING) {
-        return 1;
-    }
-    if (a == GP_ZWJ && b == GP_PICTO) {
-        return emoji_joined;
-    }
-    if (a == GP_REGIONAL && b == GP_REGIONAL) {
-        return (regionals & 1) != 0;
-    }
-    return 0;
-}
-
+/* UAX #29 extended grapheme cluster and editor word boundaries via public <umber.h> API. */
 size_t umber_studio_grapheme_breaks(const char *utf8, size_t len, size_t *out_breaks, size_t cap) {
-    size_t count = 0;
     if (out_breaks != NULL && cap > 0) {
         out_breaks[0] = 0;
     }
-    count = 1;
+    size_t count = 1;
     if (utf8 == NULL || len == 0) {
         return count;
     }
-    uint32_t cp = 0;
-    size_t pos = umber_studio_priv_utf8_decode_one(utf8, len, &cp);
-    gp_prop prev = grapheme_prop(cp);
-    int emoji = prev == GP_PICTO;
-    int regionals = prev == GP_REGIONAL ? 1 : 0;
+    size_t pos = 0;
     while (pos < len) {
-        uint32_t next_cp = 0;
-        size_t step = umber_studio_priv_utf8_decode_one(utf8 + pos, len - pos, &next_cp);
-        gp_prop cur = grapheme_prop(next_cp);
-        if (grapheme_joins(emoji, regionals, prev, cur)) {
-            emoji = (emoji && (cur == GP_EXTEND || cur == GP_ZWJ)) || (cur == GP_PICTO);
-            regionals = cur == GP_REGIONAL ? regionals + 1 : 0;
-        } else {
-            if (out_breaks != NULL && count < cap) {
-                out_breaks[count] = pos;
-            }
-            count++;
-            emoji = cur == GP_PICTO;
-            regionals = cur == GP_REGIONAL ? 1 : 0;
+        size_t next = umber_grapheme_next(utf8, len, pos);
+        if (next <= pos) {
+            next = pos + 1;
         }
-        prev = cur;
-        pos += step > 0 ? step : 1;
+        if (out_breaks != NULL && count < cap) {
+            out_breaks[count] = next;
+        }
+        count++;
+        pos = next;
     }
-    if (out_breaks != NULL && count < cap) {
-        out_breaks[count] = len;
-    }
-    return count + 1;
+    return count;
 }
 
 size_t umber_studio_grapheme_next(const char *utf8, size_t len, size_t byte_off) {
-    if (utf8 == NULL || byte_off >= len) {
-        return len;
-    }
-    size_t breaks[UMBER_STUDIO_PIN_TEXT_MAX + 2];
-    size_t n = umber_studio_grapheme_breaks(utf8, len, breaks, sizeof breaks / sizeof *breaks);
-    if (n > sizeof breaks / sizeof *breaks) {
-        n = sizeof breaks / sizeof *breaks;
-    }
-    for (size_t i = 0; i < n; i++) {
-        if (breaks[i] > byte_off) {
-            return breaks[i];
-        }
-    }
-    return len;
+    return umber_grapheme_next(utf8, len, byte_off);
 }
 
 size_t umber_studio_grapheme_prev(const char *utf8, size_t len, size_t byte_off) {
-    if (utf8 == NULL || byte_off == 0) {
-        return 0;
-    }
-    if (byte_off > len) {
-        byte_off = len;
-    }
-    size_t breaks[UMBER_STUDIO_PIN_TEXT_MAX + 2];
-    size_t n = umber_studio_grapheme_breaks(utf8, len, breaks, sizeof breaks / sizeof *breaks);
-    if (n > sizeof breaks / sizeof *breaks) {
-        n = sizeof breaks / sizeof *breaks;
-    }
-    size_t prev = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (breaks[i] >= byte_off) {
-            return prev;
-        }
-        prev = breaks[i];
-    }
-    return prev;
-}
-
-static int cluster_is_wordy(const char *s, size_t len) {
-    uint32_t cp = 0;
-    (void)umber_studio_priv_utf8_decode_one(s, len, &cp);
-    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '_') {
-        return 1;
-    }
-    return cp >= 0xC0u && !is_pictographic(cp);
+    return umber_grapheme_prev(utf8, len, byte_off);
 }
 
 size_t umber_studio_word_next(const char *utf8, size_t len, size_t byte_off) {
-    if (utf8 == NULL || byte_off >= len) {
-        return len;
-    }
-    size_t breaks[UMBER_STUDIO_PIN_TEXT_MAX + 2];
-    size_t n = umber_studio_grapheme_breaks(utf8, len, breaks, sizeof breaks / sizeof *breaks);
-    if (n > sizeof breaks / sizeof *breaks) {
-        n = sizeof breaks / sizeof *breaks;
-    }
-    size_t i = 0;
-    while (i + 1 < n && breaks[i] < byte_off) {
-        i++;
-    }
-    while (i + 1 < n && !cluster_is_wordy(utf8 + breaks[i], breaks[i + 1] - breaks[i])) {
-        i++;
-    }
-    if (i + 1 >= n) {
-        return len;
-    }
-    while (i + 1 < n && cluster_is_wordy(utf8 + breaks[i], breaks[i + 1] - breaks[i])) {
-        i++;
-    }
-    return breaks[i];
+    return umber_word_next(utf8, len, byte_off);
 }
 
 size_t umber_studio_word_prev(const char *utf8, size_t len, size_t byte_off) {
-    if (utf8 == NULL || byte_off == 0) {
-        return 0;
-    }
-    if (byte_off > len) {
-        byte_off = len;
-    }
-    size_t breaks[UMBER_STUDIO_PIN_TEXT_MAX + 2];
-    size_t n = umber_studio_grapheme_breaks(utf8, len, breaks, sizeof breaks / sizeof *breaks);
-    if (n > sizeof breaks / sizeof *breaks) {
-        n = sizeof breaks / sizeof *breaks;
-    }
-    size_t i = n - 1;
-    while (i > 0 && breaks[i] > byte_off) {
-        i--;
-    }
-    while (i > 0 && !cluster_is_wordy(utf8 + breaks[i - 1], breaks[i] - breaks[i - 1])) {
-        i--;
-    }
-    if (i == 0) {
-        return 0;
-    }
-    while (i > 0 && cluster_is_wordy(utf8 + breaks[i - 1], breaks[i] - breaks[i - 1])) {
-        i--;
-    }
-    return breaks[i];
+    return umber_word_prev(utf8, len, byte_off);
 }
 
 size_t umber_studio_over_prefix(const char *utf8, int columns, int wrap) {
@@ -363,15 +142,7 @@ int umber_studio_field_insert(umber_studio_pin_field *f, const char *utf8, size_
         return 0;
     }
     size_t in_len = strlen(utf8);
-    size_t breaks[UMBER_STUDIO_PIN_TEXT_MAX + 2];
-    size_t bn = umber_studio_grapheme_breaks(utf8, in_len, breaks, sizeof breaks / sizeof *breaks);
-    if (bn > sizeof breaks / sizeof *breaks) {
-        bn = sizeof breaks / sizeof *breaks;
-    }
-    size_t keep = 0;
-    for (size_t i = 0; i < bn && breaks[i] <= room; i++) {
-        keep = breaks[i];
-    }
+    size_t keep = in_len <= room ? in_len : umber_grapheme_snap(utf8, in_len, room);
     if (keep == 0) {
         return 0;
     }
@@ -379,17 +150,8 @@ int umber_studio_field_insert(umber_studio_pin_field *f, const char *utf8, size_
     memcpy(f->text + f->caret, utf8, keep);
     f->len += keep;
     size_t after = f->caret + keep;
-    bn = umber_studio_grapheme_breaks(f->text, f->len, breaks, sizeof breaks / sizeof *breaks);
-    if (bn > sizeof breaks / sizeof *breaks) {
-        bn = sizeof breaks / sizeof *breaks;
-    }
-    f->caret = f->len;
-    for (size_t i = 0; i < bn; i++) {
-        if (breaks[i] >= after) {
-            f->caret = breaks[i];
-            break;
-        }
-    }
+    size_t snap = umber_grapheme_snap(f->text, f->len, after);
+    f->caret = snap < after ? umber_grapheme_next(f->text, f->len, after) : snap;
     f->has_goal = 0;
     f->trailing = 0;
     return 1;
@@ -538,18 +300,8 @@ static void field_remove_range(umber_studio_pin_field *f, size_t a, size_t b) {
     }
     memmove(f->text + a, f->text + b, f->len - b + 1);
     f->len -= (b - a);
-    size_t breaks[UMBER_STUDIO_PIN_TEXT_MAX + 2];
-    size_t bn = umber_studio_grapheme_breaks(f->text, f->len, breaks, sizeof breaks / sizeof *breaks);
-    if (bn > sizeof breaks / sizeof *breaks) {
-        bn = sizeof breaks / sizeof *breaks;
-    }
-    f->caret = f->len;
-    for (size_t i = 0; i < bn; i++) {
-        if (breaks[i] >= a) {
-            f->caret = breaks[i];
-            break;
-        }
-    }
+    size_t snap = umber_grapheme_snap(f->text, f->len, a);
+    f->caret = snap < a ? umber_grapheme_next(f->text, f->len, a) : snap;
     f->has_goal = 0;
     f->trailing = 0;
 }

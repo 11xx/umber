@@ -634,6 +634,19 @@ def check_symbol_hygiene() -> None:
         sundef = subprocess.check_output(["nm", "-u", str(studio_archive)], text=True)
         if re.search(r"\bSDL_", sundef):
             raise SystemExit(f"{studio_archive}: forbidden SDL dependency found in core studio archive")
+    for ext_name, prefix in (("libumber_gate.a", "umber_gate_"), ("libumber_cpu.a", "umber_cpu_")):
+        ext_archive = OUT / ext_name
+        if ext_archive.is_file():
+            eout = subprocess.check_output(["nm", "-g", "--defined-only", str(ext_archive)], text=True)
+            ebad: list[str] = []
+            for line in eout.splitlines():
+                parts = line.split()
+                if len(parts) == 3 and len(parts[1]) == 1 and parts[1].isalpha():
+                    kind, name = parts[1], parts[2]
+                    if not name.startswith(prefix):
+                        ebad.append(f"{kind} {name}")
+            if ebad:
+                raise SystemExit(f"{ext_archive}: unprefixed exported symbols: {', '.join(ebad)}")
     print(f"symbol_hygiene OK ({len(exported)} exported umber_* symbols)")
 
 
@@ -695,6 +708,20 @@ def main() -> int:
             "-o", str(mat_ref_bin),
         ])
         run([str(mat_ref_bin), str(ROOT / "tests/corpus")])
+
+        # 1c. Sanitized CPU rasterizer extension tests (shapes, dynamic images, text optics, text geometry).
+        cpu_bin = scratch / "test_cpu"
+        run([
+            CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'extensions/cpu'}",
+            str(ROOT / "tests/test_cpu.c"),
+            str(OUT / "sanitized/libumber_cpu.a"),
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
+            "-o", str(cpu_bin),
+        ])
+        run([str(cpu_bin), str(REGULAR), str(BOLD), str(FALLBACK)])
 
         # 2. Vulkan rendering, lifecycle, pipeline cache, interposer, and example.
         vk_env = dict(os.environ)
@@ -768,6 +795,22 @@ def main() -> int:
         vulkan_phase("Studio extension unit and Vulkan tests (sanitized)",
                      [str(studio_san), str(REGULAR), str(studio_scratch), driver], vk_env, 60, capture_validation=True)
 
+        gate_bin = scratch / "test_gate"
+        run([
+            CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            *vk_cflags,
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'extensions/material_ref'}", f"-I{ROOT / 'extensions/gate'}",
+            str(ROOT / "tests/test_gate.c"),
+            str(OUT / "sanitized/libumber_gate.a"),
+            str(OUT / "sanitized/libumber_material_ref.a"),
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
+            "-o", str(gate_bin),
+        ])
+        vulkan_phase("Gate extension quality, lens charge, governor, and Vulkan tests (sanitized)",
+                     [str(gate_bin), driver], vk_env, 60, capture_validation=True)
+
         if subprocess.run(["pkg-config", "--exists", "sdl3"]).returncode == 0:
             sdl_cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "sdl3"], text=True))
             sdl_src = scratch / "test_studio_sdl_header.c"
@@ -787,10 +830,20 @@ def main() -> int:
 
         cxx = shutil.which("clang++" if "clang" in CC else "g++") or shutil.which("c++")
         if cxx is not None:
+            cxx_inc = scratch / "cxx_inc"
+            (cxx_inc / "umber").mkdir(parents=True)
+            for hdr_name, src_hdr in (
+                ("material_ref.h", ROOT / "extensions/material_ref/material_ref.h"),
+                ("gate.h", ROOT / "extensions/gate/gate.h"),
+                ("cpu.h", ROOT / "extensions/cpu/cpu.h"),
+            ):
+                (cxx_inc / "umber" / hdr_name).symlink_to(src_hdr)
             cxx_src = scratch / "test_cpp26_snap.cc"
             cxx_bin = scratch / "test_cpp26_snap"
             cxx_src.write_text(
                 '#include <umber.h>\n'
+                '#include <umber/gate.h>\n'
+                '#include <umber/cpu.h>\n'
                 '#include <cassert>\n'
                 '#include <cstdint>\n'
                 'int main() {\n'
@@ -809,13 +862,34 @@ def main() -> int:
                 '    assert(def.gamma >= 1.0f && def.gamma <= 3.0f && def.contrast >= 0.0f && def.contrast <= 1.0f);\n'
                 '    umber_text_optics cur = umber_text_optics_get(nullptr);\n'
                 '    assert(cur.gamma == def.gamma && cur.contrast == def.contrast);\n'
+                '    umber_ref_material mat = umber_ref_default_material();\n'
+                '    umber_gate_layout gl = umber_gate_layout_for(&mat, 8.0f, 0.0f, 0.0f);\n'
+                '    assert(gl.w == 96 && gl.h == 48);\n'
+                '    umber_gate_result gres = umber_gate_judge(0.1, 0.5, 0.5);\n'
+                '    assert(gres.pass);\n'
+                '    umber_gate_governor gov{};\n'
+                '    umber_gate_governor_init(&gov, nullptr);\n'
+                '    assert(umber_gate_governor_observe(&gov, 400000u, 1u) == UMBER_GLASS_FULL);\n'
+                '    umber_frame empty{};\n'
+                '    umber_gate_lens_summary lsum{};\n'
+                '    assert(umber_gate_lens_charge_frame(&empty, 320, 240, UMBER_GLASS_FULL, 0u, 0u, &lsum));\n'
+                '    assert(lsum.candidate_count == 0u);\n'
+                '    char why[64] = {};\n'
+                '    umber_cpu *cpu = umber_cpu_open(nullptr, 0, why, sizeof why);\n'
+                '    assert(cpu != nullptr);\n'
+                '    umber_text_optics copt = umber_cpu_text_optics_get(cpu);\n'
+                '    assert(copt.gamma == def.gamma && copt.contrast == def.contrast);\n'
+                '    umber_cpu_set_text_optics(cpu, {1.8f, 0.4f});\n'
+                '    umber_cpu_close(cpu);\n'
                 '    return 0;\n'
                 '}\n'
             )
             run([
                 cxx, "-std=c++26", "-O2", "-Wall", "-Wextra", "-Werror",
-                f"-I{ROOT / 'include'}", str(cxx_src),
-                str(OUT / "libumber.a"), *libs, "-o", str(cxx_bin),
+                f"-I{ROOT / 'include'}", f"-I{cxx_inc}", str(cxx_src),
+                str(OUT / "libumber_gate.a"), str(OUT / "libumber_material_ref.a"),
+                str(OUT / "libumber_cpu.a"), str(OUT / "libumber.a"),
+                *libs, "-o", str(cxx_bin),
             ])
             run([str(cxx_bin)])
             print("test_cpp26_snap OK")
