@@ -4,6 +4,7 @@
 #ifndef UMBER_H
 #define UMBER_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -475,6 +476,42 @@ typedef enum umber_ellipsize_mode {
  * Returns 0 on failure, including insufficient CAPACITY, leaving OUT and OUT_EXTENT untouched. */
 int umber_ellipsize(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
                     float max_width, umber_ellipsize_mode mode, char *out, size_t capacity, umber_extent *out_extent);
+
+typedef struct umber_text_hit_result {
+    uint32_t byte_offset; /* UTF-8 byte offset in [0, length] snapped to cluster edge */
+    float caret_x; /* x offset in px from run start for that caret position */
+    bool trailing; /* true if hit fell on trailing half of cluster */
+} umber_text_hit_result;
+
+typedef struct umber_text_caret_rect {
+    float x; /* x offset in px from run start */
+    float y; /* y offset from line top (0 for single-line) */
+    float height; /* line height in px */
+} umber_text_caret_rect;
+
+typedef struct umber_text_sel_rect {
+    float x;
+    float y;
+    float width;
+    float height;
+} umber_text_sel_rect;
+
+/* Hit-test pixel coordinate x (relative to run left edge) against a shaped single-line run.
+ * Returns true on success and populates *out. */
+bool umber_text_hit(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family, float x,
+                    umber_text_hit_result *out);
+
+/* Compute caret geometry at UTF-8 byte_offset in [0, length] for a shaped single-line run.
+ * Returns true on success and populates *out. */
+bool umber_text_caret(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                      uint32_t byte_offset, umber_text_caret_rect *out);
+
+/* Compute selection highlight rectangles for byte range [start_byte, end_byte) in a shaped
+ * single-line run (handles RTL/bidi non-contiguous visual runs cleanly).
+ * Writes up to capacity rects into out_rects (if non-NULL) and returns total rect count. */
+uint32_t umber_text_selection_rects(umber *g, const char *text, uint32_t length, float size, int weight,
+                                    uint32_t family, uint32_t start_byte, uint32_t end_byte,
+                                    umber_text_sel_rect *out_rects, uint32_t capacity);
 
 /* Overlay view passed to umber_overlay_draw; valid only during the callback. */
 typedef struct umber_overlay_view {

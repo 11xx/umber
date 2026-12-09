@@ -33,6 +33,13 @@ bool umber_measure_checked(umber *g, const char *text, uint32_t length, float si
                            float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out);
 bool umber_text_measure(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
                         float wrap, uint32_t *breaks, uint32_t capacity, umber_extent *out);
+bool umber_text_query_hit(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                          float x, umber_text_hit_result *out);
+bool umber_text_query_caret(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                            uint32_t byte_offset, umber_text_caret_rect *out);
+uint32_t umber_text_query_selection(umber_text *t, const char *text, uint32_t length, float size, int weight,
+                                    uint32_t family, uint32_t start_byte, uint32_t end_byte,
+                                    umber_text_sel_rect *out_rects, uint32_t capacity);
 
 uint64_t umber_text_atlas_generation(const umber_text *t);
 /* Returns atlas R8 texels, writes bounding DIRTY (x, y, w, h) and disjoint RECTS (x, y, w, h). */

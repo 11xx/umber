@@ -236,6 +236,10 @@ struct umber_text {
     int split_capacity;
     placed_run *place_runs;
     int place_runs_capacity;
+    struct text_cluster *clusters;
+    uint32_t clusters_capacity;
+    uint32_t *cluster_cuts;
+    uint32_t cluster_cuts_capacity;
     hb_buffer_t *buffer;
     char error[256];
     bool measuring;
@@ -440,6 +444,8 @@ void umber_text_close(umber_text *t) {
     measure_gen_free(&t->measure_hot[1]);
     free(t->split);
     free(t->place_runs);
+    free(t->clusters);
+    free(t->cluster_cuts);
     free(t);
 }
 
@@ -743,17 +749,22 @@ static bool holds(const umber_text *t, int family, uint32_t cp, int weight) {
     return i >= 0 && FT_Get_Char_Index(t->faces[i].base, cp) != 0;
 }
 
-/* Resolves CP's family: emoji colour first, then FIRST, then BEFORE, then later families in FIRST's group. */
-static int family_for(const umber_text *t, uint32_t cp, uint32_t first, int before, int weight, bool emoji) {
+/* Resolves CP's family: selector-matched face first, then FIRST, BEFORE, and later faces in group. */
+static int family_for(const umber_text *t, uint32_t cp, uint32_t first, int before, int weight, uint32_t selector) {
+    if (first > (uint32_t)INT_MAX) {
+        return -1;
+    }
     int k = named_at(t, (int)first);
     if (k == t->named_count || t->named[k] != (int)first) {
         return (int)first;
     }
-    int group = t->faces[t->by_family[t->first_of[k]]].group;
-    if (emoji) {
+    int group = t->faces[face_of_named(t, k, weight)].group;
+    if (selector == 0xFE0Fu || selector == 0xFE0Eu) {
+        bool want_colour = selector == 0xFE0Fu;
         for (int j = k; j < t->named_count; j++) {
             int i = face_of_named(t, j, weight);
-            if (t->faces[i].group == group && t->faces[i].colour && FT_Get_Char_Index(t->faces[i].base, cp) != 0) {
+            if (t->faces[i].group == group && t->faces[i].colour == want_colour &&
+                FT_Get_Char_Index(t->faces[i].base, cp) != 0) {
                 return t->named[j];
             }
         }
@@ -784,6 +795,23 @@ static bool shared_script(hb_script_t script) {
     return script == HB_SCRIPT_COMMON || script == HB_SCRIPT_INHERITED || script == HB_SCRIPT_UNKNOWN;
 }
 
+static bool is_combining_mark(hb_unicode_funcs_t *unicode, uint32_t cp) {
+    hb_unicode_general_category_t cat = hb_unicode_general_category(unicode, cp);
+    return cat == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK || cat == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
+           cat == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK;
+}
+
+/* Marks, modifiers, and ZWJ continuations stay on the preceding cluster's face to preserve GPOS/GSUB. */
+static bool attaches_to_previous(hb_unicode_funcs_t *unicode, uint32_t cp, hb_script_t script, uint32_t prev_cp) {
+    if (script == HB_SCRIPT_INHERITED || prev_cp == 0x200Du) {
+        return true;
+    }
+    if ((cp >= 0x1F3FBu && cp <= 0x1F3FFu) || (cp >= 0xE0020u && cp <= 0xE007Fu)) {
+        return true;
+    }
+    return is_combining_mark(unicode, cp);
+}
+
 /* Latin, Greek and Cyrillic share HarfBuzz's default LTR shaper so they stay in one run. */
 static bool same_shaping(hb_script_t script, hb_script_t script2) {
     bool alphabet = script == HB_SCRIPT_LATIN || script == HB_SCRIPT_GREEK || script == HB_SCRIPT_CYRILLIC;
@@ -797,6 +825,7 @@ static int runs_of(umber_text *t, const char *text, uint32_t length, uint32_t fi
     int n = 0;
     const char *p = text;
     const char *end = text + length;
+    uint32_t prev_cp = 0;
     while (p < end) {
         const char *start = p;
         uint32_t cp = step_utf8(&p, end);
@@ -804,11 +833,20 @@ static int runs_of(umber_text *t, const char *text, uint32_t length, uint32_t fi
         uint32_t selector = p < end ? step_utf8(&next, end) : 0;
         hb_script_t script = hb_unicode_script(unicode, cp);
         int before = n > 0 ? out[n - 1].family : -1;
-        int family = script == HB_SCRIPT_INHERITED && before >= 0 && selector != 0xFE0F && holds(t, before, cp, weight)
-                         ? before
-                         : family_for(t, cp, first, before, weight, selector == 0xFE0F);
-        if (selector == 0xFE0F || selector == 0xFE0E) {
+        int family;
+        if (before >= 0 && (cp == 0x200Cu || cp == 0x200Du)) {
+            family = before;
+        } else if (before >= 0 && selector != 0xFE0Fu && attaches_to_previous(unicode, cp, script, prev_cp) &&
+                   holds(t, before, cp, weight)) {
+            family = before;
+        } else {
+            family = family_for(t, cp, first, before, weight, selector);
+        }
+        if (selector == 0xFE0Fu || selector == 0xFE0Eu) {
             p = next;
+            prev_cp = selector;
+        } else {
+            prev_cp = cp;
         }
         run *last = n > 0 ? &out[n - 1] : NULL;
         bool joins = last != NULL && last->family == family &&
@@ -1067,6 +1105,41 @@ static void update_run_bounds(const run_glyph *rg, unsigned g, float *min_x, flo
     }
 }
 
+static inline float glyph_x_advance(const sized *s, hb_position_t x_advance) {
+    return x_advance / 64.0f + (x_advance != 0 ? (float)s->bold : 0.0f);
+}
+
+static bool shape_hb_run(umber_text *t, sized *s, const run *r, hb_direction_t *dir_out, unsigned *count_out,
+                         const hb_glyph_info_t **info_out, const hb_glyph_position_t **pos_out) {
+    hb_buffer_clear_contents(t->buffer);
+    hb_buffer_add_utf8(t->buffer, r->chars, (int)r->length, 0, (int)r->length);
+    /* explicit script and direction with no language keeps shaping locale-independent */
+    hb_direction_t direction = hb_script_get_horizontal_direction(r->script);
+    if (direction == HB_DIRECTION_INVALID) {
+        direction = HB_DIRECTION_LTR;
+    }
+    hb_buffer_set_script(t->buffer, r->script);
+    hb_buffer_set_direction(t->buffer, direction);
+    if (!hb_shape_full(s->hb, t->buffer, NULL, 0, NULL)) {
+        snprintf(t->error, sizeof t->error, "HarfBuzz could not shape a run");
+        return false;
+    }
+    unsigned n = 0;
+    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buffer, &n);
+    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buffer, NULL);
+    if (!hb_buffer_allocation_successful(t->buffer) || (n > 0 && pos == NULL)) {
+        snprintf(t->error, sizeof t->error, "shaping a run: no memory");
+        return false;
+    }
+    if (dir_out != NULL) {
+        *dir_out = direction;
+    }
+    *count_out = n;
+    *info_out = info;
+    *pos_out = pos;
+    return true;
+}
+
 static shaped_ref shape(umber_text *t, sized *s, const run *r) {
     uint64_t h = 0;
     uint32_t slot = 0;
@@ -1079,21 +1152,10 @@ static shaped_ref shape(umber_text *t, sized *s, const run *r) {
         }
         return cached;
     }
-    hb_buffer_clear_contents(t->buffer);
-    hb_buffer_add_utf8(t->buffer, r->chars, (int)r->length, 0, (int)r->length);
-    /* explicit script and direction with no language keeps shaping locale-independent */
-    hb_direction_t direction = hb_script_get_horizontal_direction(r->script);
-    hb_buffer_set_script(t->buffer, r->script);
-    hb_buffer_set_direction(t->buffer, direction == HB_DIRECTION_INVALID ? HB_DIRECTION_LTR : direction);
-    if (!hb_shape_full(s->hb, t->buffer, NULL, 0, NULL)) {
-        snprintf(t->error, sizeof t->error, "HarfBuzz could not shape a run");
-        return (shaped_ref){NULL, NULL};
-    }
     unsigned n = 0;
-    hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buffer, &n);
-    hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buffer, NULL);
-    if (!hb_buffer_allocation_successful(t->buffer) || (n > 0 && pos == NULL)) {
-        snprintf(t->error, sizeof t->error, "shaping a run: no memory");
+    const hb_glyph_info_t *info = NULL;
+    const hb_glyph_position_t *pos = NULL;
+    if (!shape_hb_run(t, s, r, NULL, &n, &info, &pos)) {
         return (shaped_ref){NULL, NULL};
     }
     run_gen *gen = &t->run_nursery;
@@ -1127,7 +1189,7 @@ static shaped_ref shape(umber_text *t, sized *s, const run *r) {
         if (re_ok && !reach_values(&re, floorf(rg->x), rg->left, rg->width)) {
             re_ok = false;
         }
-        pen += pos[g].x_advance / 64.0f + (float)s->bold;
+        pen += glyph_x_advance(s, pos[g].x_advance);
     }
     if (r->length > 0) {
         memcpy(gen->keys + gen->key_used, r->chars, r->length);
@@ -1996,6 +2058,372 @@ enum { ELLIPSIS_BYTES = sizeof ELLIPSIS - 1, FIT_LOCAL = 256 };
 
 static bool regional_indicator(uint32_t cp) {
     return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+typedef struct text_cluster {
+    uint32_t byte_start;
+    uint32_t byte_end;
+    float x0;
+    float x1;
+    bool rtl;
+} text_cluster;
+
+static bool ensure_clusters(umber_text *t, uint32_t need) {
+    if (need <= t->clusters_capacity) {
+        return true;
+    }
+    uint32_t next = 0;
+    size_t bytes = 0;
+    if (!umber_base_grow_cap_u32(t->clusters_capacity, need, 64u, UINT32_MAX, &next) ||
+        !umber_base_mul_size((size_t)next, sizeof *t->clusters, &bytes)) {
+        snprintf(t->error, sizeof t->error, "no memory for text clusters");
+        return false;
+    }
+    text_cluster *grown = realloc(t->clusters, bytes);
+    if (grown == NULL) {
+        snprintf(t->error, sizeof t->error, "no memory for text clusters");
+        return false;
+    }
+    t->clusters = grown;
+    t->clusters_capacity = next;
+    return true;
+}
+
+static bool ensure_cluster_cuts(umber_text *t, uint32_t need) {
+    if (need <= t->cluster_cuts_capacity) {
+        return true;
+    }
+    uint32_t next = 0;
+    size_t bytes = 0;
+    if (!umber_base_grow_cap_u32(t->cluster_cuts_capacity, need, 64u, UINT32_MAX, &next) ||
+        !umber_base_mul_size((size_t)next, sizeof *t->cluster_cuts, &bytes)) {
+        snprintf(t->error, sizeof t->error, "no memory for cluster cuts");
+        return false;
+    }
+    uint32_t *grown = realloc(t->cluster_cuts, bytes);
+    if (grown == NULL) {
+        snprintf(t->error, sizeof t->error, "no memory for cluster cuts");
+        return false;
+    }
+    t->cluster_cuts = grown;
+    t->cluster_cuts_capacity = next;
+    return true;
+}
+
+static bool cluster_continues(hb_unicode_funcs_t *unicode, uint32_t cp, uint32_t before, uint32_t indicators) {
+    bool mark = is_combining_mark(unicode, cp) || cp == 0x0E33u || cp == 0x0EB3u;
+    bool joined = cp == 0x200Cu || cp == 0x200Du || before == 0x200Du;
+    bool emoji = (cp >= 0x1F3FBu && cp <= 0x1F3FFu) || (cp >= 0xE0020u && cp <= 0xE007Fu);
+    bool indicator = regional_indicator(cp);
+    return mark || joined || emoji || (indicator && (indicators % 2u) != 0u);
+}
+
+static bool append_subclusters(umber_text *t, const char *text, uint32_t b0, uint32_t b1, float cx0, float cx1,
+                               bool rtl, uint32_t *count_io) {
+    if (b0 >= b1) {
+        return true;
+    }
+    uint32_t cut_need = 0;
+    if (!umber_base_add_u32(b1 - b0, 1u, &cut_need) || !ensure_cluster_cuts(t, cut_need)) {
+        return false;
+    }
+    hb_unicode_funcs_t *unicode = hb_unicode_funcs_get_default();
+    uint32_t *cuts = t->cluster_cuts;
+    const char *p = text + b0;
+    const char *end = text + b1;
+    uint32_t k = 0, before = 0, indicators = 0;
+    while (p < end) {
+        uint32_t at = (uint32_t)(p - text);
+        uint32_t cp = step_utf8(&p, end);
+        if (k == 0 || !cluster_continues(unicode, cp, before, indicators)) {
+            cuts[k++] = at;
+        }
+        indicators = regional_indicator(cp) ? indicators + 1u : 0u;
+        before = cp;
+    }
+    cuts[k] = b1;
+    uint32_t total = 0;
+    if (!umber_base_add_u32(*count_io, k, &total) || !ensure_clusters(t, total)) {
+        return false;
+    }
+    if (k == 1u) {
+        t->clusters[(*count_io)++] = (text_cluster){b0, b1, cx0, cx1, rtl};
+        return true;
+    }
+    for (uint32_t v = 0; v < k; v++) {
+        uint32_t j = rtl ? (k - 1u - v) : v;
+        float sx0 = v == 0 ? cx0 : cx0 + (cx1 - cx0) * ((float)v / (float)k);
+        float sx1 = v + 1u == k ? cx1 : cx0 + (cx1 - cx0) * ((float)(v + 1u) / (float)k);
+        t->clusters[(*count_io)++] = (text_cluster){cuts[j], cuts[j + 1u], sx0, sx1, rtl};
+    }
+    return true;
+}
+
+static bool collect_run_clusters(umber_text *t, sized *s, const char *text, const run *r, text_scale scale,
+                                 float *pen_io, uint32_t *count_io) {
+    hb_direction_t dir = HB_DIRECTION_LTR;
+    unsigned n = 0;
+    const hb_glyph_info_t *info = NULL;
+    const hb_glyph_position_t *pos = NULL;
+    if (!shape_hb_run(t, s, r, &dir, &n, &info, &pos)) {
+        return false;
+    }
+    uint32_t run_start = (uint32_t)(r->chars - text);
+    uint32_t run_end = run_start + r->length;
+    bool rtl = dir == HB_DIRECTION_RTL;
+    float run_pen = *pen_io;
+    if (n == 0) {
+        return append_subclusters(t, text, run_start, run_end, run_pen, run_pen, rtl, count_io);
+    }
+    float ratio = layout_scale(s);
+    float dscale = display_scale(scale, s);
+    float local_pen = 0.0f;
+    uint32_t prev_cluster = 0;
+    unsigned g = 0;
+    while (g < n) {
+        unsigned g0 = g;
+        uint32_t cl = info[g0].cluster;
+        float pen_before = local_pen;
+        while (g < n && info[g].cluster == cl) {
+            local_pen += glyph_x_advance(s, pos[g].x_advance);
+            g++;
+        }
+        float cx0 = run_pen + (pen_before * ratio) * dscale;
+        float cx1 = run_pen + (local_pen * ratio) * dscale;
+        if (cx1 < cx0) {
+            cx1 = cx0;
+        }
+        uint32_t b0 = !rtl ? (g0 == 0 ? run_start : run_start + cl) : (g == n ? run_start : run_start + cl);
+        uint32_t b1 =
+            !rtl ? (g < n ? run_start + info[g].cluster : run_end) : (g0 == 0 ? run_end : run_start + prev_cluster);
+        prev_cluster = cl;
+        if (b0 < run_start) {
+            b0 = run_start;
+        }
+        if (b0 > run_end) {
+            b0 = run_end;
+        }
+        if (b1 < b0) {
+            b1 = b0;
+        }
+        if (b1 > run_end) {
+            b1 = run_end;
+        }
+        if (!append_subclusters(t, text, b0, b1, cx0, cx1, rtl, count_io)) {
+            return false;
+        }
+    }
+    *pen_io = run_pen + (local_pen * ratio) * dscale;
+    return true;
+}
+
+static bool layout_clusters(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                            uint32_t *count_out, float *advance_out, float *line_height_out) {
+    if (t->error[0] != '\0') {
+        return false;
+    }
+    bool prev_measuring = t->measuring;
+    t->measuring = true;
+    text_scale scale = scale_for(size);
+    int main_face = line_face(t, family, weight);
+    sized *line = main_face >= 0 ? sized_for(t, main_face, scale.px, weight, scale.smooth) : NULL;
+    if (t->error[0] != '\0') {
+        t->measuring = prev_measuring;
+        return false;
+    }
+    *line_height_out = line != NULL ? line->height * display_scale(scale, line) : 0.0f;
+    *count_out = 0;
+    *advance_out = 0.0f;
+    if (length == 0) {
+        t->measuring = prev_measuring;
+        return true;
+    }
+    int n = runs_of(t, text, length, family, weight);
+    if (n < 0) {
+        t->measuring = prev_measuring;
+        return false;
+    }
+    float pen = 0.0f;
+    uint32_t count = 0;
+    for (int r = 0; r < n; r++) {
+        int fi = face_for(t, t->split[r].family, weight);
+        if (fi < 0) {
+            uint32_t rs = (uint32_t)(t->split[r].chars - text);
+            if (!append_subclusters(t, text, rs, rs + t->split[r].length, pen, pen, false, &count)) {
+                t->measuring = prev_measuring;
+                return false;
+            }
+            continue;
+        }
+        sized *s = r == 0 && fi == main_face ? line : sized_for(t, fi, scale.px, weight, scale.smooth);
+        if (s == NULL || t->error[0] != '\0' || !collect_run_clusters(t, s, text, &t->split[r], scale, &pen, &count)) {
+            t->measuring = prev_measuring;
+            return false;
+        }
+    }
+    *count_out = count;
+    *advance_out = pen;
+    t->measuring = prev_measuring;
+    return true;
+}
+
+bool umber_text_query_hit(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                          float x, umber_text_hit_result *out) {
+    uint32_t count = 0;
+    float advance = 0.0f;
+    float line_height = 0.0f;
+    if (!layout_clusters(t, text, length, size, weight, family, &count, &advance, &line_height)) {
+        return false;
+    }
+    if (count == 0) {
+        *out = (umber_text_hit_result){.byte_offset = 0, .caret_x = 0.0f, .trailing = false};
+        return true;
+    }
+    const text_cluster *clusters = t->clusters;
+    if (x <= clusters[0].x0) {
+        const text_cluster *c = &clusters[0];
+        *out = (umber_text_hit_result){
+            .byte_offset = c->rtl ? c->byte_end : c->byte_start,
+            .caret_x = c->x0,
+            .trailing = c->rtl,
+        };
+        return true;
+    }
+    if (x >= clusters[count - 1u].x1) {
+        const text_cluster *c = &clusters[count - 1u];
+        *out = (umber_text_hit_result){
+            .byte_offset = c->rtl ? c->byte_start : c->byte_end,
+            .caret_x = c->x1,
+            .trailing = !c->rtl,
+        };
+        return true;
+    }
+    uint32_t idx = count - 1u;
+    for (uint32_t i = 0; i < count; i++) {
+        if (x < clusters[i].x1) {
+            idx = i;
+            break;
+        }
+    }
+    const text_cluster *c = &clusters[idx];
+    float mid = 0.5f * (c->x0 + c->x1);
+    bool right_half = x >= mid;
+    if (!c->rtl) {
+        *out = (umber_text_hit_result){
+            .byte_offset = right_half ? c->byte_end : c->byte_start,
+            .caret_x = right_half ? c->x1 : c->x0,
+            .trailing = right_half,
+        };
+    } else {
+        *out = (umber_text_hit_result){
+            .byte_offset = right_half ? c->byte_start : c->byte_end,
+            .caret_x = right_half ? c->x1 : c->x0,
+            .trailing = !right_half,
+        };
+    }
+    return true;
+}
+
+bool umber_text_query_caret(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                            uint32_t byte_offset, umber_text_caret_rect *out) {
+    uint32_t count = 0;
+    float advance = 0.0f;
+    float line_height = 0.0f;
+    if (!layout_clusters(t, text, length, size, weight, family, &count, &advance, &line_height)) {
+        return false;
+    }
+    if (byte_offset > length) {
+        byte_offset = length;
+    }
+    float cx = 0.0f;
+    if (count > 0) {
+        const text_cluster *clusters = t->clusters;
+        bool found = false;
+        if (byte_offset == length) {
+            for (uint32_t i = count; i > 0; i--) {
+                const text_cluster *c = &clusters[i - 1u];
+                if (c->byte_end == length) {
+                    cx = c->rtl ? c->x0 : c->x1;
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                const text_cluster *c = &clusters[i];
+                if (byte_offset >= c->byte_start && byte_offset < c->byte_end) {
+                    cx = c->rtl ? c->x1 : c->x0;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            cx = advance;
+        }
+    }
+    *out = (umber_text_caret_rect){.x = cx, .y = 0.0f, .height = line_height};
+    return true;
+}
+
+uint32_t umber_text_query_selection(umber_text *t, const char *text, uint32_t length, float size, int weight,
+                                    uint32_t family, uint32_t start_byte, uint32_t end_byte,
+                                    umber_text_sel_rect *out_rects, uint32_t capacity) {
+    if (start_byte > length) {
+        start_byte = length;
+    }
+    if (end_byte > length) {
+        end_byte = length;
+    }
+    if (start_byte > end_byte) {
+        uint32_t tmp = start_byte;
+        start_byte = end_byte;
+        end_byte = tmp;
+    }
+    if (length == 0 || start_byte == end_byte) {
+        return 0;
+    }
+    uint32_t count = 0;
+    float advance = 0.0f;
+    float line_height = 0.0f;
+    if (!layout_clusters(t, text, length, size, weight, family, &count, &advance, &line_height)) {
+        return 0;
+    }
+    const text_cluster *clusters = t->clusters;
+    uint32_t rect_count = 0;
+    bool open = false;
+    float cur_x0 = 0.0f;
+    float cur_x1 = 0.0f;
+    for (uint32_t i = 0; i < count; i++) {
+        const text_cluster *c = &clusters[i];
+        if (!(c->byte_start < end_byte && c->byte_end > start_byte) || c->x1 <= c->x0) {
+            continue;
+        }
+        if (open && c->x0 <= cur_x1 + 1e-4f) {
+            if (c->x1 > cur_x1) {
+                cur_x1 = c->x1;
+            }
+        } else {
+            if (open) {
+                if (out_rects != NULL && rect_count < capacity) {
+                    out_rects[rect_count] =
+                        (umber_text_sel_rect){.x = cur_x0, .y = 0.0f, .width = cur_x1 - cur_x0, .height = line_height};
+                }
+                rect_count++;
+            }
+            cur_x0 = c->x0;
+            cur_x1 = c->x1;
+            open = true;
+        }
+    }
+    if (open) {
+        if (out_rects != NULL && rect_count < capacity) {
+            out_rects[rect_count] =
+                (umber_text_sel_rect){.x = cur_x0, .y = 0.0f, .width = cur_x1 - cur_x0, .height = line_height};
+        }
+        rect_count++;
+    }
+    return rect_count;
 }
 
 static uint32_t fit_cuts(const char *text, uint32_t length, uint32_t *cuts) {

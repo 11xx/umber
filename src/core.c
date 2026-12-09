@@ -723,6 +723,52 @@ umber_extent umber_measure(umber *g, const char *text, uint32_t length, float si
     return out;
 }
 
+bool umber_text_hit(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family, float x,
+                    umber_text_hit_result *out) {
+    if (g == NULL || out == NULL || !text_size(size) || !isfinite(x) || length > INT_MAX ||
+        (text == NULL && length != 0)) {
+        return false;
+    }
+    if (!umber_text_query_hit(g->text, text != NULL ? text : "", length, size, weight, family, x, out)) {
+        const char *err = umber_text_error(g->text);
+        if (err != NULL) {
+            snprintf(g->error, sizeof g->error, "%s", err);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool umber_text_caret(umber *g, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                      uint32_t byte_offset, umber_text_caret_rect *out) {
+    if (g == NULL || out == NULL || !text_size(size) || length > INT_MAX || (text == NULL && length != 0)) {
+        return false;
+    }
+    if (!umber_text_query_caret(g->text, text != NULL ? text : "", length, size, weight, family, byte_offset, out)) {
+        const char *err = umber_text_error(g->text);
+        if (err != NULL) {
+            snprintf(g->error, sizeof g->error, "%s", err);
+        }
+        return false;
+    }
+    return true;
+}
+
+uint32_t umber_text_selection_rects(umber *g, const char *text, uint32_t length, float size, int weight,
+                                    uint32_t family, uint32_t start_byte, uint32_t end_byte,
+                                    umber_text_sel_rect *out_rects, uint32_t capacity) {
+    if (g == NULL || !text_size(size) || length > INT_MAX || (text == NULL && length != 0)) {
+        return 0;
+    }
+    uint32_t count = umber_text_query_selection(g->text, text != NULL ? text : "", length, size, weight, family,
+                                                start_byte, end_byte, out_rects, capacity);
+    const char *err = umber_text_error(g->text);
+    if (err != NULL) {
+        snprintf(g->error, sizeof g->error, "%s", err);
+    }
+    return count;
+}
+
 static inline float fast_minf(float a, float b) {
     return a < b ? a : b;
 }

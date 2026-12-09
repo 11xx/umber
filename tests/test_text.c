@@ -1864,6 +1864,624 @@ static void test_sparse_atlas_dirty_and_clip_cull(const char *regular, const cha
     umber_close(g);
 }
 
+static const char *find_first_font(const char *env_name, const char *const *candidates, size_t count) {
+    const char *env = env_name != NULL ? getenv(env_name) : NULL;
+    if (env != NULL && env[0] != '\0') {
+        FILE *f = fopen(env, "rb");
+        if (f != NULL) {
+            fclose(f);
+            return env;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (candidates[i] == NULL || candidates[i][0] == '\0') {
+            continue;
+        }
+        FILE *f = fopen(candidates[i], "rb");
+        if (f != NULL) {
+            fclose(f);
+            return candidates[i];
+        }
+    }
+    return NULL;
+}
+
+static const char *find_thai_font(void) {
+    static const char *const candidates[] = {
+        "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSerifThai-Regular.ttf",
+        "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+    };
+    return find_first_font("UMBER_TEST_THAI_FONT", candidates, sizeof candidates / sizeof *candidates);
+}
+
+static const char *find_cjk_font(void) {
+    static const char *const candidates[] = {
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+    };
+    return find_first_font("UMBER_TEST_CJK_FONT", candidates, sizeof candidates / sizeof *candidates);
+}
+
+static const char *find_arabic_font(void) {
+    static const char *const candidates[] = {
+        "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf",
+    };
+    return find_first_font("UMBER_TEST_ARABIC_FONT", candidates, sizeof candidates / sizeof *candidates);
+}
+
+static const char *find_hebrew_font(void) {
+    static const char *const candidates[] = {
+        "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSerifHebrew-Regular.ttf",
+    };
+    return find_first_font("UMBER_TEST_HEBREW_FONT", candidates, sizeof candidates / sizeof *candidates);
+}
+
+static const char *find_devanagari_font(void) {
+    static const char *const candidates[] = {
+        "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSerifDevanagari-Regular.ttf",
+    };
+    return find_first_font("UMBER_TEST_DEVANAGARI_FONT", candidates, sizeof candidates / sizeof *candidates);
+}
+
+static const char *find_symbols_font(void) {
+    static const char *const candidates[] = {
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+    };
+    return find_first_font("UMBER_TEST_SYMBOLS_FONT", candidates, sizeof candidates / sizeof *candidates);
+}
+
+static const char *find_emoji_font(void) {
+    static const char *const candidates[] = {
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    };
+    return find_first_font("UMBER_TEST_COLOUR_FONT", candidates, sizeof candidates / sizeof *candidates);
+}
+
+static void assert_ltr_geometry_roundtrip(umber *g, const char *text, uint32_t len, float size, int weight,
+                                          uint32_t family, const uint32_t *bounds, size_t nbounds, float width_tol) {
+    assert(nbounds >= 2 && bounds[0] == 0 && bounds[nbounds - 1] == len);
+    umber_extent ext = umber_measure(g, text, len, size, weight, family, 0.0f, NULL, 0);
+    assert(ext.lines == 1 && ext.line > 0.0f);
+
+    float prev_x = -1.0f;
+    for (size_t i = 0; i < nbounds; i++) {
+        umber_text_caret_rect cr = {-1.0f, -1.0f, -1.0f};
+        assert(umber_text_caret(g, text, len, size, weight, family, bounds[i], &cr));
+        assert(cr.y == 0.0f && fabsf(cr.height - ext.line) < 1e-4f);
+        if (i == 0) {
+            assert(cr.x == 0.0f);
+        } else {
+            assert(cr.x > prev_x);
+        }
+        umber_text_hit_result hr = {UINT32_MAX, -1.0f, false};
+        assert(umber_text_hit(g, text, len, size, weight, family, cr.x, &hr));
+        assert(hr.byte_offset == bounds[i] && fabsf(hr.caret_x - cr.x) < 1e-4f);
+        if (i > 0) {
+            float x0 = prev_x;
+            float x1 = cr.x;
+            umber_text_hit_result hl = {UINT32_MAX, -1.0f, true};
+            umber_text_hit_result ht = {UINT32_MAX, -1.0f, false};
+            assert(umber_text_hit(g, text, len, size, weight, family, x0 + 0.25f * (x1 - x0), &hl));
+            assert(hl.byte_offset == bounds[i - 1] && !hl.trailing && fabsf(hl.caret_x - x0) < 1e-4f);
+            assert(umber_text_hit(g, text, len, size, weight, family, x0 + 0.75f * (x1 - x0), &ht));
+            assert(ht.byte_offset == bounds[i] && ht.trailing && fabsf(ht.caret_x - x1) < 1e-4f);
+        }
+        prev_x = cr.x;
+    }
+    assert(fabsf(prev_x - ext.width) <= width_tol);
+
+    umber_text_hit_result h_left = {UINT32_MAX, -1.0f, true};
+    umber_text_hit_result h_right = {UINT32_MAX, -1.0f, false};
+    assert(umber_text_hit(g, text, len, size, weight, family, -25.0f, &h_left));
+    assert(h_left.byte_offset == 0 && h_left.caret_x == 0.0f && !h_left.trailing);
+    assert(umber_text_hit(g, text, len, size, weight, family, prev_x + 25.0f, &h_right));
+    assert(h_right.byte_offset == len && fabsf(h_right.caret_x - prev_x) < 1e-4f && h_right.trailing);
+
+    umber_text_sel_rect full[4];
+    uint32_t nfull = umber_text_selection_rects(g, text, len, size, weight, family, 0, len, full, 4);
+    assert(nfull == 1);
+    assert(full[0].x == 0.0f && full[0].y == 0.0f && fabsf(full[0].width - prev_x) < 1e-3f &&
+           fabsf(full[0].height - ext.line) < 1e-4f);
+    assert(fabsf(full[0].width - ext.width) <= width_tol);
+}
+
+static void test_text_geometry_queries(const char *regular, const char *bold, const char *fallback) {
+    char why[256] = "";
+    umber_face faces[] = {
+        {.path = regular, .family = 0, .weight = 400, .group = 0},
+        {.path = bold, .family = 0, .weight = 700, .group = 0},
+        {.path = fallback, .family = 1, .weight = 400, .group = 0},
+    };
+    umber *g = umber_open(NULL, faces, 3, why, sizeof why);
+    assert(g != NULL);
+
+    /* Invalid arguments and domain guards. */
+    umber_text_hit_result hr = {0};
+    umber_text_caret_rect cr = {0};
+    umber_text_sel_rect sr[4];
+    assert(!umber_text_hit(NULL, "a", 1, 16.0f, 400, 0, 0.0f, &hr));
+    assert(!umber_text_hit(g, "a", 1, 16.0f, 400, 0, 0.0f, NULL));
+    assert(!umber_text_hit(g, NULL, 1, 16.0f, 400, 0, 0.0f, &hr));
+    assert(!umber_text_hit(g, "a", 1, 0.0f, 400, 0, 0.0f, &hr));
+    assert(!umber_text_hit(g, "a", 1, -4.0f, 400, 0, 0.0f, &hr));
+    assert(!umber_text_hit(g, "a", 1, NAN, 400, 0, 0.0f, &hr));
+    assert(!umber_text_hit(g, "a", 1, INFINITY, 400, 0, 0.0f, &hr));
+    assert(!umber_text_hit(g, "a", 1, 16.0f, 400, 0, NAN, &hr));
+    assert(!umber_text_hit(g, "a", 1, 16.0f, 400, 0, INFINITY, &hr));
+    assert(!umber_text_hit(g, "a", 1, 16.0f, 400, 0, -INFINITY, &hr));
+    assert(!umber_text_caret(NULL, "a", 1, 16.0f, 400, 0, 0, &cr));
+    assert(!umber_text_caret(g, "a", 1, 16.0f, 400, 0, 0, NULL));
+    assert(!umber_text_caret(g, NULL, 1, 16.0f, 400, 0, 0, &cr));
+    assert(!umber_text_caret(g, "a", 1, 0.0f, 400, 0, 0, &cr));
+    assert(!umber_text_caret(g, "a", 1, NAN, 400, 0, 0, &cr));
+    assert(umber_text_selection_rects(NULL, "a", 1, 16.0f, 400, 0, 0, 1, sr, 4) == 0);
+    assert(umber_text_selection_rects(g, NULL, 1, 16.0f, 400, 0, 0, 1, sr, 4) == 0);
+    assert(umber_text_selection_rects(g, "a", 1, -1.0f, 400, 0, 0, 1, sr, 4) == 0);
+
+    /* Empty string and NULL with length == 0. */
+    umber_extent empty_ext = umber_measure(g, "", 0, 16.0f, 400, 0, 0.0f, NULL, 0);
+    assert(umber_text_hit(g, "", 0, 16.0f, 400, 0, 10.0f, &hr));
+    assert(hr.byte_offset == 0 && hr.caret_x == 0.0f && !hr.trailing);
+    assert(umber_text_hit(g, NULL, 0, 16.0f, 400, 0, -5.0f, &hr));
+    assert(hr.byte_offset == 0 && hr.caret_x == 0.0f && !hr.trailing);
+    assert(umber_text_caret(g, "", 0, 16.0f, 400, 0, 0, &cr));
+    assert(cr.x == 0.0f && cr.y == 0.0f && cr.height == empty_ext.line);
+    assert(umber_text_caret(g, NULL, 0, 16.0f, 400, 0, 99, &cr));
+    assert(cr.x == 0.0f && cr.y == 0.0f && cr.height == empty_ext.line);
+    assert(umber_text_selection_rects(g, "", 0, 16.0f, 400, 0, 0, 0, sr, 4) == 0);
+    assert(umber_text_selection_rects(g, "abc", 3, 16.0f, 400, 0, 2, 2, sr, 4) == 0);
+
+    /* ASCII across integer/fractional sizes and regular/bold weights. */
+    const char *ascii = "Hello, world!";
+    const uint32_t ascii_len = (uint32_t)strlen(ascii);
+    uint32_t ascii_bounds[14];
+    for (uint32_t i = 0; i <= ascii_len; i++) {
+        ascii_bounds[i] = i;
+    }
+    const float sizes[] = {16.0f, 19.5f, 24.0f};
+    const int weights[] = {400, 700};
+    for (size_t si = 0; si < sizeof sizes / sizeof *sizes; si++) {
+        for (size_t wi = 0; wi < sizeof weights / sizeof *weights; wi++) {
+            assert_ltr_geometry_roundtrip(g, ascii, ascii_len, sizes[si], weights[wi], 0, ascii_bounds,
+                                          ascii_len + 1u, 1.5f);
+        }
+    }
+
+    /* Swapped and clamped selection bounds + capacity probing. */
+    umber_text_caret_rect c2 = {0}, c7 = {0};
+    assert(umber_text_caret(g, ascii, ascii_len, 16.0f, 400, 0, 2, &c2));
+    assert(umber_text_caret(g, ascii, ascii_len, 16.0f, 400, 0, 7, &c7));
+    umber_text_sel_rect fwd = {0}, rev = {0};
+    assert(umber_text_selection_rects(g, ascii, ascii_len, 16.0f, 400, 0, 2, 7, &fwd, 1) == 1);
+    assert(umber_text_selection_rects(g, ascii, ascii_len, 16.0f, 400, 0, 7, 2, &rev, 1) == 1);
+    assert(fabsf(fwd.x - c2.x) < 1e-4f && fabsf(fwd.width - (c7.x - c2.x)) < 1e-4f);
+    assert(fwd.x == rev.x && fwd.width == rev.width && fwd.height == rev.height);
+    assert(umber_text_selection_rects(g, ascii, ascii_len, 16.0f, 400, 0, 2, 7, NULL, 0) == 1);
+    assert(umber_text_selection_rects(g, ascii, ascii_len, 16.0f, 400, 0, 0, 999, &fwd, 1) == 1);
+    assert(umber_text_caret(g, ascii, ascii_len, 16.0f, 400, 0, 999, &cr));
+    assert(fabsf(fwd.width - cr.x) < 1e-4f);
+
+    /* UTF-8 accented Latin and decomposed combining marks (single cluster for base + mark). */
+    const char *cafe = "caf\xC3\xA9";
+    const uint32_t cafe_bounds[] = {0, 1, 2, 3, 5};
+    assert_ltr_geometry_roundtrip(g, cafe, 5, 18.0f, 400, 0, cafe_bounds, 5, 1.5f);
+    umber_text_caret_rect c_e_start = {0}, c_e_mid = {0};
+    assert(umber_text_caret(g, cafe, 5, 18.0f, 400, 0, 3, &c_e_start));
+    assert(umber_text_caret(g, cafe, 5, 18.0f, 400, 0, 4, &c_e_mid));
+    assert(c_e_mid.x == c_e_start.x);
+
+    const char *decomp = "cafe\xCC\x81!";
+    const uint32_t decomp_bounds[] = {0, 1, 2, 3, 6, 7};
+    assert_ltr_geometry_roundtrip(g, decomp, 7, 18.0f, 400, 0, decomp_bounds, 6, 1.5f);
+    umber_text_caret_rect c_d3 = {0}, c_d4 = {0}, c_d5 = {0}, c_d6 = {0};
+    assert(umber_text_caret(g, decomp, 7, 18.0f, 400, 0, 3, &c_d3));
+    assert(umber_text_caret(g, decomp, 7, 18.0f, 400, 0, 4, &c_d4));
+    assert(umber_text_caret(g, decomp, 7, 18.0f, 400, 0, 5, &c_d5));
+    assert(umber_text_caret(g, decomp, 7, 18.0f, 400, 0, 6, &c_d6));
+    assert(c_d4.x == c_d3.x && c_d5.x == c_d3.x && c_d6.x > c_d3.x);
+
+    /* Long run (> 256 clusters) grows dynamically without truncation. */
+    char long_buf[400];
+    memset(long_buf, 'M', sizeof long_buf);
+    umber_text_caret_rect cl0 = {0}, cl_end = {0};
+    assert(umber_text_caret(g, long_buf, sizeof long_buf, 16.0f, 400, 0, 0, &cl0));
+    assert(umber_text_caret(g, long_buf, sizeof long_buf, 16.0f, 400, 0, sizeof long_buf, &cl_end));
+    umber_extent long_ext = umber_measure(g, long_buf, sizeof long_buf, 16.0f, 400, 0, 0.0f, NULL, 0);
+    assert(cl0.x == 0.0f && fabsf(cl_end.x - long_ext.width) <= 2.0f);
+    assert(umber_text_hit(g, long_buf, sizeof long_buf, 16.0f, 400, 0, cl_end.x, &hr));
+    assert(hr.byte_offset == sizeof long_buf);
+
+    /* Malformed UTF-8 in exact-sized heap buffers must remain memory-safe under ASan. */
+    const char bad_utf8[] = {'A', '\x80', '\xE2', '\x82', 'B'};
+    char *heap_bad = malloc(sizeof bad_utf8);
+    assert(heap_bad != NULL);
+    memcpy(heap_bad, bad_utf8, sizeof bad_utf8);
+    assert(umber_text_hit(g, heap_bad, sizeof bad_utf8, 16.0f, 400, 0, 12.0f, &hr));
+    assert(hr.byte_offset <= sizeof bad_utf8);
+    assert(umber_text_caret(g, heap_bad, sizeof bad_utf8, 16.0f, 400, 0, 2, &cr));
+    assert(umber_text_selection_rects(g, heap_bad, sizeof bad_utf8, 16.0f, 400, 0, 0, sizeof bad_utf8, sr, 4) >= 1);
+    free(heap_bad);
+
+    /* Unregistered family and 0-face core stay safe. */
+    assert(umber_text_caret(g, "ab", 2, 16.0f, 400, 99, 1, &cr));
+    assert(cr.x == 0.0f);
+    assert(umber_text_hit(g, "ab", 2, 16.0f, 400, 99, 5.0f, &hr));
+    assert(umber_text_selection_rects(g, "ab", 2, 16.0f, 400, 99, 0, 2, sr, 4) == 0);
+    umber *nofaces = umber_open(NULL, NULL, 0, why, sizeof why);
+    assert(nofaces != NULL);
+    assert(umber_text_caret(nofaces, "ab", 2, 16.0f, 400, 0, 1, &cr) && cr.x == 0.0f && cr.height == 0.0f);
+    assert(umber_text_hit(nofaces, "ab", 2, 16.0f, 400, 0, 0.0f, &hr) && hr.byte_offset == 0);
+    umber_close(nofaces);
+
+    /* Sticky HarfBuzz failure propagates into umber_error and fails cleanly. */
+    umber *fail_g = umber_open(NULL, faces, 1, why, sizeof why);
+    assert(fail_g != NULL);
+    fail_hb_shape = true;
+    assert(!umber_text_caret(fail_g, "ab", 2, 16.0f, 400, 0, 1, &cr));
+    assert(!fail_hb_shape && strstr(umber_error(fail_g), "HarfBuzz could not shape") != NULL);
+    assert(!umber_text_hit(fail_g, "ab", 2, 16.0f, 400, 0, 0.0f, &hr));
+    assert(umber_text_selection_rects(fail_g, "ab", 2, 16.0f, 400, 0, 0, 2, sr, 4) == 0);
+    umber_close(fail_g);
+
+    umber_close(g);
+
+    /* Proportional font kerning (AV) and ligature (fi) proportional cluster division. */
+    const char *propo = find_proportional_font();
+    if (propo != NULL) {
+        umber_face pfaces[] = {
+            {.path = propo, .family = 0, .weight = 400, .group = 0},
+            {.path = fallback, .family = 1, .weight = 400, .group = 0},
+        };
+        umber *pg = umber_open(NULL, pfaces, 2, why, sizeof why);
+        assert(pg != NULL);
+        const uint32_t b2[] = {0, 1, 2};
+        assert_ltr_geometry_roundtrip(pg, "AV", 2, 24.0f, 400, 0, b2, 3, 2.5f);
+        assert_ltr_geometry_roundtrip(pg, "fi", 2, 24.0f, 400, 0, b2, 3, 2.5f);
+        umber_text_caret_rect c_fi1 = {0}, c_fi2 = {0};
+        assert(umber_text_caret(pg, "fi", 2, 24.0f, 400, 0, 1, &c_fi1));
+        assert(umber_text_caret(pg, "fi", 2, 24.0f, 400, 0, 2, &c_fi2));
+        assert(c_fi1.x > 0.0f && c_fi1.x < c_fi2.x);
+        umber_text_sel_rect s_f = {0}, s_i = {0}, s_fi = {0};
+        assert(umber_text_selection_rects(pg, "fi", 2, 24.0f, 400, 0, 0, 1, &s_f, 1) == 1);
+        assert(umber_text_selection_rects(pg, "fi", 2, 24.0f, 400, 0, 1, 2, &s_i, 1) == 1);
+        assert(umber_text_selection_rects(pg, "fi", 2, 24.0f, 400, 0, 0, 2, &s_fi, 1) == 1);
+        assert(fabsf(s_f.x) < 1e-4f && fabsf(s_f.width - c_fi1.x) < 1e-4f);
+        assert(fabsf(s_i.x - c_fi1.x) < 1e-4f && fabsf(s_i.width - (c_fi2.x - c_fi1.x)) < 1e-4f);
+        assert(fabsf(s_fi.width - c_fi2.x) < 1e-4f);
+        umber_close(pg);
+    }
+}
+
+static void test_text_geometry_rtl_and_bidi(const char *regular, const char *fallback) {
+    char why[256] = "";
+    /* NotoSansMono (family 0, no Hebrew) + LiberationMono (family 1, has Hebrew) guarantees offline BiDi coverage. */
+    umber_face faces[] = {
+        {.path = fallback, .family = 0, .weight = 400, .group = 0},
+        {.path = regular, .family = 1, .weight = 400, .group = 0},
+    };
+    umber *g = umber_open(NULL, faces, 2, why, sizeof why);
+    assert(g != NULL);
+
+    /* Pure RTL Hebrew word: carets advance right-to-left and round-trip through hit-testing. */
+    const char *heb = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D"; /* שלום */
+    const uint32_t heb_len = 8;
+    umber_extent heb_ext = umber_measure(g, heb, heb_len, 18.0f, 400, 0, 0.0f, NULL, 0);
+    assert(heb_ext.lines == 1 && heb_ext.width > 10.0f);
+    float prev_x = 1e9f;
+    for (uint32_t b = 0; b <= heb_len; b += 2) {
+        umber_text_caret_rect cr = {0};
+        assert(umber_text_caret(g, heb, heb_len, 18.0f, 400, 0, b, &cr));
+        assert(cr.x < prev_x);
+        if (b == 0) {
+            assert(fabsf(cr.x - heb_ext.width) <= 2.0f);
+        }
+        if (b == heb_len) {
+            assert(cr.x == 0.0f);
+        }
+        umber_text_hit_result hr = {UINT32_MAX, -1.0f, false};
+        assert(umber_text_hit(g, heb, heb_len, 18.0f, 400, 0, cr.x, &hr));
+        assert(hr.byte_offset == b && fabsf(hr.caret_x - cr.x) < 1e-4f);
+        prev_x = cr.x;
+    }
+    umber_text_hit_result h_far_l = {0}, h_far_r = {0};
+    assert(umber_text_hit(g, heb, heb_len, 18.0f, 400, 0, -20.0f, &h_far_l));
+    assert(h_far_l.byte_offset == heb_len && h_far_l.caret_x == 0.0f && h_far_l.trailing);
+    assert(umber_text_hit(g, heb, heb_len, 18.0f, 400, 0, heb_ext.width + 20.0f, &h_far_r));
+    assert(h_far_r.byte_offset == 0 && !h_far_r.trailing);
+    umber_text_sel_rect heb_sel[2];
+    assert(umber_text_selection_rects(g, heb, heb_len, 18.0f, 400, 0, 0, heb_len, heb_sel, 2) == 1);
+    assert(heb_sel[0].x == 0.0f && fabsf(heb_sel[0].width - heb_ext.width) <= 2.0f);
+
+    /* Mixed LTR + RTL + LTR ("abc שלום def"): cross-direction slices produce 2 disjoint visual rects. */
+    const char *bidi = "abc \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D def";
+    const uint32_t bidi_len = (uint32_t)strlen(bidi);
+    assert(bidi_len == 16);
+    umber_extent bidi_ext = umber_measure(g, bidi, bidi_len, 18.0f, 400, 0, 0.0f, NULL, 0);
+    umber_text_caret_rect c0 = {0}, c_end = {0};
+    assert(umber_text_caret(g, bidi, bidi_len, 18.0f, 400, 0, 0, &c0) && c0.x == 0.0f);
+    assert(umber_text_caret(g, bidi, bidi_len, 18.0f, 400, 0, bidi_len, &c_end));
+    assert(fabsf(c_end.x - bidi_ext.width) <= 2.0f);
+
+    umber_text_sel_rect all_rect[4];
+    assert(umber_text_selection_rects(g, bidi, bidi_len, 18.0f, 400, 0, 0, bidi_len, all_rect, 4) == 1);
+    assert(all_rect[0].x == 0.0f && fabsf(all_rect[0].width - c_end.x) < 1e-3f);
+    assert(umber_text_selection_rects(g, bidi, bidi_len, 18.0f, 400, 0, 4, 12, all_rect, 4) == 1);
+
+    /* Logical [2, 8) = "c של" splits into 2 non-adjacent visual rects ("c " left, "לש" right side of Hebrew). */
+    assert(umber_text_selection_rects(g, bidi, bidi_len, 18.0f, 400, 0, 2, 8, NULL, 0) == 2);
+    umber_text_sel_rect cap1[2] = {{0}, {999.0f, 999.0f, 999.0f, 999.0f}};
+    assert(umber_text_selection_rects(g, bidi, bidi_len, 18.0f, 400, 0, 2, 8, cap1, 1) == 2);
+    assert(cap1[1].x == 999.0f);
+    umber_text_sel_rect split1[4];
+    assert(umber_text_selection_rects(g, bidi, bidi_len, 18.0f, 400, 0, 2, 8, split1, 4) == 2);
+    assert(split1[0].width > 0.0f && split1[1].width > 0.0f);
+    assert(split1[0].x + split1[0].width + 1.0f < split1[1].x);
+
+    /* Logical [8, 14) = "ום d" splits into 2 non-adjacent visual rects ("םו" left side of Hebrew, " d" right). */
+    umber_text_sel_rect split2[4];
+    assert(umber_text_selection_rects(g, bidi, bidi_len, 18.0f, 400, 0, 8, 14, split2, 4) == 2);
+    assert(split2[0].width > 0.0f && split2[1].width > 0.0f);
+    assert(split2[0].x + split2[0].width + 1.0f < split2[1].x);
+    umber_close(g);
+
+    /* Arabic RTL + ligature ("لا") + Persian ZWNJ ("می‌خواهم") when an Arabic font is installed. */
+    const char *arabic = find_arabic_font();
+    if (arabic != NULL) {
+        umber_face afaces[] = {
+            {.path = regular, .family = 0, .weight = 400, .group = 0},
+            {.path = arabic, .family = 1, .weight = 400, .group = 0},
+        };
+        umber *ag = umber_open(NULL, afaces, 2, why, sizeof why);
+        assert(ag != NULL);
+        const char *mix_ar = "hi \xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 ok"; /* hi مرحبا ok */
+        uint32_t mix_len = (uint32_t)strlen(mix_ar);
+        umber_text_sel_rect ar_rects[4];
+        /* Cross from LTR "i " into first 2 Arabic letters "مر" (bytes 3..7). */
+        uint32_t n_ar = umber_text_selection_rects(ag, mix_ar, mix_len, 18.0f, 400, 0, 1, 7, ar_rects, 4);
+        assert(n_ar == 2 && ar_rects[0].x + ar_rects[0].width + 1.0f < ar_rects[1].x);
+
+        /* Lam-alef ligature ("لا", 4 bytes, RTL) subdivides proportionally at byte 2. */
+        const char *lam_alef = "\xD9\x84\xD8\xA7";
+        umber_text_caret_rect ca0 = {0}, ca2 = {0}, ca4 = {0};
+        assert(umber_text_caret(ag, lam_alef, 4, 24.0f, 400, 0, 0, &ca0));
+        assert(umber_text_caret(ag, lam_alef, 4, 24.0f, 400, 0, 2, &ca2));
+        assert(umber_text_caret(ag, lam_alef, 4, 24.0f, 400, 0, 4, &ca4));
+        assert(ca0.x > ca2.x && ca2.x > ca4.x && ca4.x == 0.0f);
+
+        /* ZWNJ stays inside the Arabic fallback run (1 single HarfBuzz shaping call). */
+        const char *zwnj_fa = "\xD9\x85\xDB\x8C\xE2\x80\x8C\xD8\xAE\xD9\x88\xD8\xA7\xD9\x87\xD9\x85"; /* می‌خواهم */
+        uint32_t zwnj_len = (uint32_t)strlen(zwnj_fa);
+        hb_shape_calls = 0;
+        umber_extent ez_fb = umber_measure(ag, zwnj_fa, zwnj_len, 18.0f, 400, 0, 0.0f, NULL, 0);
+        assert(hb_shape_calls == 1 && ez_fb.width > 0.0f);
+        umber_extent ez_dir = umber_measure(ag, zwnj_fa, zwnj_len, 18.0f, 400, 1, 0.0f, NULL, 0);
+        assert(ez_fb.width == ez_dir.width);
+        umber_close(ag);
+    }
+}
+
+static void test_multiscript_fallback_and_thai(const char *regular, const char *bold, const char *fallback) {
+    char why[256] = "";
+    const char *thai = find_thai_font();
+    const char *cjk = find_cjk_font();
+    const char *arabic = find_arabic_font();
+    const char *hebrew = find_hebrew_font();
+    const char *devanagari = find_devanagari_font();
+    const char *symbols = find_symbols_font();
+    const char *emoji = find_emoji_font();
+
+    /* Group isolation: a fallback face in group 1 must never resolve glyphs for group 0. */
+    {
+        umber_face iso_faces[] = {
+            {.path = regular, .family = 0, .weight = 400, .group = 0},
+            {.path = fallback, .family = 1, .weight = 400, .group = 1},
+        };
+        umber *ig = umber_open(NULL, iso_faces, 2, why, sizeof why);
+        assert(ig != NULL);
+        hb_shape_calls = 0;
+        umber_extent e_iso = umber_measure(ig, "A\xE2\x80\xA3", 4, 16.0f, 400, 0, 0.0f, NULL, 0);
+        assert(hb_shape_calls == 1 && e_iso.lines == 1);
+        umber_close(ig);
+    }
+
+    /* Partial-coverage combining mark stays attached to its fallback base's face (1 HarfBuzz run).
+     * LiberationMono (family 0) has Hebrew mark U+05B8 but lacks U+05EF; NotoSansHebrew (family 1) has both. */
+    if (hebrew != NULL) {
+        umber_face hfaces[] = {
+            {.path = regular, .family = 0, .weight = 400, .group = 0},
+            {.path = hebrew, .family = 1, .weight = 400, .group = 0},
+        };
+        umber *hg = umber_open(NULL, hfaces, 2, why, sizeof why);
+        assert(hg != NULL);
+        const char *yod_qamats = "\xD7\xAF\xD6\xB8"; /* U+05EF + U+05B8 */
+        hb_shape_calls = 0;
+        umber_extent e_fb = umber_measure(hg, yod_qamats, 4, 20.0f, 400, 0, 0.0f, NULL, 0);
+        assert(hb_shape_calls == 1 && e_fb.width > 0.0f);
+        umber_extent e_direct = umber_measure(hg, yod_qamats, 4, 20.0f, 400, 1, 0.0f, NULL, 0);
+        assert(e_fb.width == e_direct.width);
+        umber_close(hg);
+    }
+
+    /* Multi-face fallback group with 4+ families in group 0 + isolated group 1. */
+    umber_face faces[12];
+    int nfaces = 0;
+    faces[nfaces++] = (umber_face){.path = regular, .family = 0, .weight = 400, .group = 0};
+    faces[nfaces++] = (umber_face){.path = bold, .family = 0, .weight = 700, .group = 0};
+    faces[nfaces++] = (umber_face){.path = fallback, .family = 1, .weight = 400, .group = 0};
+    int thai_fam = -1, cjk_fam = -1, arabic_fam = -1, deva_fam = -1, sym_fam = -1, emoji_fam = -1;
+    if (thai != NULL) {
+        thai_fam = 2;
+        faces[nfaces++] = (umber_face){.path = thai, .family = thai_fam, .weight = 400, .group = 0};
+    }
+    if (cjk != NULL) {
+        cjk_fam = 3;
+        faces[nfaces++] = (umber_face){.path = cjk, .family = cjk_fam, .weight = 400, .group = 0};
+    }
+    if (arabic != NULL) {
+        arabic_fam = 4;
+        faces[nfaces++] = (umber_face){.path = arabic, .family = arabic_fam, .weight = 400, .group = 0};
+    }
+    if (devanagari != NULL) {
+        deva_fam = 5;
+        faces[nfaces++] = (umber_face){.path = devanagari, .family = deva_fam, .weight = 400, .group = 0};
+    }
+    if (symbols != NULL) {
+        sym_fam = 6;
+        faces[nfaces++] = (umber_face){.path = symbols, .family = sym_fam, .weight = 400, .group = 0};
+    }
+    if (emoji != NULL) {
+        emoji_fam = 7;
+        faces[nfaces++] = (umber_face){.path = emoji, .family = emoji_fam, .weight = 400, .group = 0};
+    }
+    /* Family in group 1 must not hijack fallback for group 0. */
+    faces[nfaces++] = (umber_face){.path = fallback, .family = 8, .weight = 400, .group = 1};
+
+    umber *g = umber_open(NULL, faces, nfaces, why, sizeof why);
+    assert(g != NULL);
+
+    /* Bundled fallback (family 1) + Cyrillic/Greek/musical note (bundled in family 0). */
+    const char *tri = "A\xE2\x80\xA3" "B";
+    const uint32_t tri_bounds[] = {0, 1, 4, 5};
+    assert_ltr_geometry_roundtrip(g, tri, 5, 16.0f, 400, 0, tri_bounds, 4, 1.5f);
+    const char *cyr_grk = "\xD0\x9F\xD1\x80 \xCE\xA9 \xE2\x99\xAA"; /* Пр Ω ♪ */
+    const uint32_t cg_bounds[] = {0, 2, 4, 5, 7, 8, 11};
+    assert(strlen(cyr_grk) == 11);
+    assert_ltr_geometry_roundtrip(g, cyr_grk, 11, 16.0f, 400, 0, cg_bounds, 7, 1.5f);
+
+    if (thai_fam >= 0) {
+        const char *bangkok = "\xE0\xB8\x81\xE0\xB8\xA3\xE0\xB8\xB8\xE0\xB8\x87\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\x9E";
+        const char *phuu = "\xE0\xB8\x9C\xE0\xB8\xB9\xE0\xB9\x89"; /* ผู้: ผ + ู + ้ */
+        const char *phuu_base = "\xE0\xB8\x9C"; /* ผ */
+        const char *ko = "\xE0\xB8\x81\xE0\xB9\x87"; /* ก็: ก + ็ */
+        const char *ko_base = "\xE0\xB8\x81"; /* ก */
+        const char *nam = "\xE0\xB8\x99\xE0\xB9\x89\xE0\xB8\xB3"; /* น้ำ: น + ้ + ำ */
+
+        /* Entire contiguous Thai words stay in 1 HarfBuzz run on the Thai fallback face with exact parity. */
+        const char *thai_words[] = {bangkok, phuu, ko, nam};
+        for (size_t i = 0; i < sizeof thai_words / sizeof *thai_words; i++) {
+            uint32_t wlen = (uint32_t)strlen(thai_words[i]);
+            hb_shape_calls = 0;
+            umber_extent e_fb = umber_measure(g, thai_words[i], wlen, 20.0f, 400, 0, 0.0f, NULL, 0);
+            assert(hb_shape_calls == 1 && e_fb.width > 0.0f);
+            umber_extent e_dir = umber_measure(g, thai_words[i], wlen, 20.0f, 400, (uint32_t)thai_fam, 0.0f, NULL, 0);
+            assert(e_fb.width == e_dir.width);
+        }
+
+        /* Synthetic bold on regular-only Thai face must not add phantom advance to zero-width combining marks. */
+        umber_text_caret_rect cb_phuu = {0}, cb_base = {0}, cb_ko = {0}, cb_ko_base = {0};
+        assert(umber_text_caret(g, phuu, 9, 20.0f, 700, 0, 9, &cb_phuu));
+        assert(umber_text_caret(g, phuu_base, 3, 20.0f, 700, 0, 3, &cb_base));
+        assert(fabsf(cb_phuu.x - cb_base.x) < 1e-4f);
+        assert(umber_text_caret(g, ko, 6, 20.0f, 700, 0, 6, &cb_ko));
+        assert(umber_text_caret(g, ko_base, 3, 20.0f, 700, 0, 3, &cb_ko_base));
+        assert(fabsf(cb_ko.x - cb_ko_base.x) < 1e-4f);
+
+        /* Cluster boundaries and round-trip geometry on Thai combining clusters. */
+        const uint32_t phuu_bounds[] = {0, 9};
+        assert_ltr_geometry_roundtrip(g, phuu, 9, 20.0f, 400, 0, phuu_bounds, 2, 2.5f);
+        umber_text_caret_rect cp0 = {0}, cp3 = {0}, cp6 = {0};
+        assert(umber_text_caret(g, phuu, 9, 20.0f, 400, 0, 0, &cp0));
+        assert(umber_text_caret(g, phuu, 9, 20.0f, 400, 0, 3, &cp3));
+        assert(umber_text_caret(g, phuu, 9, 20.0f, 400, 0, 6, &cp6));
+        assert(cp0.x == 0.0f && cp3.x == 0.0f && cp6.x == 0.0f);
+
+        /* กรุงเทพ: ก[0..3), รุ[3..9), ง[9..12), เ[12..15), ท[15..18), พ[18..21). */
+        const uint32_t bkk_bounds[] = {0, 3, 9, 12, 15, 18, 21};
+        assert_ltr_geometry_roundtrip(g, bangkok, 21, 20.0f, 400, 0, bkk_bounds, 7, 2.5f);
+        umber_text_caret_rect cb3 = {0}, cb6 = {0};
+        assert(umber_text_caret(g, bangkok, 21, 20.0f, 400, 0, 3, &cb3));
+        assert(umber_text_caret(g, bangkok, 21, 20.0f, 400, 0, 6, &cb6));
+        assert(cb6.x == cb3.x);
+
+        /* Mixed Latin + Thai ("BNK48 กรุงเทพ ผู้ ก็"). */
+        const char *mixed_th =
+            "BNK48 \xE0\xB8\x81\xE0\xB8\xA3\xE0\xB8\xB8\xE0\xB8\x87\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\x9E "
+            "\xE0\xB8\x9C\xE0\xB8\xB9\xE0\xB9\x89 \xE0\xB8\x81\xE0\xB9\x87";
+        uint32_t mixed_len = (uint32_t)strlen(mixed_th);
+        const uint32_t mixed_bounds[] = {0, 1, 2, 3, 4, 5, 6, 9, 15, 18, 21, 24, 27, 28, 37, 38, 44};
+        assert(mixed_len == 44);
+        assert_ltr_geometry_roundtrip(g, mixed_th, mixed_len, 18.0f, 400, 0, mixed_bounds, 17, 2.5f);
+    }
+
+    if (cjk_fam >= 0) {
+        const char *jp = "\xE6\x9D\xB1\xE4\xBA\xAC\xE9\x9F\xB3\xE6\xA5\xBD"; /* 東京音楽 */
+        hb_shape_calls = 0;
+        umber_extent ec_fb = umber_measure(g, jp, 12, 18.0f, 400, 0, 0.0f, NULL, 0);
+        assert(hb_shape_calls == 1 && ec_fb.width > 0.0f);
+        umber_extent ec_dir = umber_measure(g, jp, 12, 18.0f, 400, (uint32_t)cjk_fam, 0.0f, NULL, 0);
+        assert(ec_fb.width == ec_dir.width);
+        const uint32_t jp_bounds[] = {0, 3, 6, 9, 12};
+        assert_ltr_geometry_roundtrip(g, jp, 12, 18.0f, 400, 0, jp_bounds, 5, 2.5f);
+    }
+
+    if (deva_fam >= 0) {
+        const char *namaste = "\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87"; /* नमस्ते */
+        uint32_t dlen = (uint32_t)strlen(namaste);
+        hb_shape_calls = 0;
+        umber_extent ed_fb = umber_measure(g, namaste, dlen, 20.0f, 400, 0, 0.0f, NULL, 0);
+        assert(hb_shape_calls == 1 && ed_fb.width > 0.0f);
+        umber_extent ed_dir = umber_measure(g, namaste, dlen, 20.0f, 400, (uint32_t)deva_fam, 0.0f, NULL, 0);
+        assert(ed_fb.width == ed_dir.width);
+        umber_text_caret_rect dc0 = {0}, dc_end = {0};
+        assert(umber_text_caret(g, namaste, dlen, 20.0f, 400, 0, 0, &dc0) && dc0.x == 0.0f);
+        assert(umber_text_caret(g, namaste, dlen, 20.0f, 400, 0, dlen, &dc_end));
+        assert(fabsf(dc_end.x - ed_fb.width) <= 2.5f);
+        umber_text_sel_rect ds[2];
+        assert(umber_text_selection_rects(g, namaste, dlen, 20.0f, 400, 0, 0, dlen, ds, 2) == 1);
+    }
+
+    if (sym_fam >= 0 || cjk_fam >= 0) {
+        /* ★ (U+2605, fallback) + ♪ (U+266A, base) round-trip cleanly. */
+        const char *syms = "\xE2\x98\x85 \xE2\x99\xAA";
+        const uint32_t sym_bounds[] = {0, 3, 4, 7};
+        assert(strlen(syms) == 7);
+        assert_ltr_geometry_roundtrip(g, syms, 7, 18.0f, 400, 0, sym_bounds, 4, 2.5f);
+    }
+
+    if (emoji_fam >= 0) {
+        /* ZWJ emoji sequence stays in 1 HarfBuzz run on the emoji fallback face and forms 1 indivisible cluster. */
+        const char *zwj_emoji = "\xF0\x9F\x98\x80\xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xF0\x9F\x92\xBB";
+        uint32_t elen = (uint32_t)strlen(zwj_emoji);
+        assert(elen == 19);
+        hb_shape_calls = 0;
+        umber_extent ee_fb = umber_measure(g, zwj_emoji, elen, 24.0f, 400, 0, 0.0f, NULL, 0);
+        assert(hb_shape_calls == 1 && ee_fb.width > 0.0f);
+        const uint32_t emoji_bounds[] = {0, 4, 19};
+        assert_ltr_geometry_roundtrip(g, zwj_emoji, elen, 24.0f, 400, 0, emoji_bounds, 3, 3.0f);
+        umber_text_caret_rect ec4 = {0}, ec8 = {0}, ec12 = {0}, ec15 = {0};
+        assert(umber_text_caret(g, zwj_emoji, elen, 24.0f, 400, 0, 4, &ec4));
+        assert(umber_text_caret(g, zwj_emoji, elen, 24.0f, 400, 0, 8, &ec8));
+        assert(umber_text_caret(g, zwj_emoji, elen, 24.0f, 400, 0, 12, &ec12));
+        assert(umber_text_caret(g, zwj_emoji, elen, 24.0f, 400, 0, 15, &ec15));
+        assert(ec8.x == ec4.x && ec12.x == ec4.x && ec15.x == ec4.x);
+    }
+
+    if (thai_fam >= 0 && cjk_fam >= 0) {
+        /* Single string exercising 4 families in group 0: family 0 (Latin), 1 (U+2023), 2 (Thai), 3 (CJK). */
+        const char *poly = "Hi \xE2\x80\xA3 \xE0\xB8\x81\xE0\xB9\x87 \xE6\x9D\xB1\xE4\xBA\xAC";
+        uint32_t poly_len = (uint32_t)strlen(poly);
+        const uint32_t poly_bounds[] = {0, 1, 2, 3, 6, 7, 13, 14, 17, 20};
+        assert(poly_len == 20);
+        assert_ltr_geometry_roundtrip(g, poly, poly_len, 18.0f, 400, 0, poly_bounds, 10, 2.5f);
+    }
+
+    umber_close(g);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -1886,6 +2504,9 @@ int main(int argc, char **argv) {
     test_sparse_atlas_dirty_and_clip_cull(argv[1], argv[3]);
     test_generational_cache_pressure_and_benchmark(argv[1], argv[3]);
     test_clear_fill_culling_linear();
+    test_text_geometry_queries(argv[1], argv[2], argv[3]);
+    test_text_geometry_rtl_and_bidi(argv[1], argv[3]);
+    test_multiscript_fallback_and_thai(argv[1], argv[2], argv[3]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_shared_atlas_index(argv[1], emoji);
