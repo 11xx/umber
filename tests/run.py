@@ -805,6 +805,10 @@ def main() -> int:
                 '    assert(px == 15.0f && py == 40.0f);\n'
                 '    assert(umber_rect_contains_pixel(r, 10.0f, 0.0f) == 1);\n'
                 '    assert(umber_rect_contains_pixel(r, 85.0f, 0.0f) == 0);\n'
+                '    umber_text_optics def = umber_text_optics_default();\n'
+                '    assert(def.gamma >= 1.0f && def.gamma <= 3.0f && def.contrast >= 0.0f && def.contrast <= 1.0f);\n'
+                '    umber_text_optics cur = umber_text_optics_get(nullptr);\n'
+                '    assert(cur.gamma == def.gamma && cur.contrast == def.contrast);\n'
                 '    return 0;\n'
                 '}\n'
             )

@@ -65,6 +65,8 @@ typedef struct mock_backend {
     int32_t last_dirty_bounds[4];
     int32_t last_dirty_rects[UMBER_ATLAS_DIRTY_MAX][4];
     uint32_t last_dirty_count;
+    float last_text_inv_gamma;
+    float last_text_contrast;
 } mock_backend;
 
 static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) { return 1; }
@@ -109,6 +111,8 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
                (size_t)plan->atlas_dirty_count * sizeof m->last_dirty_rects[0]);
     }
     m->last_ops = plan->op_count;
+    m->last_text_inv_gamma = plan->text_inv_gamma;
+    m->last_text_contrast = plan->text_contrast;
     m->last_takes = 0;
     for (uint32_t i = 0; i < plan->op_count; i++) {
         if (plan->ops[i].kind == UMBER_OP_TAKE) {
@@ -2802,6 +2806,80 @@ static void test_multiscript_fallback_and_thai(const char *regular, const char *
     umber_close(g);
 }
 
+static void test_text_optics_api(const char *regular) {
+    umber_text_optics def = umber_text_optics_default();
+    assert(def.gamma >= 1.0f && def.gamma <= 3.0f && def.contrast >= 0.0f && def.contrast <= 1.0f);
+    assert(def.gamma == 1.6f && def.contrast == 0.35f);
+
+    /* NULL safety */
+    umber_text_optics null_got = umber_text_optics_get(NULL);
+    assert(null_got.gamma == def.gamma && null_got.contrast == def.contrast);
+    umber_set_text_optics(NULL, (umber_text_optics){.gamma = 2.0f, .contrast = 0.5f});
+
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face face = {.path = regular};
+    umber *g = umber_open(&mb.base, &face, 1, why, sizeof why);
+    assert(g != NULL);
+    umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    assert(t != NULL);
+
+    /* Initial state matches calibrated default. */
+    umber_text_optics cur = umber_text_optics_get(g);
+    assert(cur.gamma == def.gamma && cur.contrast == def.contrast);
+
+    /* Clamping below, above, non-finite, and -0.0f normalisation. */
+    umber_set_text_optics(g, (umber_text_optics){.gamma = 0.25f, .contrast = -0.5f});
+    cur = umber_text_optics_get(g);
+    assert(cur.gamma == 1.0f && cur.contrast == 0.0f && !signbit(cur.contrast));
+
+    umber_set_text_optics(g, (umber_text_optics){.gamma = -4.0f, .contrast = -0.0f});
+    cur = umber_text_optics_get(g);
+    assert(cur.gamma == 1.0f && cur.contrast == 0.0f && !signbit(cur.contrast));
+
+    umber_set_text_optics(g, (umber_text_optics){.gamma = 9.0f, .contrast = 3.5f});
+    cur = umber_text_optics_get(g);
+    assert(cur.gamma == 3.0f && cur.contrast == 1.0f);
+
+    umber_set_text_optics(g, (umber_text_optics){.gamma = NAN, .contrast = INFINITY});
+    cur = umber_text_optics_get(g);
+    assert(cur.gamma == def.gamma && cur.contrast == def.contrast);
+
+    umber_set_text_optics(g, (umber_text_optics){.gamma = -INFINITY, .contrast = NAN});
+    cur = umber_text_optics_get(g);
+    assert(cur.gamma == def.gamma && cur.contrast == def.contrast);
+
+    /* Round-trip and plan_cache invalidation when optics change across identical frames. */
+    umber_command cmd = {
+        .kind = UMBER_TEXT,
+        .x = 8,
+        .y = 8,
+        .w = 120,
+        .h = 24,
+        .colour = 0xFFFFFFFFu,
+        .p = {14.0f, 400.0f, 0.0f, 0.0f},
+        .length = 5,
+        .text = "Hello",
+    };
+    umber_frame frame = {.commands = &cmd, .count = 1, .clear = 0xFF101010u};
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+
+    umber_set_text_optics(g, (umber_text_optics){.gamma = 1.0f, .contrast = 0.0f});
+    assert(umber_draw(g, t, &frame, rec));
+    assert(mb.last_text_inv_gamma == 1.0f && mb.last_text_contrast == 0.0f);
+
+    umber_set_text_optics(g, (umber_text_optics){.gamma = 2.0f, .contrast = 0.45f});
+    cur = umber_text_optics_get(g);
+    assert(cur.gamma == 2.0f && cur.contrast == 0.45f);
+    assert(umber_draw(g, t, &frame, rec));
+    assert(fabsf(mb.last_text_inv_gamma - 0.5f) < 1e-6f && mb.last_text_contrast == 0.45f);
+
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -2828,6 +2906,7 @@ int main(int argc, char **argv) {
     test_text_geometry_queries(argv[1], argv[2], argv[3]);
     test_text_geometry_rtl_and_bidi(argv[1], argv[3]);
     test_multiscript_fallback_and_thai(argv[1], argv[2], argv[3]);
+    test_text_optics_api(argv[1]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_shared_atlas_index(argv[1], emoji);

@@ -353,6 +353,19 @@ umber_material_placement umber_default_placement(uint32_t material);
  * Backends without glass support use caller fallbacks (or fallback_colour when fallbacks == 0). */
 void umber_glass_mode(umber *g, umber_glass mode);
 
+/* Perceptual text gamma compensation and dark-on-light edge contrast tuning. */
+typedef struct umber_text_optics {
+    float gamma; /* [1.0, 3.0]; 1.0 disables gamma compensation */
+    float contrast; /* [0.0, 1.0]; perceptual edge contrast for dark-on-light text */
+} umber_text_optics;
+
+/* Returns umber's calibrated default text optics. */
+umber_text_optics umber_text_optics_default(void);
+/* Sets G's text optics for subsequent frames, clamping finite out-of-range values. */
+void umber_set_text_optics(umber *g, umber_text_optics optics);
+/* Returns G's active text optics (or defaults when G is NULL). */
+umber_text_optics umber_text_optics_get(const umber *g);
+
 /* Opens one core on BACKEND (or NULL to measure only), copying FACES.
  * A backend accepts one live core at a time.
  * Returns NULL and writes WHY (non-NULL when why_size > 0) on failure. */

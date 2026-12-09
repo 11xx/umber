@@ -28,6 +28,8 @@ enum {
     SLOTS = RING + BACK,
     LENS_SLOTS = UMBER_IMAGES + 1,
     TEXTURE_PAGE = 16,
+    SHAPE_PUSH_BASE = 24,
+    SHAPE_PUSH_PAGED = 32 + 4 * TEXTURE_PAGE,
     TEXTURES = LENS_SLOTS + RING * 2 * UMBER_MAX_LENSES,
     QUERIES = 2 * UMBER_MAX_PASSES + 4,
     MAX_SWAP = 8,
@@ -320,6 +322,8 @@ typedef struct kept_frame {
     uint64_t images_given;
     uint64_t atlas_generation;
     bool draws_glyphs;
+    float text_inv_gamma;
+    float text_contrast;
 } kept_frame;
 
 typedef struct target {
@@ -3187,7 +3191,7 @@ static bool create_device_layouts(vk *v) {
         return fail_error(v, "pool");
     }
     VkPushConstantRange shapes_push = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                                       v->bindless ? 16 : 16 + 4 * TEXTURE_PAGE};
+                                       v->bindless ? SHAPE_PUSH_BASE : SHAPE_PUSH_PAGED};
     if (!v->bindless && !create_paged_layouts(v, &shapes_push)) {
         return false;
     }
@@ -6641,6 +6645,8 @@ static void keep_frame(target *t, const umber_plan *plan, bool capture_presented
         k->draws_glyphs = k->instances[i].meta[0] == UMBER_I_GLYPH;
     }
     k->atlas_generation = k->draws_glyphs ? umber_atlas_generation(&t->v->base) : 0;
+    k->text_inv_gamma = plan->text_inv_gamma;
+    k->text_contrast = plan->text_contrast;
 }
 
 static bool fit_readback(vk *v, target *t, bool capture_presented) {
@@ -7492,9 +7498,14 @@ typedef struct shape_constants {
     float viewport[2];
     uint32_t first;
     uint32_t lens_base;
+    float text_inv_gamma;
+    float text_contrast;
+    uint32_t pad[2];
     uint32_t pages[TEXTURE_PAGE];
 } shape_constants;
-_Static_assert(sizeof(shape_constants) == 80, "shape push constant layout");
+_Static_assert(offsetof(shape_constants, pad) == SHAPE_PUSH_BASE && offsetof(shape_constants, pages) == 32 &&
+                   sizeof(shape_constants) == SHAPE_PUSH_PAGED,
+               "shape push constant layout");
 
 typedef struct draw_state {
     VkPipeline bound;
@@ -7914,7 +7925,7 @@ static bool record_draw_run(vk *v, slot *r, const umber_plan *plan, const umber_
         }
         st->bound = wanted;
     }
-    uint32_t push_base = (uint32_t)offsetof(shape_constants, pages);
+    uint32_t push_base = (uint32_t)offsetof(shape_constants, pad);
     if (kind == VK_RUN_COMPACT_RECT_OPAQUE || kind == VK_RUN_COMPACT_FAST) {
         st->constants.first = dst_first;
         vkCmdPushConstants(r->cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_base,
@@ -8141,7 +8152,13 @@ static buf_fp hash_backdrop_instance(const vk *v, const umber_plan *plan, umber_
     lfp_mix2(&s, (uint64_t)pipe, in->meta[0]);
     uint32_t kind = in->meta[0];
     if (kind == UMBER_I_GLYPH) {
-        lfp_mix2(&s, v->atlas_version, 1u);
+        float inv_g = isfinite(plan->text_inv_gamma) && plan->text_inv_gamma > 0.0f ? plan->text_inv_gamma : 1.0f;
+        float ctr = isfinite(plan->text_contrast) && plan->text_contrast > 0.0f ? plan->text_contrast : 0.0f;
+        uint32_t ig = 0;
+        uint32_t ct = 0;
+        memcpy(&ig, &inv_g, sizeof ig);
+        memcpy(&ct, &ctr, sizeof ct);
+        lfp_mix2(&s, v->atlas_version, ((uint64_t)ig << 32) | ct);
     } else if (kind == UMBER_I_IMAGE) {
         uint32_t ref = in->meta[1];
         lfp_mix2(&s, ref <= UMBER_IMAGES ? v->given_at[ref] : 0u, ref);
@@ -8411,6 +8428,20 @@ static bool record_main_take_burst(vk *v, target *t, slot *r, const umber_plan *
     return true;
 }
 
+static draw_state init_draw_state(int w, int h, int s, const umber_plan *plan) {
+    float inv_g = isfinite(plan->text_inv_gamma) && plan->text_inv_gamma > 0.0f ? plan->text_inv_gamma : 1.0f;
+    float ctr = isfinite(plan->text_contrast) && plan->text_contrast > 0.0f ? plan->text_contrast : 0.0f;
+    return (draw_state){
+        .constants =
+            {
+                .viewport = {(float)w, (float)h},
+                .lens_base = lens_base(s),
+                .text_inv_gamma = inv_g,
+                .text_contrast = ctr,
+            },
+    };
+}
+
 static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_plan *plan, umber_record *rec,
                                 bool passes, bool direct, uint32_t swap) {
     bool fold = plan->fold_first_fill && plan->main_op < plan->op_count &&
@@ -8430,7 +8461,7 @@ static bool record_frame_passes(vk *v, target *t, slot *r, int s, const umber_pl
         memcpy(lctx.fp, v->lens_fp, sizeof lctx.fp);
     }
     uint32_t run_idx = 0;
-    draw_state st = {.constants = {.viewport = {(float)t->w, (float)t->h}, .lens_base = lens_base(s)}};
+    draw_state st = init_draw_state(t->w, t->h, s, plan);
     if (plan->main_op > 0 && !record_compose_prelude(v, t, r, plan, rec, passes, &run_idx, &st, &lctx)) {
         return false;
     }
@@ -9064,6 +9095,8 @@ static umber_plan kept_plan_of(const target *t) {
         .material_count = t->kept.material_count,
         .studio = t->kept.studio,
         .has_materials = t->kept.has_materials,
+        .text_inv_gamma = t->kept.text_inv_gamma,
+        .text_contrast = t->kept.text_contrast,
     };
     memcpy(plan.clear, t->kept.clear, sizeof plan.clear);
     memcpy(plan.folded_clear, t->kept.folded_clear, sizeof plan.folded_clear);

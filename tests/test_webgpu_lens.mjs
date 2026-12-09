@@ -240,8 +240,9 @@ new Uint8Array(mem.buffer, uniformsPtr, 4 * 256).fill(0);
 dv.setFloat32(uniformsPtr + 0, 400, true);
 dv.setFloat32(uniformsPtr + 4, 300, true);
 dv.setUint32(uniformsPtr + 12, LENS_BASE, true);
+dv.setFloat32(uniformsPtr + 16, 1.0, true);
 for (let k = 0; k < 16; k++) {
-  dv.setUint32(uniformsPtr + 16 + 4 * k, k === 0 ? LENS_BASE + 0 : NO_SLOT, true);
+  dv.setUint32(uniformsPtr + 32 + 4 * k, k === 0 ? LENS_BASE + 0 : NO_SLOT, true);
 }
 for (const block of [2, 3]) {
   const b = uniformsPtr + block * 256;
@@ -281,8 +282,8 @@ assert.equal(imp.frame(argsPtr), 1);
 
 // Verify uniforms uploaded: draw 0 has page_extents[0] = (180, 110); blurX/blurY have logical UV & physical texel.
 const uView = new DataView(gpu.uniforms.data.buffer);
-assert.equal(uView.getFloat32(80, true), 180);
-assert.equal(uView.getFloat32(84, true), 110);
+assert.equal(uView.getFloat32(96, true), 180);
+assert.equal(uView.getFloat32(100, true), 110);
 assert.ok(Math.abs(uView.getFloat32(2 * 256 + 8, true) - 180 / 192) < 1e-6);
 assert.ok(Math.abs(uView.getFloat32(2 * 256 + 12, true) - 110 / 128) < 1e-6);
 assert.ok(Math.abs(uView.getFloat32(2 * 256 + 16, true) - 1 / 192) < 1e-6);
@@ -339,8 +340,9 @@ new Uint8Array(mem.buffer, sepUniformsPtr, 8 * 256).fill(0);
 dv.setFloat32(sepUniformsPtr + 0, 400, true);
 dv.setFloat32(sepUniformsPtr + 4, 300, true);
 dv.setUint32(sepUniformsPtr + 12, LENS_BASE, true);
+dv.setFloat32(sepUniformsPtr + 16, 1.0, true);
 for (let k = 0; k < 16; k++) {
-  dv.setUint32(sepUniformsPtr + 16 + 4 * k, k === 0 ? LENS_BASE + 0 : NO_SLOT, true);
+  dv.setUint32(sepUniformsPtr + 32 + 4 * k, k === 0 ? LENS_BASE + 0 : NO_SLOT, true);
 }
 // Block 1 (downH): uv=[0, 0, 1, 0.8], texel=[1/400, 0], factor=8, radius=1
 const bDownH = sepUniformsPtr + 1 * 256;
@@ -459,9 +461,10 @@ new Uint8Array(mem.buffer, rimUniformsPtr, 8 * 256).fill(0);
 dv.setFloat32(rimUniformsPtr + 0, 400, true);
 dv.setFloat32(rimUniformsPtr + 4, 300, true);
 dv.setUint32(rimUniformsPtr + 12, LENS_BASE, true);
+dv.setFloat32(rimUniformsPtr + 16, 1.0, true);
 for (let k = 0; k < 16; k++) {
   const slot = k === 0 ? LENS_BASE + 0 : k === 1 ? RIM_BASE + 0 : NO_SLOT;
-  dv.setUint32(rimUniformsPtr + 16 + 4 * k, slot, true);
+  dv.setUint32(rimUniformsPtr + 32 + 4 * k, slot, true);
 }
 // Block 5 (rim downV): raw uv=[0, -8, 44, 188], texel=[0, 1], factor=8, radius=180 (rimMidH).
 const bRimDownV = rimUniformsPtr + 5 * 256;
@@ -503,10 +506,10 @@ assert.equal(gpu.rimLenses[0].allocH, 64);
 assert.equal(gpu.rimLenses[0].w, 44);
 assert.equal(gpu.rimLenses[0].h, 32);
 const rView = new DataView(gpu.uniforms.data.buffer);
-assert.equal(rView.getFloat32(80, true), 160);
-assert.equal(rView.getFloat32(84, true), 100);
-assert.equal(rView.getFloat32(88, true), 44);
-assert.equal(rView.getFloat32(92, true), 32);
+assert.equal(rView.getFloat32(96, true), 160);
+assert.equal(rView.getFloat32(100, true), 100);
+assert.equal(rView.getFloat32(104, true), 44);
+assert.equal(rView.getFloat32(108, true), 32);
 assert.ok(Math.abs(rView.getFloat32(6 * 256 + 8, true) - 44 / 64) < 1e-6);
 assert.ok(Math.abs(rView.getFloat32(6 * 256 + 12, true) - 32 / 64) < 1e-6);
 assert.ok(Math.abs(rView.getFloat32(7 * 256 + 20, true) - 1 / 64) < 1e-6);

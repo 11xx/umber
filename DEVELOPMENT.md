@@ -116,6 +116,14 @@ family 0's reference line for atlas storage. Fractional quads retain the display
 the original strike. At whole pixel sizes, the downsampled strike also sets the glyph's
 display dimensions.
 
+Monochrome glyph coverage passes through a foreground-luminance-aware perceptual curve controlled by
+`umber_text_optics` (`gamma` in `[1.0, 3.0]` and dark-on-light `contrast` in `[0.0, 1.0]`, defaulting
+to `umber_text_optics_default()` = `{1.6, 0.35}` and adjustable via `umber_set_text_optics` /
+`umber_text_optics_get`). Setting `{1.0, 0.0}` passes atlas coverage through unchanged; `0` and `1`
+endpoints are always preserved, and colour glyphs (`UMBER_COLOUR_GLYPH`) bypass the curve. The
+reciprocal gamma and contrast travel in the frame push constants / uniform block across bindless
+Vulkan, paged Vulkan, compact glyph pipelines, and WebGPU.
+
 The atlas is a 2048 × 2048 R8 texture. Coverage occupies eight 512 × 512 regions and one
 1024 × 1024 region. The remaining quadrant stores premultiplied colour in four 512 × 512
 planes. Vulkan and WebGPU sample the same layout. The CPU buffer and GPU texture each carry

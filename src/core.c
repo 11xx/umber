@@ -177,6 +177,7 @@ typedef struct plan_cache {
     uint64_t run_epoch;
     uint64_t images_gen;
     umber_glass glass;
+    umber_text_optics text_optics;
     uint32_t faults;
     uint32_t opt_disable;
     uint32_t max_w;
@@ -253,6 +254,7 @@ struct umber {
     uint64_t plan_gen_seq;
     plan_cache plan_cache;
     umber_glass glass;
+    umber_text_optics text_optics;
     uint32_t recording;
     uint32_t faults;
     uint32_t opt_disable;
@@ -296,6 +298,7 @@ umber *umber_open(umber_backend *backend, const umber_face *faces, int face_coun
         return NULL;
     }
     g->id = atomic_fetch_add_explicit(&next_core_id, 1, memory_order_relaxed) + 1;
+    g->text_optics = umber_text_optics_default();
     g->text = umber_text_open(faces, face_count, why, why_size);
     if (g->text == NULL) {
         umber_close(g);
@@ -520,6 +523,31 @@ void umber_glass_mode(umber *g, umber_glass mode) {
         g->glass = mode;
         g->plan_cache.valid = false;
     }
+}
+
+umber_text_optics umber_text_optics_default(void) {
+    return (umber_text_optics){
+        .gamma = 1.6f,
+        .contrast = 0.35f,
+    };
+}
+
+void umber_set_text_optics(umber *g, umber_text_optics optics) {
+    if (g == NULL) {
+        return;
+    }
+    umber_text_optics def = umber_text_optics_default();
+    float gamma = isfinite(optics.gamma) ? fminf(fmaxf(optics.gamma, 1.0f), 3.0f) : def.gamma;
+    float contrast = isfinite(optics.contrast) ? fminf(fmaxf(optics.contrast, 0.0f), 1.0f) : def.contrast;
+    g->text_optics = (umber_text_optics){
+        .gamma = gamma,
+        .contrast = contrast == 0.0f ? 0.0f : contrast,
+    };
+    g->plan_cache.valid = false;
+}
+
+umber_text_optics umber_text_optics_get(const umber *g) {
+    return g != NULL ? g->text_optics : umber_text_optics_default();
 }
 
 void umber_recording(umber *g, uint32_t what) {
@@ -5069,6 +5097,8 @@ static umber_plan frame_plan(umber *g, const clear_fold *cf, const umber_record 
         .material_count = g->material_count,
         .studio = g->studio,
         .has_materials = g->material_count > 0,
+        .text_inv_gamma = 1.0f / g->text_optics.gamma,
+        .text_contrast = g->text_optics.contrast,
     };
     premul_rgba(cf->clear_rgba, plan.clear);
     premul_rgba(cf->orig_clear_rgba, plan.scratch_clear);
@@ -5241,6 +5271,7 @@ static bool plan_cache_matches(const plan_cache *pc, const umber *g, const umber
            pc->lens_count == lens_n && pc->mat_count == mat_n && pc->pl_count == pl_n &&
            pc->clear_rgba == frame->clear && pc->has_studio == (frame->studio != NULL) && pc->atlas_gen == atlas_gen &&
            pc->run_epoch == run_epoch && pc->images_gen == g->images_generation && pc->glass == g->glass &&
+           pc->text_optics.gamma == g->text_optics.gamma && pc->text_optics.contrast == g->text_optics.contrast &&
            pc->faults == g->faults && pc->opt_disable == g->opt_disable && pc->max_w == max_w && pc->max_h == max_h &&
            pc->tw == tw && pc->th == th && pc->split == split && pc->no_lenses == no_lenses && pc->no_blur == no_blur &&
            pc->compact_batch == compact_batch && pc->dynamic_extent == dynamic_extent && pc->background == background;
@@ -5295,6 +5326,7 @@ static void capture_plan_cache_candidate(live_plan_state *st, uint64_t h0, uint6
         .run_epoch = run_epoch,
         .images_gen = g->images_generation,
         .glass = g->glass,
+        .text_optics = g->text_optics,
         .faults = g->faults,
         .opt_disable = g->opt_disable,
         .max_w = max_w,
@@ -5687,6 +5719,8 @@ int umber_prepare(umber *g, const umber_frame *frame) {
         .material_count = g->material_count,
         .studio = g->studio,
         .has_materials = g->material_count > 0,
+        .text_inv_gamma = 1.0f / g->text_optics.gamma,
+        .text_contrast = g->text_optics.contrast,
     };
     premul_rgba(g->orig_clear_rgba, plan.scratch_clear);
     if (made && !g->backend->ops->prepare(g->backend, &plan)) {

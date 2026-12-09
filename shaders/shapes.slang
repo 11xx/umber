@@ -57,6 +57,8 @@ struct Frame {
     float2 viewport;  // the target's size in pixels
     uint first;       // the first instance of this draw
     uint lens_base;   // the texture a lens's own number counts from
+    float text_inv_gamma; // reciprocal text gamma (1.0 disables gamma compensation)
+    float text_contrast;  // perceptual dark-on-light text edge contrast
     uint4 pages[PAGE / 4]; // the texture slot each binding of the page holds
 #ifdef UMBER_WGSL
     float4 page_extents[PAGE / 2]; // logical (w, h) in texels per binding for size-class lens reuse
@@ -79,6 +81,8 @@ struct Frame {
     float2 viewport;  // the target's size in pixels
     uint first;       // the first instance of this draw
     uint lens_base;   // the texture a lens's own number counts from
+    float text_inv_gamma; // reciprocal text gamma (1.0 disables gamma compensation)
+    float text_contrast;  // perceptual dark-on-light text edge contrast
 };
 [[vk::push_constant]] ConstantBuffer<Frame> frame;
 [[vk::binding(1, 0)]] Sampler2D textures[];
@@ -146,6 +150,25 @@ float band_cover(float s, float thick, float wide) {
         over -= span_over(s, wide, thick - wide);
     }
     return over;
+}
+
+// Perceptual gamma and dark-on-light contrast remap for monochrome glyph coverage.
+float glyph_gamma_cover(float cover, float3 fg_srgb, float inv_gamma, float contrast) {
+    float c = clamp(cover, 0.0, 1.0);
+    if (c <= 0.0 || c >= 1.0 || (inv_gamma == 1.0 && contrast <= 0.0)) {
+        return c;
+    }
+    float lum = clamp(dot(fg_srgb, float3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    if (contrast > 0.0) {
+        float k = contrast * (1.0 - lum);
+        c = (c * (1.0 + k)) / (1.0 + k * c);
+        if (c >= 1.0) {
+            return 1.0;
+        }
+    }
+    float a_dark = 1.0 - pow(1.0 - c, inv_gamma);
+    float a_light = pow(c, inv_gamma);
+    return lerp(a_dark, a_light, lum);
 }
 
 #if defined(UMBER_WGSL) || defined(UMBER_VK_PAGED)
@@ -320,6 +343,7 @@ float4 textured_main(Out input) : SV_Target {
                 sample_atlas(i.meta.y, clamp(at + float2(-d.x, d.y), lo, hi)).r +
                 sample_atlas(i.meta.y, clamp(at + d, lo, hi)).r);
         }
+        cover = glyph_gamma_cover(cover, colour.rgb, frame.text_inv_gamma, frame.text_contrast);
     }
     float a = colour.a * clamp(cover, 0.0, 1.0);
     return float4(colour.rgb * a, a);
@@ -505,6 +529,7 @@ float4 fragment_main(Out input) : SV_Target {
                 sample_texture(i.meta.y, clamp(at + float2(-d.x, d.y), lo, hi)).r +
                 sample_texture(i.meta.y, clamp(at + d, lo, hi)).r);
         }
+        cover = glyph_gamma_cover(cover, colour.rgb, frame.text_inv_gamma, frame.text_contrast);
     } else if (kind == LENS) {
         return lens_composite(i, p);
     }
@@ -610,7 +635,8 @@ CompactGlyphOut compact_glyph_vert(uint vertex : SV_VertexID, uint instance : SV
 
 [shader("fragment")]
 float4 compact_glyph_frag(CompactGlyphOut input) : SV_Target {
-    float cover = eval_compact_glyph(input);
+    float cover = glyph_gamma_cover(eval_compact_glyph(input), input.colour.rgb, frame.text_inv_gamma,
+                                    frame.text_contrast);
     float a = input.colour.a * clamp(cover, 0.0, 1.0);
     return float4(input.colour.rgb * a, a);
 }
@@ -641,7 +667,8 @@ float4 compact_fast_frag(CompactGlyphOut input) : SV_Target {
     if ((input.flags & COMPACT_IS_RECT) != 0u) {
         return input.colour;
     }
-    float cover = eval_compact_glyph(input);
+    float cover = glyph_gamma_cover(eval_compact_glyph(input), input.colour.rgb, frame.text_inv_gamma,
+                                    frame.text_contrast);
     float a = input.colour.a * clamp(cover, 0.0, 1.0);
     return float4(input.colour.rgb * a, a);
 }

@@ -167,6 +167,8 @@ typedef struct umber_plan {
     uint32_t material_count;
     umber_gpu_studio studio;
     bool has_materials;
+    float text_inv_gamma; /* reciprocal text gamma (<= 0 defaults to 1.0 identity) */
+    float text_contrast; /* [0.0, 1.0] dark-on-light text edge contrast */
 } umber_plan;
 
 enum {

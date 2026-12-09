@@ -9819,6 +9819,273 @@ static void test_temporal_coherence_and_backdrop_reuse(const char *font_path) {
     umber_backend_close(ref_b);
 }
 
+static float glyph_gamma_cover_ref(float cover, const float fg[3], float inv_gamma, float contrast) {
+    float c = cover < 0.0f ? 0.0f : (cover > 1.0f ? 1.0f : cover);
+    if (c <= 0.0f || c >= 1.0f || (inv_gamma == 1.0f && contrast <= 0.0f)) {
+        return c;
+    }
+    float lum = 0.2126f * fg[0] + 0.7152f * fg[1] + 0.0722f * fg[2];
+    lum = lum < 0.0f ? 0.0f : (lum > 1.0f ? 1.0f : lum);
+    if (contrast > 0.0f) {
+        float k = contrast * (1.0f - lum);
+        c = (c * (1.0f + k)) / (1.0f + k * c);
+        if (c >= 1.0f) {
+            return 1.0f;
+        }
+    }
+    float a_dark = 1.0f - powf(1.0f - c, inv_gamma);
+    float a_light = powf(c, inv_gamma);
+    return a_dark + (a_light - a_dark) * lum;
+}
+
+static void test_text_optics_rendering(const char *font_path) {
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2, .cpu = test_profile == NATIVE, .cpu_lenses = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    const int W = 128, H = 96;
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(t != NULL);
+
+    uint8_t *atlas = calloc((size_t)UMBER_ATLAS_SIDE * UMBER_ATLAS_SIDE, 1);
+    assert(atlas != NULL);
+    /* Synthetic 16x16 monochrome glyph at (16, 16) holding exact coverage ramp 0..255. */
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            atlas[(size_t)(16 + y) * UMBER_ATLAS_SIDE + (size_t)(16 + x)] = (uint8_t)(y * 16 + x);
+        }
+    }
+    /* Synthetic 12x12 4-plane premultiplied colour glyph at (1040, 1040). */
+    for (int y = 0; y < 12; y++) {
+        for (int x = 0; x < 12; x++) {
+            uint8_t a = (uint8_t)(120 + (x + y) * 5);
+            atlas[(size_t)(1040 + y) * UMBER_ATLAS_SIDE + (size_t)(1040 + x)] = (uint8_t)(a * 3 / 4);
+            atlas[(size_t)(1040 + y) * UMBER_ATLAS_SIDE + (size_t)(1552 + x)] = (uint8_t)(a / 2);
+            atlas[(size_t)(1552 + y) * UMBER_ATLAS_SIDE + (size_t)(1040 + x)] = (uint8_t)(a / 4);
+            atlas[(size_t)(1552 + y) * UMBER_ATLAS_SIDE + (size_t)(1552 + x)] = a;
+        }
+    }
+
+    const float u0 = 16.0f / 2048.0f, v0 = 16.0f / 2048.0f, u1 = 32.0f / 2048.0f, v1 = 32.0f / 2048.0f;
+    const float cu0 = 1040.0f / 2048.0f, cv0 = 1040.0f / 2048.0f, cu1 = 1052.0f / 2048.0f, cv1 = 1052.0f / 2048.0f;
+    /* Top band [0..48): dark panel [0..64) & light panel [64..128); bottom [48..96) stays clear=0 for pure alpha check. */
+    umber_instance insts[9] = {
+        {.quad = {0, 0, 64, 48},
+         .box = {0, 0, 64, 48},
+         .clip = {0, 0, (float)W, (float)H},
+         .c0 = {27.0f / 255.0f, 27.0f / 255.0f, 29.0f / 255.0f, 1.0f},
+         .meta = {UMBER_I_FILL, 0, 1, 0}},
+        {.quad = {64, 0, (float)W, 48},
+         .box = {64, 0, 64, 48},
+         .clip = {0, 0, (float)W, (float)H},
+         .c0 = {245.0f / 255.0f, 245.0f / 255.0f, 245.0f / 255.0f, 1.0f},
+         .meta = {UMBER_I_FILL, 0, 2, 0}},
+        /* Light-on-dark (#ececef) monochrome ramp at (8, 8) */
+        {.quad = {8, 8, 24, 24},
+         .box = {8, 8, 16, 16},
+         .clip = {0, 0, (float)W, (float)H},
+         .c0 = {236.0f / 255.0f, 236.0f / 255.0f, 239.0f / 255.0f, 1.0f},
+         .p1 = {u0, v0, u1, v1},
+         .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 3, 0}},
+        /* Pure white (#ffffff, lum=1.0) monochrome ramp at (32, 8) */
+        {.quad = {32, 8, 48, 24},
+         .box = {32, 8, 16, 16},
+         .clip = {0, 0, (float)W, (float)H},
+         .c0 = {1.0f, 1.0f, 1.0f, 1.0f},
+         .p1 = {u0, v0, u1, v1},
+         .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 4, 0}},
+        /* Dark-on-light (#1d1d1d) monochrome ramp at (72, 8) */
+        {.quad = {72, 8, 88, 24},
+         .box = {72, 8, 16, 16},
+         .clip = {0, 0, (float)W, (float)H},
+         .c0 = {29.0f / 255.0f, 29.0f / 255.0f, 29.0f / 255.0f, 1.0f},
+         .p1 = {u0, v0, u1, v1},
+         .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 5, 0}},
+        /* Colour glyph (emoji) at (96, 8) — must be invariant under text optics. */
+        {.quad = {96, 8, 108, 20},
+         .box = {96, 8, 12, 12},
+         .clip = {0, 0, (float)W, (float)H},
+         .c0 = {1.0f, 1.0f, 1.0f, 1.0f},
+         .p1 = {cu0, cv0, cu1, cv1},
+         .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 6, UMBER_COLOUR_GLYPH}},
+        /* Light fg on transparent clear=0 at (8, 56) for exact alpha monotonicity. */
+        {.quad = {8, 56, 24, 72},
+         .box = {8, 56, 16, 16},
+         .clip = {0, 0, (float)W, (float)H},
+         .c0 = {236.0f / 255.0f, 236.0f / 255.0f, 239.0f / 255.0f, 1.0f},
+         .p1 = {u0, v0, u1, v1},
+         .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 7, 0}},
+        /* Dark fg on transparent clear=0 at (72, 56) for exact alpha monotonicity. */
+        {.quad = {72, 56, 88, 72},
+         .box = {72, 56, 16, 16},
+         .clip = {0, 0, (float)W, (float)H},
+         .c0 = {29.0f / 255.0f, 29.0f / 255.0f, 29.0f / 255.0f, 1.0f},
+         .p1 = {u0, v0, u1, v1},
+         .meta = {UMBER_I_GLYPH, UMBER_ATLAS, 8, 0}},
+        {.quad = {0, 0, 0, 0}, .box = {0, 0, 1, 1}, .meta = {UMBER_I_GRADIENT, 0, 0, 0}},
+    };
+    umber_op ops_split[2] = {
+        {.kind = UMBER_OP_DRAW, .first = 0, .count = 2, .pipe = UMBER_PIPE_FLAT},
+        {.kind = UMBER_OP_DRAW, .first = 2, .count = 6, .pipe = UMBER_PIPE_TEXTURED},
+    };
+    umber_op op_flat = {.kind = UMBER_OP_DRAW, .first = 0, .count = 8, .pipe = UMBER_PIPE_FLAT};
+    umber_text_optics def = umber_text_optics_default();
+    const float gammas[4] = {1.0f, def.gamma, def.gamma, 2.4f};
+    const float contrasts[4] = {0.0f, 0.0f, def.contrast, 0.9f};
+    size_t bytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *buf[4];
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    for (int k = 0; k < 4; k++) {
+        buf[k] = calloc(bytes, 1);
+        assert(buf[k] != NULL);
+        umber_plan plan = {
+            .frame = (uint64_t)(9500 + k),
+            .no_lenses = b->no_lenses,
+            .split_pipelines = b->split_pipelines,
+            .instances = insts,
+            .instance_count = 8,
+            .ops = b->split_pipelines ? ops_split : &op_flat,
+            .op_count = b->split_pipelines ? 2u : 1u,
+            .atlas = atlas,
+            .atlas_dirty = {0, 0, k == 0 ? UMBER_ATLAS_SIDE : 0, k == 0 ? UMBER_ATLAS_SIDE : 0},
+            .text_inv_gamma = 1.0f / gammas[k],
+            .text_contrast = contrasts[k],
+        };
+        b->ops->capture(t);
+        assert(b->ops->frame(b, t, &plan, rec) == UMBER_FRAME_DRAWN);
+        assert(b->ops->finish(b, rec));
+        assert(b->ops->read(t, buf[k], bytes));
+    }
+
+    /* 1. Exact boundary preservation (0 -> bg, 255 -> fg), strict alpha monotonicity on clear=0,
+     *    and 1-LSB agreement with the closed-form glyph_gamma_cover across all 0..255 coverage steps. */
+    for (int k = 0; k < 4; k++) {
+        assert(px(buf[k], W, 8, 8)[0] == 27 && px(buf[k], W, 23, 23)[0] == 236);
+        assert(px(buf[k], W, 32, 8)[0] == 27 && px(buf[k], W, 47, 23)[0] == 255);
+        assert(px(buf[k], W, 72, 8)[0] == 245 && px(buf[k], W, 87, 23)[0] == 29);
+        assert(px(buf[k], W, 8, 56)[3] == 0 && px(buf[k], W, 23, 71)[3] == 255);
+        assert(px(buf[k], W, 72, 56)[3] == 0 && px(buf[k], W, 87, 71)[3] == 255);
+        int prev_la = -1, prev_da = -1;
+        for (int v = 0; v < 256; v++) {
+            int gx = v & 15, gy = v >> 4;
+            float c = (float)v / 255.0f;
+            float a_l = glyph_gamma_cover_ref(c, insts[2].c0, 1.0f / gammas[k], contrasts[k]);
+            float a_d = glyph_gamma_cover_ref(c, insts[4].c0, 1.0f / gammas[k], contrasts[k]);
+            int la = px(buf[k], W, 8 + gx, 56 + gy)[3];
+            int da = px(buf[k], W, 72 + gx, 56 + gy)[3];
+            assert(la >= prev_la && da >= prev_da);
+            assert(abs(la - (int)lroundf(a_l * 255.0f)) <= 1);
+            assert(abs(da - (int)lroundf(a_d * 255.0f)) <= 1);
+            prev_la = la;
+            prev_da = da;
+            int want_l = (int)lroundf(27.0f * (1.0f - a_l) + 236.0f * a_l);
+            int want_d = (int)lroundf(245.0f * (1.0f - a_d) + 29.0f * a_d);
+            assert(abs((int)px(buf[k], W, 8 + gx, 8 + gy)[0] - want_l) <= 1);
+            assert(abs((int)px(buf[k], W, 72 + gx, 8 + gy)[0] - want_d) <= 1);
+        }
+    }
+
+    /* 2. Light text on dark: default (k=2) lifts mid-coverage luminance strictly above legacy (k=0). */
+    assert(px(buf[2], W, 8 + 0, 8 + 8)[0] > px(buf[0], W, 8 + 0, 8 + 8)[0] + 15);
+    /* Pure white on dark (lum=1.0) is invariant to contrast at equal gamma (k=1 vs k=2). */
+    for (int y = 8; y < 24; y++) {
+        for (int x = 32; x < 48; x++) {
+            assert(memcmp(px(buf[1], W, x, y), px(buf[2], W, x, y), 4) == 0);
+        }
+    }
+
+    /* 3. Dark text on light: mid-coverage (v=128) is lighter/less bloated than legacy (k=0),
+     *    while contrast=def.contrast (k=2) recovers stem density over contrast=0 (k=1). */
+    assert(px(buf[2], W, 72 + 0, 8 + 8)[0] > px(buf[0], W, 72 + 0, 8 + 8)[0] + 8);
+    assert(px(buf[2], W, 72 + 0, 8 + 8)[0] < px(buf[1], W, 72 + 0, 8 + 8)[0] - 5);
+
+    /* 4. Colour glyph (emoji) is bit-exact invariant across all optics presets. */
+    for (int k = 1; k < 4; k++) {
+        for (int y = 8; y < 20; y++) {
+            for (int x = 96; x < 108; x++) {
+                assert(memcmp(px(buf[0], W, x, y), px(buf[k], W, x, y), 4) == 0);
+            }
+        }
+    }
+
+    /* 5. Compact vs full shader bit-exact parity under calibrated default (def.gamma, def.contrast). */
+    umber_instance full_insts[10] = {
+        insts[8], insts[0], insts[8], insts[1], insts[8], insts[2], insts[8], insts[3], insts[8], insts[4],
+    };
+    umber_op ops_full_split[2] = {
+        {.kind = UMBER_OP_DRAW, .first = 0, .count = 4, .pipe = UMBER_PIPE_FLAT},
+        {.kind = UMBER_OP_DRAW, .first = 4, .count = 6, .pipe = UMBER_PIPE_TEXTURED},
+    };
+    umber_op op_full_flat = {.kind = UMBER_OP_DRAW, .first = 0, .count = 10, .pipe = UMBER_PIPE_FLAT};
+    uint8_t *full_buf = calloc(bytes, 1);
+    assert(full_buf != NULL);
+    umber_plan full_plan = {
+        .frame = 9510,
+        .no_lenses = b->no_lenses,
+        .split_pipelines = b->split_pipelines,
+        .instances = full_insts,
+        .instance_count = 10,
+        .ops = b->split_pipelines ? ops_full_split : &op_full_flat,
+        .op_count = b->split_pipelines ? 2u : 1u,
+        .atlas = atlas,
+        .text_inv_gamma = 1.0f / def.gamma,
+        .text_contrast = def.contrast,
+    };
+    b->ops->capture(t);
+    assert(b->ops->frame(b, t, &full_plan, rec) == UMBER_FRAME_DRAWN);
+    assert(b->ops->finish(b, rec));
+    assert(b->ops->read(t, full_buf, bytes));
+    for (int y = 8; y < 24; y++) {
+        for (int x = 8; x < 88; x++) {
+            assert(memcmp(px(buf[2], W, x, y), px(full_buf, W, x, y), 4) == 0);
+        }
+    }
+
+    /* 6. End-to-end umber_draw + lens backdrop cache invalidation when text optics change. */
+    umber_face face = {.path = font_path, .family = 0, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    assert(g != NULL);
+    umber_lens lens = {.deviation = 0.0f, .opacity = 1.0f, .backdrop = UMBER_BACKDROP_SCREEN};
+    umber_command cmds[3] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = RGBA(20, 20, 22, 255)},
+        {.kind = UMBER_TEXT,
+         .x = 12,
+         .y = 20,
+         .w = 100,
+         .h = 30,
+         .colour = RGBA(240, 240, 244, 255),
+         .p = {14.0f, 400.0f, 0.0f},
+         .length = 6,
+         .text = "Optics"},
+        {.kind = UMBER_LENS, .element = 1, .x = 8, .y = 16, .w = 96, .h = 36, .ref = 0, .plane = 1},
+    };
+    umber_frame fr = {.commands = cmds, .count = 3, .lenses = &lens, .lens_count = 1, .clear = RGBA(20, 20, 22, 255)};
+    uint8_t *lens_a = calloc(bytes, 1);
+    uint8_t *lens_b = calloc(bytes, 1);
+    assert(lens_a && lens_b);
+    umber_set_text_optics(g, (umber_text_optics){.gamma = 1.0f, .contrast = 0.0f});
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, lens_a, bytes));
+    umber_set_text_optics(g, (umber_text_optics){.gamma = 2.4f, .contrast = 0.0f});
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, lens_b, bytes));
+    assert(memcmp(lens_a, lens_b, bytes) != 0);
+
+    free(lens_a);
+    free(lens_b);
+    free(full_buf);
+    for (int k = 0; k < 4; k++) {
+        free(buf[k]);
+    }
+    free(rec);
+    free(atlas);
+    umber_close(g);
+    umber_target_close(t);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -9869,6 +10136,7 @@ int main(int argc, char **argv) {
     test_p2b_compact_instances_and_fast_pipelines(argv[1]);
     test_screen_space_backdrops();
     test_temporal_coherence_and_backdrop_reuse(argv[1]);
+    test_text_optics_rendering(argv[1]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -9919,6 +10187,7 @@ int main(int argc, char **argv) {
     test_p2b_compact_instances_and_fast_pipelines(argv[1]);
     test_screen_space_backdrops();
     test_temporal_coherence_and_backdrop_reuse(argv[1]);
+    test_text_optics_rendering(argv[1]);
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);

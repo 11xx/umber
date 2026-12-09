@@ -3,6 +3,7 @@
 #include "umber_base.h"
 #include "umber_webgpu.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,7 +14,7 @@
 enum {
     PAGE = 16,
     UNIFORM_STRIDE = 256,
-    FRAME_UNIFORM_BYTES = 208,
+    FRAME_UNIFORM_BYTES = 224,
     LENS_BASE = UMBER_IMAGES + 1,
     RIM_BASE = LENS_BASE + UMBER_MAX_LENSES,
     TAKE_PASSES = 3,
@@ -33,6 +34,9 @@ typedef struct uniform {
     float viewport[2];
     uint32_t first;
     uint32_t lens_base;
+    float text_inv_gamma;
+    float text_contrast;
+    uint32_t pad0[2];
     uint32_t pages[PAGE];
     float page_extents[PAGE * 2];
     uint8_t pad[UNIFORM_STRIDE - FRAME_UNIFORM_BYTES];
@@ -96,7 +100,7 @@ typedef struct frame_args {
 
 /* Verified mechanically against web/umber-webgpu.mjs LAYOUT by scripts/check-style.py. */
 _Static_assert(sizeof(uniform) == UNIFORM_STRIDE, "uniform stride");
-_Static_assert(offsetof(uniform, page_extents) == 80, "uniform.page_extents");
+_Static_assert(offsetof(uniform, page_extents) == 96, "uniform.page_extents");
 _Static_assert(sizeof(draw) == 76, "draw size");
 _Static_assert(sizeof(take) == 32, "take size");
 _Static_assert(sizeof(lens_pass) == 32, "lens_pass size");
@@ -597,6 +601,8 @@ static void write_pass_uniforms(wg *w, uint32_t at, const lens_pass *p, uint32_t
 }
 
 static void fill_uniforms(wg *w, const target *t, const umber_plan *plan, uint32_t draw_count) {
+    float inv_g = isfinite(plan->text_inv_gamma) && plan->text_inv_gamma > 0.0f ? plan->text_inv_gamma : 1.0f;
+    float ctr = isfinite(plan->text_contrast) && plan->text_contrast > 0.0f ? plan->text_contrast : 0.0f;
     for (uint32_t k = 0; k < draw_count; k++) {
         uniform *u = &w->uniforms[k];
         memset(u, 0, sizeof *u);
@@ -604,6 +610,8 @@ static void fill_uniforms(wg *w, const target *t, const umber_plan *plan, uint32
         u->viewport[1] = (float)t->height;
         u->first = w->draws[k].first;
         u->lens_base = LENS_BASE;
+        u->text_inv_gamma = inv_g;
+        u->text_contrast = ctr;
         memcpy(u->pages, w->draws[k].pages, sizeof u->pages);
     }
     uint32_t taken = 0;
