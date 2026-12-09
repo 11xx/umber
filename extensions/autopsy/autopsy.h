@@ -18,6 +18,7 @@ extern "C" {
 #define UMBER_CAPTURE_VERSION_V2 2u
 #define UMBER_CAPTURE_VERSION_V3 3u
 #define UMBER_CAPTURE_VERSION_V4 4u
+#define UMBER_CAPTURE_FLAG_FACE_DEDUP (1u << 0)
 
 typedef enum umber_autopsy_pass_kind {
     UMBER_AUTOPSY_PASS_UPLOAD = 0,

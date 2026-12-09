@@ -17,7 +17,7 @@ floats are little-endian IEEE 754 `binary32`.
 | --- | --- | --- | --- |
 | 0 | `char[4]` | `magic` | `"UMBF"` |
 | 4 | `uint32_t` | `version` | `1`, `2`, `3`, or `4` (`4` when any frame carries screen-space reflection fields: `UMBER_BACKDROP_SCREEN`, non-zero `lens.reflect_sources` or `placement.reflect_sources`, or non-zero `command.plane` or `command.reflect`; else `3` when any frame carries materials, placements, a studio rig, or `UMBER_MATERIAL`; else `2` when any lens carries non-zero `rim_curve` or any `UMBER_BORDER` has non-zero `p[2]`; else `1`) |
-| 8 | `uint32_t` | `flags` | `0` |
+| 8 | `uint32_t` | `flags` | Bitmask of optional wire features: `0` or `UMBER_CAPTURE_FLAG_FACE_DEDUP` (`1u << 0`, set by `umber_capture_write` when at least one font face deduplicates an earlier blob); unknown bits are rejected on read |
 | 12 | `uint32_t` | `width` | `1..65536` target pixel width |
 | 16 | `uint32_t` | `height` | `1..65536` target pixel height |
 | 20 | `uint32_t` | `face_count` | `0..UMBER_MAX_FACES` |
@@ -46,9 +46,14 @@ In v3 and v4 captures, a self-describing **metadata section** immediately follow
 Four data sections follow in order, ending at exact EOF:
 
 1. **Font faces (`face_count` entries):**
-   `int64_t index`, `int32_t weight`, `int32_t family`, `int32_t group`, `uint32_t data_size`,
-   followed by `data_size` raw font bytes. When writing a capture whose `umber_face` supplies a
-   file `path` without `data`, `umber_capture_write` reads and embeds the file bytes.
+   `int64_t index`, `int32_t weight`, `int32_t family`, `int32_t group`, `uint32_t data_size`.
+   When `data_size > 0` (`1..64 MiB`), `data_size` raw font bytes follow inline. When
+   `UMBER_CAPTURE_FLAG_FACE_DEDUP` is set in the header and `data_size == 0`, a single
+   `uint32_t ref_face` (`ref_face < i`, naming an earlier inline-blob face) follows instead of raw
+   font bytes; `umber_capture_read` points face `i` at face `ref_face`'s shared owned buffer and
+   frees each inline buffer once in `umber_capture_free`. When writing a capture,
+   `umber_capture_write` embeds path-backed face files once and deduplicates subsequent faces with
+   matching paths or identical raw byte payloads into back-references.
 2. **RGBA images (`image_count` entries):**
    `uint32_t ref` (`1..UMBER_MAX_IMAGES`), `uint32_t width`, `uint32_t height`, followed by
    `width * height * 4` straight RGBA8 bytes.

@@ -42,6 +42,7 @@ enum {
         UMBER_ABLATE_FORCE_FALLBACK,
     VALID_OPTIMIZER_DISABLE = UMBER_OPT_NO_BATCH | UMBER_OPT_NO_OCCLUSION | UMBER_OPT_NO_COALESCE |
         UMBER_OPT_NO_MATERIAL_COMPACT,
+    VALID_CAPTURE_FLAGS = UMBER_CAPTURE_FLAG_FACE_DEDUP,
     DEFAULT_ROUNDS = 7,
     DEFAULT_WARMUP = 3,
     DEFAULT_TOP_ELEMENTS = 16,
@@ -845,9 +846,48 @@ static bool validate_one_command(const umber_frame *fr, uint32_t idx, uint32_t k
     return true;
 }
 
+typedef struct face_est_blob {
+    const void *data;
+    size_t size;
+    uint64_t hash;
+    bool hashed;
+} face_est_blob;
+
+static bool face_data_matches_seen(face_est_blob *seen, uint32_t seen_count, const void *data, size_t size,
+                                   uint64_t *hash_out, bool *hashed_out) {
+    for (uint32_t j = 0; j < seen_count; j++) {
+        if (seen[j].size == size && seen[j].data == data) {
+            return true;
+        }
+    }
+    uint64_t h = 0;
+    bool hashed = false;
+    for (uint32_t j = 0; j < seen_count; j++) {
+        if (seen[j].size != size) {
+            continue;
+        }
+        if (!hashed) {
+            h = fnv1a64((const uint8_t *)data, size);
+            hashed = true;
+        }
+        if (!seen[j].hashed) {
+            seen[j].hash = fnv1a64((const uint8_t *)seen[j].data, seen[j].size);
+            seen[j].hashed = true;
+        }
+        if (seen[j].hash == h && memcmp(seen[j].data, data, size) == 0) {
+            return true;
+        }
+    }
+    *hash_out = h;
+    *hashed_out = hashed;
+    return false;
+}
+
 static bool validate_capture_resources(const umber_capture *cap, bool has_image[UMBER_MAX_IMAGES + 1],
                                        uint64_t *total_out, char *why, size_t why_size) {
     uint64_t total = HEADER_BYTES;
+    face_est_blob seen[UMBER_MAX_FACES];
+    uint32_t seen_count = 0;
     for (uint32_t i = 0; i < cap->face_count; i++) {
         const umber_face *f = &cap->faces[i];
         if (f->index < 0 || f->weight < 0 || f->family < 0 || f->family == INT_MAX) {
@@ -859,12 +899,26 @@ static bool validate_capture_resources(const umber_capture *cap, bool has_image[
                 set_why(why, why_size, "face %u size %zu out of range", i, f->size);
                 return false;
             }
-            total = sat_add_u64(total, 24u + f->size);
+            uint64_t h = 0;
+            bool hashed = false;
+            if (face_data_matches_seen(seen, seen_count, f->data, f->size, &h, &hashed)) {
+                total = sat_add_u64(total, 28u);
+            } else {
+                seen[seen_count++] = (face_est_blob){.data = f->data, .size = f->size, .hash = h, .hashed = hashed};
+                total = sat_add_u64(total, 24u + f->size);
+            }
         } else if (f->path == NULL) {
             set_why(why, why_size, "face %u has neither data nor path", i);
             return false;
         } else {
-            total = sat_add_u64(total, 24u);
+            bool dup_path = false;
+            for (uint32_t j = 0; j < i; j++) {
+                if (cap->faces[j].data == NULL && strcmp(cap->faces[j].path, f->path) == 0) {
+                    dup_path = true;
+                    break;
+                }
+            }
+            total = sat_add_u64(total, dup_path ? 28u : 24u);
         }
     }
     for (uint32_t i = 0; i < cap->image_count; i++) {
@@ -993,40 +1047,128 @@ static bool fail_buf_state(const byte_buf *b, const char *what, char *why, size_
     return true;
 }
 
-static bool write_faces(byte_buf *b, const umber_capture *cap, char *why, size_t why_size) {
+typedef struct written_face_blob {
+    uint32_t face_idx;
+    size_t buf_offset;
+    size_t size;
+    uint64_t hash;
+    bool hashed;
+    const void *src_data;
+} written_face_blob;
+
+static void buf_face_header(byte_buf *b, const umber_face *f, uint32_t data_size) {
+    buf_i64(b, (int64_t)f->index);
+    buf_i32(b, f->weight);
+    buf_i32(b, f->family);
+    buf_i32(b, f->group);
+    buf_u32(b, data_size);
+}
+
+static bool find_written_face_blob(const byte_buf *b, written_face_blob *uniq, uint32_t uniq_count, const void *bytes,
+                                   const void *src_data, size_t size, uint32_t *ref_out, uint64_t *hash_out,
+                                   bool *hashed_out) {
+    if (src_data != NULL) {
+        for (uint32_t u = 0; u < uniq_count; u++) {
+            if (uniq[u].size == size && uniq[u].src_data == src_data) {
+                *ref_out = uniq[u].face_idx;
+                return true;
+            }
+        }
+    }
+    uint64_t h = 0;
+    bool hashed = false;
+    for (uint32_t u = 0; u < uniq_count; u++) {
+        if (uniq[u].size != size) {
+            continue;
+        }
+        if (!hashed) {
+            h = fnv1a64((const uint8_t *)bytes, size);
+            hashed = true;
+        }
+        if (!uniq[u].hashed) {
+            uniq[u].hash = fnv1a64(b->data + uniq[u].buf_offset, uniq[u].size);
+            uniq[u].hashed = true;
+        }
+        if (uniq[u].hash == h && memcmp(bytes, b->data + uniq[u].buf_offset, size) == 0) {
+            *ref_out = uniq[u].face_idx;
+            return true;
+        }
+    }
+    *hash_out = h;
+    *hashed_out = hashed;
+    return false;
+}
+
+static bool write_faces(byte_buf *b, const umber_capture *cap, bool *dedup_used_out, char *why, size_t why_size) {
+    *dedup_used_out = false;
+    written_face_blob uniq[UMBER_MAX_FACES];
+    uint32_t face_ref[UMBER_MAX_FACES];
+    uint32_t uniq_count = 0;
     for (uint32_t i = 0; i < cap->face_count; i++) {
         const umber_face *f = &cap->faces[i];
-        if (b->len > b->limit || b->limit - b->len < 24u) {
-            b->over_limit = true;
-            return fail_buf_state(b, "faces", why, why_size);
+        bool matched = false;
+        uint32_t ref = 0;
+        if (f->data == NULL) {
+            for (uint32_t j = 0; j < i; j++) {
+                if (cap->faces[j].data == NULL && strcmp(cap->faces[j].path, f->path) == 0) {
+                    matched = true;
+                    ref = face_ref[j];
+                    break;
+                }
+            }
         }
-        size_t rem = b->limit - b->len - 24u;
-        size_t max_sz = rem < MAX_FACE_BYTES ? rem : MAX_FACE_BYTES;
         uint8_t *loaded = NULL;
         const void *bytes = f->data;
         size_t size = f->size;
-        if (bytes == NULL) {
-            if (!read_file_bytes(f->path, &loaded, &size, max_sz, why, why_size)) {
+        uint64_t h = 0;
+        bool hashed = false;
+        if (!matched) {
+            if (bytes == NULL) {
+                if (!read_file_bytes(f->path, &loaded, &size, MAX_FACE_BYTES, why, why_size)) {
+                    return false;
+                }
+                bytes = loaded;
+            }
+            if (size == 0 || size > MAX_FACE_BYTES) {
+                free(loaded);
+                set_why(why, why_size, "face %u size %zu exceeds capture limit", i, size);
                 return false;
             }
-            bytes = loaded;
+            matched = find_written_face_blob(b, uniq, uniq_count, bytes, f->data, size, &ref, &h, &hashed);
         }
-        if (size == 0 || size > max_sz) {
+        if (matched) {
             free(loaded);
-            set_why(why, why_size, "face %u size %zu exceeds capture limit", i, size);
-            return false;
-        }
-        if (!buf_reserve(b, 24u + size)) {
+            if (!buf_reserve(b, 28u)) {
+                return fail_buf_state(b, "faces", why, why_size);
+            }
+            buf_face_header(b, f, 0u);
+            buf_u32(b, ref);
+            face_ref[i] = ref;
+            *dedup_used_out = true;
+        } else {
+            if (b->len > b->limit || b->limit - b->len < 24u || size > b->limit - b->len - 24u) {
+                free(loaded);
+                b->over_limit = true;
+                return fail_buf_state(b, "faces", why, why_size);
+            }
+            if (!buf_reserve(b, 24u + size)) {
+                free(loaded);
+                return fail_buf_state(b, "faces", why, why_size);
+            }
+            buf_face_header(b, f, (uint32_t)size);
+            size_t blob_off = b->len;
+            buf_bytes(b, bytes, size);
             free(loaded);
-            return fail_buf_state(b, "faces", why, why_size);
+            uniq[uniq_count++] = (written_face_blob){
+                .face_idx = i,
+                .buf_offset = blob_off,
+                .size = size,
+                .hash = h,
+                .hashed = hashed,
+                .src_data = f->data,
+            };
+            face_ref[i] = i;
         }
-        buf_i64(b, (int64_t)f->index);
-        buf_i32(b, f->weight);
-        buf_i32(b, f->family);
-        buf_i32(b, f->group);
-        buf_u32(b, (uint32_t)size);
-        buf_bytes(b, bytes, size);
-        free(loaded);
         if (!fail_buf_state(b, "faces", why, why_size)) {
             return false;
         }
@@ -1363,17 +1505,24 @@ int umber_capture_write(const char *path, const umber_capture *cap, char *why, s
     uint32_t mat_rec_bytes = has_v3 ? capture_v3_mat_record_bytes(cap) : 0u;
     uint32_t place_rec_bytes =
         ver >= UMBER_CAPTURE_VERSION_V4 ? V4_PLACEMENT_RECORD_BYTES : (has_v3 ? V3_PLACEMENT_RECORD_BYTES : 0u);
+    bool face_dedup = false;
     bool ok = fail_buf_state(&b, "header", why, why_size);
     if (ok && has_v3) {
         ok = write_v3_meta(&b, cap, mat_rec_bytes, place_rec_bytes, why, why_size);
     }
-    ok = ok && write_faces(&b, cap, why, why_size) && write_images_and_names(&b, cap, why, why_size);
+    ok = ok && write_faces(&b, cap, &face_dedup, why, why_size) && write_images_and_names(&b, cap, why, why_size);
     for (uint32_t f = 0; ok && f < cap->frame_count; f++) {
         ok = write_one_frame(&b, &cap->frames[f], f, ver, mat_rec_bytes, place_rec_bytes, why, why_size);
     }
     if (!ok) {
         free(b.data);
         return 0;
+    }
+    if (face_dedup) {
+        uint32_t flags = UMBER_CAPTURE_FLAG_FACE_DEDUP;
+        for (int i = 0; i < 4; i++) {
+            b.data[8 + i] = (uint8_t)((flags >> (8 * i)) & 0xffu);
+        }
     }
     uint64_t hash = fnv1a64(b.data + HEADER_BYTES, b.len - HEADER_BYTES);
     for (int i = 0; i < 8; i++) {
@@ -1561,7 +1710,8 @@ static bool verify_v3_meta_refs(const umber_capture *cap, const v3_meta *m, char
     return true;
 }
 
-static bool read_faces_section(byte_cur *c, capture_arena *a, uint32_t count, char *why, size_t why_size) {
+static bool read_faces_section(byte_cur *c, capture_arena *a, uint32_t count, bool allow_dedup, char *why,
+                               size_t why_size) {
     if (count == 0) {
         return true;
     }
@@ -1582,7 +1732,31 @@ static bool read_faces_section(byte_cur *c, capture_arena *a, uint32_t count, ch
         uint32_t sz = 0;
         if (!cur_i64(c, &idx) || !cur_i32(c, &weight) || !cur_i32(c, &family) || !cur_i32(c, &group) ||
             !cur_u32(c, &sz) || idx < 0 || (uint64_t)idx > (uint64_t)LONG_MAX || weight < 0 || family < 0 ||
-            family >= INT_MAX || sz == 0 || sz > MAX_FACE_BYTES || sz > c->len - c->pos) {
+            family >= INT_MAX) {
+            set_why(why, why_size, "corrupt face %u in capture", i);
+            return false;
+        }
+        if (sz == 0) {
+            if (!allow_dedup) {
+                set_why(why, why_size, "corrupt face %u in capture", i);
+                return false;
+            }
+            uint32_t ref = 0;
+            if (!cur_u32(c, &ref) || ref >= i || a->face_data[ref] == NULL) {
+                set_why(why, why_size, "corrupt face %u blob reference in capture", i);
+                return false;
+            }
+            a->faces[i] = (umber_face){
+                .data = a->faces[ref].data,
+                .size = a->faces[ref].size,
+                .index = (long)idx,
+                .weight = weight,
+                .family = family,
+                .group = group,
+            };
+            continue;
+        }
+        if (sz > MAX_FACE_BYTES || sz > c->len - c->pos) {
             set_why(why, why_size, "corrupt face %u in capture", i);
             return false;
         }
@@ -1999,9 +2173,9 @@ int umber_capture_read(const char *path, umber_capture *out, char *why, size_t w
                cur_u32(&cur, &frc) && cur_u32(&cur, &res) && cur_u64(&cur, &expected_hash);
     bool ver_ok = ver == UMBER_CAPTURE_VERSION || ver == UMBER_CAPTURE_VERSION_V2 || ver == UMBER_CAPTURE_VERSION_V3 ||
                   ver == UMBER_CAPTURE_VERSION_V4;
-    if (!hdr || memcmp(magic, UMBER_CAPTURE_MAGIC, 4) != 0 || !ver_ok || flags != 0 || res != 0 || w < 1 || h < 1 ||
-        w > MAX_SIDE || h > MAX_SIDE || fc > UMBER_MAX_FACES || ic > UMBER_MAX_IMAGES || nc > MAX_NAMES || frc < 1 ||
-        frc > MAX_FRAMES) {
+    if (!hdr || memcmp(magic, UMBER_CAPTURE_MAGIC, 4) != 0 || !ver_ok || (flags & ~VALID_CAPTURE_FLAGS) != 0 ||
+        res != 0 || w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || fc > UMBER_MAX_FACES || ic > UMBER_MAX_IMAGES ||
+        nc > MAX_NAMES || frc < 1 || frc > MAX_FRAMES) {
         free(raw);
         set_why(why, why_size, "%s: invalid .umbf header", path);
         return 0;
@@ -2018,10 +2192,11 @@ int umber_capture_read(const char *path, umber_capture *out, char *why, size_t w
         return 0;
     }
     bool has_v3 = ver >= UMBER_CAPTURE_VERSION_V3;
+    bool allow_dedup = (flags & UMBER_CAPTURE_FLAG_FACE_DEDUP) != 0;
     v3_meta meta = {0};
     bool ok = !has_v3 || read_v3_meta(&cur, ic, ver, &meta, why, why_size);
-    ok = ok && read_faces_section(&cur, a, fc, why, why_size) && read_images_section(&cur, a, ic, why, why_size) &&
-         read_names_section(&cur, a, nc, why, why_size) &&
+    ok = ok && read_faces_section(&cur, a, fc, allow_dedup, why, why_size) &&
+         read_images_section(&cur, a, ic, why, why_size) && read_names_section(&cur, a, nc, why, why_size) &&
          read_frames_section(&cur, a, frc, ver, meta.mat_record_bytes, meta.place_record_bytes, why, why_size);
     if (ok && cur.pos != cur.len) {
         set_why(why, why_size, "%s: unexpected trailing bytes (%zu left)", path, cur.len - cur.pos);

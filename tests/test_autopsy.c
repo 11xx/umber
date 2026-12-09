@@ -5812,6 +5812,278 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
     puts("test_v4_capture_screen_space_and_parity OK");
 }
 
+static void test_face_blob_deduplication(const char *font_path, const char *dir) {
+    char path[512], bad_path[512], why[512] = "";
+    snprintf(path, sizeof path, "%s/face_dedup.umbf", dir);
+    snprintf(bad_path, sizeof bad_path, "%s/face_dedup_bad.umbf", dir);
+
+    FILE *fp = fopen(font_path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long fsz_long = ftell(fp);
+    assert(fsz_long > 1000);
+    size_t font_size = (size_t)fsz_long;
+    rewind(fp);
+    uint8_t *font_bytes = malloc(font_size);
+    uint8_t *font_copy = malloc(font_size);
+    assert(font_bytes != NULL && font_copy != NULL && fread(font_bytes, 1, font_size, fp) == font_size &&
+           fclose(fp) == 0);
+    memcpy(font_copy, font_bytes, font_size);
+
+    /* 1. Six path-backed faces (2 groups x 3 families) share one embedded blob and replay cleanly. */
+    umber_face six_faces[6] = {
+        {.path = font_path, .index = 0, .weight = 400, .family = 0, .group = 0},
+        {.path = font_path, .index = 0, .weight = 500, .family = 1, .group = 0},
+        {.path = font_path, .index = 0, .weight = 700, .family = 2, .group = 0},
+        {.path = font_path, .index = 0, .weight = 400, .family = 0, .group = 1},
+        {.path = font_path, .index = 0, .weight = 500, .family = 1, .group = 1},
+        {.path = font_path, .index = 0, .weight = 700, .family = 2, .group = 1},
+    };
+    const char *s0 = "Group0 Fam0";
+    const char *s1 = "Group0 Fam1";
+    const char *s2 = "Group1 Fam2";
+    umber_command txt_cmds[3] = {
+        {.kind = UMBER_TEXT, .element = 1, .x = 8, .y = 8, .w = 180, .h = 24, .colour = UINT32_MAX,
+         .p = {14.0f, 400.0f, 0.0f}, .ref = 0, .length = (uint32_t)strlen(s0), .text = s0},
+        {.kind = UMBER_TEXT, .element = 2, .x = 8, .y = 36, .w = 180, .h = 24, .colour = UINT32_MAX,
+         .p = {14.0f, 500.0f, 0.0f}, .ref = 1, .length = (uint32_t)strlen(s1), .text = s1},
+        {.kind = UMBER_TEXT, .element = 3, .x = 8, .y = 64, .w = 180, .h = 24, .colour = UINT32_MAX,
+         .p = {14.0f, 700.0f, 0.0f}, .ref = 2, .length = (uint32_t)strlen(s2), .text = s2},
+    };
+    umber_frame txt_fr = {.commands = txt_cmds, .count = 3, .clear = RGBA(10, 14, 20, 255)};
+    umber_capture six_cap = {
+        .width = 220, .height = 100, .faces = six_faces, .face_count = 6, .frames = &txt_fr, .frame_count = 1,
+    };
+    assert(umber_capture_write(path, &six_cap, why, sizeof why) == 1);
+
+    fp = fopen(path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    long six_file_sz = ftell(fp);
+    rewind(fp);
+    uint8_t six_hdr[48];
+    assert(fread(six_hdr, 1, sizeof six_hdr, fp) == sizeof six_hdr && fclose(fp) == 0);
+    size_t text_pool_sz = strlen(s0) + strlen(s1) + strlen(s2);
+    size_t expect_six_sz = 48u + (24u + font_size) + 5u * 28u + 20u + 3u * 76u + text_pool_sz;
+    assert((size_t)six_file_sz == expect_six_sz);
+    assert((size_t)six_file_sz < font_size + 1024u && (size_t)six_file_sz * 5u < 6u * font_size);
+    assert(get_le32(six_hdr + 4) == UMBER_CAPTURE_VERSION);
+    assert(get_le32(six_hdr + 8) == UMBER_CAPTURE_FLAG_FACE_DEDUP);
+
+    umber_capture loaded = {0};
+    assert(umber_capture_read(path, &loaded, why, sizeof why) == 1);
+    assert(loaded.face_count == 6);
+    for (uint32_t i = 0; i < 6; i++) {
+        assert(loaded.faces[i].data != NULL && loaded.faces[i].data == loaded.faces[0].data);
+        assert(loaded.faces[i].size == font_size);
+        assert(memcmp(loaded.faces[i].data, font_bytes, font_size) == 0);
+        assert(loaded.faces[i].index == six_faces[i].index);
+        assert(loaded.faces[i].weight == six_faces[i].weight);
+        assert(loaded.faces[i].family == six_faces[i].family);
+        assert(loaded.faces[i].group == six_faces[i].group);
+    }
+
+    /* Replay loaded 6-face capture through umber_open, umber_draw, and umber_autopsy_run. */
+    mock_backend *mb = calloc(1, sizeof *mb);
+    assert(mb != NULL);
+    mb->base.ops = &MOCK_OPS;
+    mb->gpu_timed = true;
+    umber *g = umber_open(&mb->base, loaded.faces, (int)loaded.face_count, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb->base, loaded.width, loaded.height, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_record rec = {0};
+    assert(umber_draw(g, t, &loaded.frames[0], &rec) == 1 && umber_finish(g, &rec) == 1);
+    assert(rec.glyphs_drawn > 0);
+    umber_autopsy_options aopts = {
+        .rounds = 1, .warmup = 0, .warmup_disabled = true, .no_primitives = true, .no_elements = true};
+    umber_autopsy_report rep = {0};
+    assert(umber_autopsy_run(g, t, &loaded, &aopts, &rep, why, sizeof why) == 1);
+    assert(rep.full.glyphs_drawn > 0);
+    umber_autopsy_free(&rep);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&mb->base);
+    umber_capture_free(&loaded);
+    assert(loaded.owned == NULL && loaded.face_count == 0);
+
+    /* 2. Mixed data pointers, distinct memory copies, path-backed duplicates, second distinct blob, and indices. */
+    uint8_t alt_blob[256];
+    uint8_t alt_blob2[256];
+    for (size_t i = 0; i < sizeof alt_blob; i++) {
+        alt_blob[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+        alt_blob2[i] = (uint8_t)((i * 53u + 7u) & 0xffu);
+    }
+    umber_frame empty_fr = {.clear = 0};
+    umber_face mixed_faces[7] = {
+        {.data = font_bytes, .size = font_size, .index = 0, .weight = 400, .family = 0, .group = 0},
+        {.data = font_bytes, .size = font_size, .index = 1, .weight = 500, .family = 1, .group = 0},
+        {.data = font_copy, .size = font_size, .index = 2, .weight = 700, .family = 2, .group = 0},
+        {.path = font_path, .index = 3, .weight = 400, .family = 0, .group = 1},
+        {.data = alt_blob, .size = sizeof alt_blob, .index = 0, .weight = 400, .family = 3, .group = 1},
+        {.data = alt_blob, .size = sizeof alt_blob, .index = 4, .weight = 600, .family = 4, .group = 1},
+        {.path = font_path, .index = 5, .weight = 700, .family = 5, .group = 1},
+    };
+    umber_capture mixed_cap = {
+        .width = 64, .height = 64, .faces = mixed_faces, .face_count = 7, .frames = &empty_fr, .frame_count = 1,
+    };
+    assert(umber_capture_write(path, &mixed_cap, why, sizeof why) == 1);
+    fp = fopen(path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    assert((size_t)ftell(fp) == 48u + (24u + font_size) + (24u + sizeof alt_blob) + 5u * 28u + 20u);
+    fclose(fp);
+    assert(umber_capture_read(path, &loaded, why, sizeof why) == 1);
+    assert(loaded.face_count == 7);
+    for (uint32_t i = 0; i < 7; i++) {
+        assert(loaded.faces[i].index == mixed_faces[i].index);
+        assert(loaded.faces[i].weight == mixed_faces[i].weight);
+        assert(loaded.faces[i].family == mixed_faces[i].family);
+        assert(loaded.faces[i].group == mixed_faces[i].group);
+        if (i == 4 || i == 5) {
+            assert(loaded.faces[i].data == loaded.faces[4].data);
+            assert(loaded.faces[i].data != loaded.faces[0].data);
+            assert(loaded.faces[i].size == sizeof alt_blob);
+            assert(memcmp(loaded.faces[i].data, alt_blob, sizeof alt_blob) == 0);
+        } else {
+            assert(loaded.faces[i].data == loaded.faces[0].data);
+            assert(loaded.faces[i].size == font_size);
+            assert(memcmp(loaded.faces[i].data, font_bytes, font_size) == 0);
+        }
+    }
+    umber_capture_free(&loaded);
+
+    /* 3. Distinct-only faces keep flags == 0 and legacy inline wire layout. */
+    umber_face uniq_faces[2] = {
+        {.data = alt_blob, .size = sizeof alt_blob, .index = 0, .weight = 400, .family = 0, .group = 0},
+        {.data = alt_blob2, .size = sizeof alt_blob2, .index = 1, .weight = 700, .family = 1, .group = 1},
+    };
+    umber_capture uniq_cap = {
+        .width = 64, .height = 64, .faces = uniq_faces, .face_count = 2, .frames = &empty_fr, .frame_count = 1,
+    };
+    assert(umber_capture_write(path, &uniq_cap, why, sizeof why) == 1);
+    fp = fopen(path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    size_t uniq_sz = (size_t)ftell(fp);
+    assert(uniq_sz == 48u + (24u + sizeof alt_blob) + (24u + sizeof alt_blob2) + 20u);
+    rewind(fp);
+    uint8_t *uniq_raw = malloc(uniq_sz);
+    assert(uniq_raw != NULL && fread(uniq_raw, 1, uniq_sz, fp) == uniq_sz && fclose(fp) == 0);
+    assert(get_le32(uniq_raw + 8) == 0u);
+    assert(umber_capture_read(path, &loaded, why, sizeof why) == 1);
+    assert(loaded.face_count == 2 && loaded.faces[0].data != loaded.faces[1].data);
+    assert(memcmp(loaded.faces[0].data, alt_blob, sizeof alt_blob) == 0);
+    assert(memcmp(loaded.faces[1].data, alt_blob2, sizeof alt_blob2) == 0);
+    umber_capture_free(&loaded);
+
+    /* 4. Legacy flags == 0 file with duplicate inline blobs remains readable. */
+    memcpy(uniq_raw + 48u + 24u + sizeof alt_blob + 24u, alt_blob, sizeof alt_blob);
+    write_rehashed_umbf(bad_path, uniq_raw, uniq_sz);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 1);
+    assert(loaded.face_count == 2 && loaded.faces[0].data != loaded.faces[1].data);
+    assert(memcmp(loaded.faces[0].data, alt_blob, sizeof alt_blob) == 0);
+    assert(memcmp(loaded.faces[1].data, alt_blob, sizeof alt_blob) == 0);
+    umber_capture_free(&loaded);
+    free(uniq_raw);
+
+    /* 5. Preflight limit estimation: 100 faces sharing one 6 MiB buffer (600 MiB raw > 512 MiB limit) succeeds. */
+    size_t big_sz = 6u << 20;
+    uint8_t *big_blob = malloc(big_sz);
+    assert(big_blob != NULL);
+    memset(big_blob, 0x5a, big_sz);
+    umber_face many_faces[100];
+    for (uint32_t i = 0; i < 100; i++) {
+        many_faces[i] = (umber_face){
+            .data = big_blob, .size = big_sz, .index = (long)(i % 4u), .weight = 400, .family = (int)i,
+            .group = (int)(i / 10u),
+        };
+    }
+    umber_capture many_cap = {
+        .width = 64, .height = 64, .faces = many_faces, .face_count = 100, .frames = &empty_fr, .frame_count = 1,
+    };
+    assert(umber_capture_write(path, &many_cap, why, sizeof why) == 1);
+    fp = fopen(path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    assert((size_t)ftell(fp) == 48u + (24u + big_sz) + 99u * 28u + 20u);
+    fclose(fp);
+    assert(umber_capture_read(path, &loaded, why, sizeof why) == 1);
+    assert(loaded.face_count == 100);
+    for (uint32_t i = 0; i < 100; i++) {
+        assert(loaded.faces[i].data == loaded.faces[0].data && loaded.faces[i].size == big_sz);
+        assert(loaded.faces[i].family == (int)i && loaded.faces[i].group == (int)(i / 10u));
+    }
+    umber_capture_free(&loaded);
+    free(big_blob);
+
+    /* 6. Checksum-valid negative wire mutations on flags and face blob back-references. */
+    static const uint8_t SMALL_BLOB[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    umber_face neg_faces[3] = {
+        {.data = SMALL_BLOB, .size = sizeof SMALL_BLOB, .index = 0, .weight = 400, .family = 0, .group = 0},
+        {.data = SMALL_BLOB, .size = sizeof SMALL_BLOB, .index = 1, .weight = 500, .family = 1, .group = 0},
+        {.data = SMALL_BLOB, .size = sizeof SMALL_BLOB, .index = 2, .weight = 700, .family = 2, .group = 1},
+    };
+    umber_capture neg_cap = {
+        .width = 64, .height = 64, .faces = neg_faces, .face_count = 3, .frames = &empty_fr, .frame_count = 1,
+    };
+    assert(umber_capture_write(bad_path, &neg_cap, why, sizeof why) == 1);
+    fp = fopen(bad_path, "rb");
+    assert(fp != NULL && fseek(fp, 0, SEEK_END) == 0);
+    /* 48 hdr + (24+16) face0 + 28 face1 + 28 face2 + 20 frame = 164 bytes. */
+    assert(ftell(fp) == 164);
+    rewind(fp);
+    uint8_t nbuf[164], nmut[164];
+    assert(fread(nbuf, 1, sizeof nbuf, fp) == sizeof nbuf && fclose(fp) == 0);
+
+    /* 6a. Unknown header flag bit rejected. */
+    memcpy(nmut, nbuf, sizeof nbuf);
+    put_le32(nmut + 8, UMBER_CAPTURE_FLAG_FACE_DEDUP | 2u);
+    write_rehashed_umbf(bad_path, nmut, sizeof nbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "header") != NULL);
+
+    /* 6b. Cleared FACE_DEDUP flag rejects data_size == 0 back-reference. */
+    memcpy(nmut, nbuf, sizeof nbuf);
+    put_le32(nmut + 8, 0u);
+    write_rehashed_umbf(bad_path, nmut, sizeof nbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "face 1") != NULL);
+
+    /* 6c. Self-reference (face 1 -> 1) rejected. */
+    memcpy(nmut, nbuf, sizeof nbuf);
+    put_le32(nmut + 112, 1u);
+    write_rehashed_umbf(bad_path, nmut, sizeof nbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "blob reference") != NULL);
+
+    /* 6d. Forward reference (face 1 -> 2) rejected. */
+    memcpy(nmut, nbuf, sizeof nbuf);
+    put_le32(nmut + 112, 2u);
+    write_rehashed_umbf(bad_path, nmut, sizeof nbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "blob reference") != NULL);
+
+    /* 6e. Out-of-range reference (face 1 -> 999) rejected. */
+    memcpy(nmut, nbuf, sizeof nbuf);
+    put_le32(nmut + 112, 999u);
+    write_rehashed_umbf(bad_path, nmut, sizeof nbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "blob reference") != NULL);
+
+    /* 6f. Chained back-reference (face 2 -> face 1, where face 1 is itself a back-ref) rejected. */
+    memcpy(nmut, nbuf, sizeof nbuf);
+    put_le32(nmut + 140, 1u);
+    write_rehashed_umbf(bad_path, nmut, sizeof nbuf);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "blob reference") != NULL);
+
+    /* 6g. Truncated back-reference (EOF immediately after face 1 data_size == 0) rejected. */
+    memcpy(nmut, nbuf, sizeof nbuf);
+    put_le32(nmut + 20, 2u); /* face_count = 2 */
+    write_rehashed_umbf(bad_path, nmut, 112u);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "blob reference") != NULL);
+
+    /* 6h. Face 0 back-reference (ref == 0, no earlier inline blob) rejected. */
+    uint8_t f0bad[48 + 28 + 20] = {0};
+    memcpy(f0bad, nbuf, 48);
+    put_le32(f0bad + 20, 1u); /* face_count = 1 */
+    write_rehashed_umbf(bad_path, f0bad, sizeof f0bad);
+    assert(umber_capture_read(bad_path, &loaded, why, sizeof why) == 0 && strstr(why, "blob reference") != NULL);
+
+    free(font_bytes);
+    free(font_copy);
+    printf("test_face_blob_deduplication OK (6x %zu B -> %ld B)\n", font_size, six_file_sz);
+}
+
 int main(int argc, char **argv) {
 #ifdef UMBER_TEST_WRAP_CALLOC
     if (argc == 2 && strcmp(argv[1], "--test-overflow-oom") == 0) {
@@ -5848,6 +6120,7 @@ int main(int argc, char **argv) {
     test_optimizer_ablation_and_pixel_parity(argv[1]);
     test_p2b_compact_capture_replay_parity(argv[1], argv[2]);
     test_v4_capture_screen_space_and_parity(argv[1], argv[2]);
+    test_face_blob_deduplication(argv[1], argv[2]);
     puts("test_autopsy OK");
     return 0;
 }
