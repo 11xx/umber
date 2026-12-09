@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 C_SOURCES = [
     "src/umber_base.c",
+    "src/umber_uax29.c",
     "src/core.c",
     "src/text.c",
     "src/vulkan.c",

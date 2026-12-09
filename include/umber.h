@@ -513,6 +513,14 @@ uint32_t umber_text_selection_rects(umber *g, const char *text, uint32_t length,
                                     uint32_t family, uint32_t start_byte, uint32_t end_byte,
                                     umber_text_sel_rect *out_rects, uint32_t capacity);
 
+/* UAX #29 extended grapheme cluster and editor word boundary helpers (UTF-8 byte offsets). */
+size_t umber_grapheme_next(const char *utf8, size_t len, size_t byte_offset);
+size_t umber_grapheme_prev(const char *utf8, size_t len, size_t byte_offset);
+size_t umber_grapheme_snap(const char *utf8, size_t len, size_t byte_offset);
+size_t umber_word_next(const char *utf8, size_t len, size_t byte_offset);
+size_t umber_word_prev(const char *utf8, size_t len, size_t byte_offset);
+void umber_word_bounds(const char *utf8, size_t len, size_t byte_offset, size_t *out_start, size_t *out_end);
+
 /* Overlay view passed to umber_overlay_draw; valid only during the callback. */
 typedef struct umber_overlay_view {
     const umber_frame *frame;

@@ -19,7 +19,7 @@ endif
 
 override CFLAGS += $(STRICT) -Iinclude -Isrc $(shell pkg-config --cflags vulkan $(PKGS))
 
-SOURCES = src/umber_base.c src/core.c src/text.c src/vulkan.c
+SOURCES = src/umber_base.c src/umber_uax29.c src/core.c src/text.c src/vulkan.c
 OBJECTS = $(SOURCES:src/%.c=$(OUT)/%.o)
 INSPECTOR_OBJ = $(OUT)/inspector.o
 AUTOPSY_OBJ = $(OUT)/autopsy.o
@@ -151,7 +151,8 @@ check-install:
 	  '  umber_snap_clip(10.5f, 0.5f, 75.0f, 10.0f, 1.0f, 1.0f, clip);' \
 	  '  umber_logical_to_pixel(10.0f, 20.0f, 1.5f, 2.0f, &px, &py);' \
 	  '  if (umber_snap_edge(85.5f, 1.0f) != 85.0f || r.x != 10.0f || clip[2] != 75 || px != 15.0f || py != 40.0f ||' \
-	  '      !umber_rect_contains_pixel(r, 10.0f, 0.0f) || umber_rect_contains_pixel(r, 85.0f, 0.0f)) return 7;' \
+	  '      !umber_rect_contains_pixel(r, 10.0f, 0.0f) || umber_rect_contains_pixel(r, 85.0f, 0.0f) ||' \
+	  '      umber_grapheme_next("ab", 2, 0) != 1 || umber_word_next("ab cd", 5, 0) != 2) return 7;' \
 	  '  umber_ref_material mat = umber_ref_default_material();' \
 	  '  if (mat.ior < 1.0f) return 6;' \
 	  '  umber *g = umber_open(NULL, NULL, 0, why, sizeof why);' \

@@ -991,6 +991,326 @@ static void test_umber_base_utf8(void) {
     assert(umber_base_utf8_decode(broken_lead + 1, sizeof broken_lead - 1u, &cp) == 1u && cp == '(');
 }
 
+static void check_uax29_grapheme_breaks(const char *utf8, size_t len, const size_t *breaks, size_t break_count) {
+    assert(break_count >= 1u && breaks[0] == 0u && breaks[break_count - 1u] == len);
+    char *buf = len > 0u ? malloc(len) : NULL;
+    assert(len == 0u || buf != NULL);
+    if (len > 0u) {
+        memcpy(buf, utf8, len);
+    }
+    const char *s = len > 0u ? buf : "";
+
+    size_t pos = 0u;
+    for (size_t i = 1u; i < break_count; i++) {
+        size_t nxt = umber_grapheme_next(s, len, pos);
+        assert(nxt == breaks[i]);
+        pos = nxt;
+    }
+    assert(umber_grapheme_next(s, len, len) == len);
+    assert(umber_grapheme_next(s, len, len + 5u) == len);
+
+    pos = len;
+    for (size_t i = break_count - 1u; i > 0u; i--) {
+        size_t prv = umber_grapheme_prev(s, len, pos);
+        assert(prv == breaks[i - 1u]);
+        pos = prv;
+    }
+    assert(umber_grapheme_prev(s, len, 0u) == 0u);
+    if (break_count > 1u) {
+        assert(umber_grapheme_prev(s, len, len + 7u) == breaks[break_count - 2u]);
+    }
+
+    for (size_t i = 0u; i + 1u < break_count; i++) {
+        size_t cs = breaks[i];
+        size_t ce = breaks[i + 1u];
+        for (size_t b = cs; b < ce; b++) {
+            assert(umber_grapheme_snap(s, len, b) == cs);
+            assert(umber_grapheme_snap(s, len, umber_grapheme_snap(s, len, b)) == cs);
+            assert(umber_grapheme_next(s, len, b) == ce);
+            if (b > cs) {
+                assert(umber_grapheme_prev(s, len, b) == cs);
+            } else if (i > 0u) {
+                assert(umber_grapheme_prev(s, len, b) == breaks[i - 1u]);
+            } else {
+                assert(umber_grapheme_prev(s, len, b) == 0u);
+            }
+            size_t ws = SIZE_MAX, we = SIZE_MAX;
+            umber_word_bounds(s, len, b, &ws, &we);
+            assert(ws <= cs && ce <= we && we <= len);
+            assert(umber_grapheme_snap(s, len, ws) == ws);
+            assert(umber_grapheme_snap(s, len, we) == we);
+            size_t wn = umber_word_next(s, len, b);
+            assert(wn > b && wn <= len && umber_grapheme_snap(s, len, wn) == wn);
+            size_t wp = umber_word_prev(s, len, b);
+            assert(b == 0u ? wp == 0u : (wp < b && umber_grapheme_snap(s, len, wp) == wp));
+        }
+    }
+    assert(umber_grapheme_snap(s, len, len) == len);
+    assert(umber_grapheme_snap(s, len, len + 3u) == len);
+    free(buf);
+}
+
+static void check_uax29_word_runs(const char *utf8, size_t len, const size_t *starts, const size_t *ends,
+                                  const bool *is_space, size_t run_count) {
+    char *buf = malloc(len);
+    assert(buf != NULL);
+    memcpy(buf, utf8, len);
+
+    for (size_t i = 0u; i < run_count; i++) {
+        size_t rs = starts[i];
+        size_t re = ends[i];
+        size_t exp_next = (is_space[i] && i + 1u < run_count) ? ends[i + 1u] : re;
+        for (size_t b = rs; b < re; b++) {
+            size_t s = SIZE_MAX, e = SIZE_MAX;
+            umber_word_bounds(buf, len, b, &s, &e);
+            assert(s == rs && e == re);
+            assert(umber_word_next(buf, len, b) == exp_next);
+
+            size_t snapped = umber_grapheme_snap(buf, len, b);
+            size_t exp_prev = 0u;
+            if (b == 0u) {
+                exp_prev = 0u;
+            } else if (snapped > rs || b > snapped) {
+                if (is_space[i] && i > 0u) {
+                    exp_prev = starts[i - 1u];
+                } else {
+                    exp_prev = rs;
+                }
+            } else {
+                assert(i > 0u);
+                if (is_space[i - 1u] && i >= 2u) {
+                    exp_prev = starts[i - 2u];
+                } else {
+                    exp_prev = starts[i - 1u];
+                }
+            }
+            assert(umber_word_prev(buf, len, b) == exp_prev);
+        }
+    }
+
+    size_t s = 99u, e = 99u;
+    umber_word_bounds(buf, len, len, &s, &e);
+    assert(s == len && e == len);
+    umber_word_bounds(buf, len, len + 9u, &s, &e);
+    assert(s == len && e == len);
+    assert(umber_word_next(buf, len, len) == len);
+    assert(umber_word_next(buf, len, len + 4u) == len);
+    size_t exp_end_prev =
+        (run_count >= 2u && is_space[run_count - 1u]) ? starts[run_count - 2u] : starts[run_count - 1u];
+    assert(umber_word_prev(buf, len, len) == exp_end_prev);
+    assert(umber_word_prev(buf, len, len + 4u) == exp_end_prev);
+    free(buf);
+}
+
+static void test_uax29_grapheme_and_word_boundaries(void) {
+    /* NULL, empty, and optional out-pointer edge cases. */
+    assert(umber_grapheme_next(NULL, 0u, 0u) == 0u);
+    assert(umber_grapheme_next(NULL, 8u, 2u) == 8u);
+    assert(umber_grapheme_prev(NULL, 8u, 2u) == 0u);
+    assert(umber_grapheme_snap(NULL, 8u, 2u) == 0u);
+    assert(umber_word_next(NULL, 0u, 0u) == 0u);
+    assert(umber_word_next(NULL, 8u, 2u) == 8u);
+    assert(umber_word_prev(NULL, 8u, 2u) == 0u);
+    assert(umber_grapheme_next("", 0u, 0u) == 0u);
+    assert(umber_grapheme_prev("", 0u, 0u) == 0u);
+    assert(umber_grapheme_snap("", 0u, 0u) == 0u);
+    assert(umber_word_next("", 0u, 0u) == 0u);
+    assert(umber_word_prev("", 0u, 0u) == 0u);
+
+    size_t ws = 99u, we = 99u;
+    umber_word_bounds(NULL, 0u, 0u, &ws, &we);
+    assert(ws == 0u && we == 0u);
+    umber_word_bounds(NULL, 5u, 1u, &ws, &we);
+    assert(ws == 0u && we == 0u);
+    umber_word_bounds("hi", 2u, 2u, &ws, &we);
+    assert(ws == 2u && we == 2u);
+    umber_word_bounds("hi", 2u, 0u, NULL, &we);
+    assert(we == 2u);
+    umber_word_bounds("hi", 2u, 0u, &ws, NULL);
+    assert(ws == 0u);
+
+    /* ASCII and CRLF / control breaks. */
+    const char ascii[] = "abc";
+    const size_t b_ascii[] = {0u, 1u, 2u, 3u};
+    check_uax29_grapheme_breaks(ascii, 3u, b_ascii, 4u);
+
+    const char crlf[] = "a\r\nb\n\r\r\xCC\x81";
+    const size_t b_crlf[] = {0u, 1u, 3u, 4u, 5u, 6u, 7u, 9u};
+    check_uax29_grapheme_breaks(crlf, sizeof crlf - 1u, b_crlf, sizeof b_crlf / sizeof *b_crlf);
+
+    /* Latin combining accents (single and stacked marks). */
+    const char accents[] = "cafe\xCC\x81"
+                           "a\xCC\x81\xCC\x82";
+    const size_t b_accents[] = {0u, 1u, 2u, 3u, 6u, 11u};
+    check_uax29_grapheme_breaks(accents, sizeof accents - 1u, b_accents, sizeof b_accents / sizeof *b_accents);
+
+    /* ZWJ family emoji, rainbow flag, skin-tone astronaut, heart on fire, and non-ExtPict ZWJ break. */
+    const char zwj[] = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F"
+                       "\x91\xA6"
+                       "\xF0\x9F\x8F\xB3\xEF\xB8\x8F\xE2\x80\x8D\xF0\x9F\x8C\x88"
+                       "\xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xF0\x9F\x9A\x80"
+                       "\xE2\x9D\xA4\xEF\xB8\x8F\xE2\x80\x8D\xF0\x9F\x94\xA5";
+    const size_t b_zwj[] = {0u, 25u, 39u, 54u, 67u};
+    check_uax29_grapheme_breaks(zwj, sizeof zwj - 1u, b_zwj, sizeof b_zwj / sizeof *b_zwj);
+
+    const char non_pic_zwj[] = "a\xE2\x80\x8D\xF0\x9F\x98\x80";
+    const size_t b_non_pic[] = {0u, 4u, 8u};
+    check_uax29_grapheme_breaks(non_pic_zwj, sizeof non_pic_zwj - 1u, b_non_pic, sizeof b_non_pic / sizeof *b_non_pic);
+
+    /* Regional flag pairs (BR + US + trailing lone RI). */
+    const char flags[] = "\xF0\x9F\x87\xA7\xF0\x9F\x87\xB7\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8\xF0\x9F\x87\xA7";
+    const size_t b_flags[] = {0u, 8u, 16u, 20u};
+    check_uax29_grapheme_breaks(flags, sizeof flags - 1u, b_flags, sizeof b_flags / sizeof *b_flags);
+
+    /* Hangul Jamo L+V+T, LV+T, and precomposed syllables. */
+    const char hangul[] = "\xE1\x84\x80\xE1\x85\xA1\xE1\x86\xA8"
+                          "\xEA\xB0\x80\xE1\x86\xA8"
+                          "\xED\x95\x9C\xEA\xB8\x80";
+    const size_t b_hangul[] = {0u, 9u, 15u, 18u, 21u};
+    check_uax29_grapheme_breaks(hangul, sizeof hangul - 1u, b_hangul, sizeof b_hangul / sizeof *b_hangul);
+
+    /* Thai combining marks: ก็ (1), ผู้ (1), ไทย (3), กรุงเทพฯ (7), คำ (1 via U+0E33 SpacingMark). */
+    const char thai_ko[] = "\xE0\xB8\x81\xE0\xB9\x87";
+    const size_t b_thai_ko[] = {0u, 6u};
+    check_uax29_grapheme_breaks(thai_ko, sizeof thai_ko - 1u, b_thai_ko, 2u);
+
+    const char thai_phu[] = "\xE0\xB8\x9C\xE0\xB8\xB9\xE0\xB9\x89";
+    const size_t b_thai_phu[] = {0u, 9u};
+    check_uax29_grapheme_breaks(thai_phu, sizeof thai_phu - 1u, b_thai_phu, 2u);
+
+    const char thai_word[] = "\xE0\xB9\x84\xE0\xB8\x97\xE0\xB8\xA2";
+    const size_t b_thai_word[] = {0u, 3u, 6u, 9u};
+    check_uax29_grapheme_breaks(thai_word, sizeof thai_word - 1u, b_thai_word, 4u);
+
+    const char thai_bkk[] = "\xE0\xB8\x81\xE0\xB8\xA3\xE0\xB8\xB8\xE0\xB8\x87\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\x9E"
+                            "\xE0\xB8\xAF";
+    const size_t b_thai_bkk[] = {0u, 3u, 9u, 12u, 15u, 18u, 21u, 24u};
+    check_uax29_grapheme_breaks(thai_bkk, sizeof thai_bkk - 1u, b_thai_bkk, sizeof b_thai_bkk / sizeof *b_thai_bkk);
+
+    const char thai_kham[] = "\xE0\xB8\x84\xE0\xB8\xB3";
+    const size_t b_thai_kham[] = {0u, 6u};
+    check_uax29_grapheme_breaks(thai_kham, sizeof thai_kham - 1u, b_thai_kham, 2u);
+
+    /* Devanagari GB9c conjunct (नमस्ते = न + म + स्ते) and SpacingMark (का). */
+    const char devanagari[] = "\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87"
+                              "\xE0\xA4\x95\xE0\xA4\xBE";
+    const size_t b_dev[] = {0u, 3u, 6u, 18u, 24u};
+    check_uax29_grapheme_breaks(devanagari, sizeof devanagari - 1u, b_dev, sizeof b_dev / sizeof *b_dev);
+
+    /* Arabic harakat + Prepend (U+0600 + Arabic digit 1). */
+    const char arabic[] = "\xD9\x85\xD9\x8E\xD8\xB1\xD9\x92\xD8\x80\xD9\xA1";
+    const size_t b_arabic[] = {0u, 4u, 8u, 12u};
+    check_uax29_grapheme_breaks(arabic, sizeof arabic - 1u, b_arabic, sizeof b_arabic / sizeof *b_arabic);
+
+    /* Japanese/CJK graphemes including NFD voiced kana mark (か + U+3099). */
+    const char jp[] = "\xE6\x9D\xB1\xE4\xBA\xAC\xE3\x80\x81\xE3\x81\x8B\xE3\x82\x99\xE3\x82\xAB\xE3\x82\xBF";
+    const size_t b_jp[] = {0u, 3u, 6u, 9u, 15u, 18u, 21u};
+    check_uax29_grapheme_breaks(jp, sizeof jp - 1u, b_jp, sizeof b_jp / sizeof *b_jp);
+    const size_t jp_ws[] = {0u, 6u, 9u, 15u};
+    const size_t jp_we[] = {6u, 9u, 15u, 21u};
+    const bool jp_sp[] = {false, false, false, false};
+    check_uax29_word_runs(jp, sizeof jp - 1u, jp_ws, jp_we, jp_sp, 4u);
+
+    /* Valid 3-byte U+FFFD alongside invalid/overlong/surrogate/truncated UTF-8 bytes. */
+    const char bad[] = "A\xEF\xBF\xBD\x80\xFF\xC0\xAF\xED\xA0\x80\xF0\x9F\x80"
+                       "B\xCC\x81";
+    const size_t b_bad[] = {0u, 1u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 17u};
+    check_uax29_grapheme_breaks(bad, sizeof bad - 1u, b_bad, sizeof b_bad / sizeof *b_bad);
+
+    /* Prose word boundaries: contractions (ASCII ' and U+2019), decimals, ellipsis, identifiers, leading/trailing spaces. */
+    const char prose[] = "  don't can\xE2\x80\x99t 3.14 foo...bar foo_bar  ";
+    const size_t p_starts[] = {0u, 2u, 7u, 8u, 15u, 16u, 20u, 21u, 24u, 27u, 30u, 31u, 38u};
+    const size_t p_ends[] = {2u, 7u, 8u, 15u, 16u, 20u, 21u, 24u, 27u, 30u, 31u, 38u, 40u};
+    const bool p_space[] = {true, false, true, false, true, false, true, false, false, false, true, false, true};
+    assert(sizeof prose - 1u == 40u);
+    check_uax29_word_runs(prose, sizeof prose - 1u, p_starts, p_ends, p_space, sizeof p_starts / sizeof *p_starts);
+
+    /* Edge apostrophes/dots do not join across spaces or string ends. */
+    const char edge_punct[] = "'a b' .5 5.";
+    const size_t ep_starts[] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u};
+    const size_t ep_ends[] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u};
+    const bool ep_space[] = {false, false, true, false, false, true, false, false, true, false, false};
+    check_uax29_word_runs(edge_punct, sizeof edge_punct - 1u, ep_starts, ep_ends, ep_space,
+                          sizeof ep_starts / sizeof *ep_starts);
+
+    /* Multilingual word runs: accented Latin, Thai, CJK + punctuation, Cyrillic, Arabic, emoji flags + ZWJ family. */
+    const char multi[] = "cafe\xCC\x81 "
+                         "\xE0\xB8\x81\xE0\xB8\xA3\xE0\xB8\xB8\xE0\xB8\x87\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\x9E\xE0\xB8"
+                         "\xAF "
+                         "\xE6\x9D\xB1\xE4\xBA\xAC\xE3\x80\x81\xE5\xA4\xA7\xE9\x98\xAA "
+                         "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 "
+                         "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 "
+                         "\xF0\x9F\x87\xA7\xF0\x9F\x87\xB7\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8"
+                         "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F"
+                         "\x91\xA6";
+    const size_t m_starts[] = {0u, 6u, 7u, 31u, 32u, 38u, 41u, 47u, 48u, 60u, 61u, 71u, 72u, 80u, 88u};
+    const size_t m_ends[] = {6u, 7u, 31u, 32u, 38u, 41u, 47u, 48u, 60u, 61u, 71u, 72u, 80u, 88u, 113u};
+    const bool m_space[] = {false, true,  false, true,  false, false, false, true,
+                            false, true,  false, true,  false, false, false};
+    assert(sizeof multi - 1u == 113u);
+    check_uax29_word_runs(multi, sizeof multi - 1u, m_starts, m_ends, m_space, sizeof m_starts / sizeof *m_starts);
+
+    /* Long string > 100 KB (O(1) stack, no arbitrary cap) + 5,001-byte single grapheme cluster. */
+    const char unit[] = "e\xCC\x81 \xE0\xB8\x81\xE0\xB9\x87 ";
+    size_t unit_len = sizeof unit - 1u;
+    size_t reps = 11000u;
+    size_t total = reps * unit_len;
+    assert(total > 100000u);
+    char *big = malloc(total);
+    assert(big != NULL);
+    for (size_t i = 0u; i < reps; i++) {
+        memcpy(big + i * unit_len, unit, unit_len);
+    }
+    size_t pos = 0u, gcount = 0u;
+    while (pos < total) {
+        size_t nxt = umber_grapheme_next(big, total, pos);
+        assert(nxt > pos && nxt <= total);
+        pos = nxt;
+        gcount++;
+    }
+    assert(gcount == reps * 4u);
+    size_t gback = 0u;
+    while (pos > 0u) {
+        size_t prv = umber_grapheme_prev(big, total, pos);
+        assert(prv < pos);
+        pos = prv;
+        gback++;
+    }
+    assert(gback == gcount);
+    size_t wfwd = 0u;
+    while (pos < total) {
+        size_t nxt = umber_word_next(big, total, pos);
+        assert(nxt > pos && nxt <= total);
+        pos = nxt;
+        wfwd++;
+    }
+    assert(wfwd == reps * 2u + 1u);
+    size_t wbwd = 0u;
+    while (pos > 0u) {
+        size_t prv = umber_word_prev(big, total, pos);
+        assert(prv < pos);
+        pos = prv;
+        wbwd++;
+    }
+    assert(wbwd == reps * 2u);
+    free(big);
+
+    size_t huge_cluster_len = 1u + 2500u * 2u;
+    char *huge_cluster = malloc(huge_cluster_len);
+    assert(huge_cluster != NULL);
+    huge_cluster[0] = 'a';
+    for (size_t i = 0u; i < 2500u; i++) {
+        huge_cluster[1u + i * 2u] = (char)0xCC;
+        huge_cluster[2u + i * 2u] = (char)0x81;
+    }
+    assert(umber_grapheme_next(huge_cluster, huge_cluster_len, 0u) == huge_cluster_len);
+    assert(umber_grapheme_snap(huge_cluster, huge_cluster_len, 2500u) == 0u);
+    assert(umber_grapheme_prev(huge_cluster, huge_cluster_len, huge_cluster_len) == 0u);
+    umber_word_bounds(huge_cluster, huge_cluster_len, 2500u, &ws, &we);
+    assert(ws == 0u && we == huge_cluster_len);
+    free(huge_cluster);
+}
+
 static void test_malformed_utf8_text(const char *regular, const char *fallback) {
     mock_backend mb = {.base = {.ops = &MOCK_OPS}};
     char why[256] = "";
@@ -2489,6 +2809,7 @@ int main(int argc, char **argv) {
     }
     test_umber_base_arithmetic();
     test_umber_base_utf8();
+    test_uax29_grapheme_and_word_boundaries();
     test_face_limit_and_measure(argv[1], argv[2], argv[3]);
     test_ellipsize(argv[1], argv[3]);
     test_malformed_utf8_text(argv[1], argv[3]);

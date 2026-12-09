@@ -602,7 +602,16 @@ def check_symbol_hygiene() -> None:
                 bad.append(f"{kind} {name}")
     if bad:
         raise SystemExit(f"{archive}: unprefixed exported symbols: {', '.join(bad)}")
-    for required in ("umber_base_utf8_decode", "umber_base_utf8_valid"):
+    for required in (
+        "umber_base_utf8_decode",
+        "umber_base_utf8_valid",
+        "umber_grapheme_next",
+        "umber_grapheme_prev",
+        "umber_grapheme_snap",
+        "umber_word_next",
+        "umber_word_prev",
+        "umber_word_bounds",
+    ):
         if exported.get(required) != "T":
             raise SystemExit(f"{archive}: expected defined text symbol {required}, got {exported.get(required)!r}")
     for header in sorted((ROOT / "include").glob("*.h")):
