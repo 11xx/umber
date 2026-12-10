@@ -638,6 +638,10 @@ static void copy_item_desc(st_item_storage *dst, const umber_studio_item_desc *s
     dst->compound_colour = src->compound_colour;
     dst->has_resolved_colour = src->has_resolved_colour != 0;
     dst->resolved_colour = src->resolved_colour;
+    dst->has_resolved_light = src->has_resolved_light != 0;
+    dst->resolved_light = src->resolved_light;
+    dst->has_resolved_dark = src->has_resolved_dark != 0;
+    dst->resolved_dark = src->resolved_dark;
 }
 
 int umber_studio_set_items(umber_studio_ctx *st, const umber_studio_item_desc *items, int count) {

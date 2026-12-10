@@ -6,6 +6,7 @@
 #include "studio.h"
 #include "studio_isolate.h"
 #include "studio_pins.h"
+#include "studio_questions.h"
 #include "studio_thumb.h"
 #include "umber.h"
 #include "umber_vulkan.h"
@@ -207,11 +208,7 @@ static void test_widgets_card_metrics_and_actions(umber *measure_core) {
          .max_val = 32.0f,
          .step = 1.0f,
          .default_val = 8.0f},
-        {.handle = 102,
-         .label = "Border",
-         .group = "Geometry",
-         .value = "true",
-         .widget_kind = UMBER_STUDIO_W_TOGGLE},
+        {.handle = 102, .label = "Border", .group = "Geometry", .value = "true", .widget_kind = UMBER_STUDIO_W_TOGGLE},
         {.handle = 103,
          .label = "Surface",
          .group = "Style",
@@ -243,7 +240,11 @@ static void test_widgets_card_metrics_and_actions(umber *measure_core) {
          .colour_slot_active = 0,
          .colour_angle = 90.0f,
          .has_resolved_colour = 1,
-         .resolved_colour = 0xffcc6633u},
+         .resolved_colour = 0xffcc6633u,
+         .has_resolved_light = 1,
+         .resolved_light = 0xffe8eef6u,
+         .has_resolved_dark = 1,
+         .resolved_dark = 0xff243040u},
         {.handle = 106,
          .label = "Shadow",
          .group = "Effects",
@@ -731,8 +732,8 @@ static void test_vulkan_overlay_target_and_backdrops(const char *font_path) {
     umber_studio_backdrop_cache *cache = umber_studio_backdrop_cache_open(100, 101, 102);
     umber_studio_backdrop *sbg = umber_studio_backdrop_build(UMBER_STUDIO_BG_CHECKER, 160, 120, 0, 0, 0, 1, 512);
     umber_command out_cmds[8];
-    int n_static = umber_studio_backdrop_cache_emit(cache, g, b, sbg, (umber_studio_backdrop_pan){0}, 1.0f, 0, 0, 0,
-                                                    out_cmds, 8);
+    int n_static =
+        umber_studio_backdrop_cache_emit(cache, g, b, sbg, (umber_studio_backdrop_pan){0}, 1.0f, 0, 0, 0, out_cmds, 8);
     assert(n_static == 1 && out_cmds[0].kind == UMBER_IMAGE && out_cmds[0].ref == 100);
     umber_studio_backdrop *mbg = umber_studio_backdrop_build(UMBER_STUDIO_BG_SCROLLING, 160, 120, 0, 0, 0, 2, 512);
     int n_scroll = umber_studio_backdrop_cache_emit(cache, g, b, mbg, umber_studio_backdrop_scroll_phase(10.0f, 5.0f),
@@ -754,6 +755,104 @@ static void test_vulkan_overlay_target_and_backdrops(const char *font_path) {
     umber_backend_close(b);
 }
 
+static void test_questions_and_compact_actions(umber *measure_core) {
+    assert((UMBER_STUDIO_FEAT_ALL & UMBER_STUDIO_FEAT_QUESTIONS) == 0);
+    umber_studio_config cfg = {
+        .measure_core = measure_core,
+        .features = UMBER_STUDIO_FEAT_ALL | UMBER_STUDIO_FEAT_QUESTIONS,
+    };
+    umber_studio_ctx *st = umber_studio_open(&cfg);
+    assert(st != NULL);
+
+    umber_studio_push_action(st, UMBER_STUDIO_ACT_TOGGLE_COMPACT, 0, "", "", "", "", 1);
+    umber_studio_push_action(st, UMBER_STUDIO_ACT_ISOLATE_KIND, 0, "", "", "", "confirm-dialog", 0);
+    umber_studio_action act = {0};
+    assert(umber_studio_poll_action(st, &act) == UMBER_STUDIO_ACT_TOGGLE_COMPACT &&
+           act.kind == UMBER_STUDIO_ACT_TOGGLE_COMPACT && act.flag == 1);
+    assert(umber_studio_poll_action(st, &act) == UMBER_STUDIO_ACT_ISOLATE_KIND &&
+           act.kind == UMBER_STUDIO_ACT_ISOLATE_KIND && strcmp(act.val, "confirm-dialog") == 0);
+    assert(umber_studio_poll_action(st, &act) == UMBER_STUDIO_ACT_NONE);
+
+    umber_studio_questions *q = umber_studio_questions_open();
+    assert(q != NULL);
+    umber_studio_question_mark marks[3] = {
+        {.x = 240.0f,
+         .y = 180.0f,
+         .box = {200.0f, 160.0f, 80.0f, 40.0f},
+         .view = {0.0f, 0.0f, 800.0f, 600.0f},
+         .number = 1,
+         .kind = UMBER_STUDIO_QUESTION_ON_ELEMENT},
+        {.x = 950.0f,
+         .y = 260.0f,
+         .box = {920.0f, 240.0f, 60.0f, 40.0f},
+         .view = {0.0f, 0.0f, 800.0f, 600.0f},
+         .number = 2,
+         .kind = UMBER_STUDIO_QUESTION_ON_ELEMENT},
+        {.x = 0.0f,
+         .y = 0.0f,
+         .box = {0.0f, 0.0f, 0.0f, 0.0f},
+         .view = {0.0f, 0.0f, 800.0f, 600.0f},
+         .number = 3,
+         .kind = UMBER_STUDIO_QUESTION_ON_SCREEN},
+    };
+    umber_studio_questions_set_marks(q, 3, marks, 0, 0);
+
+    rec_canvas rc;
+    umber_studio_canvas_ops ops = make_rec_ops(&rc);
+    umber_studio_questions_draw_marks(q, st, &ops, 800, 600, 1.0f);
+    assert(rc.count > 0);
+
+    umber_rect lit = {0};
+    assert(umber_studio_questions_pointed(q, &lit) == 1 && lit.w > 0.0f && lit.h > 0.0f);
+    umber_rect mboxes[4];
+    assert(umber_studio_questions_mark_boxes(q, mboxes, 4) == 3);
+    assert(mboxes[0].w > 0.0f && mboxes[1].w > 0.0f && mboxes[2].w > 0.0f);
+    assert(umber_studio_questions_pin_at(q, mboxes[0].x + mboxes[0].w * 0.5f, mboxes[0].y + mboxes[0].h * 0.5f) == 0);
+    assert(umber_studio_questions_pin_at(q, mboxes[1].x + mboxes[1].w * 0.5f, mboxes[1].y + mboxes[1].h * 0.5f) == 1);
+
+    static const char *const LINES[] = {
+        "Question #1 — spacing", "1. Keep current spacing",       "2. Tighten to 8px",
+        "3. Custom: 10px",       "Enter to answer, Esc to close",
+    };
+    static const int TONES[] = {0, 0, 2, 0, 1};
+    static const int ROWS[] = {-1, 0, 1, 2, UMBER_STUDIO_QUESTION_ROW_FOOT};
+    umber_studio_question_card_desc card = {
+        .open = 1,
+        .placed = 1,
+        .x = 240.0f,
+        .y = 180.0f,
+        .line_count = 5,
+        .lines = LINES,
+        .tones = TONES,
+        .rows = ROWS,
+        .chosen = 1,
+        .answer_label = "Answer",
+        .fresh = 1,
+        .follow = 1,
+        .pages = 0,
+        .caret_line = 3,
+        .caret_column = 12,
+    };
+    umber_studio_questions_set_card(q, &card);
+    rc.count = 0;
+    umber_studio_questions_draw_card(q, st, &ops, 800, 600, 1.0f);
+    assert(rc.count > 0);
+
+    umber_rect cboxes[8];
+    int nrows = umber_studio_questions_card_boxes(q, st, cboxes, 8);
+    assert(nrows == 3);
+    assert(cboxes[0].w > 0.0f && cboxes[1].w > 0.0f && cboxes[2].w > 0.0f && cboxes[3].w > 0.0f);
+
+    umber_studio_question_card_view view = {0};
+    assert(umber_studio_questions_card_view(q, st, &view) == 0);
+    assert(view.body >= 3 && view.fits >= 3 && (view.seen_mask & 0x7) == 0x7 && view.caret_piece >= 0);
+
+    umber_studio_questions_reset(q);
+    assert(umber_studio_questions_card_view(q, st, &view) == -1);
+    umber_studio_questions_close(q);
+    umber_studio_close(st);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 3);
     if (argc >= 4 && argv[3][0] != '\0') {
@@ -769,6 +868,7 @@ int main(int argc, char **argv) {
 
     test_framing_and_contract(mcore);
     test_widgets_card_metrics_and_actions(mcore);
+    test_questions_and_compact_actions(mcore);
     test_pins_grapheme_field_and_json(mcore, scratch_dir);
     test_isolate_and_thumb();
     test_vulkan_overlay_target_and_backdrops(font_path);

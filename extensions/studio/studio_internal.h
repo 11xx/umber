@@ -129,6 +129,10 @@ typedef struct st_item_storage {
     uint32_t compound_colour;
     int has_resolved_colour;
     uint32_t resolved_colour;
+    int has_resolved_light;
+    uint32_t resolved_light;
+    int has_resolved_dark;
+    uint32_t resolved_dark;
 } st_item_storage;
 
 struct umber_studio_ctx {

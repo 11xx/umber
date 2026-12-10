@@ -737,9 +737,17 @@ static void draw_item_list(umber_studio_ctx *st, const umber_studio_canvas_ops *
                           st_rgba(245, 178, 62, 255));
                 lx += 10.0f * d;
             }
-            if (it->has_resolved_colour) {
-                ops->fill(ops->user, lx, cy + 5.0f * d, row_h - 10.0f * d, row_h - 10.0f * d, 3.0f * d,
-                          it->resolved_colour);
+            if (it->has_resolved_light && it->has_resolved_dark) {
+                float sw = row_h - 10.0f * d;
+                float half_sw = floorf(sw * 0.5f);
+                ops->fill(ops->user, lx, cy + 5.0f * d, half_sw, sw, 2.0f * d, it->resolved_light);
+                ops->fill(ops->user, lx + half_sw, cy + 5.0f * d, sw - half_sw, sw, 2.0f * d, it->resolved_dark);
+                lx += row_h - 6.0f * d;
+            } else if (it->has_resolved_colour || it->has_resolved_light || it->has_resolved_dark) {
+                uint32_t sw_col = it->has_resolved_colour
+                                      ? it->resolved_colour
+                                      : (it->has_resolved_light ? it->resolved_light : it->resolved_dark);
+                ops->fill(ops->user, lx, cy + 5.0f * d, row_h - 10.0f * d, row_h - 10.0f * d, 3.0f * d, sw_col);
                 lx += row_h - 6.0f * d;
             }
             ops->text_ui(ops->user, lx, cy, row_h, 11.5f * d, sel ? 600 : 400, st_rgba(232, 238, 248, 255), it->label,

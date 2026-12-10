@@ -30,11 +30,12 @@ CPU_OBJS = $(CPU_SOURCES:extensions/cpu/%.c=$(OUT)/%.o)
 CPU_HEADERS = extensions/cpu/cpu.h extensions/cpu/cpu_internal.h
 STUDIO_SOURCES = extensions/studio/studio_core.c extensions/studio/studio_panel.c \
                  extensions/studio/studio_input.c extensions/studio/studio_pins.c \
-                 extensions/studio/studio_isolate.c extensions/studio/studio_thumb.c
+                 extensions/studio/studio_isolate.c extensions/studio/studio_thumb.c \
+                 extensions/studio/studio_questions.c
 STUDIO_OBJS = $(STUDIO_SOURCES:extensions/studio/%.c=$(OUT)/%.o)
 STUDIO_HEADERS = extensions/studio/studio.h extensions/studio/studio_pins.h \
                  extensions/studio/studio_isolate.h extensions/studio/studio_thumb.h \
-                 extensions/studio/studio_internal.h
+                 extensions/studio/studio_questions.h extensions/studio/studio_internal.h
 AUTOPSY_CLI_OBJ = $(OUT)/umber-autopsy.o
 HEADERS = src/umber_base.h src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
 
@@ -134,7 +135,7 @@ install: all
 	install -m 644 extensions/cpu/cpu.h $(DESTDIR)$(INCLUDEDIR)/umber/cpu.h
 	install -m 644 extensions/studio/studio.h extensions/studio/studio_pins.h \
 		extensions/studio/studio_isolate.h extensions/studio/studio_thumb.h \
-		extensions/studio/studio_sdl.h $(DESTDIR)$(INCLUDEDIR)/umber/
+		extensions/studio/studio_questions.h extensions/studio/studio_sdl.h $(DESTDIR)$(INCLUDEDIR)/umber/
 	install -m 644 $(OUT)/libumber.a $(OUT)/libumber_inspector.a $(OUT)/libumber_autopsy.a \
 		$(OUT)/libumber_material_ref.a $(OUT)/libumber_gate.a $(OUT)/libumber_cpu.a \
 		$(OUT)/libumber_studio.a $(DESTDIR)$(LIBDIR)/
@@ -169,6 +170,7 @@ check-install:
 	  '#include <umber/studio_pins.h>' \
 	  '#include <umber/studio_isolate.h>' \
 	  '#include <umber/studio_thumb.h>' \
+	  '#include <umber/studio_questions.h>' \
 	  '#include <string.h>' \
 	  'int main(void) {' \
 	  '  char why[128] = "";' \
@@ -198,6 +200,8 @@ check-install:
 	  '  umber_studio_pins *pins = umber_studio_pins_open();' \
 	  '  umber_studio_isolate *iso = umber_studio_isolate_open();' \
 	  '  umber_studio_thumb *th = umber_studio_thumb_open();' \
+	  '  umber_studio_questions *qs = umber_studio_questions_open();' \
+	  '  umber_studio_questions_close(qs);' \
 	  '  if (!st || !pins || !iso || !th) return 8;' \
 	  '  umber_studio_thumb_close(th); umber_studio_isolate_close(iso);' \
 	  '  umber_studio_pins_close(pins); umber_studio_close(st);' \

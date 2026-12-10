@@ -78,6 +78,7 @@ typedef enum umber_studio_feature_flags {
     UMBER_STUDIO_FEAT_FRAMING = 1u << 3,
     UMBER_STUDIO_FEAT_CAPTURE = 1u << 4,
     UMBER_STUDIO_FEAT_ALL = 0x1fu,
+    UMBER_STUDIO_FEAT_QUESTIONS = 1u << 5, /* optional question-pin/card overlay, off by default */
 } umber_studio_feature_flags;
 
 typedef enum umber_studio_item_flags {
@@ -185,6 +186,8 @@ typedef enum umber_studio_action_kind {
     UMBER_STUDIO_ACT_ISOLATE_PLAY = 32,
     UMBER_STUDIO_ACT_ISOLATE_PAN = 33,
     UMBER_STUDIO_ACT_ISOLATE_OVERLAY = 34,
+    UMBER_STUDIO_ACT_TOGGLE_COMPACT = 35,
+    UMBER_STUDIO_ACT_ISOLATE_KIND = 36,
 } umber_studio_action_kind;
 
 typedef enum umber_studio_tree_toward {
@@ -284,6 +287,10 @@ typedef struct umber_studio_item_desc {
     uint32_t compound_colour;
     int has_resolved_colour;
     uint32_t resolved_colour;
+    int has_resolved_light;
+    uint32_t resolved_light;
+    int has_resolved_dark;
+    uint32_t resolved_dark;
 } umber_studio_item_desc;
 
 typedef struct umber_studio_action {
