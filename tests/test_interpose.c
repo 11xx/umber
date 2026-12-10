@@ -402,7 +402,15 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer cmd, VkImage src, VkIm
     REAL(vkCmdBlitImage)(cmd, src, src_layout, dst, dst_layout, count, regions, filter);
 }
 
+static bool track_lens_image_ops;
+static uint32_t lens_image_creates;
+static uint32_t lens_image_destroys;
+static uint32_t lens_memory_allocs;
+
 VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAllocationCallbacks *a, VkImage *image) {
+    if (track_lens_image_ops && info->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        lens_image_creates++;
+    }
     if (track_elevation_resources && info->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
         elevation_float_images++;
     }
@@ -424,6 +432,13 @@ VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAlloca
         return r;
     }
     return REAL(vkCreateImage)(d, info, a, image);
+}
+
+void vkDestroyImage(VkDevice d, VkImage image, const VkAllocationCallbacks *a) {
+    if (track_lens_image_ops && image != VK_NULL_HANDLE) {
+        lens_image_destroys++;
+    }
+    REAL(vkDestroyImage)(d, image, a);
 }
 
 static atomic_uint lens_pipelines;
@@ -912,6 +927,9 @@ static VkDeviceSize live_bytes;
 
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
                                                 const VkAllocationCallbacks *allocator, VkDeviceMemory *out) {
+    if (track_lens_image_ops) {
+        lens_memory_allocs++;
+    }
     if (count_memory) {
         memory_calls++;
         const VkBaseInStructure *next = info->pNext;
@@ -7277,6 +7295,130 @@ static void test_clear_take_without_blur_pipeline(void) {
     free(rec);
 }
 
+static void run_lens_reuse_alloc_case(uint32_t compat_flags) {
+    enum { W = 960, H = 800 };
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .cpu_lenses = true,
+        .validation = true,
+        .compat_flags = compat_flags,
+    };
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+
+    umber_material mats[2] = {umber_default_material(), umber_default_material()};
+    mats[0].transmission = 1.0f;
+    mats[0].frost = 8.0f;
+    mats[0].refraction = 12.0f;
+    mats[0].rim_band = 14.0f;
+    mats[0].rim_softness = 16.0f;
+    mats[0].studio_gain = 0.0f;
+    mats[1].transmission = 1.0f;
+    mats[1].frost = 0.0f;
+    mats[1].refraction = 10.0f;
+    mats[1].rim_band = 12.0f;
+    mats[1].studio_gain = 0.0f;
+    umber_material_placement places[2] = {
+        {.material = 0, .backdrop = UMBER_BACKDROP_SCREEN, .opacity = 1.0f},
+        {.material = 1, .backdrop = UMBER_BACKDROP_SCREEN, .opacity = 1.0f},
+    };
+    umber_command cmds[3] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = 0xff203040u},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 16, .y = 16, .w = 728, .h = 728, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 3, .x = 760, .y = 16, .w = 180, .h = 140, .ref = 1},
+    };
+    umber_frame fr = {.commands = cmds,
+                      .count = 3,
+                      .materials = mats,
+                      .material_count = 2,
+                      .placements = places,
+                      .placement_count = 2,
+                      .clear = 0xff101820u};
+
+    /* Warm both in-flight slots. */
+    for (int i = 0; i < 2; i++) {
+        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+    }
+    assert(umber_finish(g, rec));
+
+    /* Oscillate ±1..16 px horizontally and vertically across both slots: 0 image or memory allocations. */
+    static const int deltas[8][2] = {{0, 0}, {-1, 0}, {-2, -1}, {-16, -8}, {-1, -16}, {0, -2}, {-7, -3}, {-15, -15}};
+    track_lens_image_ops = true;
+    lens_image_creates = 0;
+    lens_image_destroys = 0;
+    lens_memory_allocs = 0;
+    for (int step = 0; step < 16; step++) {
+        int dx = deltas[step % 8][0];
+        int dy = deltas[step % 8][1];
+        cmds[1].w = (float)(728 + dx);
+        cmds[1].h = (float)(728 + dy);
+        cmds[2].w = (float)(180 + dx);
+        cmds[2].h = (float)(140 + dy);
+        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+    }
+    assert(umber_finish(g, rec));
+    assert(lens_image_creates == 0 && lens_image_destroys == 0 && lens_memory_allocs == 0);
+
+    /* Bucket-boundary oscillation (513 <-> 512 <-> 497) must also stay allocation-free after 2-slot warmup. */
+    cmds[1].w = 513;
+    cmds[1].h = 513;
+    for (int i = 0; i < 2; i++) {
+        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+    }
+    assert(umber_finish(g, rec));
+    lens_memory_allocs = 0;
+    lens_image_creates = 0;
+    lens_image_destroys = 0;
+    static const int boundary[6][2] = {{512, 512}, {513, 512}, {497, 513}, {512, 497}, {513, 513}, {512, 512}};
+    for (int step = 0; step < 6; step++) {
+        cmds[1].w = (float)boundary[step][0];
+        cmds[1].h = (float)boundary[step][1];
+        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+    }
+    assert(umber_finish(g, rec));
+    assert(lens_image_creates == 0 && lens_image_destroys == 0 && lens_memory_allocs == 0);
+
+    /* Drastic shrink (> 2x bucket) must reclaim oversized images, then reuse again at the smaller bucket. */
+    cmds[1].w = 120;
+    cmds[1].h = 120;
+    for (int i = 0; i < 2; i++) {
+        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+    }
+    assert(umber_finish(g, rec));
+    assert(lens_image_destroys > 0 && lens_image_creates > 0);
+    lens_memory_allocs = 0;
+    lens_image_creates = 0;
+    lens_image_destroys = 0;
+    for (int step = 0; step < 6; step++) {
+        cmds[1].w = (float)(120 - (step % 3) * 7);
+        cmds[1].h = (float)(120 - ((step + 1) % 3) * 5);
+        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+    }
+    assert(umber_finish(g, rec));
+    assert(lens_image_creates == 0 && lens_image_destroys == 0 && lens_memory_allocs == 0);
+
+    track_lens_image_ops = false;
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_lens_pair_capacity_reuse_zero_allocs(void) {
+    run_lens_reuse_alloc_case(0u);
+    run_lens_reuse_alloc_case(UMBER_VULKAN_COMPAT_VK11);
+    puts("lens_pair_capacity_reuse_zero_allocs (vk13 + note10): OK");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) {
         fprintf(stderr, "usage: %s (FONT.ttf | --validation-registration) [LAVAPIPE_LIBRARY]\n", argv[0]);
@@ -7344,6 +7486,7 @@ int main(int argc, char **argv) {
     test_screen_space_backdrop_replay();
     test_elevated_opaque_replay();
     test_clear_take_without_blur_pipeline();
+    test_lens_pair_capacity_reuse_zero_allocs();
     printf("test_interpose OK\n");
     return 0;
 }

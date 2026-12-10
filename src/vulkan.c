@@ -243,6 +243,8 @@ typedef struct image {
     uint32_t memory_type;
     int w;
     int h;
+    int active_w;
+    int active_h;
     VkFormat format;
 } image;
 
@@ -516,6 +518,8 @@ struct vk {
     VkRenderPass load_pass;
     VkRenderPass lens_pass;
     image dummy;
+    buffer lens_extents;
+    VkDeviceSize lens_extents_stride;
     VkPhysicalDevice physical;
     VkPhysicalDeviceMemoryProperties memory_types;
     float period;
@@ -601,6 +605,7 @@ struct vk {
     uint32_t max_render_h;
     VkDeviceSize max_buffer_size;
     VkDeviceSize max_storage_range;
+    VkDeviceSize min_ubo_align;
     bool validation;
     bool surfaces;
     bool surface_caps2_ext;
@@ -1212,6 +1217,8 @@ static bool make_image_with_memory(vk *v, image *im, int w, int h, VkFormat form
     }
     im->w = w;
     im->h = h;
+    im->active_w = w;
+    im->active_h = h;
     im->format = format;
     im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
@@ -2848,6 +2855,7 @@ static bool select_physical_device(vk *v, const device_candidate *cand, VkPhysic
     const VkPhysicalDeviceLimits *lim = &props->limits;
     v->max_image_side = lim->maxImageDimension2D;
     v->max_storage_range = lim->maxStorageBufferRange;
+    v->min_ubo_align = lim->minUniformBufferOffsetAlignment;
     device_render_limits(lim, &v->max_render_w, &v->max_render_h);
     v->base.no_lenses = (v->device_is_cpu && !v->cpu_lenses) || v->max_render_w == 0 || v->max_render_h == 0;
     v->base.max_render_width = v->max_render_w;
@@ -3318,31 +3326,33 @@ static bool create_device_layouts(vk *v) {
         return fail_error(v, "sampler");
     }
     uint32_t texture_count = v->base.no_lenses ? LENS_SLOTS : TEXTURES;
-    VkDescriptorSetLayoutBinding bindings[3] = {
+    VkDescriptorSetLayoutBinding bindings[4] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
     };
     if (!v->bindless) {
         bindings[1] =
             (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &v->sampler};
     }
-    VkDescriptorBindingFlags binding_flags[3] = {
+    VkDescriptorBindingFlags binding_flags[4] = {
         0,
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
         0,
+        0,
     };
     VkDescriptorSetLayoutBindingFlagsCreateInfo flags = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount = 3,
+        .bindingCount = 4,
         .pBindingFlags = binding_flags,
     };
     VkDescriptorSetLayoutCreateInfo li = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .pNext = v->bindless ? &flags : NULL,
         .flags = v->bindless ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
-        .bindingCount = 3,
+        .bindingCount = 4,
         .pBindings = bindings,
     };
     if (!check(v, vkCreateDescriptorSetLayout(v->device, &li, NULL, &v->set_layout), "set layout")) {
@@ -3351,7 +3361,7 @@ static bool create_device_layouts(vk *v) {
     VkDescriptorPoolSize sizes[3] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * SLOTS},
         {bindings[1].descriptorType, SLOTS * bindings[1].descriptorCount},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SLOTS},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * SLOTS},
     };
     VkDescriptorPoolCreateInfo pi = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -3420,7 +3430,32 @@ static bool initialize_dummy(vk *v) {
     return true;
 }
 
+enum { LENS_EXTENTS_COUNT = 2 * UMBER_MAX_LENSES };
+
+static bool init_lens_extents(vk *v) {
+    VkDeviceSize ext_bytes = (VkDeviceSize)LENS_EXTENTS_COUNT * 4u * sizeof(float);
+    VkDeviceSize align = v->min_ubo_align > 0 ? v->min_ubo_align : 256u;
+    v->lens_extents_stride = ((ext_bytes + align - 1u) / align) * align;
+    if (!make_buffer(v, &v->lens_extents, v->lens_extents_stride * SLOTS, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+        return fail_error(v, "lens extents");
+    }
+    for (int s = 0; s < SLOTS; s++) {
+        float *dst = (float *)((uint8_t *)v->lens_extents.mapped + (size_t)s * (size_t)v->lens_extents_stride);
+        for (uint32_t i = 0; i < LENS_EXTENTS_COUNT; i++) {
+            dst[i * 4u + 0u] = 0.0f;
+            dst[i * 4u + 1u] = 0.0f;
+            dst[i * 4u + 2u] = 1.0f;
+            dst[i * 4u + 3u] = 1.0f;
+        }
+    }
+    return true;
+}
+
 static bool create_frame_slots(vk *v) {
+    if (!init_lens_extents(v)) {
+        return false;
+    }
+    VkDeviceSize ext_bytes = (VkDeviceSize)LENS_EXTENTS_COUNT * 4u * sizeof(float);
     for (int s = 0; s < SLOTS; s++) {
         if (s >= v->frames && s < RING) {
             continue;
@@ -3462,6 +3497,16 @@ static bool create_frame_slots(vk *v) {
         if (!check(v, vkAllocateDescriptorSets(v->device, &dai, &r->set), "sets")) {
             return fail_error(v, "sets");
         }
+        VkDescriptorBufferInfo ei = {v->lens_extents.buffer, (VkDeviceSize)s * v->lens_extents_stride, ext_bytes};
+        VkWriteDescriptorSet ew = {
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = r->set,
+            .dstBinding = 3,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = &ei,
+        };
+        vkUpdateDescriptorSets(v->device, 1, &ew, 0, NULL);
         dai.pSetLayouts = &v->material_layout;
         if (!check(v, vkAllocateDescriptorSets(v->device, &dai, &r->material_set), "material sets")) {
             return fail_error(v, "material sets");
@@ -4712,35 +4757,103 @@ static uint32_t lens_base(int s) {
     return LENS_SLOTS + (uint32_t)(s < RING ? s : 0) * (2u * UMBER_MAX_LENSES);
 }
 
+/* Power-of-two buckets make UV scale/clamp exact across bucket sizes so slots never flicker by 1 LSB. */
+static int lens_pair_bucket_side(int n, uint32_t limit) {
+    int b = 64;
+    while (b < n && b <= INT_MAX / 2) {
+        b *= 2;
+    }
+    if (limit != 0 && (uint32_t)b > limit) {
+        b = (int)limit;
+    }
+    return b < n ? n : b;
+}
+
+static void lens_uv_bounds(int active_w, int active_h, int alloc_w, int alloc_h, float out[4]) {
+    float aw = (float)alloc_w;
+    float ah = (float)alloc_h;
+    float u_lo = 0.5f / aw;
+    float v_lo = 0.5f / ah;
+    float u_hi = ((float)active_w - 0.5f) / aw;
+    float v_hi = ((float)active_h - 0.5f) / ah;
+    if (active_w < alloc_w && (alloc_w & (alloc_w - 1)) != 0) {
+        u_hi = nextafterf(u_hi, 0.0f);
+    }
+    if (active_h < alloc_h && (alloc_h & (alloc_h - 1)) != 0) {
+        v_hi = nextafterf(v_hi, 0.0f);
+    }
+    if (u_lo > u_hi) {
+        u_lo = u_hi;
+    }
+    if (v_lo > v_hi) {
+        v_lo = v_hi;
+    }
+    out[0] = u_lo;
+    out[1] = v_lo;
+    out[2] = u_hi;
+    out[3] = v_hi;
+}
+
+static void set_lens_extent(vk *v, int s, uint32_t idx, const image *im) {
+    if (v->lens_extents.mapped == NULL || idx >= LENS_EXTENTS_COUNT) {
+        return;
+    }
+    float bounds[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    if (im != NULL && im->image != VK_NULL_HANDLE && im->w > 0 && im->h > 0 && im->active_w > 0 && im->active_h > 0) {
+        lens_uv_bounds(im->active_w, im->active_h, im->w, im->h, bounds);
+    }
+    float *dst = (float *)((uint8_t *)v->lens_extents.mapped + (size_t)s * (size_t)v->lens_extents_stride) + idx * 4u;
+    if (memcmp(dst, bounds, sizeof bounds) != 0) {
+        memcpy(dst, bounds, sizeof bounds);
+    }
+}
+
 static bool fit_lens_pair(vk *v, int s, image *low, image *other, uint32_t tex_slot, int w, int h, bool copy_only) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (low->image != VK_NULL_HANDLE && low->w == w && low->h == h) {
+    int want_w = lens_pair_bucket_side(w, v->max_render_w);
+    int want_h = lens_pair_bucket_side(h, v->max_render_h);
+    if (low->image != VK_NULL_HANDLE && w <= low->w && h <= low->h && low->w <= 2 * want_w && low->h <= 2 * want_h) {
+        low->active_w = w;
+        low->active_h = h;
         if (copy_only) {
             free_image(v, other);
             return true;
         }
-        if (other->image != VK_NULL_HANDLE && other->w == w && other->h == h) {
+        if (other->image != VK_NULL_HANDLE && other->w == low->w && other->h == low->h) {
+            other->active_w = w;
+            other->active_h = h;
             return true;
         }
         free_image(v, other);
         int outer = v->fitting;
         v->fitting = s;
-        bool made = make_image(v, other, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
+        bool made = make_image(v, other, low->w, low->h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
         v->fitting = outer;
+        if (made) {
+            other->active_w = w;
+            other->active_h = h;
+        }
         return made;
     }
-    if (!render_target_fits(v, w, h)) {
+    if (!render_target_fits(v, want_w, want_h)) {
         return false;
     }
     free_image(v, low);
     free_image(v, other);
     int outer = v->fitting;
     v->fitting = s;
-    bool made = make_image(v, low, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage) &&
-                (copy_only || make_image(v, other, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage));
+    bool made = make_image(v, low, want_w, want_h, VK_FORMAT_R16G16B16A16_SFLOAT, usage) &&
+                (copy_only || make_image(v, other, want_w, want_h, VK_FORMAT_R16G16B16A16_SFLOAT, usage));
     v->fitting = outer;
     if (!made) {
+        free_image(v, low);
         return false;
+    }
+    low->active_w = w;
+    low->active_h = h;
+    if (!copy_only) {
+        other->active_w = w;
+        other->active_h = h;
     }
     write_texture(v, tex_slot, low, s);
     return true;
@@ -4750,12 +4863,18 @@ static bool fit_lens(vk *v, int s, const umber_take *t) {
     slot *r = &v->slots[s];
     uint32_t l = t->lens;
     VkImage old_low = r->low[l].image;
+    int old_low_w = r->low[l].active_w;
+    int old_low_h = r->low[l].active_h;
     VkImage old_rim = r->rim_low[l].image;
+    int old_rim_w = r->rim_low[l].active_w;
+    int old_rim_h = r->rim_low[l].active_h;
     if (!fit_lens_pair(v, s, &r->low[l], &r->other[l], lens_base(s) + l, t->region[2] / t->factor,
                        t->region[3] / t->factor, t->copy_only)) {
         r->lens_cache[l].valid = false;
+        set_lens_extent(v, s, l, NULL);
         return false;
     }
+    set_lens_extent(v, s, l, &r->low[l]);
     uint32_t rim_slot = lens_base(s) + UMBER_MAX_LENSES + l;
     bool ok = true;
     if (!t->has_rim) {
@@ -4764,11 +4883,14 @@ static bool fit_lens(vk *v, int s, const umber_take *t) {
             free_image(v, &r->rim_low[l]);
         }
         free_image(v, &r->rim_other[l]);
+        set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
     } else {
         ok = fit_lens_pair(v, s, &r->rim_low[l], &r->rim_other[l], rim_slot, t->rim_region[2] / t->rim_factor,
                            t->rim_region[3] / t->rim_factor, false);
+        set_lens_extent(v, s, UMBER_MAX_LENSES + l, ok ? &r->rim_low[l] : NULL);
     }
-    if (!ok || r->low[l].image != old_low || r->rim_low[l].image != old_rim) {
+    if (!ok || r->low[l].image != old_low || r->low[l].active_w != old_low_w || r->low[l].active_h != old_low_h ||
+        r->rim_low[l].image != old_rim || r->rim_low[l].active_w != old_rim_w || r->rim_low[l].active_h != old_rim_h) {
         r->lens_cache[l].valid = false;
     }
     return ok;
@@ -4800,7 +4922,7 @@ static bool take_down_direct(vk *v, const image *src, int src_w, int src_h, slot
         aliased ? 1.0f : (float)f,
         linear_light ? 1.0f : 0.0f,
     };
-    return lens_pass_draw(v, r, v->down, src, low, low->w, low->h, down);
+    return lens_pass_draw(v, r, v->down, src, low, low->active_w, low->active_h, down);
 }
 
 static bool run_down_h_strip(vk *v, const image *src, int src_w, int src_h, slot *r, const down_slice *slices,
@@ -4836,8 +4958,8 @@ static bool run_down_h_strip(vk *v, const image *src, int src_w, int src_h, slot
     float H = (float)src_h;
     for (uint32_t k = s0; k < s1; k++) {
         const down_slice *sl = &slices[k];
-        VkViewport vp = {(float)sl->x_off, 0.0f, (float)sl->low->w, (float)sl->mid_h, 0.0f, 1.0f};
-        VkRect2D sc = {{sl->x_off, 0}, {(uint32_t)sl->low->w, (uint32_t)sl->mid_h}};
+        VkViewport vp = {(float)sl->x_off, 0.0f, (float)sl->low->active_w, (float)sl->mid_h, 0.0f, 1.0f};
+        VkRect2D sc = {{sl->x_off, 0}, {(uint32_t)sl->low->active_w, (uint32_t)sl->mid_h}};
         vkCmdSetViewport(r->cmd, 0, 1, &vp);
         vkCmdSetScissor(r->cmd, 0, 1, &sc);
         float down_h[8] = {
@@ -4873,14 +4995,14 @@ static bool run_down_v_strip(vk *v, slot *r, const down_slice *slices, uint32_t 
         float down_v[8] = {
             (float)sl->x_off / mw,
             (float)((int64_t)sl->region[1] - (int64_t)sl->py_lo) / mh,
-            (float)(sl->x_off + sl->low->w) / mw,
+            (float)(sl->x_off + sl->low->active_w) / mw,
             (float)((int64_t)sl->region[1] + (int64_t)sl->region[3] - (int64_t)sl->py_lo) / mh,
             0.0f,
             1.0f / mh,
             (float)sl->factor,
             (float)sl->mid_h,
         };
-        if (!lens_pass_draw(v, r, v->down, mid, sl->low, sl->low->w, sl->low->h, down_v)) {
+        if (!lens_pass_draw(v, r, v->down, mid, sl->low, sl->low->active_w, sl->low->active_h, down_v)) {
             return false;
         }
     }
@@ -4897,7 +5019,7 @@ static bool run_sep_down_slices(vk *v, const image *src, int src_w, int src_h, s
         uint32_t end = pos;
         while (end < sc) {
             int need_x = end > pos ? x_off + 1 : x_off;
-            int lw = slices[end].low->w;
+            int lw = slices[end].low->active_w;
             if (end > pos && need_x + lw > r->down_mid.w) {
                 break;
             }
@@ -5019,30 +5141,30 @@ static bool take_wave_blur_axis(vk *v, slot *r, const umber_plan *plan, uint32_t
         if (!t->copy_only) {
             image *src = vertical ? &r->other[t->lens] : &r->low[t->lens];
             image *dst = vertical ? &r->low[t->lens] : &r->other[t->lens];
-            float c[8] = {0,
-                          0,
-                          1,
-                          1,
-                          vertical ? 0.0f : 1.0f / (float)dst->w,
-                          vertical ? 1.0f / (float)dst->h : 0.0f,
+            float c[8] = {0.0f,
+                          0.0f,
+                          (float)dst->active_w / (float)dst->w,
+                          (float)dst->active_h / (float)dst->h,
+                          vertical ? 0.0f : 1.0f / (float)src->w,
+                          vertical ? 1.0f / (float)src->h : 0.0f,
                           t->sigma,
                           t->radius};
-            if (!lens_pass_draw(v, r, v->blur, src, dst, dst->w, dst->h, c)) {
+            if (!lens_pass_draw(v, r, v->blur, src, dst, dst->active_w, dst->active_h, c)) {
                 return false;
             }
         }
         if (t->has_rim) {
             image *src = vertical ? &r->rim_other[t->lens] : &r->rim_low[t->lens];
             image *dst = vertical ? &r->rim_low[t->lens] : &r->rim_other[t->lens];
-            float c[8] = {0,
-                          0,
-                          1,
-                          1,
-                          vertical ? 0.0f : 1.0f / (float)dst->w,
-                          vertical ? 1.0f / (float)dst->h : 0.0f,
+            float c[8] = {0.0f,
+                          0.0f,
+                          (float)dst->active_w / (float)dst->w,
+                          (float)dst->active_h / (float)dst->h,
+                          vertical ? 0.0f : 1.0f / (float)src->w,
+                          vertical ? 1.0f / (float)src->h : 0.0f,
                           t->rim_sigma,
                           t->rim_radius};
-            if (!lens_pass_draw(v, r, v->blur, src, dst, dst->w, dst->h, c)) {
+            if (!lens_pass_draw(v, r, v->blur, src, dst, dst->active_w, dst->active_h, c)) {
                 return false;
             }
         }
@@ -10110,6 +10232,7 @@ static void destroy_device_objects(vk *v) {
         free_buffer(v, &v->retired[i].buf);
     }
     free_image(v, &v->dummy);
+    free_buffer(v, &v->lens_extents);
     drop_all_presentation(v);
     for (int i = 0; i <= UMBER_IMAGES; i++) {
         free_image(v, &v->textures[i]);
@@ -10255,6 +10378,9 @@ static void reset_device_state(vk *v) {
     v->max_render_h = 0;
     v->max_buffer_size = 0;
     v->max_storage_range = 0;
+    v->min_ubo_align = 0;
+    v->lens_extents = (buffer){0};
+    v->lens_extents_stride = 0;
     v->own_queue = false;
     v->presents = false;
     v->present_fences = false;

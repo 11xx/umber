@@ -1563,7 +1563,7 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     assert(umber_image(g, 1, W, H, noise) == 1);
 
     const float devs[2] = {2.1f, 5.5f};
-    const uint64_t dev_golden[2] = {UINT64_C(0xcd6a2e700efe704d), UINT64_C(0x04d5b74494456496)};
+    const uint64_t dev_golden[2] = {UINT64_C(0xa2392a47634f651b), UINT64_C(0x04d5b74494456496)};
     static uint8_t refs[2][193 * 127 * 4];
     for (int d = 0; d < 2; d++) {
         umber_lens lens = {.deviation = devs[d],
@@ -1591,7 +1591,7 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     /* Fractional asymmetric lenses with rim_curve == 0 match the exact baseline rim-bend rounding order. */
     const float asym_reach[2] = {-12.38f, -17.73f};
     const float asym_band[2] = {59.125f, 31.625f};
-    const uint64_t asym_golden[2] = {UINT64_C(0x64c5c137ff135ca6), UINT64_C(0x639f74561b9622e6)};
+    const uint64_t asym_golden[2] = {UINT64_C(0xe4db39bd9773b23a), UINT64_C(0xefaf19b9d58853f7)};
     static uint8_t asym_refs[2][193 * 127 * 4];
     for (int c = 0; c < 2; c++) {
         umber_lens asym = {.deviation = 0.5f,
@@ -10086,6 +10086,169 @@ static void test_text_optics_rendering(const char *font_path) {
     umber_backend_close(b);
 }
 
+static void build_lens_reuse_scene(umber_command *cmds, uint32_t *count_out, umber_material *mats,
+                                   umber_material_placement *places, umber_lens *lenses, bool magenta_bg, int mw,
+                                   int mh, int cw, int ch) {
+    uint32_t n = 0;
+    if (magenta_bg) {
+        cmds[n++] = (umber_command){
+            .kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 320, .h = 240, .colour = 0xffff00ffu};
+    } else {
+        cmds[n++] = (umber_command){
+            .kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 320, .h = 240, .colour = 0xff408000u};
+        for (int y = 0; y < 240; y += 16) {
+            for (int x = 0; x < 320; x += 16) {
+                if (((x / 16) ^ (y / 16)) & 1) {
+                    cmds[n++] = (umber_command){.kind = UMBER_FILL,
+                                                .element = 2,
+                                                .x = (float)x,
+                                                .y = (float)y,
+                                                .w = 16,
+                                                .h = 16,
+                                                .colour = 0xff55a810u};
+                }
+            }
+        }
+    }
+    mats[0] = umber_default_material();
+    mats[0].transmission = 1.0f;
+    mats[0].frost = 8.0f;
+    mats[0].refraction = 18.0f;
+    mats[0].rim_band = 18.0f;
+    mats[0].rim_scatter = 12.0f;
+    mats[0].rim_softness = 16.0f;
+    mats[0].vivid = 0.2f;
+    mats[0].studio_gain = 0.0f;
+    places[0] = (umber_material_placement){.material = 0, .backdrop = UMBER_BACKDROP_SCREEN, .opacity = 1.0f};
+    cmds[n++] = (umber_command){
+        .kind = UMBER_MATERIAL, .element = 10, .x = 12, .y = 12, .w = (float)mw, .h = (float)mh, .ref = 0};
+
+    mats[1] = umber_default_material();
+    mats[1].transmission = 1.0f;
+    mats[1].frost = 0.0f;
+    mats[1].refraction = 14.0f;
+    mats[1].rim_band = 14.0f;
+    mats[1].rim_softness = 0.0f;
+    mats[1].studio_gain = 0.0f;
+    places[1] = (umber_material_placement){.material = 1, .backdrop = UMBER_BACKDROP_SCREEN, .opacity = 1.0f};
+    cmds[n++] = (umber_command){
+        .kind = UMBER_MATERIAL, .element = 11, .x = 204, .y = 12, .w = (float)cw, .h = (float)ch, .ref = 1};
+
+    lenses[0] = (umber_lens){.backdrop = UMBER_BACKDROP_SCREEN,
+                             .deviation = 6.0f,
+                             .band = 14.0f,
+                             .reach = 14.0f,
+                             .scatter = 10.0f,
+                             .opacity = 1.0f};
+    cmds[n++] =
+        (umber_command){.kind = UMBER_LENS, .element = 12, .x = 12, .y = 164, .w = (float)cw, .h = (float)ch, .ref = 0};
+    *count_out = n;
+}
+
+static void render_fresh_lens_reuse_ref(const umber_vulkan_options *opts, const umber_frame *fr, uint8_t *out,
+                                        size_t bytes) {
+    char why[256] = "";
+    umber_backend *b = umber_vulkan_open(opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 320, 240, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, fr, rec) && umber_finish(g, rec) && umber_target_read(t, out, bytes));
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
+static void test_lens_capacity_reuse_and_no_padding_bleed(void) {
+    enum { W = 320, H = 240 };
+    const size_t bytes = (size_t)W * H * 4;
+    uint8_t *got = malloc(bytes);
+    uint8_t *ref = malloc(bytes);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(got != NULL && ref != NULL && rec != NULL);
+
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .validation = true,
+    };
+    char why[256] = "";
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+
+    umber_command cmds[256];
+    umber_material mats[2];
+    umber_material_placement places[2];
+    umber_lens lenses[1];
+    uint32_t count = 0;
+    /* Pollute both in-flight slots' oversized capacity padding with bright magenta. */
+    build_lens_reuse_scene(cmds, &count, mats, places, lenses, true, 180, 140, 100, 64);
+    umber_frame warm = {.commands = cmds,
+                        .count = count,
+                        .lenses = lenses,
+                        .lens_count = 1,
+                        .materials = mats,
+                        .material_count = 2,
+                        .placements = places,
+                        .placement_count = 2,
+                        .clear = 0xffff00ffu};
+    for (int f = 0; f < 2; f++) {
+        assert(umber_draw(g, t, &warm, rec) && rec->lenses == 3);
+    }
+
+    static const int sizes[][4] = {
+        {179, 139, 99, 63}, {178, 138, 98, 62}, {173, 133, 93, 57},
+        {164, 124, 84, 48}, {179, 139, 99, 63}, {178, 138, 98, 62},
+    };
+    int worst_diff = 0;
+    for (size_t k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+        build_lens_reuse_scene(cmds, &count, mats, places, lenses, false, sizes[k][0], sizes[k][1], sizes[k][2],
+                               sizes[k][3]);
+        umber_frame fr = {.commands = cmds,
+                          .count = count,
+                          .lenses = lenses,
+                          .lens_count = 1,
+                          .materials = mats,
+                          .material_count = 2,
+                          .placements = places,
+                          .placement_count = 2,
+                          .clear = 0xff408000u};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec) && umber_target_read(t, got, bytes));
+        assert(rec->lenses == 3 && rec->lens_fallbacks == 0);
+        render_fresh_lens_reuse_ref(&opts, &fr, ref, bytes);
+        for (size_t i = 0; i < bytes; i++) {
+            int d = abs((int)got[i] - (int)ref[i]);
+            if (d > worst_diff) {
+                worst_diff = d;
+            }
+        }
+        assert(worst_diff <= 1);
+    }
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    printf("lens_capacity_reuse_and_no_padding_bleed (%s): max_diff=%d OK\n", test_profile == NOTE_10 ? "vk11" : "vk13",
+           worst_diff);
+    free(rec);
+    free(ref);
+    free(got);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -10136,6 +10299,7 @@ int main(int argc, char **argv) {
     test_p2b_compact_instances_and_fast_pipelines(argv[1]);
     test_screen_space_backdrops();
     test_temporal_coherence_and_backdrop_reuse(argv[1]);
+    test_lens_capacity_reuse_and_no_padding_bleed();
     test_text_optics_rendering(argv[1]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
@@ -10187,6 +10351,7 @@ int main(int argc, char **argv) {
     test_p2b_compact_instances_and_fast_pipelines(argv[1]);
     test_screen_space_backdrops();
     test_temporal_coherence_and_backdrop_reuse(argv[1]);
+    test_lens_capacity_reuse_and_no_padding_bleed();
     test_text_optics_rendering(argv[1]);
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
