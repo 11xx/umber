@@ -924,6 +924,7 @@ static bool deny_allocations;
 static uint32_t memory_calls;
 static uint32_t dedicated_calls;
 static VkDeviceSize live_bytes;
+static VkDeviceSize alloc_live_cap;
 
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
                                                 const VkAllocationCallbacks *allocator, VkDeviceMemory *out) {
@@ -938,6 +939,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(VkDevice device, const VkMemoryA
         }
     }
     if (deny_allocations) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (count_memory && alloc_live_cap > 0 && live_bytes + info->allocationSize > alloc_live_cap) {
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     VkMemoryAllocateInfo forwarded = *info;
@@ -7045,8 +7049,8 @@ static void test_turned_glass_replay(void) {
         {.kind = UMBER_TURN, .x = 30, .y = 30, .ref = 1, .p = {90.0f}},
         {.kind = UMBER_MATERIAL, .x = 34, .y = 30, .w = 20, .h = 10, .radii = {1, 2, 3, 0}},
     };
-    umber_frame fr = {.commands = cmds, .count = 5, .materials = &mat, .material_count = 1,
-                      .placements = &pl, .placement_count = 1};
+    umber_frame fr = {
+        .commands = cmds, .count = 5, .materials = &mat, .material_count = 1, .placements = &pl, .placement_count = 1};
     assert(umber_prepare(g, &fr));
     umber_target_capture(t);
     assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, before, sizeof before));
@@ -7095,8 +7099,13 @@ static void test_screen_space_backdrop_replay(void) {
         {.kind = UMBER_MATERIAL, .x = 12, .y = 12, .w = 44, .h = 40, .radii = {6, 6, 6, 6}, .ref = 0, .plane = 1},
         {.kind = UMBER_FILL, .x = 58, .y = 12, .w = 24, .h = 40, .colour = 0xff2040f0u, .plane = 0},
     };
-    umber_frame fr = {.commands = cmds, .count = 3, .clear = 0xff000000u, .materials = &mat, .material_count = 1,
-                      .placements = &pl, .placement_count = 1};
+    umber_frame fr = {.commands = cmds,
+                      .count = 3,
+                      .clear = 0xff000000u,
+                      .materials = &mat,
+                      .material_count = 1,
+                      .placements = &pl,
+                      .placement_count = 1};
     assert(umber_prepare(g, &fr));
     umber_target_capture(t);
     assert(umber_draw(g, t, &fr, NULL) && umber_target_read(t, before, sizeof before));
@@ -7365,30 +7374,55 @@ static void run_lens_reuse_alloc_case(uint32_t compat_flags) {
     assert(umber_finish(g, rec));
     assert(lens_image_creates == 0 && lens_image_destroys == 0 && lens_memory_allocs == 0);
 
-    /* Bucket-boundary oscillation (513 <-> 512 <-> 497) must also stay allocation-free after 2-slot warmup. */
-    cmds[1].w = 513;
-    cmds[1].h = 513;
+    /* Bucket-boundary oscillation across an actual 512/513 px backdrop threshold (copy-only, zero optical margin)
+       must stay allocation-free after 2-slot warmup; assert real take region widths cross 513 <-> 512 <-> 497. */
+    umber_material copy_mat = umber_default_material();
+    copy_mat.transmission = 1.0f;
+    copy_mat.frost = 0.0f;
+    copy_mat.refraction = 0.0f;
+    copy_mat.rim_band = 0.0f;
+    copy_mat.rim_softness = 0.0f;
+    copy_mat.studio_gain = 0.0f;
+    umber_material_placement copy_place = {.material = 0, .backdrop = UMBER_BACKDROP_SCREEN, .opacity = 1.0f};
+    umber_command copy_cmds[2] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H, .colour = 0xff203040u},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 16, .y = 16, .w = 509, .h = 509, .ref = 0},
+    };
+    umber_frame copy_fr = {.commands = copy_cmds,
+                           .count = 2,
+                           .materials = &copy_mat,
+                           .material_count = 1,
+                           .placements = &copy_place,
+                           .placement_count = 1,
+                           .clear = 0xff101820u};
     for (int i = 0; i < 2; i++) {
-        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+        assert(umber_draw(g, t, &copy_fr, rec) && rec->lenses == 1 && rec->lens_fallbacks == 0);
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].region[2] == 513 && rec->lens_rows[0].region[3] == 513);
     }
     assert(umber_finish(g, rec));
     lens_memory_allocs = 0;
     lens_image_creates = 0;
     lens_image_destroys = 0;
-    static const int boundary[6][2] = {{512, 512}, {513, 512}, {497, 513}, {512, 497}, {513, 513}, {512, 512}};
+    static const int boundary[6][4] = {
+        {508, 508, 512, 512}, {509, 508, 513, 512}, {493, 509, 497, 513},
+        {508, 493, 512, 497}, {509, 509, 513, 513}, {508, 508, 512, 512},
+    };
     for (int step = 0; step < 6; step++) {
-        cmds[1].w = (float)boundary[step][0];
-        cmds[1].h = (float)boundary[step][1];
-        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+        copy_cmds[1].w = (float)boundary[step][0];
+        copy_cmds[1].h = (float)boundary[step][1];
+        assert(umber_draw(g, t, &copy_fr, rec) && rec->lenses == 1 && rec->lens_fallbacks == 0);
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].region[2] == boundary[step][2] &&
+               rec->lens_rows[0].region[3] == boundary[step][3]);
     }
     assert(umber_finish(g, rec));
     assert(lens_image_creates == 0 && lens_image_destroys == 0 && lens_memory_allocs == 0);
 
-    /* Drastic shrink (> 2x bucket) must reclaim oversized images, then reuse again at the smaller bucket. */
-    cmds[1].w = 120;
-    cmds[1].h = 120;
+    /* Drastic shrink (> 2x bucket: 513 -> 120) must reclaim oversized images, then reuse at the smaller bucket. */
+    copy_cmds[1].w = 116;
+    copy_cmds[1].h = 116;
     for (int i = 0; i < 2; i++) {
-        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+        assert(umber_draw(g, t, &copy_fr, rec) && rec->lenses == 1 && rec->lens_fallbacks == 0);
+        assert(rec->lens_row_count == 1 && rec->lens_rows[0].region[2] == 120 && rec->lens_rows[0].region[3] == 120);
     }
     assert(umber_finish(g, rec));
     assert(lens_image_destroys > 0 && lens_image_creates > 0);
@@ -7396,9 +7430,9 @@ static void run_lens_reuse_alloc_case(uint32_t compat_flags) {
     lens_image_creates = 0;
     lens_image_destroys = 0;
     for (int step = 0; step < 6; step++) {
-        cmds[1].w = (float)(120 - (step % 3) * 7);
-        cmds[1].h = (float)(120 - ((step + 1) % 3) * 5);
-        assert(umber_draw(g, t, &fr, rec) && rec->lenses == 2 && rec->lens_fallbacks == 0);
+        copy_cmds[1].w = (float)(116 - (step % 3) * 7);
+        copy_cmds[1].h = (float)(116 - ((step + 1) % 3) * 5);
+        assert(umber_draw(g, t, &copy_fr, rec) && rec->lenses == 1 && rec->lens_fallbacks == 0);
     }
     assert(umber_finish(g, rec));
     assert(lens_image_creates == 0 && lens_image_destroys == 0 && lens_memory_allocs == 0);
@@ -7413,9 +7447,87 @@ static void run_lens_reuse_alloc_case(uint32_t compat_flags) {
     umber_backend_close(b);
 }
 
+static void run_lens_capacity_oom_fallback_case(uint32_t compat_flags) {
+    /* 1. Multi-take scene whose bucketed capacity (5 x 4096x2048 = 320 MiB) exceeds LENS_BUDGET (128 MiB) while exact
+       size (5 x 2052x1104 = 86.4 MiB) fits: must automatically allocate exact extents and render under a 128 MiB cap.
+       2. Multi-take scene whose bucketed capacity (5 x 2048x1024 = 80 MiB <= 128 MiB) hits device OOM under a tighter
+       cap (48 MiB): must clear padded pairs and succeed via exact-extent fallback (~20.4 MiB). */
+    char why[512] = "";
+    memset(allocations, 0, sizeof allocations);
+    live_bytes = 0;
+    memory_calls = 0;
+    dedicated_calls = 0;
+    alloc_live_cap = 0;
+    count_memory = true;
+
+    umber_vulkan_options opts = {
+        .frames_in_flight = 1,
+        .cpu_lenses = true,
+        .validation = true,
+        .compat_flags = compat_flags,
+    };
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 2080, 1140, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g != NULL && t != NULL && rec != NULL);
+    umber_recording(g, UMBER_RECORD_LENSES);
+
+    umber_material copy_mat = umber_default_material();
+    copy_mat.transmission = 1.0f;
+    copy_mat.frost = 0.0f;
+    copy_mat.refraction = 0.0f;
+    copy_mat.rim_band = 0.0f;
+    copy_mat.rim_softness = 0.0f;
+    copy_mat.studio_gain = 0.0f;
+    umber_material_placement place = {.material = 0, .backdrop = UMBER_BACKDROP_SCREEN, .opacity = 1.0f};
+    umber_command cmds[6] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 2080, .h = 1140, .colour = 0xff203040u},
+        {.kind = UMBER_MATERIAL, .element = 2, .x = 8, .y = 8, .w = 2048, .h = 1100, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 3, .x = 8, .y = 8, .w = 2048, .h = 1100, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 4, .x = 8, .y = 8, .w = 2048, .h = 1100, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 5, .x = 8, .y = 8, .w = 2048, .h = 1100, .ref = 0},
+        {.kind = UMBER_MATERIAL, .element = 6, .x = 8, .y = 8, .w = 2048, .h = 1100, .ref = 0},
+    };
+    umber_frame fr = {.commands = cmds,
+                      .count = 6,
+                      .materials = &copy_mat,
+                      .material_count = 1,
+                      .placements = &place,
+                      .placement_count = 1,
+                      .clear = 0xff101820u};
+
+    VkDeviceSize base_live = live_bytes;
+    alloc_live_cap = base_live + (UINT64_C(128) << 20);
+    assert(umber_draw(g, t, &fr, rec) && rec->lenses == 5 && rec->lens_fallbacks == 0);
+    assert(umber_finish(g, rec));
+
+    /* Phase 2: 5 x 1030x520 (exact ~20.4 MiB, bucketed 80 MiB <= 128 MiB) under a tight 48 MiB lens allowance. */
+    for (int i = 1; i <= 5; i++) {
+        cmds[i].w = 1026;
+        cmds[i].h = 516;
+    }
+    alloc_live_cap = base_live + (UINT64_C(48) << 20);
+    assert(umber_draw(g, t, &fr, rec) && rec->lenses == 5 && rec->lens_fallbacks == 0);
+    assert(umber_finish(g, rec));
+
+    alloc_live_cap = 0;
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    count_memory = false;
+}
+
 static void test_lens_pair_capacity_reuse_zero_allocs(void) {
     run_lens_reuse_alloc_case(0u);
     run_lens_reuse_alloc_case(UMBER_VULKAN_COMPAT_VK11);
+    run_lens_capacity_oom_fallback_case(0u);
+    run_lens_capacity_oom_fallback_case(UMBER_VULKAN_COMPAT_VK11);
     puts("lens_pair_capacity_reuse_zero_allocs (vk13 + note10): OK");
 }
 
