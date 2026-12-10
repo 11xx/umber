@@ -359,6 +359,7 @@ typedef struct target {
     bool transparent;
     bool swap_readable;
     bool swap_direct;
+    bool swap_used;
     bool alpha_offered;
     bool surface_lost;
     bool stale;
@@ -533,6 +534,7 @@ struct vk {
     bool lost;
     bool device_lost;
     presented *presented;
+    presented presented_inline[4];
     uint32_t presented_count;
     uint32_t presented_capacity;
     uint64_t memory;
@@ -1791,7 +1793,7 @@ static void drop_all_presentation(vk *v) {
     v->presented_count = 0;
 }
 
-static presented *let_presentation_go(vk *v, presented *at) {
+static presented *let_presentation_go(vk *v, presented *at, bool allow_inline_fallback) {
     presented *g = at;
     if (v->presented_count == v->presented_capacity) {
         uint32_t needed = 0;
@@ -1800,12 +1802,24 @@ static presented *let_presentation_go(vk *v, presented *at) {
         if (umber_base_add_u32(v->presented_count, 1u, &needed) &&
             umber_base_grow_cap_u32(v->presented_capacity, needed, 8u, UINT32_MAX, &capacity) &&
             umber_base_mul_size((size_t)capacity, sizeof *v->presented, &bytes)) {
-            presented *grown = realloc(v->presented, bytes);
+            presented *grown = NULL;
+            if (v->presented == v->presented_inline) {
+                grown = malloc(bytes);
+                if (grown != NULL) {
+                    memcpy(grown, v->presented_inline, (size_t)v->presented_count * sizeof *grown);
+                }
+            } else {
+                grown = realloc(v->presented, bytes);
+            }
             if (grown != NULL) {
                 v->presented = grown;
                 v->presented_capacity = capacity;
             }
         }
+    }
+    if (v->presented_count == v->presented_capacity && allow_inline_fallback && v->presented == NULL) {
+        v->presented = v->presented_inline;
+        v->presented_capacity = (uint32_t)(sizeof v->presented_inline / sizeof *v->presented_inline);
     }
     if (v->presented_count < v->presented_capacity) {
         g = &v->presented[v->presented_count++];
@@ -1816,6 +1830,35 @@ static presented *let_presentation_go(vk *v, presented *at) {
 }
 
 static void reclaim_presentation(vk *v, bool idle);
+
+static bool has_deferred_idle_presentation(const vk *v) {
+    for (uint32_t i = 0; i < v->presented_count; i++) {
+        if (v->presented[i].needs_idle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void reclaim_idle_presentation(vk *v) {
+    if (v->abandoned_device) {
+        return;
+    }
+    VkResult idle = vkDeviceWaitIdle(v->device);
+    if (idle == VK_ERROR_DEVICE_LOST) {
+        mark_device_lost(v);
+    }
+    if (idle != VK_SUCCESS && !v->device_lost) {
+        v->abandoned_device = true;
+        v->unrecoverable = true;
+        v->lost = true;
+        if (v->error[0] == '\0') {
+            snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
+        }
+        return;
+    }
+    reclaim_presentation(v, true);
+}
 
 static void let_presentation_now(vk *v, presented *g) {
     if (v->abandoned_device) {
@@ -1855,8 +1898,10 @@ static void let_presentation_now(vk *v, presented *g) {
 }
 
 static void retire_presentation_surface(vk *v, target *t, VkSwapchainKHR swapchain, VkSurfaceKHR surface, bool defer) {
+    bool unused_swap = surface == VK_NULL_HANDLE && !t->swap_used;
+    bool allow_inline = defer && surface == VK_NULL_HANDLE && !v->abandoned_device;
     presented spare = {0};
-    presented *g = defer ? let_presentation_go(v, &spare) : &spare;
+    presented *g = unused_swap ? &spare : defer ? let_presentation_go(v, &spare, allow_inline) : &spare;
     g->swapchain = swapchain;
     g->surface = surface;
     g->parent_surface = surface != VK_NULL_HANDLE ? surface : t->surface;
@@ -1881,7 +1926,10 @@ static void retire_presentation_surface(vk *v, target *t, VkSwapchainKHR swapcha
     }
     t->swap_count = 0;
     t->swap_direct = false;
-    if (g == &spare) {
+    t->swap_used = false;
+    if (unused_swap) {
+        drop_presentation(v, g);
+    } else if (g == &spare) {
         let_presentation_now(v, g);
     }
 }
@@ -1934,7 +1982,7 @@ static VkFence present_fence(vk *v, target *t, uint32_t swap) {
     }
     if (*f != VK_NULL_HANDLE) {
         presented spare = {0};
-        presented *g = let_presentation_go(v, &spare);
+        presented *g = let_presentation_go(v, &spare, false);
         g->fences[g->fence_count++] = *f;
         *f = VK_NULL_HANDLE;
         if (g == &spare) {
@@ -6422,7 +6470,7 @@ static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t b
                 *skip = true;
                 return 1;
             }
-            if (became_stale) {
+            if (became_stale || target_is_stale(t, plan)) {
                 *skip = true;
                 *stale = true;
                 return 1;
@@ -6437,14 +6485,27 @@ static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t b
             t->capture_presented = false;
             return lose_capture(v, t, "the swapchain's format or readability changed");
         }
+        if (!v->present_fences && has_deferred_idle_presentation(v)) {
+            reclaim_idle_presentation(v);
+            if (v->abandoned_device || v->unrecoverable) {
+                return 0;
+            }
+            if (target_is_stale(t, plan)) {
+                *skip = true;
+                *stale = true;
+                return 1;
+            }
+        }
         uint64_t timeout_ns = remaining_budget(budget_ns, start_ns);
         VkResult a = vkAcquireNextImageKHR(v->device, t->swapchain, timeout_ns, r->acquired, r->acquire_fence, swap);
         if (a == VK_SUCCESS) {
             r->acquire_pending = true;
+            t->swap_used = true;
             return 1;
         }
         if (a == VK_SUBOPTIMAL_KHR) {
             r->acquire_pending = true;
+            t->swap_used = true;
 #ifndef __ANDROID__
             /* platform: Android returns VK_SUBOPTIMAL_KHR on every rotated frame under identity preTransform. */
             t->stale = true;
@@ -10126,7 +10187,9 @@ static void reset_device_state(vk *v) {
     free(v->pages);
     free(v->pending);
     free(v->retired);
-    free(v->presented);
+    if (v->presented != v->presented_inline) {
+        free(v->presented);
+    }
     v->pages = NULL;
     v->page_count = 0;
     v->pending = NULL;

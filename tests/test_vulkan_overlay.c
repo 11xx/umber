@@ -2821,7 +2821,7 @@ static void check_pre_acquire_stale_check(wayland *wl, umber_backend *b, umber *
     assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
            (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
 
-    /* 3. Stale firing after make_swapchain and right before vkAcquireNextImageKHR skips cleanly. */
+    /* 3. Stale firing after vkCreateSwapchainKHR skips without acquire or vkDeviceWaitIdle. */
     probe = (stale_probe){.calls = 0, .trigger_at = 4};
     acq0 = acquire_calls;
     idle0 = device_wait_idle_calls;
@@ -2833,7 +2833,34 @@ static void check_pre_acquire_stale_check(wayland *wl, umber_backend *b, umber *
     assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
            (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
 
-    /* 3b. Stale firing inside acquire() on a fresh swapchain skips with zero acquire and zero vkDeviceWaitIdle. */
+    /* 3a. Stale firing during swapchain resource setup (post-make_swapchain, pre-acquire) skips without acquire. */
+    assert(umber_target_resize(t, WIDTH + 4, HEIGHT));
+    probe = (stale_probe){.calls = 0, .trigger_at = 5};
+    acq0 = acquire_calls;
+    idle0 = device_wait_idle_calls;
+    gen0 = swapchain_gen;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(probe.calls == 5);
+    assert(swapchain_gen == gen0 + 1 && acquire_calls == acq0 && device_wait_idle_calls == idle0);
+    assert(!umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
+           (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
+
+    /* 3b. Repeated stale resizes bound live swapchains (never-acquired swapchains destroy immediately, zero idle). */
+    idle0 = device_wait_idle_calls;
+    acq0 = acquire_calls;
+    for (int step = 0; step < 24; step++) {
+        int next_w = step == 23 ? WIDTH : WIDTH + 6 + step;
+        assert(umber_target_resize(t, next_w, HEIGHT));
+        probe = (stale_probe){.calls = 0, .trigger_at = 4};
+        assert(umber_draw(g, t, &fr, rec) == 1);
+        assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
+               (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
+        assert(live_swapchain_count <= 2);
+    }
+    assert(acquire_calls == acq0 && device_wait_idle_calls == idle0);
+
+    /* 3c. Stale firing inside acquire() on a fresh swapchain skips with zero acquire and zero vkDeviceWaitIdle. */
     probe = (stale_probe){.calls = 0, .trigger_at = 3};
     acq0 = acquire_calls;
     idle0 = device_wait_idle_calls;
@@ -2845,14 +2872,15 @@ static void check_pre_acquire_stale_check(wayland *wl, umber_backend *b, umber *
     assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
            (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
 
-    /* 4. Clearing stale check resumes normal drawing and preserves deferred glyph uploads. */
+    /* 4. Clearing stale check resumes normal drawing, reclaims deferred swapchain without needing another resize,
+          and preserves deferred glyph uploads. */
     umber_target_set_stale_check(t, NULL, NULL);
-    assert(umber_target_resize(t, WIDTH, HEIGHT));
     bool done = false;
     assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
     assert(umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
     assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) == 0);
     assert(rec->glyph_bytes > 0);
+    assert(live_swapchain_count == 1);
 
     /* 5. Offscreen target supports wait_presents (returns 1) and stale check cleanly. */
     char why[128] = "";
