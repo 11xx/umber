@@ -2880,6 +2880,61 @@ static void test_text_optics_api(const char *regular) {
     umber_close(g);
 }
 
+static void test_glyph_ink_cache_parity(const char *regular_path, const char *bold_path, const char *fallback_path) {
+    umber_face faces[3] = {
+        {.path = regular_path, .family = 0, .weight = 400},
+        {.path = bold_path, .family = 0, .weight = 700},
+        {.path = fallback_path, .family = 1, .weight = 400},
+    };
+    char why[256] = "";
+    umber_text *warm = umber_text_open(faces, 3, why, sizeof why);
+    assert(warm != NULL);
+
+    /* Prime ink cache with repeated long runs and distinct prefixes so run/measure caches miss. */
+    const float sizes[3] = {14.0f, 17.5f, 21.25f};
+    const int weights[2] = {400, 700};
+    for (int s = 0; s < 3; s++) {
+        for (int w = 0; w < 2; w++) {
+            for (int i = 0; i < 12; i++) {
+                char buf[768];
+                int n = snprintf(buf, sizeof buf, "Item %02d Antidisestablishmentarianism Incomprehensibilities "
+                                                  "Counterrevolutionaries Honorificabilitudinitatibus "
+                                                  "Antidisestablishmentarianism Incomprehensibilities %02d",
+                                 i, i * 7 + s);
+                assert(n > 0 && (size_t)n < sizeof buf);
+                umber_extent ext_warm = {0}, ext_cold = {0};
+                assert(umber_text_measure(warm, buf, (uint32_t)n, sizes[s], weights[w], 0, 0.0f, NULL, 0, &ext_warm));
+
+                umber_text *cold = umber_text_open(faces, 3, why, sizeof why);
+                assert(cold != NULL);
+                assert(umber_text_measure(cold, buf, (uint32_t)n, sizes[s], weights[w], 0, 0.0f, NULL, 0, &ext_cold));
+                assert(ext_warm.width == ext_cold.width);
+                assert(ext_warm.line == ext_cold.line);
+                assert(ext_warm.lines == ext_cold.lines);
+                umber_text_close(cold);
+            }
+        }
+    }
+
+    /* Churn past MAX_SIZED (256) sized faces to verify fresh serials never collide with evicted ink entries. */
+    for (int px = 10; px < 290; px++) {
+        umber_extent e = {0};
+        assert(umber_text_measure(warm, "Resize churn parity check 0123456789", 36, (float)px, 400, 0, 0.0f, NULL, 0,
+                                  &e));
+        assert(e.width > 0.0f && e.line > 0.0f);
+    }
+    umber_extent after_evict = {0}, cold_ref = {0};
+    assert(umber_text_measure(warm, "Post-eviction exact ink parity check", 36, 14.0f, 400, 0, 0.0f, NULL, 0,
+                              &after_evict));
+    umber_text *cold = umber_text_open(faces, 3, why, sizeof why);
+    assert(cold != NULL);
+    assert(umber_text_measure(cold, "Post-eviction exact ink parity check", 36, 14.0f, 400, 0, 0.0f, NULL, 0,
+                              &cold_ref));
+    assert(after_evict.width == cold_ref.width && after_evict.line == cold_ref.line);
+    umber_text_close(cold);
+    umber_text_close(warm);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -2907,6 +2962,7 @@ int main(int argc, char **argv) {
     test_text_geometry_rtl_and_bidi(argv[1], argv[3]);
     test_multiscript_fallback_and_thai(argv[1], argv[2], argv[3]);
     test_text_optics_api(argv[1]);
+    test_glyph_ink_cache_parity(argv[1], argv[2], argv[3]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_shared_atlas_index(argv[1], emoji);
