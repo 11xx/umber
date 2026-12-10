@@ -524,6 +524,8 @@ struct vk {
     bool own_queue;
     bool presents;
     bool present_fences;
+    bool present_wait_v1;
+    bool present_wait_v2;
     enum present_wait_mode present_wait_mode;
     PFN_vkReleaseSwapchainImagesKHR release_images;
     PFN_vkWaitForPresentKHR wait_for_present;
@@ -1813,6 +1815,8 @@ static presented *let_presentation_go(vk *v, presented *at) {
     return g;
 }
 
+static void reclaim_presentation(vk *v, bool idle);
+
 static void let_presentation_now(vk *v, presented *g) {
     if (v->abandoned_device) {
         return;
@@ -1845,6 +1849,9 @@ static void let_presentation_now(vk *v, presented *g) {
     }
     transfer_surface_if_referenced(v, g);
     drop_presentation(v, g);
+    if (v->presented_count > 0) {
+        reclaim_presentation(v, true);
+    }
 }
 
 static void retire_presentation_surface(vk *v, target *t, VkSwapchainKHR swapchain, VkSurfaceKHR surface, bool defer) {
@@ -1877,10 +1884,6 @@ static void retire_presentation_surface(vk *v, target *t, VkSwapchainKHR swapcha
     if (g == &spare) {
         let_presentation_now(v, g);
     }
-}
-
-static void retire_presentation(vk *v, target *t, VkSwapchainKHR swapchain) {
-    retire_presentation_surface(v, t, swapchain, VK_NULL_HANDLE, v->present_fences);
 }
 
 static void reclaim_presentation(vk *v, bool idle) {
@@ -2220,8 +2223,7 @@ static void reset_present_wait_state(target *t) {
 }
 
 static enum present_wait_mode surface_present_wait_mode(vk *v, target *t, VkSwapchainCreateFlagsKHR *flags) {
-    if (v->present_wait_mode == PRESENT_WAIT_V2 && v->get_surface_capabilities2 != NULL &&
-        v->wait_for_present2 != NULL) {
+    if (v->present_wait_v2 && v->get_surface_capabilities2 != NULL && v->wait_for_present2 != NULL) {
         VkSurfaceCapabilitiesPresentWait2KHR wait2 = {VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR};
         VkSurfaceCapabilitiesPresentId2KHR id2 = {VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
                                                   .pNext = &wait2};
@@ -2233,9 +2235,8 @@ static enum present_wait_mode surface_present_wait_mode(vk *v, target *t, VkSwap
             *flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
             return PRESENT_WAIT_V2;
         }
-        return PRESENT_WAIT_OFF;
     }
-    if (v->present_wait_mode == PRESENT_WAIT_V1 && v->wait_for_present != NULL) {
+    if (v->present_wait_v1 && v->wait_for_present != NULL) {
         return PRESENT_WAIT_V1;
     }
     return PRESENT_WAIT_OFF;
@@ -2254,9 +2255,17 @@ static void describe_target_swapchain(target *t, const char *offered, VkPresentM
              extent.width, extent.height, format, t->swap_count, t->made, present_wait_name(t->present_wait_mode));
 }
 
-/* Rebuilds T's swapchain without waiting; returns true with *EMPTY set when the surface has no area. */
-static bool make_swapchain(vk *v, target *t, bool *empty) {
+static bool target_is_stale(const target *t, const umber_plan *plan) {
+    return plan != NULL && !plan->replay && t->base.stale_check != NULL && t->base.stale_check(t->base.stale_ctx);
+}
+
+/* Rebuilds T's swapchain; returns true with *EMPTY set when the surface has no area, and sets *STALE when
+   the frame went stale during swapchain creation (deferring retirement so a stale drop never idles the device). */
+static bool make_swapchain(vk *v, target *t, const umber_plan *plan, bool *empty, bool *stale) {
     *empty = false;
+    if (stale != NULL) {
+        *stale = false;
+    }
     if (v->abandoned_device || v->unrecoverable) {
         return false;
     }
@@ -2319,8 +2328,9 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
         .oldSwapchain = old,
     };
     VkResult made = vkCreateSwapchainKHR(v->device, &info, NULL, &t->swapchain);
+    bool became_stale = stale != NULL && target_is_stale(t, plan);
     if (old != VK_NULL_HANDLE || t->swap_count > 0) {
-        retire_presentation(v, t, old);
+        retire_presentation_surface(v, t, old, VK_NULL_HANDLE, v->present_fences || became_stale);
     }
     reset_present_wait_state(t);
     if (v->abandoned_device || v->unrecoverable) {
@@ -2344,6 +2354,9 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
     t->stale = false;
     t->made++;
     describe_target_swapchain(t, offered, mode, alpha, extent, chosen.format);
+    if (stale != NULL) {
+        *stale = became_stale;
+    }
     return true;
 }
 
@@ -2903,8 +2916,10 @@ static void finish_present_wait_features(vk *v, device_features *f, uint32_t mas
                                          bool enable[DEVICE_EXTENSIONS]) {
     bool can_w2 = v->presents && v->get_surface_capabilities2 != NULL && (mask & (1u << PRESENT_ID2)) &&
                   (mask & (1u << PRESENT_WAIT2)) && f->present_id2.presentId2 && f->present_wait2.presentWait2;
-    bool can_w1 = !can_w2 && v->presents && (mask & (1u << PRESENT_ID)) && (mask & (1u << PRESENT_WAIT)) &&
+    bool can_w1 = v->presents && (mask & (1u << PRESENT_ID)) && (mask & (1u << PRESENT_WAIT)) &&
                   f->present_id.presentId && f->present_wait.presentWait;
+    v->present_wait_v2 = can_w2;
+    v->present_wait_v1 = can_w1;
     v->present_wait_mode = can_w2 ? PRESENT_WAIT_V2 : can_w1 ? PRESENT_WAIT_V1 : PRESENT_WAIT_OFF;
     chain(features, &f->present_id2, can_w2);
     chain(features, &f->present_wait2, can_w2);
@@ -3046,17 +3061,21 @@ static bool device_dispatch(vk *v, const device_features *f) {
         v->release_images = (PFN_vkReleaseSwapchainImagesKHR)device_entry(
             v, f->extensions & (1u << MAINTENANCE_KHR) ? "vkReleaseSwapchainImagesKHR" : "vkReleaseSwapchainImagesEXT");
     }
-    if (v->present_wait_mode == PRESENT_WAIT_V2) {
+    if (v->present_wait_v2) {
         v->wait_for_present2 = (PFN_vkWaitForPresent2KHR)device_entry(v, "vkWaitForPresent2KHR");
         if (v->wait_for_present2 == NULL) {
-            v->present_wait_mode = PRESENT_WAIT_OFF;
-        }
-    } else if (v->present_wait_mode == PRESENT_WAIT_V1) {
-        v->wait_for_present = (PFN_vkWaitForPresentKHR)device_entry(v, "vkWaitForPresentKHR");
-        if (v->wait_for_present == NULL) {
-            v->present_wait_mode = PRESENT_WAIT_OFF;
+            v->present_wait_v2 = false;
         }
     }
+    if (v->present_wait_v1) {
+        v->wait_for_present = (PFN_vkWaitForPresentKHR)device_entry(v, "vkWaitForPresentKHR");
+        if (v->wait_for_present == NULL) {
+            v->present_wait_v1 = false;
+        }
+    }
+    v->present_wait_mode = v->present_wait_v2   ? PRESENT_WAIT_V2
+                           : v->present_wait_v1 ? PRESENT_WAIT_V1
+                                                : PRESENT_WAIT_OFF;
     return true;
 }
 
@@ -4399,7 +4418,7 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
     t->transparent = o->transparent;
     t->acquire_timeout_ns = o->acquire_timeout_ns != 0 ? o->acquire_timeout_ns : DEFAULT_ACQUIRE_TIMEOUT_NS;
     bool empty = false;
-    if (!make_swapchain(v, t, &empty)) {
+    if (!make_swapchain(v, t, NULL, &empty, NULL)) {
         snprintf(why, why_size, "the swapchain: %s", v->error);
         op_close_target(&t->base);
         return NULL;
@@ -6376,10 +6395,6 @@ static bool replay_target_matches(const target *t, const umber_plan *plan) {
     return true;
 }
 
-static bool target_is_stale(const target *t, const umber_plan *plan) {
-    return !plan->replay && t->base.stale_check != NULL && t->base.stale_check(t->base.stale_ctx);
-}
-
 static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t budget_ns, uint64_t start_ns,
                    uint32_t *swap, bool *skip, bool *busy, bool *stale, bool *mismatch) {
     *skip = false;
@@ -6395,9 +6410,11 @@ static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t b
             *stale = true;
             return 1;
         }
-        if (t->stale || t->swapchain == VK_NULL_HANDLE) {
+        if (t->stale || t->swapchain == VK_NULL_HANDLE ||
+            (t->present_wait_mode != PRESENT_WAIT_OFF && t->present_id_next == 0)) {
             bool empty = false;
-            if (!make_swapchain(v, t, &empty)) {
+            bool became_stale = false;
+            if (!make_swapchain(v, t, plan, &empty, &became_stale)) {
                 return 0;
             }
             if (empty) {
@@ -6405,7 +6422,7 @@ static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t b
                 *skip = true;
                 return 1;
             }
-            if (target_is_stale(t, plan)) {
+            if (became_stale) {
                 *skip = true;
                 *stale = true;
                 return 1;
@@ -8873,14 +8890,11 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
         .swapchainCount = 1,
         .pPresentIds = &present_id,
     };
-    if (t->present_wait_mode == PRESENT_WAIT_V2) {
-        present_id = t->present_id_next != 0 ? t->present_id_next : 1;
-        t->present_id_next = present_id + 1;
-        pnext = &pid2;
-    } else if (t->present_wait_mode == PRESENT_WAIT_V1) {
-        present_id = t->present_id_next != 0 ? t->present_id_next : 1;
-        t->present_id_next = present_id + 1;
-        pnext = &pid1;
+    if ((t->present_wait_mode == PRESENT_WAIT_V2 || t->present_wait_mode == PRESENT_WAIT_V1) &&
+        t->present_id_next != 0) {
+        present_id = t->present_id_next;
+        t->present_id_next = present_id == UINT64_MAX ? 0 : present_id + 1;
+        pnext = t->present_wait_mode == PRESENT_WAIT_V2 ? (const void *)&pid2 : (const void *)&pid1;
     }
     VkPresentInfoKHR pi = {
         VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -8902,6 +8916,9 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
     if (p == VK_SUBOPTIMAL_KHR) {
         if (present_id != 0) {
             t->last_present_id = present_id;
+            if (t->present_id_next == 0) {
+                t->stale = true;
+            }
         }
 #ifndef __ANDROID__
         /* platform: Android returns VK_SUBOPTIMAL_KHR on every rotated frame under identity preTransform. */
@@ -8912,6 +8929,9 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
     if (p == VK_SUCCESS) {
         if (present_id != 0) {
             t->last_present_id = present_id;
+            if (t->present_id_next == 0) {
+                t->stale = true;
+            }
         }
         return UMBER_FRAME_DRAWN;
     }
@@ -9470,11 +9490,11 @@ static int op_wait_presents(umber_target *base, uint32_t max_in_flight, uint64_t
     target *t = (target *)base;
     vk *v = t->v;
     entered(v);
-    if (t->surface == VK_NULL_HANDLE) {
-        return 1;
-    }
     if (v->unrecoverable || v->abandoned_device || v->device_lost || t->surface_lost) {
         return -1;
+    }
+    if (t->surface == VK_NULL_HANDLE) {
+        return 1;
     }
     if (t->swapchain == VK_NULL_HANDLE || t->present_wait_mode == PRESENT_WAIT_OFF ||
         t->last_present_id <= (uint64_t)max_in_flight) {
@@ -10175,6 +10195,8 @@ static void reset_device_state(vk *v) {
     v->own_queue = false;
     v->presents = false;
     v->present_fences = false;
+    v->present_wait_v1 = false;
+    v->present_wait_v2 = false;
     v->present_wait_mode = PRESENT_WAIT_OFF;
     v->memory = 0;
     v->last = -1;

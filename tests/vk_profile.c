@@ -114,8 +114,9 @@ static VkResult enumerate(VkPhysicalDevice d, const char *layer, uint32_t *count
             VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
             VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME,
         };
-        uint32_t sim_count = test_sim_present_wait >= 2 ? 4u : 2u;
-        for (uint32_t s = 0; s < sim_count; s++) {
+        uint32_t sim_first = test_sim_present_wait == 3 ? 2u : 0u;
+        uint32_t sim_end = test_sim_present_wait >= 2 ? 4u : 2u;
+        for (uint32_t s = sim_first; s < sim_end; s++) {
             bool found = false;
             for (uint32_t i = 0; i < n; i++) {
                 if (!strcmp(all[i].extensionName, sim[s])) {
@@ -309,9 +310,10 @@ void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 
     }
     if (test_sim_present_wait > 0) {
         for (VkBaseOutStructure *p = features->pNext; p; p = p->pNext) {
-            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR) {
+            if (test_sim_present_wait != 3 && p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR) {
                 ((VkPhysicalDevicePresentIdFeaturesKHR *)p)->presentId = VK_TRUE;
-            } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR) {
+            } else if (test_sim_present_wait != 3 &&
+                       p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR) {
                 ((VkPhysicalDevicePresentWaitFeaturesKHR *)p)->presentWait = VK_TRUE;
             } else if (test_sim_present_wait >= 2 &&
                        p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR) {
@@ -396,10 +398,9 @@ VkResult vkCreateDevice(VkPhysicalDevice d, const VkDeviceCreateInfo *info, cons
                     filtered_exts[out_n++] = name;
                 }
             }
-            test_device_enabled_wait1 = id1 && w1;
-            test_device_enabled_wait2 = id2 && w2;
             adjusted.enabledExtensionCount = out_n;
             adjusted.ppEnabledExtensionNames = filtered_exts;
+            bool feat_id1 = false, feat_w1 = false, feat_id2 = false, feat_w2 = false;
             VkBaseOutStructure *saved[32];
             VkBaseOutStructure *saved_next[32];
             uint32_t saved_n = 0;
@@ -407,10 +408,20 @@ VkResult vkCreateDevice(VkPhysicalDevice d, const VkDeviceCreateInfo *info, cons
             VkBaseOutStructure *prev = NULL;
             VkBaseOutStructure *cur = (VkBaseOutStructure *)info->pNext;
             while (cur != NULL) {
-                bool drop = cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR ||
-                            cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR ||
-                            cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR ||
-                            cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+                bool drop = false;
+                if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR) {
+                    feat_id1 = ((const VkPhysicalDevicePresentIdFeaturesKHR *)cur)->presentId == VK_TRUE;
+                    drop = true;
+                } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR) {
+                    feat_w1 = ((const VkPhysicalDevicePresentWaitFeaturesKHR *)cur)->presentWait == VK_TRUE;
+                    drop = true;
+                } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR) {
+                    feat_id2 = ((const VkPhysicalDevicePresentId2FeaturesKHR *)cur)->presentId2 == VK_TRUE;
+                    drop = true;
+                } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR) {
+                    feat_w2 = ((const VkPhysicalDevicePresentWait2FeaturesKHR *)cur)->presentWait2 == VK_TRUE;
+                    drop = true;
+                }
                 if (drop) {
                     if (prev != NULL) {
                         if (saved_n < 32) {
@@ -427,6 +438,9 @@ VkResult vkCreateDevice(VkPhysicalDevice d, const VkDeviceCreateInfo *info, cons
                 }
                 cur = cur->pNext;
             }
+            assert(feat_id1 == id1 && feat_w1 == w1 && feat_id2 == id2 && feat_w2 == w2);
+            test_device_enabled_wait1 = id1 && w1 && feat_id1 && feat_w1;
+            test_device_enabled_wait2 = id2 && w2 && feat_id2 && feat_w2;
             adjusted.pNext = head;
             VkResult res = REAL(vkCreateDevice)(real_d, &adjusted, allocator, device);
             while (saved_n > 0) {
