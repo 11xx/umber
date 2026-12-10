@@ -74,6 +74,8 @@ typedef struct umber_gate_governor {
     uint64_t ema_ns;
     uint64_t observations;
     uint32_t transitions;
+    uint32_t promote_backoff;
+    uint64_t last_promote_obs;
 } umber_gate_governor;
 
 /* Computes canvas and 96x48 (or taller for folded span) surface layout with safe blur/rim margins. */

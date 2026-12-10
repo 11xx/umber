@@ -177,21 +177,22 @@ static bool q_measure(umber_studio_ctx *st, int frame_w, int frame_h, float dens
         return false;
     }
     float d = density > 0.0f ? density : 1.0f;
+    bool wide = (float)frame_w / d >= 900.0f;
     m->d = d;
     m->frame_w = frame_w;
     m->frame_h = frame_h;
-    m->text_px = q_maxi(1, (int)lroundf(13.0f * d));
-    m->small_px = q_maxi(1, (int)lroundf(11.0f * d));
+    m->text_px = q_maxi(1, (int)lroundf((wide ? 15.0f : 13.0f) * d));
+    m->small_px = q_maxi(1, (int)lroundf((wide ? 12.0f : 11.0f) * d));
     float adv = st != NULL ? umber_studio_mono_advance(st, m->text_px, 400) : 0.0f;
-    float sadv = st != NULL ? umber_studio_mono_advance(st, m->small_px, 600) : 0.0f;
-    m->advance = adv > 0.0f ? adv : roundf(7.8f * d);
-    m->small_advance = sadv > 0.0f ? sadv : roundf(6.6f * d);
-    m->line = roundf(18.0f * d);
-    m->head = roundf(22.0f * d);
+    float sadv = st != NULL ? umber_studio_mono_advance(st, m->small_px, 700) : 0.0f;
+    m->advance = adv > 0.0f ? adv : roundf(0.6f * (float)m->text_px);
+    m->small_advance = sadv > 0.0f ? sadv : roundf(0.6f * (float)m->small_px);
+    m->line = roundf(1.4f * (float)m->text_px);
+    m->head = m->line + roundf(8.0f * d);
     m->pad = roundf(12.0f * d);
-    m->gap = roundf(8.0f * d);
+    m->gap = roundf(6.0f * d);
     m->hair = q_maxf(1.0f, roundf(d));
-    m->radius = roundf(8.0f * d);
+    m->radius = roundf(10.0f * d);
     return true;
 }
 
@@ -232,14 +233,13 @@ static float q_tail_half(const q_measures *m) {
 }
 
 static umber_rect q_badge_box(const q_measures *m, float x, float y, const char *label) {
-    float h = roundf(18.0f * m->d);
-    float w = ceilf((float)strlen(label) * m->small_advance) + 2.0f * roundf(5.0f * m->d);
-    return (umber_rect){x, y, q_maxf(h, w), h};
+    float h = roundf(1.6f * (float)m->small_px);
+    float inset = roundf(5.0f * m->d);
+    return (umber_rect){roundf(x), roundf(y), ceilf((float)strlen(label) * m->small_advance) + 2.0f * inset, h};
 }
 
 static float q_card_width(const q_measures *m, int cols) {
-    float want = ceilf((float)cols * m->advance) + 2.0f * m->pad;
-    return q_minf(want, (float)m->frame_w);
+    return roundf(q_minf((float)cols * m->advance + 2.0f * m->pad, (float)m->frame_w - 8.0f * m->d));
 }
 
 static int q_card_columns(const q_measures *m, float w) {
@@ -247,7 +247,7 @@ static int q_card_columns(const q_measures *m, float w) {
 }
 
 static float q_control_height(const q_measures *m) {
-    return roundf(22.0f * m->d);
+    return m->line + roundf(4.0f * m->d);
 }
 
 static float q_control_top(const q_measures *m, float head_y) {
@@ -503,13 +503,11 @@ static void q_draw_pin(umber_studio_questions *q, const umber_studio_canvas_ops 
 }
 
 static void q_draw_ring(const umber_studio_canvas_ops *ops, umber_rect b, int thickness, uint32_t rgba) {
-    if (thickness <= 0) {
-        return;
+    for (int k = 0; k < thickness; k++) {
+        q_border(ops,
+                 (umber_rect){b.x - (float)k, b.y - (float)k, b.w + 2.0f * (float)k, b.h + 2.0f * (float)k},
+                 1.0f, 0.0f, rgba);
     }
-    q_border(ops,
-             (umber_rect){b.x - (float)(thickness - 1), b.y - (float)(thickness - 1),
-                          b.w + 2.0f * (float)(thickness - 1), b.h + 2.0f * (float)(thickness - 1)},
-             (float)thickness, 0.0f, rgba);
 }
 
 static void q_draw_pointed(const umber_studio_questions *q, const umber_studio_canvas_ops *ops, const q_measures *m,
@@ -1035,7 +1033,7 @@ void umber_studio_questions_draw_card(umber_studio_questions *q, umber_studio_ct
     float w = q->pw;
     float h = q->ph;
     umber_rect box = {x, y, w, h};
-    q_shadow(ops, (umber_rect){x, y + roundf(4.0f * d), w, h}, m.radius, 14.0f * d, q_rgba(0, 0, 0, 140));
+    q_shadow(ops, (umber_rect){x, y + 3.0f * d, w, h}, m.radius, 14.0f * d, q_rgba(0, 0, 0, 110));
     if (q->open_index >= 0 && q->open_index < q->count) {
         char label[24];
         q_pin p = q_lay_pin(q, &m, q->open_index, label);
@@ -1045,8 +1043,8 @@ void umber_studio_questions_draw_card(umber_studio_questions *q, umber_studio_ct
                       p.bubble.y + p.bubble.h * 0.5f);
         q_draw_pin(q, ops, &m, q->open_index);
     }
-    q_fill(ops, box, m.radius, q_rgba(22, 24, 30, 255));
-    q_border(ops, box, m.hair, m.radius, q_rgba(0, 200, 255, 255));
+    q_fill(ops, box, m.radius, q_rgba(20, 22, 27, 255));
+    q_border(ops, box, q_maxf(2.0f, roundf(2.0f * d)), m.radius, q_rgba(0, 200, 255, 255));
     umber_rect control = {q->control.x * d, q->control.y * d, q->control.w * d, q->control.h * d};
     if (control.w > 0.0f) {
         q_fill(ops, control, roundf(6.0f * d), q_rgba(0, 200, 255, 255));
@@ -1061,7 +1059,7 @@ void umber_studio_questions_draw_card(umber_studio_questions *q, umber_studio_ct
     }
     q_fill(ops, (umber_rect){x + pad, y + pad + m.head + floorf(m.gap * 0.5f) - m.hair, w - 2.0f * pad, m.hair}, 0.0f,
            q_rgba(255, 255, 255, 24));
-    int32_t cclip[4] = {(int32_t)box.x, (int32_t)box.y, (int32_t)box.w, (int32_t)box.h};
+    int32_t cclip[4] = {(int32_t)box.x + 1, (int32_t)box.y + 1, (int32_t)box.w - 2, (int32_t)box.h - 2};
     q_clip(ops, cclip);
     float top = y + pad + m.head + m.gap;
     for (int shown = 0; shown < q->fits + q->foot; shown++) {
@@ -1094,11 +1092,13 @@ void umber_studio_questions_draw_card(umber_studio_questions *q, umber_studio_ct
         run[indent + length] = '\0';
         q_mono_text(ops, &m, m.text_px, 400, x + pad, ly, line, col, run, indent + length);
         if (i == q->caret_piece && q->caret_column >= 0) {
-            float cx = x + pad + (float)q->caret_column * m.advance;
-            q_fill(ops,
-                   (umber_rect){roundf(cx), ly + roundf(2.0f * d), q_maxf(2.0f, roundf(2.0f * d)),
-                                q_maxf(4.0f, line - roundf(4.0f * d))},
-                   0.0f, q_rgba(0, 200, 255, 255));
+            float cw = q_maxf(2.0f, roundf(2.0f * d));
+            float ch = roundf(1.25f * (float)m.text_px);
+            float cx = roundf(x + pad) + floorf((float)q->caret_column * m.advance) - floorf(cw * 0.5f);
+            float cy = ly + floorf((line - ch) * 0.5f);
+            q_fill(ops, (umber_rect){cx - m.hair, cy - m.hair, cw + 2.0f * m.hair, ch + 2.0f * m.hair}, 0.0f,
+                   q_rgba(16, 18, 22, 255));
+            q_fill(ops, (umber_rect){cx, cy, cw, ch}, 0.0f, q_rgba(255, 230, 0, 255));
         }
     }
     if (q->body > q->fits) {

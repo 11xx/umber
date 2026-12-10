@@ -1563,7 +1563,7 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     assert(umber_image(g, 1, W, H, noise) == 1);
 
     const float devs[2] = {2.1f, 5.5f};
-    const uint64_t dev_golden[2] = {UINT64_C(0xd2840486074c7da3), UINT64_C(0x3d7df027c846bace)};
+    const uint64_t dev_golden[2] = {UINT64_C(0xcd6a2e700efe704d), UINT64_C(0x04d5b74494456496)};
     static uint8_t refs[2][193 * 127 * 4];
     for (int d = 0; d < 2; d++) {
         umber_lens lens = {.deviation = devs[d],
@@ -1591,7 +1591,7 @@ static void test_lens_noise_exact_and_bindless_batch(void) {
     /* Fractional asymmetric lenses with rim_curve == 0 match the exact baseline rim-bend rounding order. */
     const float asym_reach[2] = {-12.38f, -17.73f};
     const float asym_band[2] = {59.125f, 31.625f};
-    const uint64_t asym_golden[2] = {UINT64_C(0x979493bac949a059), UINT64_C(0x33fb9fc9dbde1733)};
+    const uint64_t asym_golden[2] = {UINT64_C(0x64c5c137ff135ca6), UINT64_C(0x639f74561b9622e6)};
     static uint8_t asym_refs[2][193 * 127 * 4];
     for (int c = 0; c < 2; c++) {
         umber_lens asym = {.deviation = 0.5f,

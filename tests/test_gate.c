@@ -285,6 +285,21 @@ static void test_gpu_governor(void) {
     }
     assert(umber_gate_governor_observe(&gov, 550000u, 2u) == UMBER_GLASS_FULL);
     assert(gov.transitions == 4u);
+
+    /* Immediate re-demotion after promotion triggers exponential promotion backoff to prevent oscillation. */
+    assert(umber_gate_governor_observe(&gov, 900000u, 2u) == UMBER_GLASS_FULL);
+    assert(umber_gate_governor_observe(&gov, 900000u, 2u) == UMBER_GLASS_FULL);
+    assert(umber_gate_governor_observe(&gov, 900000u, 2u) == UMBER_GLASS_REDUCED);
+    assert(gov.promote_backoff == 2u);
+    for (int i = 0; i < 119; i++) {
+        assert(umber_gate_governor_observe(&gov, 400000u, 2u) == UMBER_GLASS_REDUCED);
+    }
+    assert(umber_gate_governor_observe(&gov, 400000u, 2u) == UMBER_GLASS_FULL);
+    /* Holding stably past promote_frames resets backoff back to 1x. */
+    for (int i = 0; i < 61; i++) {
+        assert(umber_gate_governor_observe(&gov, 600000u, 2u) == UMBER_GLASS_FULL);
+    }
+    assert(gov.promote_backoff == 1u);
 }
 
 static void test_vulkan_verify_material_and_charge_parity(void) {

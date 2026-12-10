@@ -987,7 +987,32 @@ void umber_gate_governor_init(umber_gate_governor *gov, const umber_gate_governo
     *gov = (umber_gate_governor){
         .cfg = c,
         .mode = UMBER_GLASS_FULL,
+        .promote_backoff = 1u,
     };
+}
+
+static uint32_t gate_governor_promote_need(const umber_gate_governor *gov) {
+    uint32_t mult = gov->promote_backoff > 0u ? gov->promote_backoff : 1u;
+    uint64_t need = (uint64_t)gov->cfg.promote_frames * (uint64_t)mult;
+    return need > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)need;
+}
+
+static void gate_governor_note_demote(umber_gate_governor *gov) {
+    if (gov->last_promote_obs != 0u && gov->observations - gov->last_promote_obs <= (uint64_t)gov->cfg.promote_frames) {
+        uint32_t mult = gov->promote_backoff > 0u ? gov->promote_backoff : 1u;
+        gov->promote_backoff = mult < 32u ? mult * 2u : 32u;
+    }
+    gov->last_promote_obs = 0u;
+    gov->over_streak = 0u;
+    gov->under_streak = 0u;
+    gov->transitions++;
+}
+
+static void gate_governor_note_promote(umber_gate_governor *gov) {
+    gov->last_promote_obs = gov->observations;
+    gov->under_streak = 0u;
+    gov->over_streak = 0u;
+    gov->transitions++;
 }
 
 umber_glass umber_gate_governor_observe(umber_gate_governor *gov, uint64_t gpu_ns, uint32_t lens_count) {
@@ -999,9 +1024,14 @@ umber_glass umber_gate_governor_observe(umber_gate_governor *gov, uint64_t gpu_n
     }
     gov->observations++;
     gov->ema_ns = gov->observations == 1u ? gpu_ns : (gov->ema_ns - gov->ema_ns / 8u + gpu_ns / 8u);
+    if (gov->last_promote_obs != 0u && gov->observations - gov->last_promote_obs > (uint64_t)gov->cfg.promote_frames) {
+        gov->promote_backoff = 1u;
+        gov->last_promote_obs = 0u;
+    }
     if (gov->mode != UMBER_GLASS_FALLBACK && lens_count == 0u) {
         return gov->mode;
     }
+    uint32_t promote_need = gate_governor_promote_need(gov);
     switch (gov->mode) {
     case UMBER_GLASS_FULL:
         if (gpu_ns >= gov->cfg.demote_ns) {
@@ -1009,8 +1039,7 @@ umber_glass umber_gate_governor_observe(umber_gate_governor *gov, uint64_t gpu_n
             gov->under_streak = 0u;
             if (gov->over_streak >= gov->cfg.demote_frames) {
                 gov->mode = UMBER_GLASS_REDUCED;
-                gov->over_streak = 0u;
-                gov->transitions++;
+                gate_governor_note_demote(gov);
             }
         } else {
             gov->over_streak = 0u;
@@ -1022,16 +1051,14 @@ umber_glass umber_gate_governor_observe(umber_gate_governor *gov, uint64_t gpu_n
             gov->under_streak = 0u;
             if (gov->over_streak >= gov->cfg.demote_frames) {
                 gov->mode = UMBER_GLASS_FALLBACK;
-                gov->over_streak = 0u;
-                gov->transitions++;
+                gate_governor_note_demote(gov);
             }
         } else if (gpu_ns <= gov->cfg.promote_ns) {
             gov->under_streak++;
             gov->over_streak = 0u;
-            if (gov->under_streak >= gov->cfg.promote_frames) {
+            if (gov->under_streak >= promote_need) {
                 gov->mode = UMBER_GLASS_FULL;
-                gov->under_streak = 0u;
-                gov->transitions++;
+                gate_governor_note_promote(gov);
             }
         } else {
             gov->over_streak = 0u;
@@ -1042,10 +1069,9 @@ umber_glass umber_gate_governor_observe(umber_gate_governor *gov, uint64_t gpu_n
         if (gpu_ns <= gov->cfg.promote_ns) {
             gov->under_streak++;
             gov->over_streak = 0u;
-            if (gov->under_streak >= gov->cfg.promote_frames) {
+            if (gov->under_streak >= promote_need) {
                 gov->mode = UMBER_GLASS_REDUCED;
-                gov->under_streak = 0u;
-                gov->transitions++;
+                gate_governor_note_promote(gov);
             }
         } else {
             gov->under_streak = 0u;

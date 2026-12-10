@@ -53,13 +53,27 @@ float4 decode_premul_linear(float4 s) {
     return float4(0.0, 0.0, 0.0, s.a);
 }
 
+float round_fp16_scalar(float x) {
+    float ax = abs(x);
+    if (!(ax >= 6.103515625e-5 && ax < 65504.0)) {
+        return x;
+    }
+    uint u = asuint(x);
+    u = (u + 0x00000fffu + ((u >> 13) & 1u)) & 0xffffe000u;
+    return asfloat(u);
+}
+
+float4 round_fp16(float4 v) {
+    return float4(round_fp16_scalar(v.x), round_fp16_scalar(v.y), round_fp16_scalar(v.z), round_fp16_scalar(v.w));
+}
+
 [shader("fragment")]
 float4 down_main(Out input) : SV_Target {
     int f = int(pass.factor + 0.5);
     bool linear_light = pass.radius > 0.5;
     if (f <= 1) {
         float4 s = source.SampleLevel(input.uv, 0.0);
-        return linear_light ? decode_premul_linear(s) : s;
+        return round_fp16(linear_light ? decode_premul_linear(s) : s);
     }
     float4 sum = float4(0.0);
     float total = 0.0;
@@ -74,14 +88,14 @@ float4 down_main(Out input) : SV_Target {
                 float4 b = decode_premul_linear(source.SampleLevel(input.uv - off, 0.0));
                 sum += (a + b) * w;
             }
-            return sum * inv_f;
+            return round_fp16(sum * inv_f);
         }
         for (int i = 0; i < f; i++) {
             float2 ti = tap(i, pass.factor);
             sum += source.SampleLevel(input.uv + float2(ti.x * pass.texel.x, 0.0), 0.0) * ti.y;
             total += ti.y;
         }
-        return sum / total;
+        return round_fp16(sum / total);
     }
     if (pass.texel.x == 0.0) {
         float v_lo = 0.5 * pass.texel.y;
@@ -92,7 +106,7 @@ float4 down_main(Out input) : SV_Target {
             sum += source.SampleLevel(float2(input.uv.x, v), 0.0) * tj.y;
             total += tj.y;
         }
-        return sum / total;
+        return round_fp16(sum / total);
     }
     for (int j = 0; j < f; j++) {
         float2 tj = tap(j, pass.factor);
@@ -102,7 +116,7 @@ float4 down_main(Out input) : SV_Target {
             total += ti.y * tj.y;
         }
     }
-    return sum / total;
+    return round_fp16(sum / total);
 }
 
 [shader("fragment")]
@@ -111,10 +125,11 @@ float4 blur_main(Out input) : SV_Target {
     float2 half_step = 0.5 * abs(pass.texel);
     float2 uv_lo = pass.uv.xy + half_step;
     float2 uv_hi = pass.uv.zw - half_step;
-    float4 sum = source.SampleLevel(clamp(input.uv, uv_lo, uv_hi), 0.0);
+    float4 c0 = source.SampleLevel(clamp(input.uv, uv_lo, uv_hi), 0.0);
 #else
-    float4 sum = source.SampleLevel(input.uv, 0.0);
+    float4 c0 = source.SampleLevel(input.uv, 0.0);
 #endif
+    float4 diff = float4(0.0);
     float total = 1.0;
     int r = int(pass.radius + 0.5);
     float k = -0.5 / (pass.factor * pass.factor);
@@ -134,11 +149,13 @@ float4 blur_main(Out input) : SV_Target {
 #ifdef UMBER_WGSL
         float2 u0 = clamp(input.uv + pass.texel * at, uv_lo, uv_hi);
         float2 u1 = clamp(input.uv - pass.texel * at, uv_lo, uv_hi);
-        sum += (source.SampleLevel(u0, 0.0) + source.SampleLevel(u1, 0.0)) * ab;
+        diff += (source.SampleLevel(u0, 0.0) + source.SampleLevel(u1, 0.0) - 2.0 * c0) * ab;
 #else
-        sum += (source.SampleLevel(input.uv + pass.texel * at, 0.0) + source.SampleLevel(input.uv - pass.texel * at, 0.0)) * ab;
+        diff += (source.SampleLevel(input.uv + pass.texel * at, 0.0) +
+                 source.SampleLevel(input.uv - pass.texel * at, 0.0) - 2.0 * c0) *
+                ab;
 #endif
         total += 2.0 * ab;
     }
-    return sum / total;
+    return c0 + diff / total;
 }
