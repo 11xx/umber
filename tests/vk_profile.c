@@ -17,6 +17,11 @@ void (*test_on_create_device)(VkPhysicalDevice d);
 uint32_t test_extra_graphics_families;
 uint32_t test_last_device_queue_family;
 bool test_hide_dual_src_blend;
+int test_sim_present_wait;
+bool test_device_enabled_wait2;
+bool test_device_enabled_wait1;
+PFN_vkWaitForPresentKHR test_sim_wait_for_present;
+PFN_vkWaitForPresent2KHR test_sim_wait_for_present2;
 
 static const test_fake_device *find_fake_device(VkPhysicalDevice d) {
     for (uint32_t i = 0; i < test_fake_device_count; i++) {
@@ -89,6 +94,11 @@ static bool note_device_extension(const char *name) {
     return false;
 }
 
+static bool is_sim_present_ext(const char *name) {
+    return !strcmp(name, VK_KHR_PRESENT_ID_EXTENSION_NAME) || !strcmp(name, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) ||
+           !strcmp(name, VK_KHR_PRESENT_ID_2_EXTENSION_NAME) || !strcmp(name, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+}
+
 static VkResult enumerate(VkPhysicalDevice d, const char *layer, uint32_t *count, VkExtensionProperties *out) {
     VkExtensionProperties all[512];
     uint32_t n = 512;
@@ -96,6 +106,30 @@ static VkResult enumerate(VkPhysicalDevice d, const char *layer, uint32_t *count
                         : REAL(vkEnumerateInstanceExtensionProperties)(layer, &n, all);
     if (result != VK_SUCCESS) {
         return result;
+    }
+    if (d != VK_NULL_HANDLE && test_sim_present_wait > 0) {
+        const char *sim[4] = {
+            VK_KHR_PRESENT_ID_EXTENSION_NAME,
+            VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
+            VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
+            VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME,
+        };
+        uint32_t sim_count = test_sim_present_wait >= 2 ? 4u : 2u;
+        for (uint32_t s = 0; s < sim_count; s++) {
+            bool found = false;
+            for (uint32_t i = 0; i < n; i++) {
+                if (!strcmp(all[i].extensionName, sim[s])) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && n < 512) {
+                memset(&all[n], 0, sizeof all[n]);
+                strcpy(all[n].extensionName, sim[s]);
+                all[n].specVersion = 1;
+                n++;
+            }
+        }
     }
     uint32_t written = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -273,6 +307,21 @@ void vkGetPhysicalDeviceFeatures2(VkPhysicalDevice d, VkPhysicalDeviceFeatures2 
     if (test_hide_dual_src_blend) {
         features->features.dualSrcBlend = VK_FALSE;
     }
+    if (test_sim_present_wait > 0) {
+        for (VkBaseOutStructure *p = features->pNext; p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR) {
+                ((VkPhysicalDevicePresentIdFeaturesKHR *)p)->presentId = VK_TRUE;
+            } else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR) {
+                ((VkPhysicalDevicePresentWaitFeaturesKHR *)p)->presentWait = VK_TRUE;
+            } else if (test_sim_present_wait >= 2 &&
+                       p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR) {
+                ((VkPhysicalDevicePresentId2FeaturesKHR *)p)->presentId2 = VK_TRUE;
+            } else if (test_sim_present_wait >= 2 &&
+                       p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR) {
+                ((VkPhysicalDevicePresentWait2FeaturesKHR *)p)->presentWait2 = VK_TRUE;
+            }
+        }
+    }
     if (test_profile == NATIVE || test_profile == EXTENSIONS_11 || test_profile == NO_PUSH_13) {
         return;
     }
@@ -324,15 +373,68 @@ VkResult vkCreateDevice(VkPhysicalDevice d, const VkDeviceCreateInfo *info, cons
         test_on_create_device(d);
     }
     if (test_profile == NATIVE) {
-        if (test_extra_graphics_families == 0) {
+        if (test_extra_graphics_families == 0 && test_sim_present_wait == 0) {
             return REAL(vkCreateDevice)(real_d, info, allocator, device);
         }
         VkDeviceCreateInfo adjusted = *info;
         VkDeviceQueueCreateInfo queue = info->pQueueCreateInfos[0];
-        if (queue.queueFamilyIndex > 0) {
+        if (test_extra_graphics_families > 0 && queue.queueFamilyIndex > 0) {
             queue.queueFamilyIndex = 0;
+            adjusted.pQueueCreateInfos = &queue;
         }
-        adjusted.pQueueCreateInfos = &queue;
+        const char *filtered_exts[64];
+        if (test_sim_present_wait > 0) {
+            bool id1 = false, w1 = false, id2 = false, w2 = false;
+            uint32_t out_n = 0;
+            for (uint32_t i = 0; i < info->enabledExtensionCount; i++) {
+                const char *name = info->ppEnabledExtensionNames[i];
+                id1 |= !strcmp(name, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+                w1 |= !strcmp(name, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+                id2 |= !strcmp(name, VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+                w2 |= !strcmp(name, VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+                if (!is_sim_present_ext(name) && out_n < 64) {
+                    filtered_exts[out_n++] = name;
+                }
+            }
+            test_device_enabled_wait1 = id1 && w1;
+            test_device_enabled_wait2 = id2 && w2;
+            adjusted.enabledExtensionCount = out_n;
+            adjusted.ppEnabledExtensionNames = filtered_exts;
+            VkBaseOutStructure *saved[32];
+            VkBaseOutStructure *saved_next[32];
+            uint32_t saved_n = 0;
+            const void *head = info->pNext;
+            VkBaseOutStructure *prev = NULL;
+            VkBaseOutStructure *cur = (VkBaseOutStructure *)info->pNext;
+            while (cur != NULL) {
+                bool drop = cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR ||
+                            cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR ||
+                            cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR ||
+                            cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+                if (drop) {
+                    if (prev != NULL) {
+                        if (saved_n < 32) {
+                            saved[saved_n] = prev;
+                            saved_next[saved_n] = prev->pNext;
+                            saved_n++;
+                        }
+                        prev->pNext = cur->pNext;
+                    } else {
+                        head = cur->pNext;
+                    }
+                } else {
+                    prev = cur;
+                }
+                cur = cur->pNext;
+            }
+            adjusted.pNext = head;
+            VkResult res = REAL(vkCreateDevice)(real_d, &adjusted, allocator, device);
+            while (saved_n > 0) {
+                saved_n--;
+                saved[saved_n]->pNext = saved_next[saved_n];
+            }
+            return res;
+        }
         return REAL(vkCreateDevice)(real_d, &adjusted, allocator, device);
     }
     bool timeline = false, reset = false;
@@ -410,6 +512,12 @@ static bool missing_command(const char *name) {
 }
 
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    if (test_sim_present_wait >= 2 && test_sim_wait_for_present2 != NULL && !strcmp(name, "vkWaitForPresent2KHR")) {
+        return (PFN_vkVoidFunction)test_sim_wait_for_present2;
+    }
+    if (test_sim_present_wait >= 1 && test_sim_wait_for_present != NULL && !strcmp(name, "vkWaitForPresentKHR")) {
+        return (PFN_vkVoidFunction)test_sim_wait_for_present;
+    }
     return missing_command(name) ? NULL : REAL(vkGetDeviceProcAddr)(device, name);
 }
 

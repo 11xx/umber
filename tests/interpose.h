@@ -56,6 +56,11 @@ extern VkPhysicalDevice test_strip_blit_dst_device;
 extern void (*test_on_create_device)(VkPhysicalDevice d);
 extern uint32_t test_extra_graphics_families;
 extern uint32_t test_last_device_queue_family;
+extern int test_sim_present_wait; /* 0 = off, 1 = wait1 only, 2 = wait2 + wait1 */
+extern bool test_device_enabled_wait2;
+extern bool test_device_enabled_wait1;
+extern PFN_vkWaitForPresentKHR test_sim_wait_for_present;
+extern PFN_vkWaitForPresent2KHR test_sim_wait_for_present2;
 PFN_vkVoidFunction VKAPI_CALL test_vk_proc(VkInstance instance, const char *name);
 
 #define REAL(name) ((PFN_##name)umber_test_next(#name))

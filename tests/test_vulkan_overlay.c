@@ -63,7 +63,21 @@ static bool verify_submit_fences_unsignaled;
 static unsigned destroy_sem_while_wait_failed;
 static unsigned destroyed_sems_count;
 static unsigned acquire_calls;
+static unsigned device_wait_idle_calls;
 static unsigned copy_to_buffer_calls;
+static bool sim_surface_present_id2 = true;
+static bool sim_surface_present_wait2 = true;
+static VkSwapchainCreateFlagsKHR last_swapchain_create_flags;
+static uint64_t last_present_id2;
+static uint64_t last_present_id1;
+static unsigned present_id2_calls;
+static unsigned present_id1_calls;
+static unsigned wait_present2_calls;
+static unsigned wait_present1_calls;
+static VkSwapchainKHR last_wait_swapchain;
+static uint64_t last_wait_present_id;
+static uint64_t last_wait_timeout;
+static VkResult sim_wait_present_result = VK_SUCCESS;
 static VkFence last_acquire_fence;
 static VkSemaphore last_acquire_sem;
 static VkFence last_cleanup_fence;
@@ -121,9 +135,59 @@ static VkDevice device_for_fence(VkFence fence) {
     return VK_NULL_HANDLE;
 }
 
+static VkResult VKAPI_CALL sim_wait_for_present2(VkDevice device, VkSwapchainKHR swapchain,
+                                                 const VkPresentWait2InfoKHR *info) {
+    (void)device;
+    assert(info != NULL && info->sType == VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR);
+    wait_present2_calls++;
+    last_wait_swapchain = swapchain;
+    last_wait_present_id = info->presentId;
+    last_wait_timeout = info->timeout;
+    return sim_wait_present_result;
+}
+
+static VkResult VKAPI_CALL sim_wait_for_present1(VkDevice device, VkSwapchainKHR swapchain, uint64_t present_id,
+                                                 uint64_t timeout) {
+    (void)device;
+    wait_present1_calls++;
+    last_wait_swapchain = swapchain;
+    last_wait_present_id = present_id;
+    last_wait_timeout = timeout;
+    return sim_wait_present_result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilities2KHR(
+    VkPhysicalDevice device, const VkPhysicalDeviceSurfaceInfo2KHR *info, VkSurfaceCapabilities2KHR *caps) {
+    if (test_sim_present_wait > 0 && caps != NULL) {
+        VkSurfaceCapabilities2KHR plain = {.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR};
+        VkResult r = REAL(vkGetPhysicalDeviceSurfaceCapabilities2KHR)(device, info, &plain);
+        if (r != VK_SUCCESS) {
+            return r;
+        }
+        caps->surfaceCapabilities = plain.surfaceCapabilities;
+        for (VkBaseOutStructure *p = caps->pNext; p != NULL; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR) {
+                ((VkSurfaceCapabilitiesPresentId2KHR *)p)->presentId2Supported =
+                    sim_surface_present_id2 ? VK_TRUE : VK_FALSE;
+            } else if (p->sType == VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR) {
+                ((VkSurfaceCapabilitiesPresentWait2KHR *)p)->presentWait2Supported =
+                    sim_surface_present_wait2 ? VK_TRUE : VK_FALSE;
+            }
+        }
+        return VK_SUCCESS;
+    }
+    return REAL(vkGetPhysicalDeviceSurfaceCapabilities2KHR)(device, info, caps);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
                                                     const VkAllocationCallbacks *allocator, VkSwapchainKHR *out) {
-    VkResult result = REAL(vkCreateSwapchainKHR)(device, info, allocator, out);
+    last_swapchain_create_flags = info->flags;
+    VkSwapchainCreateInfoKHR local = *info;
+    if (test_sim_present_wait > 0) {
+        local.flags &=
+            ~(VkSwapchainCreateFlagsKHR)(VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR);
+    }
+    VkResult result = REAL(vkCreateSwapchainKHR)(device, &local, allocator, out);
     if (result == VK_SUCCESS) {
         swapchain_gen++;
         last_created_swapchain = *out;
@@ -444,6 +508,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice device, VkBuffer buf, const 
 #endif
 
 VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) {
+    device_wait_idle_calls++;
     if (fail_wait_idle) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
@@ -486,21 +551,43 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
 #ifdef UMBER_TEST_WRAP_REALLOC
     present_calls++;
 #endif
-    assert((info->pNext == NULL) == (test_profile == NOTE_10));
+    assert((info->pNext == NULL) == (test_profile == NOTE_10 && test_sim_present_wait == 0));
+    const VkSwapchainPresentFenceInfoKHR *fenced = NULL;
+    bool saw_id2 = false, saw_id1 = false;
+    for (const VkBaseInStructure *p = info->pNext; p != NULL; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) {
+            fenced = (const VkSwapchainPresentFenceInfoKHR *)p;
+        } else if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {
+            const VkPresentId2KHR *pid = (const VkPresentId2KHR *)p;
+            assert(pid->swapchainCount == 1 && pid->pPresentIds != NULL && pid->pPresentIds[0] > 0);
+            last_present_id2 = pid->pPresentIds[0];
+            present_id2_calls++;
+            saw_id2 = true;
+        } else if (p->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+            const VkPresentIdKHR *pid = (const VkPresentIdKHR *)p;
+            assert(pid->swapchainCount == 1 && pid->pPresentIds != NULL && pid->pPresentIds[0] > 0);
+            last_present_id1 = pid->pPresentIds[0];
+            present_id1_calls++;
+            saw_id1 = true;
+        }
+    }
+    assert(!(saw_id2 && saw_id1));
     if (!present_out_of_date) {
         if (info->swapchainCount > 0 && info->pImageIndices != NULL) {
             last_present_gen = swapchain_gen;
             last_present_index = info->pImageIndices[0];
         }
-        const VkSwapchainPresentFenceInfoKHR *fenced = info->pNext;
-        if (fenced != NULL && fenced->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR &&
-            fenced->swapchainCount > 0 && fenced->pFences != NULL) {
+        if (fenced != NULL && fenced->swapchainCount > 0 && fenced->pFences != NULL) {
             last_present_fence = fenced->pFences[0];
+        }
+        if (saw_id2 || saw_id1) {
+            VkPresentInfoKHR stripped = *info;
+            stripped.pNext = fenced;
+            return REAL(vkQueuePresentKHR)(queue, &stripped);
         }
         return REAL(vkQueuePresentKHR)(queue, info);
     }
     present_out_of_date = false;
-    const VkSwapchainPresentFenceInfoKHR *fenced = info->pNext;
     if (!fenced) {
         VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -2666,6 +2753,260 @@ static void check_bounded_wsi_wait(wayland *wl, umber_backend *b, umber *g) {
     puts("Wayland bounded WSI acquire and slot fence waits OK");
 }
 
+typedef struct stale_probe {
+    unsigned calls;
+    unsigned trigger_at;
+} stale_probe;
+
+static bool stale_probe_cb(void *ctx) {
+    stale_probe *p = ctx;
+    p->calls++;
+    return p->trigger_at > 0 && p->calls >= p->trigger_at;
+}
+
+static void check_pre_acquire_stale_check(wayland *wl, umber_backend *b, umber *g) {
+    assert(strstr(umber_vulkan_describe(b), "present_wait=off") != NULL);
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    assert(umber_target_wait_presents(t, 1, UINT64_C(1000000)) == 1);
+
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    const umber_command cmd_text[2] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(12, 24, 36, 255)},
+        {.kind = UMBER_TEXT,
+         .x = 6,
+         .y = 8,
+         .w = 24,
+         .h = 24,
+         .p = {13, 400},
+         .text = "S",
+         .length = 1,
+         .colour = RGBA(255, 255, 255, 255)},
+    };
+    const umber_frame fr = {.commands = cmd_text, .count = 2};
+
+    /* Prime a busy draw first to prove a subsequent stale skip clears umber_vulkan_window_busy. */
+    force_acquire_result = VK_TIMEOUT;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(umber_vulkan_window_busy(t) && !umber_vulkan_window_presented(t));
+
+    /* 1. Immediate stale check at entry skips before acquire, swapchain rebuild, or vkDeviceWaitIdle. */
+    stale_probe probe = {.calls = 0, .trigger_at = 1};
+    umber_target_set_stale_check(t, stale_probe_cb, &probe);
+    unsigned acq0 = acquire_calls, idle0 = device_wait_idle_calls, gen0 = swapchain_gen;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(probe.calls == 1);
+    assert(acquire_calls == acq0 && device_wait_idle_calls == idle0 && swapchain_gen == gen0);
+    assert(!umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
+           (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
+
+    /* 2. Stale firing inside acquire() before make_swapchain skips without acquire or vkDeviceWaitIdle. */
+    assert(umber_target_resize(t, WIDTH + 2, HEIGHT));
+    probe = (stale_probe){.calls = 0, .trigger_at = 3};
+    acq0 = acquire_calls;
+    idle0 = device_wait_idle_calls;
+    gen0 = swapchain_gen;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(probe.calls == 3);
+    assert(acquire_calls == acq0 && device_wait_idle_calls == idle0 && swapchain_gen == gen0);
+    assert(!umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
+           (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
+
+    /* 3. Stale firing after make_swapchain and right before vkAcquireNextImageKHR skips cleanly. */
+    probe = (stale_probe){.calls = 0, .trigger_at = 4};
+    acq0 = acquire_calls;
+    idle0 = device_wait_idle_calls;
+    gen0 = swapchain_gen;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(probe.calls == 4);
+    assert(swapchain_gen == gen0 + 1 && acquire_calls == acq0);
+    if (test_profile != NOTE_10) {
+        assert(device_wait_idle_calls == idle0);
+    }
+    assert(!umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
+           (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
+
+    /* 3b. Stale firing inside acquire() on a fresh swapchain skips with zero acquire and zero vkDeviceWaitIdle. */
+    probe = (stale_probe){.calls = 0, .trigger_at = 3};
+    acq0 = acquire_calls;
+    idle0 = device_wait_idle_calls;
+    gen0 = swapchain_gen;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(probe.calls == 3);
+    assert(swapchain_gen == gen0 && acquire_calls == acq0 && device_wait_idle_calls == idle0);
+    assert(!umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) ==
+           (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
+
+    /* 4. Clearing stale check resumes normal drawing and preserves deferred glyph uploads. */
+    umber_target_set_stale_check(t, NULL, NULL);
+    assert(umber_target_resize(t, WIDTH, HEIGHT));
+    bool done = false;
+    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE | UMBER_RECORD_BUSY)) == 0);
+    assert(rec->glyph_bytes > 0);
+
+    /* 5. Offscreen target supports wait_presents (returns 1) and stale check cleanly. */
+    char why[128] = "";
+    umber_target *off = umber_offscreen_target(b, 32, 32, why, sizeof why);
+    assert(off != NULL && umber_target_wait_presents(off, 0, UINT64_C(1000)) == 1);
+    probe = (stale_probe){.calls = 0, .trigger_at = 1};
+    umber_target_set_stale_check(off, stale_probe_cb, &probe);
+    assert(umber_draw(g, off, &fr, rec) == 1);
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE)) == (UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE));
+    umber_target_set_stale_check(off, NULL, NULL);
+    umber_target_close(off);
+
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    puts("Wayland pre-acquire stale-frame check OK");
+}
+
+static void check_present_wait_pacing_mode(wayland *wl, const char *font, const char *cache, int sim_mode) {
+    test_sim_present_wait = sim_mode;
+    test_device_enabled_wait2 = false;
+    test_device_enabled_wait1 = false;
+    test_sim_wait_for_present2 = sim_wait_for_present2;
+    test_sim_wait_for_present = sim_wait_for_present1;
+    sim_surface_present_id2 = true;
+    sim_surface_present_wait2 = true;
+    sim_wait_present_result = VK_SUCCESS;
+    present_id2_calls = present_id1_calls = 0;
+    last_present_id2 = last_present_id1 = 0;
+    wait_present2_calls = wait_present1_calls = 0;
+    last_wait_swapchain = VK_NULL_HANDLE;
+    last_wait_present_id = 0;
+    last_wait_timeout = 0;
+
+    const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+    const umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .validation = false,
+        .cpu = true,
+        .cpu_lenses = true,
+        .instance_extensions = extensions,
+        .instance_extension_count = sizeof extensions / sizeof *extensions,
+        .pipeline_cache_dir = cache,
+    };
+    const umber_face face = {.path = font, .weight = 400};
+    char why[512] = "";
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    if (sim_mode == 2) {
+        assert(test_device_enabled_wait2 && !test_device_enabled_wait1);
+        assert(strstr(umber_vulkan_describe(b), "present_wait=wait2") != NULL);
+    } else {
+        assert(!test_device_enabled_wait2 && test_device_enabled_wait1);
+        assert(strstr(umber_vulkan_describe(b), "present_wait=wait1") != NULL);
+    }
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    assert(g != NULL);
+
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    VkSwapchainKHR first_swap = last_created_swapchain;
+    if (sim_mode == 2) {
+        assert((last_swapchain_create_flags &
+                (VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR)) ==
+               (VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR));
+        assert(strstr(umber_vulkan_describe_target(t), "present_wait=wait2") != NULL);
+    } else {
+        assert((last_swapchain_create_flags &
+                (VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR)) == 0);
+        assert(strstr(umber_vulkan_describe_target(t), "present_wait=wait1") != NULL);
+    }
+
+    /* Before any present, waiting with max_in_flight=0 or 1 returns 1 without invoking Vulkan wait. */
+    assert(umber_target_wait_presents(t, 0, UINT64_C(50000)) == 1);
+    assert(umber_target_wait_presents(t, 1, UINT64_C(50000)) == 1);
+    assert(wait_present2_calls == 0 && wait_present1_calls == 0);
+
+    bool done = false;
+    assert(draw(g, t, &win, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert((sim_mode == 2 ? last_present_id2 : last_present_id1) == 1);
+    /* After 1 present, max_in_flight=1 is already satisfied without waiting. */
+    assert(umber_target_wait_presents(t, 1, UINT64_C(11111)) == 1);
+    assert(wait_present2_calls == 0 && wait_present1_calls == 0);
+
+    /* After 2nd present (ID=2), max_in_flight=1 waits on ID=1. */
+    done = false;
+    assert(draw(g, t, &win, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert((sim_mode == 2 ? last_present_id2 : last_present_id1) == 2);
+    assert(umber_target_wait_presents(t, 1, UINT64_C(123456)) == 1);
+    assert((sim_mode == 2 ? wait_present2_calls : wait_present1_calls) == 1);
+    assert(last_wait_swapchain == first_swap && last_wait_present_id == 1 && last_wait_timeout == UINT64_C(123456));
+
+    /* VK_SUBOPTIMAL_KHR returns 1; VK_TIMEOUT returns 0 cleanly without error or loss. */
+    sim_wait_present_result = VK_SUBOPTIMAL_KHR;
+    assert(umber_target_wait_presents(t, 1, UINT64_C(20000)) == 1);
+    sim_wait_present_result = VK_TIMEOUT;
+    assert(umber_target_wait_presents(t, 1, UINT64_C(30000)) == 0);
+    assert(!umber_backend_lost(b) && !umber_vulkan_surface_lost(t));
+
+    /* VK_ERROR_OUT_OF_DATE_KHR marks swapchain stale and returns 1; next draw recreates swapchain and resets ID to 1. */
+    unsigned gen_before = swapchain_gen;
+    sim_wait_present_result = VK_ERROR_OUT_OF_DATE_KHR;
+    assert(umber_target_wait_presents(t, 1, UINT64_C(40000)) == 1);
+    sim_wait_present_result = VK_SUCCESS;
+    done = false;
+    assert(draw(g, t, &win, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(swapchain_gen == gen_before + 1);
+    VkSwapchainKHR second_swap = last_created_swapchain;
+    assert(second_swap != first_swap);
+    assert((sim_mode == 2 ? last_present_id2 : last_present_id1) == 1);
+    unsigned waits_before = sim_mode == 2 ? wait_present2_calls : wait_present1_calls;
+    assert(umber_target_wait_presents(t, 1, UINT64_C(50000)) == 1);
+    assert((sim_mode == 2 ? wait_present2_calls : wait_present1_calls) == waits_before);
+    assert(umber_target_wait_presents(t, 0, UINT64_C(55555)) == 1);
+    assert((sim_mode == 2 ? wait_present2_calls : wait_present1_calls) == waits_before + 1);
+    assert(last_wait_swapchain == second_swap && last_wait_present_id == 1 && last_wait_timeout == UINT64_C(55555));
+
+    /* In wait2 mode, a surface reporting presentWait2Supported=false disables wait2 on its swapchain cleanly. */
+    if (sim_mode == 2) {
+        sim_surface_present_wait2 = false;
+        assert(umber_target_resize(t, WIDTH + 4, HEIGHT));
+        unsigned id2_before = present_id2_calls;
+        done = false;
+        assert(draw(g, t, &win, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert((last_swapchain_create_flags &
+                (VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR)) == 0);
+        assert(strstr(umber_vulkan_describe_target(t), "present_wait=off") != NULL);
+        assert(present_id2_calls == id2_before);
+        waits_before = wait_present2_calls;
+        assert(umber_target_wait_presents(t, 0, UINT64_C(10000)) == 1);
+        assert(wait_present2_calls == waits_before);
+        sim_surface_present_wait2 = true;
+        assert(umber_target_resize(t, WIDTH, HEIGHT));
+        done = false;
+        assert(draw(g, t, &win, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    }
+
+    /* VK_ERROR_SURFACE_LOST_KHR marks surface lost and returns -1. */
+    sim_wait_present_result = VK_ERROR_SURFACE_LOST_KHR;
+    assert(umber_target_wait_presents(t, 0, UINT64_C(10000)) == -1);
+    assert(umber_vulkan_surface_lost(t));
+
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    umber_close(g);
+    umber_backend_close(b);
+
+    test_sim_present_wait = 0;
+    test_sim_wait_for_present2 = NULL;
+    test_sim_wait_for_present = NULL;
+    sim_wait_present_result = VK_SUCCESS;
+    printf("Wayland present-wait pacing OK (mode=%s)\n", sim_mode == 2 ? "wait2" : "wait1");
+}
+
 static void check_pixels(umber_target *t, int format) {
     unsigned char pixels[(WIDTH + 3) * (HEIGHT + 2) * 4];
     int w, h;
@@ -2793,6 +3134,11 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
         check_window_extent_limits(wl, font, cache);
         check_submitted_capture(wl, b, g);
         check_bounded_wsi_wait(wl, b, g);
+        check_pre_acquire_stale_check(wl, b, g);
+        if (test_profile == NATIVE) {
+            check_present_wait_pacing_mode(wl, font, cache, 2);
+            check_present_wait_pacing_mode(wl, font, cache, 1);
+        }
         puts("Wayland sanitized target churn starting");
         fflush(stdout);
         churn(wl, b, g);

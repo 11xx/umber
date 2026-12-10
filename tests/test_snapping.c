@@ -38,6 +38,73 @@ static umber_rect intersect_rects(umber_rect a, umber_rect b) {
     return (umber_rect){x0, y0, x1 - x0, y1 - y0};
 }
 
+static void test_snap_text_scale(void) {
+    /* Positive control: raw Wayland pixel/logical density flips 14 px strike at 1.25x across 800..802. */
+    long px800 = lround(800.0 * 1.25 + 1e-6);
+    long px801 = lround(801.0 * 1.25 + 1e-6);
+    long px802 = lround(802.0 * 1.25 + 1e-6);
+    assert(lroundf(14.0f * ((float)px800 / 800.0f)) == 18);
+    assert(lroundf(14.0f * ((float)px801 / 801.0f)) == 17);
+    assert(lroundf(14.0f * ((float)px802 / 802.0f)) == 18);
+
+    /* Sweep logical extents 121..3999 at Wayland 1/120 lattice scales: exact recovery and zero strike flips. */
+    const double scales[] = {1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 160.0 / 120.0};
+    const int font_sizes[] = {10, 14, 18, 22, 26, 30};
+    for (size_t si = 0; si < sizeof scales / sizeof *scales; si++) {
+        double exact = scales[si];
+        float expected = (float)exact;
+        long expected_strikes[sizeof font_sizes / sizeof *font_sizes];
+        for (size_t fi = 0; fi < sizeof font_sizes / sizeof *font_sizes; fi++) {
+            expected_strikes[fi] = lroundf((float)font_sizes[fi] * expected);
+        }
+        float prev = 0.0f;
+        for (int w = 121; w <= 3999; w++) {
+            long px = lround((double)w * exact + 1e-6);
+            float raw = (float)px / (float)w;
+            float snapped_init = umber_snap_text_scale(raw, (float)w, 0.0f);
+            float snapped_hold = umber_snap_text_scale(raw, (float)w, prev);
+            assert(snapped_init == expected);
+            assert(snapped_hold == expected);
+            for (size_t fi = 0; fi < sizeof font_sizes / sizeof *font_sizes; fi++) {
+                assert(lroundf((float)font_sizes[fi] * snapped_init) == expected_strikes[fi]);
+            }
+            prev = snapped_hold;
+        }
+    }
+
+    /* Sub-120 logical extents hold valid previous scale, or pass raw density on initial open. */
+    assert(umber_snap_text_scale(150.0f / 120.0f, 120.0f, 1.5f) == 1.5f);
+    assert(umber_snap_text_scale(100.0f / 79.0f, 79.0f, 1.25f) == 1.25f);
+    assert(umber_snap_text_scale(1.75f, 1.0f, 1.25f) == 1.25f);
+    assert(umber_snap_text_scale(1.75f, 0.0f, 1.25f) == 1.25f);
+    assert(umber_snap_text_scale(1.75f, -10.0f, 1.25f) == 1.25f);
+    assert(umber_snap_text_scale(1.75f, NAN, 1.25f) == 1.25f);
+    assert(umber_snap_text_scale(1.75f, INFINITY, 1.25f) == 1.25f);
+    assert(umber_snap_text_scale(1.25f, 120.0f, 0.0f) == 1.25f);
+    assert(umber_snap_text_scale(1.13f, 80.0f, -1.0f) == 1.13f);
+    assert(umber_snap_text_scale(1.13f, 80.0f, NAN) == 1.13f);
+
+    /* Invalid raw density falls back to valid previous scale or 1.0f. */
+    assert(umber_snap_text_scale(NAN, 800.0f, 1.5f) == 1.5f);
+    assert(umber_snap_text_scale(INFINITY, 800.0f, 1.5f) == 1.5f);
+    assert(umber_snap_text_scale(-INFINITY, 800.0f, 1.5f) == 1.5f);
+    assert(umber_snap_text_scale(0.0f, 800.0f, 1.5f) == 1.5f);
+    assert(umber_snap_text_scale(-0.0f, 800.0f, 1.5f) == 1.5f);
+    assert(umber_snap_text_scale(-1.25f, 800.0f, 1.5f) == 1.5f);
+    assert(umber_snap_text_scale(NAN, 800.0f, 0.0f) == 1.0f);
+    assert(umber_snap_text_scale(0.0f, 800.0f, -2.0f) == 1.0f);
+    assert(umber_snap_text_scale(-1.0f, 800.0f, NAN) == 1.0f);
+    assert(umber_snap_text_scale(INFINITY, 800.0f, INFINITY) == 1.0f);
+
+    /* Genuinely off-lattice custom scales are preserved rather than mis-snapped. */
+    assert(umber_snap_text_scale(1.13f, 800.0f, 0.0f) == 1.13f);
+    assert(umber_snap_text_scale(1.13f, 800.0f, 1.0f) == 1.13f);
+    assert(umber_snap_text_scale(1.37f, 1000.0f, 0.0f) == 1.37f);
+    assert(umber_snap_text_scale(0.87f, 1000.0f, 1.25f) == 0.87f);
+    assert(umber_snap_text_scale(0.001f, 800.0f, 0.0f) == 0.001f);
+    assert(umber_snap_text_scale(FLT_MAX, 800.0f, 1.0f) == FLT_MAX);
+}
+
 static void test_snap_edge_exact_and_edge_cases(void) {
     /* Exact half-integers and zero normalization at scale 1.0. */
     assert(umber_snap_edge(85.5f, 1.0f) == 85.0f);
@@ -604,6 +671,7 @@ int main(int argc, char **argv) {
         void *icd = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
         assert(icd != NULL && dlclose(icd) == 0);
     }
+    test_snap_text_scale();
     test_snap_edge_exact_and_edge_cases();
     test_snap_rect_and_tiling();
     test_snap_clip_bounds();
