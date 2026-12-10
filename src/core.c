@@ -273,8 +273,7 @@ struct umber {
     struct {
         bool valid;
         uint64_t frame;
-    } poll_retired[16];
-    uint32_t poll_retired_next;
+    } poll_live[2][32];
     umber_record scratch[2]; /* fallback records when caller passes NULL (front, background) */
     overflow_set overflow[2]; /* latest submitted overflow set per lane (0: visible, 1: background) */
     overflow_set overflow_staging; /* in-progress draw scratch; swapped on submission success */
@@ -5648,6 +5647,46 @@ static int submit_frame_plan(umber *g, umber_target *target, const umber_frame *
     return 0;
 }
 
+static void poll_live_add(umber *g, int lane, uint64_t frame) {
+    size_t cap = sizeof g->poll_live[lane] / sizeof *g->poll_live[lane];
+    size_t oldest = 0;
+    for (size_t i = 0; i < cap; i++) {
+        if (!g->poll_live[lane][i].valid) {
+            g->poll_live[lane][i].valid = true;
+            g->poll_live[lane][i].frame = frame;
+            return;
+        }
+        if (g->poll_live[lane][i].frame < g->poll_live[lane][oldest].frame) {
+            oldest = i;
+        }
+    }
+    g->poll_live[lane][oldest].valid = true;
+    g->poll_live[lane][oldest].frame = frame;
+}
+
+static bool poll_live_contains(const umber *g, uint64_t frame) {
+    size_t cap = sizeof g->poll_live[0] / sizeof *g->poll_live[0];
+    for (int lane = 0; lane < 2; lane++) {
+        for (size_t i = 0; i < cap; i++) {
+            if (g->poll_live[lane][i].valid && g->poll_live[lane][i].frame == frame) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void poll_live_remove(umber *g, uint64_t frame) {
+    size_t cap = sizeof g->poll_live[0] / sizeof *g->poll_live[0];
+    for (int lane = 0; lane < 2; lane++) {
+        for (size_t i = 0; i < cap; i++) {
+            if (g->poll_live[lane][i].valid && g->poll_live[lane][i].frame == frame) {
+                g->poll_live[lane][i].valid = false;
+            }
+        }
+    }
+}
+
 static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *r, bool preparing) {
     if (g->backend != target->backend) {
         snprintf(g->error, sizeof g->error, "the core and target must share a backend");
@@ -5726,6 +5765,7 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
         g->overflow[lane].frame = r->frame;
         g->overflow[lane].valid = true;
         g->overflow_staging = prev;
+        poll_live_add(g, lane, r->frame);
     }
     if (!background) {
         if (umber_frame_submitted(drawn)) {
@@ -5874,27 +5914,6 @@ static void credit_passes(umber *g, umber_record *record) {
     }
 }
 
-static bool poll_record_is_retired(const umber *g, uint64_t frame) {
-    size_t count = sizeof g->poll_retired / sizeof *g->poll_retired;
-    for (size_t i = 0; i < count; i++) {
-        if (g->poll_retired[i].valid && g->poll_retired[i].frame == frame) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void poll_record_mark_retired(umber *g, uint64_t frame) {
-    if (poll_record_is_retired(g, frame)) {
-        return;
-    }
-    uint32_t cap = (uint32_t)(sizeof g->poll_retired / sizeof *g->poll_retired);
-    uint32_t idx = g->poll_retired_next % cap;
-    g->poll_retired[idx].valid = true;
-    g->poll_retired[idx].frame = frame;
-    g->poll_retired_next = (idx + 1u) % cap;
-}
-
 static void overlay_finish_record(umber *g, const umber_record *record) {
     overlay *o = &g->over;
     for (uint32_t k = 0; o->draw != NULL && k < KEPT_RECORDS; k++) {
@@ -5926,7 +5945,7 @@ int umber_finish(umber *g, umber_record *record) {
     }
     credit_passes(g, record);
     overlay_finish_record(g, record);
-    poll_record_mark_retired(g, record->frame);
+    poll_live_remove(g, record->frame);
     return 1;
 }
 
@@ -5941,11 +5960,17 @@ umber_poll_status umber_poll_record(umber *g, umber_record *record) {
     if (record->core_id == 0 || record->core_id != g->id) {
         return UMBER_POLL_EXPIRED;
     }
-    if ((record->flags & UMBER_RECORD_SKIPPED) != 0 || poll_record_is_retired(g, record->frame)) {
+    if ((record->flags & UMBER_RECORD_SKIPPED) != 0 || !poll_live_contains(g, record->frame)) {
         return UMBER_POLL_EXPIRED;
     }
     if (g->backend->ops->finished == NULL) {
-        poll_record_mark_retired(g, record->frame);
+        if (g->backend->ops->finish != NULL) {
+            snprintf(g->error, sizeof g->error, "the attached backend does not support non-blocking record polling");
+            return UMBER_POLL_ERROR;
+        }
+        credit_passes(g, record);
+        overlay_finish_record(g, record);
+        poll_live_remove(g, record->frame);
         return UMBER_POLL_COMPLETE;
     }
     int got = g->backend->ops->finished(g->backend, record);
@@ -5955,10 +5980,11 @@ umber_poll_status umber_poll_record(umber *g, umber_record *record) {
     if (got > 0) {
         credit_passes(g, record);
         overlay_finish_record(g, record);
-        poll_record_mark_retired(g, record->frame);
+        poll_live_remove(g, record->frame);
         return UMBER_POLL_COMPLETE;
     }
     if (got == -1) {
+        poll_live_remove(g, record->frame);
         return UMBER_POLL_EXPIRED;
     }
     const char *why = g->backend->ops->error != NULL ? g->backend->ops->error(g->backend) : NULL;
@@ -5974,7 +6000,7 @@ void umber_forget_record(umber *g, const umber_record *record) {
         g->last = NULL;
     }
     if (record->core_id == g->id) {
-        poll_record_mark_retired(g, record->frame);
+        poll_live_remove(g, record->frame);
     }
 }
 

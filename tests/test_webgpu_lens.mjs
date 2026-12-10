@@ -648,4 +648,133 @@ assert.equal(stats.texturesDestroyed, destBeforeResize + 2); // destroyed both o
 assert.equal(gpu.targets.get(1).scratch, null);
 
 imp.destroy();
-console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 separable_downMid=64x256 rim_soft=5pass atlas_writes=2 (724B) compose_scratch=OK");
+
+// 5. No-lens max_side, long-adapter cache_id uniqueness, untimed queue completion, and 9-frame eviction.
+globalThis.GPUMapMode = { READ: 1 };
+const readCString = (buf, at) => {
+  const bytes = new Uint8Array(buf, at);
+  const end = bytes.indexOf(0);
+  return new TextDecoder().decode(bytes.subarray(0, end < 0 ? 0 : end));
+};
+
+// 5a. No-lens backend still reports actual maxTextureDimension2D via max_side.
+{
+  const { device: dNoLens } = makeMockDevice(4096);
+  const gNoLens = await UmberWebGPU.create(dNoLens, "// shapes");
+  const m = new WebAssembly.Memory({ initial: 2 });
+  gNoLens.bind({ exports: { memory: m } });
+  const i = gNoLens.imports();
+  assert.equal(i.open(0, 64, 64, 256), 1);
+  assert.equal(i.lenses(320, 256), 0);
+  assert.equal(i.max_side(), 4096);
+  i.destroy();
+}
+
+// 5b. Long identical vendor prefix + distinct device names produce distinct cache_ids, as do shifted field splits.
+{
+  const longVendor = "v".repeat(240);
+  const cacheIdFor = async (adapterInfo) => {
+    const { device: d } = makeMockDevice(4096);
+    const g = await UmberWebGPU.create(d, "// shapes", { adapterInfo });
+    const m = new WebAssembly.Memory({ initial: 2 });
+    g.bind({ exports: { memory: m } });
+    const i = g.imports();
+    assert.equal(i.open(0, 64, 64, 256), 1);
+    i.cache_id(512, 256);
+    const id = readCString(m.buffer, 512);
+    i.destroy();
+    assert.ok(id.length > 0 && id.length < 256 && !/\s/.test(id));
+    return id;
+  };
+  const idA = await cacheIdFor({ vendor: longVendor, device: "A" });
+  const idB = await cacheIdFor({ vendor: longVendor, device: "B" });
+  const idA2 = await cacheIdFor({ vendor: longVendor, device: "A" });
+  assert.equal(idA, idA2);
+  assert.notEqual(idA, idB);
+  const idSplit1 = await cacheIdFor({ vendor: "ab", device: "" });
+  const idSplit2 = await cacheIdFor({ vendor: "a", device: "b" });
+  assert.notEqual(idSplit1, idSplit2);
+}
+
+// 5c. Untimed submission reports PENDING (0) until queue.onSubmittedWorkDone resolves, then COMPLETE (1).
+{
+  const { device: dUntimed } = makeMockDevice(4096);
+  let workDone = false;
+  const waiters = [];
+  dUntimed.queue.onSubmittedWorkDone = () => (workDone ? Promise.resolve() : new Promise((r) => waiters.push(r)));
+  const gUntimed = await UmberWebGPU.create(dUntimed, "// shapes");
+  const m = new WebAssembly.Memory({ initial: 80 });
+  gUntimed.bind({ exports: { memory: m } });
+  const i = gUntimed.imports();
+  assert.equal(i.open(0, 64, 64, 256), 1);
+  assert.equal(i.target(1, 32, 32), 1);
+  const v = new DataView(m.buffer);
+  const aPtr = 17408;
+  new Uint8Array(m.buffer, aPtr, 256).fill(0);
+  v.setUint32(aPtr + 0, 1, true); // target
+  v.setUint32(aPtr + 4, 32, true); // width
+  v.setUint32(aPtr + 8, 32, true); // height
+  v.setUint32(aPtr + 48, 1 << 20, true); // atlas
+  v.setFloat64(aPtr + 72, 0, true); // frame 0
+  assert.equal(i.frame(aPtr), 1);
+  assert.equal(i.frame_status(0), 0); // PENDING before queue settles
+  workDone = true;
+  while (waiters.length > 0) waiters.shift()();
+  await gUntimed.settle();
+  assert.equal(i.frame_status(0), 1); // COMPLETE after queue settles
+  assert.equal(i.frame_status(999), -1); // unknown frame -> EXPIRED
+  i.destroy();
+}
+
+// 5d. Nine timed submissions evict oldest (frame 0 -> -1 EXPIRED) while newest (frame 8 -> 1 COMPLETE + timestamps).
+{
+  const { device: dTimed } = makeMockDevice(4096);
+  dTimed.createQuerySet = () => ({ destroy() {} });
+  const origCreateBuffer = dTimed.createBuffer.bind(dTimed);
+  dTimed.createBuffer = (desc) => {
+    const b = origCreateBuffer(desc);
+    b.mapAsync = async () => {};
+    b.getMappedRange = () => {
+      const ab = new ArrayBuffer(desc.size);
+      const u64 = new BigUint64Array(ab);
+      for (let k = 0; k < u64.length; k += 2) {
+        u64[k] = BigInt(1000 * (k + 1));
+        u64[k + 1] = BigInt(1000 * (k + 2));
+      }
+      return ab;
+    };
+    return b;
+  };
+  const origCreateEncoder = dTimed.createCommandEncoder.bind(dTimed);
+  dTimed.createCommandEncoder = () => {
+    const enc = origCreateEncoder();
+    enc.resolveQuerySet = () => {};
+    enc.copyBufferToBuffer = () => {};
+    return enc;
+  };
+  const gTimed = await UmberWebGPU.create(dTimed, "// shapes", { timestamps: true });
+  const m = new WebAssembly.Memory({ initial: 80 });
+  gTimed.bind({ exports: { memory: m } });
+  const i = gTimed.imports();
+  assert.equal(i.open(0, 64, 64, 256), 1);
+  assert.equal(i.target(1, 32, 32), 1);
+  const v = new DataView(m.buffer);
+  const aPtr = 17408;
+  new Uint8Array(m.buffer, aPtr, 256).fill(0);
+  v.setUint32(aPtr + 0, 1, true);
+  v.setUint32(aPtr + 4, 32, true);
+  v.setUint32(aPtr + 8, 32, true);
+  v.setUint32(aPtr + 48, 1 << 20, true);
+  for (let f = 0; f < 9; f++) {
+    v.setFloat64(aPtr + 72, f, true);
+    assert.equal(i.frame(aPtr), 1);
+  }
+  await gTimed.settle();
+  assert.equal(i.frame_status(0), -1); // evicted -> EXPIRED
+  assert.equal(i.frame_status(1), 1);
+  assert.equal(i.frame_status(8), 1);
+  assert.ok(i.times(8, 20480, 4) >= 1);
+  i.destroy();
+}
+
+console.log("witness webgpu_lens_and_sparse_atlas: jitter_recreates=0 jitter_bg_invalidations=0 separable_downMid=64x256 rim_soft=5pass atlas_writes=2 (724B) compose_scratch=OK poll_limits_cache=OK");

@@ -1118,6 +1118,49 @@ static void test_element_record_hash_scaling_and_passes(void) {
     puts("test_element_record_hash_scaling_and_passes OK");
 }
 
+static void test_poll_missing_hook_and_cross_lane_retirement(void) {
+    char why[128] = "";
+    umber_backend_ops no_poll_ops = MOCK_OPS;
+    no_poll_ops.finished = NULL;
+
+    rec_backend *b = open_mock_backend();
+    b->base.ops = &no_poll_ops;
+    umber *g = umber_open(&b->base, NULL, 0, why, sizeof why);
+    assert(g != NULL);
+    umber_target *t = umber_offscreen_target(&b->base, 64, 64, why, sizeof why);
+    assert(t != NULL);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    const umber_command cmd = {.kind = UMBER_FILL, .element = 11u, .x = 0, .y = 0, .w = 16, .h = 16};
+    const umber_frame fr = {.commands = &cmd, .count = 1};
+
+    /* Async backend (finish != NULL) omitting finished hook must return UMBER_POLL_ERROR without retiring rec. */
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(umber_poll_record(g, rec) == UMBER_POLL_ERROR);
+    assert(umber_error(g)[0] != '\0');
+    /* Switching to real poll hook proves the failed poll did NOT retire the record. */
+    b->base.ops = &MOCK_OPS;
+    assert(umber_poll_record(g, rec) == UMBER_POLL_COMPLETE);
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+
+    /* Purely synchronous backend (both finish == NULL and finished == NULL) completes on poll and retires. */
+    umber_backend_ops sync_ops = MOCK_OPS;
+    sync_ops.finish = NULL;
+    sync_ops.finished = NULL;
+    b->base.ops = &sync_ops;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(umber_poll_record(g, rec) == UMBER_POLL_COMPLETE);
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+
+    b->base.ops = &MOCK_OPS;
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(&b->base);
+    puts("test_poll_missing_hook_and_cross_lane_retirement OK");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s FONT.ttf\n", argv[0]);
@@ -1127,6 +1170,7 @@ int main(int argc, char **argv) {
     test_lens_event_cursor_parity();
     test_span_attribution_and_diagnostics(argv[1]);
     test_element_record_hash_scaling_and_passes();
+    test_poll_missing_hook_and_cross_lane_retirement();
     puts("test_batch_spans OK");
     return 0;
 }

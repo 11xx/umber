@@ -45,6 +45,7 @@ static bool force_bgra_only;
 static VkExtent2D forced_extent;
 static bool present_out_of_date;
 static bool lose_device_on_fence_status;
+static bool lose_device_on_query_results;
 static int fail_frame_submits;
 static bool fail_all_submits;
 static bool fail_wait_idle;
@@ -636,6 +637,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) 
     lose_device_on_fence_status = false;
     assert(REAL(vkWaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     return VK_ERROR_DEVICE_LOST;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPool pool, uint32_t first, uint32_t count,
+                                                     size_t data_size, void *data, VkDeviceSize stride,
+                                                     VkQueryResultFlags flags) {
+    if (lose_device_on_query_results) {
+        lose_device_on_query_results = false;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return REAL(vkGetQueryPoolResults)(device, pool, first, count, data_size, data, stride, flags);
 }
 
 static VkImage blit_destination;
@@ -2815,12 +2826,57 @@ static bool stale_probe_cb(void *ctx) {
 
 static double monotonic_ms(void);
 
+typedef struct poll_overlay_probe {
+    uint64_t target_frame;
+    uint32_t target_element;
+    bool seen;
+    uint64_t elem_gpu_ns;
+} poll_overlay_probe;
+
+static void poll_overlay_cb(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    (void)sink;
+    poll_overlay_probe *p = data;
+    if (view->finished == NULL || view->finished->frame != p->target_frame) {
+        return;
+    }
+    p->seen = true;
+    p->elem_gpu_ns = 0;
+    for (uint32_t e = 0; e < view->finished->element_count; e++) {
+        if (view->finished->elements[e].element == p->target_element) {
+            p->elem_gpu_ns = view->finished->elements[e].gpu_ns;
+            break;
+        }
+    }
+}
+
+static uint64_t find_element_gpu_ns(const umber_record *rec, uint32_t element) {
+    for (uint32_t e = 0; e < rec->element_count; e++) {
+        if (rec->elements[e].element == element) {
+            return rec->elements[e].gpu_ns;
+        }
+    }
+    return 0;
+}
+
+static uint64_t sum_pass_gpu_ns(const umber_record *rec, uint32_t element) {
+    uint64_t total = 0;
+    for (uint32_t p = 0; p < rec->pass_count; p++) {
+        if (rec->passes[p].element == element) {
+            total += rec->passes[p].gpu_ns;
+        }
+    }
+    return total;
+}
+
 static void check_poll_record_and_backend_info(wayland *wl, umber_backend *b, umber *g, const char *font,
                                                const char *cache) {
     char why[256] = "";
     umber_record *rec = calloc(1, sizeof *rec);
     umber_record *rec2 = calloc(1, sizeof *rec2);
-    assert(rec != NULL && rec2 != NULL);
+    umber_record *rec_copy = calloc(1, sizeof *rec_copy);
+    umber_record *bg_settled = calloc(1, sizeof *bg_settled);
+    umber_record *bg_forgotten = calloc(1, sizeof *bg_forgotten);
+    assert(rec != NULL && rec2 != NULL && rec_copy != NULL && bg_settled != NULL && bg_forgotten != NULL);
 
     /* 1. Invalid arguments and measure-only core handling. */
     assert(umber_poll_record(NULL, rec) == UMBER_POLL_ERROR);
@@ -2849,17 +2905,45 @@ static void check_poll_record_and_backend_info(wayland *wl, umber_backend *b, um
         assert(*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r');
     }
 
-    /* 3. Non-blocking umber_poll_record(): pending -> complete -> expired, zero vkWaitForFences. */
+    /* 3. Non-blocking umber_poll_record(): pending -> complete -> expired, zero vkWaitForFences,
+     * plus poll-time element crediting on a timed lens and overlay sync before calling umber_finish. */
     window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
     umber_target *t = open_target(b, &win);
     umber_recording(g, UMBER_RECORD_PASSES | UMBER_RECORD_ELEMENTS);
     const umber_command fill = {
-        .kind = UMBER_FILL, .element = 77u, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(40, 80, 120, 255)};
+        .kind = UMBER_FILL, .element = 11u, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(40, 80, 120, 255)};
     const umber_frame fr = {.commands = &fill, .count = 1};
+    const umber_lens poll_lens = {.deviation = 4.0f,
+                                  .reach = 4.0f,
+                                  .band = 6.0f,
+                                  .scatter = 0.5f,
+                                  .opacity = 1.0f,
+                                  .tint = {1.0f, 1.0f, 1.0f, 0.2f},
+                                  .backdrop = 1,
+                                  .fallbacks = 1};
+    const umber_command lens_cmds[3] = {
+        {.kind = UMBER_GRADIENT,
+         .element = 11u,
+         .x = 0,
+         .y = 0,
+         .w = WIDTH,
+         .h = HEIGHT,
+         .colour = RGBA(40, 80, 200, 255),
+         .colour2 = RGBA(200, 80, 40, 255)},
+        {.kind = UMBER_LENS, .element = 77u, .x = 8, .y = 6, .w = 48, .h = 24, .radii = {8, 8, 8, 8}, .ref = 0},
+        {.kind = UMBER_FILL, .element = 77u, .x = 8, .y = 6, .w = 48, .h = 24, .colour = RGBA(220, 235, 255, 160)},
+    };
+    const umber_frame lens_fr = {.commands = lens_cmds, .count = 3, .lenses = &poll_lens, .lens_count = 1};
+
+    poll_overlay_probe ov_probe = {.target_element = 77u};
+    assert(umber_overlay(g, poll_overlay_cb, &ov_probe) == 1);
+
     bool done = false;
-    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(draw_frame(g, t, &win, &lens_fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
     assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY | UMBER_RECORD_STALE | UMBER_RECORD_OUT_OF_DATE)) ==
            0);
+    ov_probe.target_frame = rec->frame;
+    *rec_copy = *rec;
 
     unsigned wf0 = wait_fences_calls;
     force_fence_not_ready = true;
@@ -2877,13 +2961,54 @@ static void check_poll_record_and_backend_info(wayland *wl, umber_backend *b, um
     assert(st == UMBER_POLL_COMPLETE);
     assert(wait_fences_calls == wf0);
     assert((rec->flags & UMBER_RECORD_GPU_TIMED) != 0 && rec->gpu_ns > 0 && rec->pass_count > 0);
+    uint64_t expected_elem_gpu = sum_pass_gpu_ns(rec, 77u);
+    uint64_t polled_elem_gpu = find_element_gpu_ns(rec, 77u);
+    assert(expected_elem_gpu > 0 && polled_elem_gpu == expected_elem_gpu);
     uint64_t saved_gpu = rec->gpu_ns;
-    /* Re-polling a settled record is idempotent and returns UMBER_POLL_EXPIRED without clearing timings. */
+    /* Re-polling a settled record or its pre-poll copy returns UMBER_POLL_EXPIRED without clearing timings. */
     assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+    assert(umber_poll_record(g, rec_copy) == UMBER_POLL_EXPIRED);
     assert(rec->gpu_ns == saved_gpu);
-    /* umber_finish and umber_forget_record remain safe after umber_poll_record. */
+
+    /* Next visible draw runs overlay with the polled record's credited element GPU time BEFORE umber_finish. */
+    done = false;
+    assert(draw_frame(g, t, &win, &fr, rec2, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(ov_probe.seen && ov_probe.elem_gpu_ns == polled_elem_gpu);
+    assert(umber_overlay(g, NULL, NULL) == 1);
+
+    /* umber_finish on the pre-poll copy still succeeds and credits element 77 equally. */
+    assert(umber_finish(g, rec_copy) == 1);
+    assert(find_element_gpu_ns(rec_copy, 77u) == polled_elem_gpu);
     assert(umber_finish(g, rec) == 1);
     umber_forget_record(g, rec);
+    umber_forget_record(g, rec2);
+
+    /* 3b. Cross-lane retirement persistence: 16+ front finishes must NOT resurrect settled or forgotten bg records. */
+    umber_target *bg = umber_background_target(b, 32, 32, why, sizeof why);
+    assert(bg != NULL);
+    assert(umber_draw(g, bg, &fr, bg_settled) == 1);
+    st = UMBER_POLL_PENDING;
+    for (int tries = 0; tries < 500 && st == UMBER_POLL_PENDING; tries++) {
+        st = umber_poll_record(g, bg_settled);
+        if (st == UMBER_POLL_PENDING) {
+            usleep(1000);
+        }
+    }
+    assert(st == UMBER_POLL_COMPLETE);
+    assert(umber_poll_record(g, bg_settled) == UMBER_POLL_EXPIRED);
+
+    assert(umber_draw(g, bg, &fr, bg_forgotten) == 1);
+    umber_forget_record(g, bg_forgotten);
+    assert(umber_poll_record(g, bg_forgotten) == UMBER_POLL_EXPIRED);
+
+    for (int i = 0; i < 18; i++) {
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec2, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(umber_finish(g, rec2) == 1);
+    }
+    assert(umber_poll_record(g, bg_settled) == UMBER_POLL_EXPIRED);
+    assert(umber_poll_record(g, bg_forgotten) == UMBER_POLL_EXPIRED);
+    umber_target_close(bg);
 
     /* 4. Forgotten record expires immediately on poll. */
     done = false;
@@ -2958,6 +3083,25 @@ static void check_poll_record_and_backend_info(wayland *wl, umber_backend *b, um
     assert(g1 != NULL);
     umber_target *off1 = umber_offscreen_target(b1, 32, 32, why, sizeof why);
     assert(off1 != NULL);
+    /* Fresh backend first draw on background lane (frame == 0) must not match front slot 0's init fence. */
+    umber_target *bg1 = umber_background_target(b1, 32, 32, why, sizeof why);
+    assert(bg1 != NULL);
+    assert(umber_draw(g1, bg1, &fr, rec) == 1 && rec->frame == 0);
+    assert(last_frame_submit_fence != VK_NULL_HANDLE);
+    held_fences[0] = last_frame_submit_fence;
+    held_fence_count = 1;
+    assert(umber_poll_record(g1, rec) == UMBER_POLL_PENDING);
+    held_fence_count = 0;
+    st = UMBER_POLL_PENDING;
+    for (int tries = 0; tries < 500 && st == UMBER_POLL_PENDING; tries++) {
+        st = umber_poll_record(g1, rec);
+        if (st == UMBER_POLL_PENDING) {
+            usleep(1000);
+        }
+    }
+    assert(st == UMBER_POLL_COMPLETE);
+    umber_target_close(bg1);
+
     assert(umber_draw(g1, off1, &fr, rec) == 1 && umber_finish(g1, rec) == 1);
     /* Wrong core rejects rec with UMBER_POLL_EXPIRED. */
     assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
@@ -2979,6 +3123,22 @@ static void check_poll_record_and_backend_info(wayland *wl, umber_backend *b, um
     assert(umber_backend_query_info(b1, &rec_info) == 1);
     assert(rec_info.device_generation == 2u && rec_info.recovered_devices == 1u);
     assert(strcmp(rec_info.cache_id, cold_info.cache_id) == 0);
+
+    /* VK_ERROR_DEVICE_LOST during vkGetQueryPoolResults yields UMBER_POLL_ERROR, never UMBER_POLL_COMPLETE. */
+    assert(umber_draw(g1, off1, &fr, rec) == 1);
+    lose_device_on_query_results = true;
+    st = UMBER_POLL_PENDING;
+    for (int tries = 0; tries < 500 && st == UMBER_POLL_PENDING; tries++) {
+        st = umber_poll_record(g1, rec);
+        if (st == UMBER_POLL_PENDING) {
+            usleep(1000);
+        }
+    }
+    assert(st == UMBER_POLL_ERROR && !lose_device_on_query_results);
+    assert(umber_draw(g1, off1, &fr, rec2) == 1 && umber_finish(g1, rec2) == 1);
+    assert(umber_backend_query_info(b1, &rec_info) == 1);
+    assert(rec_info.device_generation == 3u && rec_info.recovered_devices == 2u);
+
     umber_forget_record(g1, rec2);
     umber_target_close(off1);
     umber_close(g1);
@@ -3009,6 +3169,9 @@ static void check_poll_record_and_backend_info(wayland *wl, umber_backend *b, um
 
     free(rec);
     free(rec2);
+    free(rec_copy);
+    free(bg_settled);
+    free(bg_forgotten);
     puts("Wayland umber_poll_record, UMBER_RECORD_OUT_OF_DATE and umber_backend_info OK");
 }
 
@@ -3095,7 +3258,61 @@ static void check_bounded_swapchain_retirement(wayland *wl, umber_backend *b, um
         done = false;
         assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
         assert(umber_vulkan_window_presented(t) && live_swapchain_count == 1);
+
+        /* Hard retirement fence error (VK_ERROR_OUT_OF_HOST_MEMORY) during legacy resize must fail draw, never present. */
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        VkFence err_fence = last_frame_submit_fence;
+        assert(err_fence != VK_NULL_HANDLE);
+        held_fences[0] = err_fence;
+        held_fence_count = 1;
+        timeout_held_fences = false;
+        assert(umber_target_resize(t, WIDTH + 6, HEIGHT));
+        idle0 = device_wait_idle_calls;
+        assert(umber_draw(g, t, &fr, rec) == 0);
+        assert(device_wait_idle_calls == idle0);
+        assert(!umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+        held_fence_count = 0;
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(umber_vulkan_window_presented(t) && live_swapchain_count == 1);
     }
+
+    /* Stalled background submission must never enter vkDeviceWaitIdle during legacy resize or window close (both modes). */
+    umber_target *bg = umber_background_target(b, 32, 32, why, sizeof why);
+    assert(bg != NULL);
+    window win_close = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t_close = open_target(b, &win_close);
+    done = false;
+    assert(draw_frame(g, t_close, &win_close, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert(umber_draw(g, bg, &fr, rec) == 1);
+    VkFence bg_fence = last_frame_submit_fence;
+    assert(bg_fence != VK_NULL_HANDLE);
+    held_fences[0] = bg_fence;
+    held_fence_count = 1;
+    timeout_held_fences = true;
+
+    idle0 = device_wait_idle_calls;
+    if (test_profile == NOTE_10) {
+        assert(umber_target_resize(t, WIDTH + 2, HEIGHT));
+        assert(umber_draw(g, t, &fr, rec) == 1);
+        assert(device_wait_idle_calls == idle0);
+        assert(!umber_vulkan_window_presented(t) && umber_vulkan_window_busy(t));
+        assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY)) == (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY));
+    }
+    umber_target_close(t_close);
+    assert(device_wait_idle_calls == idle0);
+
+    held_fence_count = 0;
+    timeout_held_fences = false;
+    for (int i = 0; i < 3; i++) {
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(umber_vulkan_window_presented(t));
+    }
+    wl_surface_destroy(win_close.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    umber_target_close(bg);
 
     umber_forget_record(g, rec);
     free(rec);

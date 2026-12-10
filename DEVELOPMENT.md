@@ -770,9 +770,10 @@ A frame drawn into a lane whose every slot holds an unfinished frame waits for t
 its slot, its timestamps with it; with the ring full, umber waits for the oldest kept frame first,
 a wait the drawing would make all the same and which the new frame's present span holds, so a
 caller that never waits for its frames still has their times. `finished` is NULL until one has
-finished, after the overlay is set. The WebGPU backend knows a frame finished only by its
-timestamps coming back: where the adapter withholds `timestamp-query`, `finished` comes only from
-the frames the caller finishes with `umber_finish`, whose GPU times stay 0.
+finished, after the overlay is set. The WebGPU backend tracks each submitted frame's completion
+independently of optional `timestamp-query` support (via timestamp readback when enabled, and via
+`queue.onSubmittedWorkDone()` when timestamps are unavailable, leaving GPU times at 0), expiring
+frames evicted past its retained completion window.
 
 With no overlay set, umber keeps nothing for one and a frame costs, draws and records exactly what it
 does were there no overlays: the overlay's fields stay 0.
