@@ -813,6 +813,7 @@ def main() -> int:
 
         if subprocess.run(["pkg-config", "--exists", "sdl3"]).returncode == 0:
             sdl_cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "sdl3"], text=True))
+            sdl_libs = shlex.split(subprocess.check_output(["pkg-config", "--libs", "sdl3"], text=True))
             sdl_src = scratch / "test_studio_sdl_header.c"
             sdl_obj = scratch / "test_studio_sdl_header.o"
             sdl_src.write_text(
@@ -826,6 +827,17 @@ def main() -> int:
                 "-Wvla", "-Wno-unused-parameter", "-Werror",
                 *studio_inc, *sdl_cflags, "-c", str(sdl_src), "-o", str(sdl_obj),
             ])
+            sdl_bin = scratch / "test_studio_sdl"
+            run([
+                CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+                "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+                *studio_inc, *sdl_cflags, str(ROOT / "tests/test_studio_sdl.c"),
+                str(OUT / "sanitized/libumber_studio.a"), str(OUT / "sanitized/libumber_inspector.a"),
+                str(OUT / "sanitized/libumber_autopsy.a"), str(OUT / "sanitized/libumber.a"),
+                *sdl_libs, *san_libs, "-o", str(sdl_bin),
+            ])
+            sdl_env = dict(os.environ, SDL_VIDEO_DRIVER="offscreen", SDL_VIDEODRIVER="offscreen")
+            run([str(sdl_bin)], env=sdl_env)
             print("studio_sdl_header OK")
 
         cxx = shutil.which("clang++" if "clang" in CC else "g++") or shutil.which("c++")
@@ -851,6 +863,12 @@ def main() -> int:
                 '    assert(umber_snap_text_scale(1001.0f / 801.0f, 801.0f, 0.0f) == 1.25f);\n'
                 '    assert(umber_target_wait_presents(nullptr, 1, 0) == 1);\n'
                 '    umber_target_set_stale_check(nullptr, nullptr, nullptr);\n'
+                '    umber_backend_info binfo{};\n'
+                '    assert(umber_backend_query_info(nullptr, &binfo) == 0);\n'
+                '    assert(umber_query_backend_info(nullptr, &binfo) == 0);\n'
+                '    umber_record poll_rec{};\n'
+                '    assert(umber_poll_record(nullptr, &poll_rec) == UMBER_POLL_ERROR);\n'
+                '    static_assert(UMBER_RECORD_OUT_OF_DATE == 128);\n'
                 '    umber_rect r = umber_snap_rect(10.5f, 0.5f, 75.0f, 10.0f, 1.0f, 1.0f);\n'
                 '    assert(r.x == 10.0f && r.y == 0.0f && r.w == 75.0f && r.h == 10.0f);\n'
                 '    int32_t clip[4] = {};\n'

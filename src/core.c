@@ -270,6 +270,11 @@ struct umber {
     umber_record *last; /* last unfinished visible draw's record, for umber_finish(g, NULL) */
     uint64_t last_visible_frame;
     bool last_visible_valid;
+    struct {
+        bool valid;
+        uint64_t frame;
+    } poll_retired[16];
+    uint32_t poll_retired_next;
     umber_record scratch[2]; /* fallback records when caller passes NULL (front, background) */
     overflow_set overflow[2]; /* latest submitted overflow set per lane (0: visible, 1: background) */
     overflow_set overflow_staging; /* in-progress draw scratch; swapped on submission success */
@@ -675,6 +680,9 @@ int umber_target_read(umber_target *t, uint8_t *rgba, size_t capacity) {
     return t->backend->ops->read(t, rgba, capacity);
 }
 int umber_target_done(umber_target *t) {
+    if (t == NULL || t->backend == NULL || t->backend->ops == NULL || t->backend->ops->done == NULL) {
+        return 0;
+    }
     return t->backend->ops->done(t);
 }
 int umber_target_ready(umber_target *t) {
@@ -697,6 +705,36 @@ int umber_background_apart(umber_backend *backend) {
 }
 int umber_backend_lost(umber_backend *backend) {
     return backend->ops->lost(backend);
+}
+int umber_backend_query_info(const umber_backend *backend, umber_backend_info *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+    }
+    if (backend == NULL || out == NULL || backend->ops == NULL) {
+        return 0;
+    }
+    out->max_render_width = backend->max_render_width;
+    out->max_render_height = backend->max_render_height;
+    out->no_lenses = backend->no_lenses;
+    out->no_blur = backend->no_blur;
+    out->device_generation = 1u;
+    if (backend->ops->info != NULL) {
+        backend->ops->info(backend, out);
+    } else {
+        umber_backend *mut = (umber_backend *)backend;
+        out->background_apart = backend->ops->apart != NULL && backend->ops->apart(mut) != 0;
+        out->lost = backend->ops->lost != NULL && backend->ops->lost(mut) != 0;
+    }
+    return 1;
+}
+int umber_query_backend_info(const umber *g, umber_backend_info *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof *out);
+    }
+    if (g == NULL || g->backend == NULL) {
+        return 0;
+    }
+    return umber_backend_query_info(g->backend, out);
 }
 
 void umber_target_close(umber_target *t) {
@@ -5667,6 +5705,8 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
         } else if (drawn == UMBER_FRAME_STALE) {
             r->flags |= UMBER_RECORD_STALE;
         }
+    } else if (drawn == UMBER_FRAME_PRESENT_OUT_OF_DATE) {
+        r->flags |= UMBER_RECORD_OUT_OF_DATE;
     }
     r->cpu_ns[UMBER_SPAN_WAIT] += overlay_state.waited_ns;
     if (!preparing) {
@@ -5834,6 +5874,38 @@ static void credit_passes(umber *g, umber_record *record) {
     }
 }
 
+static bool poll_record_is_retired(const umber *g, uint64_t frame) {
+    size_t count = sizeof g->poll_retired / sizeof *g->poll_retired;
+    for (size_t i = 0; i < count; i++) {
+        if (g->poll_retired[i].valid && g->poll_retired[i].frame == frame) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void poll_record_mark_retired(umber *g, uint64_t frame) {
+    if (poll_record_is_retired(g, frame)) {
+        return;
+    }
+    uint32_t cap = (uint32_t)(sizeof g->poll_retired / sizeof *g->poll_retired);
+    uint32_t idx = g->poll_retired_next % cap;
+    g->poll_retired[idx].valid = true;
+    g->poll_retired[idx].frame = frame;
+    g->poll_retired_next = (idx + 1u) % cap;
+}
+
+static void overlay_finish_record(umber *g, const umber_record *record) {
+    overlay *o = &g->over;
+    for (uint32_t k = 0; o->draw != NULL && k < KEPT_RECORDS; k++) {
+        if (o->state[k] != KEPT_WAITING || o->kept[k]->frame != record->frame) {
+            continue;
+        }
+        memcpy(o->kept[k], record, sizeof *record);
+        o->state[k] = KEPT_FINISHED;
+    }
+}
+
 int umber_finish(umber *g, umber_record *record) {
     if (record == NULL) {
         record = g->last;
@@ -5853,20 +5925,56 @@ int umber_finish(umber *g, umber_record *record) {
         return 0;
     }
     credit_passes(g, record);
-    overlay *o = &g->over;
-    for (uint32_t k = 0; o->draw != NULL && k < KEPT_RECORDS; k++) {
-        if (o->state[k] != KEPT_WAITING || o->kept[k]->frame != record->frame) {
-            continue;
-        }
-        memcpy(o->kept[k], record, sizeof *record);
-        o->state[k] = KEPT_FINISHED;
-    }
+    overlay_finish_record(g, record);
+    poll_record_mark_retired(g, record->frame);
     return 1;
 }
 
+umber_poll_status umber_poll_record(umber *g, umber_record *record) {
+    if (g == NULL || record == NULL) {
+        return UMBER_POLL_ERROR;
+    }
+    if (g->backend == NULL || g->backend->ops == NULL) {
+        snprintf(g->error, sizeof g->error, "polling a record requires an attached backend");
+        return UMBER_POLL_ERROR;
+    }
+    if (record->core_id == 0 || record->core_id != g->id) {
+        return UMBER_POLL_EXPIRED;
+    }
+    if ((record->flags & UMBER_RECORD_SKIPPED) != 0 || poll_record_is_retired(g, record->frame)) {
+        return UMBER_POLL_EXPIRED;
+    }
+    if (g->backend->ops->finished == NULL) {
+        poll_record_mark_retired(g, record->frame);
+        return UMBER_POLL_COMPLETE;
+    }
+    int got = g->backend->ops->finished(g->backend, record);
+    if (got == 0) {
+        return UMBER_POLL_PENDING;
+    }
+    if (got > 0) {
+        credit_passes(g, record);
+        overlay_finish_record(g, record);
+        poll_record_mark_retired(g, record->frame);
+        return UMBER_POLL_COMPLETE;
+    }
+    if (got == -1) {
+        return UMBER_POLL_EXPIRED;
+    }
+    const char *why = g->backend->ops->error != NULL ? g->backend->ops->error(g->backend) : NULL;
+    snprintf(g->error, sizeof g->error, "%s", why != NULL && why[0] != '\0' ? why : "polling record failed");
+    return UMBER_POLL_ERROR;
+}
+
 void umber_forget_record(umber *g, const umber_record *record) {
-    if (g != NULL && record != NULL && g->last == record) {
+    if (g == NULL || record == NULL) {
+        return;
+    }
+    if (g->last == record) {
         g->last = NULL;
+    }
+    if (record->core_id == g->id) {
+        poll_record_mark_retired(g, record->frame);
     }
 }
 

@@ -496,6 +496,8 @@ struct vk {
     umber_backend base;
     char error[512];
     char described[768];
+    char cache_id[UMBER_BACKEND_CACHE_ID_SIZE];
+    uint64_t device_generation;
     VkInstance instance;
     VkDebugUtilsMessengerEXT messenger;
     atomic_uint errors;
@@ -1847,22 +1849,76 @@ static bool has_deferred_idle_presentation(const vk *v) {
     return false;
 }
 
-static void reclaim_idle_presentation(vk *v) {
+static bool settle_front_slots_bounded(vk *v, uint64_t timeout_ns, uint64_t start_ns, bool *timed_out) {
+    if (timed_out != NULL) {
+        *timed_out = false;
+    }
+    bool all_settled = true;
+    for (int s = 0; s < RING; s++) {
+        slot *r = &v->slots[s];
+        if (!r->submitted && !r->acquire_pending) {
+            continue;
+        }
+        uint64_t rem = remaining_budget(timeout_ns, start_ns);
+        bool slot_to = false;
+        if (!settle_slot_timeout(v, s, rem, &slot_to)) {
+            if (slot_to && timed_out != NULL) {
+                *timed_out = true;
+            }
+            if (r->submitted || r->acquire_pending) {
+                all_settled = false;
+            }
+        }
+    }
+    return all_settled || v->device_lost;
+}
+
+static bool wait_presentation_fences_bounded(vk *v, presented *g, uint64_t timeout_ns, uint64_t start_ns) {
+    if (v->device_lost || g->fence_count == 0) {
+        return true;
+    }
+    uint64_t rem = remaining_budget(timeout_ns, start_ns);
+    VkResult wf = rem > 0 ? vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, rem) : VK_TIMEOUT;
+    if (wf == VK_ERROR_DEVICE_LOST) {
+        mark_device_lost(v);
+        return true;
+    }
+    if (wf == VK_SUCCESS) {
+        return true;
+    }
+    if (wf != VK_TIMEOUT) {
+        check(v, wf, "a present's vkWaitForFences");
+    }
+    return false;
+}
+
+static void abandon_unconfirmed_idle(vk *v) {
+    v->abandoned_device = true;
+    v->unrecoverable = true;
+    v->lost = true;
+    if (v->error[0] == '\0') {
+        snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
+    }
+}
+
+static void reclaim_idle_presentation(vk *v, uint64_t budget_ns, uint64_t start_ns, bool *timed_out) {
+    if (timed_out != NULL) {
+        *timed_out = false;
+    }
     if (v->abandoned_device) {
         return;
     }
-    VkResult idle = vkDeviceWaitIdle(v->device);
-    if (idle == VK_ERROR_DEVICE_LOST) {
-        mark_device_lost(v);
-    }
-    if (idle != VK_SUCCESS && !v->device_lost) {
-        v->abandoned_device = true;
-        v->unrecoverable = true;
-        v->lost = true;
-        if (v->error[0] == '\0') {
-            snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
-        }
+    if (!settle_front_slots_bounded(v, budget_ns, start_ns, timed_out)) {
         return;
+    }
+    if (!v->device_lost) {
+        VkResult idle = vkDeviceWaitIdle(v->device);
+        if (idle == VK_ERROR_DEVICE_LOST) {
+            mark_device_lost(v);
+        } else if (idle != VK_SUCCESS) {
+            abandon_unconfirmed_idle(v);
+            return;
+        }
     }
     reclaim_presentation(v, true);
 }
@@ -1871,36 +1927,29 @@ static void let_presentation_now(vk *v, presented *g) {
     if (v->abandoned_device) {
         return;
     }
-    VkResult idle = vkDeviceWaitIdle(v->device);
-    if (idle == VK_ERROR_DEVICE_LOST) {
-        mark_device_lost(v);
-    }
-    bool settled = idle == VK_SUCCESS || v->device_lost;
-    if (!v->device_lost && g->fence_count > 0) {
-        VkResult wf = vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, TEARDOWN_FENCE_TIMEOUT_NS);
-        if (wf == VK_ERROR_DEVICE_LOST) {
+    uint64_t start_ns = now_ns();
+    bool settled = settle_front_slots_bounded(v, TEARDOWN_FENCE_TIMEOUT_NS, start_ns, NULL) &&
+                   wait_presentation_fences_bounded(v, g, TEARDOWN_FENCE_TIMEOUT_NS, start_ns);
+    bool did_device_idle = v->device_lost;
+    if (settled && g->needs_idle && !v->device_lost) {
+        VkResult idle = vkDeviceWaitIdle(v->device);
+        if (idle == VK_ERROR_DEVICE_LOST) {
             mark_device_lost(v);
-            settled = true;
-        } else if (wf == VK_TIMEOUT) {
-            settled = false;
-        } else if (wf != VK_SUCCESS) {
-            check(v, wf, "a present's vkWaitForFences");
+            did_device_idle = true;
+        } else if (idle == VK_SUCCESS) {
+            did_device_idle = true;
+        } else {
             settled = false;
         }
     }
     if (!settled) {
-        v->abandoned_device = true;
-        v->unrecoverable = true;
-        v->lost = true;
-        if (v->error[0] == '\0') {
-            snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
-        }
+        abandon_unconfirmed_idle(v);
         return;
     }
     transfer_surface_if_referenced(v, g);
     drop_presentation(v, g);
     if (v->presented_count > 0) {
-        reclaim_presentation(v, true);
+        reclaim_presentation(v, did_device_idle);
     }
 }
 
@@ -2385,7 +2434,7 @@ static bool make_swapchain(vk *v, target *t, const umber_plan *plan, bool *empty
     VkResult made = vkCreateSwapchainKHR(v->device, &info, NULL, &t->swapchain);
     bool became_stale = stale != NULL && target_is_stale(t, plan);
     if (old != VK_NULL_HANDLE || t->swap_count > 0) {
-        retire_presentation_surface(v, t, old, VK_NULL_HANDLE, v->present_fences || became_stale);
+        retire_presentation_surface(v, t, old, VK_NULL_HANDLE, true);
     }
     reset_present_wait_state(t);
     if (v->abandoned_device || v->unrecoverable) {
@@ -3598,6 +3647,17 @@ static bool open_device(vk *v, enum pick_mode mode, bool threaded) {
     return opened;
 }
 
+static void format_cache_id(vk *v, const VkPhysicalDeviceProperties *props) {
+    char uuid[VK_UUID_SIZE * 2 + 1];
+    for (unsigned i = 0; i < VK_UUID_SIZE; i++) {
+        snprintf(uuid + 2 * i, 3, "%02x", props->pipelineCacheUUID[i]);
+    }
+    snprintf(v->cache_id, sizeof v->cache_id, "vk1:%04x:%04x:%08x:%s:%s:%s:%s:%s:%s:%s", props->vendorID,
+             props->deviceID, props->driverVersion, uuid, v->device_is_cpu ? "cpu" : "gpu",
+             v->base.no_lenses ? "nolens" : "lens", v->begin_rendering ? "dyn" : "rp", v->bindless ? "bl" : "pg",
+             v->dual_src_blend ? "dual" : "pa", v->push_descriptor ? "push" : "sets");
+}
+
 static void describe(vk *v) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(v->physical, &props);
@@ -3625,6 +3685,7 @@ static void describe(vk *v) {
         v->begin_rendering ? "dynamic" : "renderpass", v->submit2 ? "sync2" : "legacy",
         v->bindless ? "bindless" : "paged", v->push_descriptor ? "push" : "sets",
         v->dual_src_blend ? "dual" : "punch_add");
+    format_cache_id(v, &props);
 }
 
 static bool device_teardown_idle(vk *v, VkResult *idle_out);
@@ -3862,6 +3923,7 @@ umber_backend *umber_vulkan_open(const umber_vulkan_options *o, char *why, size_
         OPS.destroy(&v->base);
         return NULL;
     }
+    v->device_generation = 1u;
     describe(v);
     return &v->base;
 }
@@ -4335,6 +4397,7 @@ static bool recover(vk *v, recovery_plan *rp) {
         v->lost = true;
         return false;
     }
+    v->device_generation++;
     describe(v);
     v->error[0] = '\0';
     v->atlas_whole = true;
@@ -4475,6 +4538,7 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
             snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
         }
         if (present) {
+            v->device_generation++;
             describe(v);
             v->atlas_whole = true;
             on_the_cpu(v, gpu);
@@ -6852,9 +6916,15 @@ static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t b
             return lose_capture(v, t, "the swapchain's format or readability changed");
         }
         if (!v->present_fences && has_deferred_idle_presentation(v)) {
-            reclaim_idle_presentation(v);
+            bool idle_timed_out = false;
+            reclaim_idle_presentation(v, budget_ns, start_ns, &idle_timed_out);
             if (v->abandoned_device || v->unrecoverable) {
                 return 0;
+            }
+            if (idle_timed_out) {
+                *skip = true;
+                *busy = true;
+                return 1;
             }
             if (target_is_stale(t, plan)) {
                 *skip = true;
@@ -9408,6 +9478,9 @@ static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan
         *out_busy = slot_timed_out && !v->lost;
         return false;
     }
+    if (!back && v->presented_count > 0) {
+        reclaim_presentation(v, false);
+    }
     v->drawing = s;
     if (!restore(v, plan)) {
         return false;
@@ -9879,17 +9952,43 @@ static int op_finish(umber_backend *b, umber_record *rec) {
 
 static int op_finished(umber_backend *b, umber_record *rec) {
     vk *v = (vk *)b;
+    if (v->abandoned_device || v->unrecoverable || v->lost) {
+        return -2;
+    }
+    if (v->device == VK_NULL_HANDLE) {
+        return -1;
+    }
     for (int k = 0; k < SLOTS; k++) {
         if (v->slots[k].serial == 0 || v->slots[k].frame != rec->frame) {
             continue;
         }
-        if (!finished(v, k)) {
-            return 0;
+        bool timed_out = false;
+        if (!settle_slot_timeout(v, k, 0, &timed_out)) {
+            return timed_out && !v->lost ? 0 : -2;
+        }
+        if (v->lost || v->device_lost) {
+            return -2;
         }
         times(v, k, rec);
         return 1;
     }
     return -1;
+}
+
+static void op_info(const umber_backend *b, umber_backend_info *out) {
+    const vk *v = (const vk *)b;
+    out->max_render_width = v->base.max_render_width;
+    out->max_render_height = v->base.max_render_height;
+    out->no_lenses = v->base.no_lenses;
+    out->no_blur = v->base.no_blur;
+    out->background_apart = v->own_queue;
+    out->lost = v->unrecoverable;
+    out->device_generation = v->device_generation;
+    out->recovered_devices = v->recovered[RECOVERED_DEVICES];
+    out->recovered_memory = v->recovered[RECOVERED_MEMORY];
+    out->recovered_surfaces = v->recovered[RECOVERED_SURFACES];
+    out->recovered_cpu = v->recovered[RECOVERED_CPU];
+    snprintf(out->cache_id, sizeof out->cache_id, "%s", v->cache_id);
 }
 
 static int op_apart(umber_backend *b) {
@@ -9957,11 +10056,26 @@ static int op_wait_presents(umber_target *base, uint32_t max_in_flight, uint64_t
 }
 
 static int op_done(umber_target *base) {
-    target *t = (target *)base;
-    if (t->last < 0 || !t->captured) {
+    const target *t = (const target *)base;
+    if (t == NULL || t->last < 0 || !t->captured || t->redraw) {
         return 0;
     }
-    return kept_ready(t->v, t, false);
+    const vk *v = t->v;
+    if (v == NULL || v->device == VK_NULL_HANDLE || v->abandoned_device || v->unrecoverable || v->lost ||
+        v->device_lost || v->maker_lost) {
+        return 0;
+    }
+    if (t->captured_serial <= v->lanes[t->lane].completed) {
+        return 1;
+    }
+    const slot *r = &v->slots[t->last];
+    if (r->serial != t->captured_serial) {
+        return 0;
+    }
+    if (!r->submitted) {
+        return 1;
+    }
+    return vkGetFenceStatus(v->device, r->fence) == VK_SUCCESS ? 1 : 0;
 }
 
 static int op_captured(const umber_target *base, int *w, int *h) {
@@ -10694,6 +10808,7 @@ static const umber_backend_ops OPS = {
     .wait_presents = op_wait_presents,
     .finish = op_finish,
     .finished = op_finished,
+    .info = op_info,
     .prepare = op_prepare,
     .memory = op_memory,
     .error = op_error,

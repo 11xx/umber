@@ -1506,16 +1506,34 @@ static void test_capture_after_loss(const char *font_path, enum atlas_change cha
         umber_close(g);
         g = NULL;
     }
+    umber_backend_info info_before = {0};
+    umber_backend_info info_after = {0};
+    assert(umber_backend_query_info(b, &info_before) == 1);
     lose_fence = change != ATLAS_EVICTED;
     int done = umber_target_done(t);
-    assert(!lose_fence && !umber_backend_lost(b));
+    assert(!umber_backend_lost(b));
+    assert(done == 0);
+    assert(umber_backend_query_info(b, &info_after) == 1);
+    assert(info_after.device_generation == info_before.device_generation);
+    assert(info_after.recovered_devices == info_before.recovered_devices);
+    int cap_w = 0, cap_h = 0;
+    assert(umber_target_captured(t, &cap_w, &cap_h) == 1 && cap_w == 32 && cap_h == 32);
+    if (change != ATLAS_EVICTED) {
+        assert(!lose_fence);
+        lose_fence = true;
+    }
     if (change == ATLAS_UNCHANGED) {
         assert(umber_target_read(t, rgba, sizeof rgba));
+        assert(!lose_fence);
         assert(memcmp(original, rgba, sizeof rgba) == 0);
+        assert(umber_backend_query_info(b, &info_after) == 1);
+        assert(info_after.device_generation == info_before.device_generation + 1);
+        assert(info_after.recovered_devices == info_before.recovered_devices + 1);
     } else {
         int w, h;
-        assert(!done && !umber_target_captured(t, &w, &h));
         assert(!umber_target_read(t, rgba, sizeof rgba));
+        assert(!lose_fence);
+        assert(!umber_target_captured(t, &w, &h));
     }
     umber_target_close(t);
     umber_close(g);

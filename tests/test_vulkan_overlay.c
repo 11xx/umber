@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <threads.h>
 #include <time.h>
@@ -50,7 +51,10 @@ static bool fail_wait_idle;
 static bool force_fence_not_ready;
 static bool fail_wait_fences;
 static bool timeout_wait_fences_once;
+static bool timeout_held_fences;
 static uint64_t last_wait_fences_timeout;
+static unsigned wait_fences_calls;
+static VkFence last_frame_submit_fence;
 static VkResult force_acquire_result;
 static uint64_t last_acquire_timeout;
 static VkFence held_fences[16];
@@ -416,6 +420,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t count, cons
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     VkResult r = REAL(vkQueueSubmit)(queue, count, submits, fence);
+    if (r == VK_SUCCESS && count > 0 && submits[0].commandBufferCount > 0 && fence != VK_NULL_HANDLE) {
+        last_frame_submit_fence = fence;
+    }
     if (r == VK_SUCCESS && count > 0 && submits[0].commandBufferCount == 0 && submits[0].waitSemaphoreCount == 1) {
         last_cleanup_fence = fence;
         last_cleanup_sem = submits[0].pWaitSemaphores[0];
@@ -437,6 +444,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue queue, uint32_t count, con
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     VkResult r = REAL(vkQueueSubmit2)(queue, count, submits, fence);
+    if (r == VK_SUCCESS && count > 0 && submits[0].commandBufferInfoCount > 0 && fence != VK_NULL_HANDLE) {
+        last_frame_submit_fence = fence;
+    }
     if (r == VK_SUCCESS && count > 0 && submits[0].commandBufferInfoCount == 0 &&
         submits[0].waitSemaphoreInfoCount == 1) {
         last_cleanup_fence = fence;
@@ -476,6 +486,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice device, uint32_t count, co
 
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all,
                                                uint64_t timeout) {
+    wait_fences_calls++;
     last_wait_fences_timeout = timeout;
     if (fail_wait_fences) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -486,7 +497,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice device, uint32_t count, 
     }
     for (uint32_t i = 0; i < count; i++) {
         if (is_held_fence(fences[i])) {
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+            return timeout_held_fences ? VK_TIMEOUT : VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
     return REAL(vkWaitForFences)(device, count, fences, all, timeout);
@@ -1372,10 +1383,20 @@ static void check_recovered_capture_size_change(wayland *wl, umber_backend *b, u
 
         /* Surface reports swapped 42x80 (identical byte count!) during recovery -> invalidate before acquire. */
         forced_extent = (VkExtent2D){HEIGHT, WIDTH};
+        umber_backend_info info_before = {0}, info_after = {0};
+        assert(umber_backend_query_info(b, &info_before) == 1);
         lose_device_on_fence_status = true;
         unsigned acquires_before = acquire_calls;
         if (mode == 2) {
+            /* umber_target_done() is strictly side-effect-free: no recovery, no replay, capture still pending. */
             assert(umber_target_done(t) == 0 && !lose_device_on_fence_status);
+            assert(umber_backend_query_info(b, &info_after) == 1);
+            assert(info_after.device_generation == info_before.device_generation);
+            assert(info_after.recovered_devices == info_before.recovered_devices);
+            assert(acquire_calls == acquires_before);
+            assert(umber_target_captured(t, &w, &h) == 1 && w == WIDTH && h == HEIGHT);
+            lose_device_on_fence_status = true;
+            assert(umber_target_read(t, buf, sizeof buf) == 0 && !lose_device_on_fence_status);
         } else {
             assert(umber_target_read(t, buf, sizeof buf) == 0 && !lose_device_on_fence_status);
         }
@@ -1415,10 +1436,20 @@ static void check_recovered_presented_format_change(wayland *wl, umber_backend *
         /* Same 80x42 extent, but recovery changes format RGBA8->BGRA8 (modes 0/1) or drops TRANSFER_SRC (mode 2). */
         force_bgra_only = mode < 2;
         strip_transfer_src = mode == 2;
+        umber_backend_info info_before = {0}, info_after = {0};
+        assert(umber_backend_query_info(b, &info_before) == 1);
         lose_device_on_fence_status = true;
         unsigned acquires_before = acquire_calls;
         if (mode == 1) {
+            /* umber_target_done() is strictly side-effect-free on lost device. */
             assert(umber_target_done(t) == 0 && !lose_device_on_fence_status);
+            assert(umber_backend_query_info(b, &info_after) == 1);
+            assert(info_after.device_generation == info_before.device_generation);
+            assert(info_after.recovered_devices == info_before.recovered_devices);
+            assert(acquire_calls == acquires_before);
+            assert(umber_target_captured(t, &w, &h) == 1 && w == WIDTH && h == HEIGHT);
+            lose_device_on_fence_status = true;
+            assert(umber_target_read(t, buf, sizeof buf) == 0 && !lose_device_on_fence_status);
         } else {
             assert(umber_target_read(t, buf, sizeof buf) == 0 && !lose_device_on_fence_status);
         }
@@ -1821,7 +1852,16 @@ static void check_realloc_oom_teardown_guards(const char *font, const char *cach
 
             if (scenario == 2) {
                 /* Scenario 2: legacy rebuild abandons old gen; later close with working idle + realloc OOM skips spare drop. */
+                window extra_win[7] = {0};
+                umber_target *extra_t[7] = {0};
                 assert(draw_frame(g, t, &win, &FRAME, NULL, &done) && wl_display_roundtrip(wl.display) >= 0 && done);
+                for (int i = 0; i < 7; i++) {
+                    extra_win[i] = (window){wl.display, wl_compositor_create_surface(wl.compositor)};
+                    extra_t[i] = open_target(b, &extra_win[i]);
+                    done = false;
+                    assert(draw_frame(g, extra_t[i], &extra_win[i], &FRAME, NULL, &done) &&
+                           wl_display_roundtrip(wl.display) >= 0 && done);
+                }
                 assert(umber_target_resize(t, WIDTH + 2, HEIGHT + 2));
                 fail_wait_idle = true;
                 assert(umber_draw(g, t, &FRAME, NULL) == 0 && umber_backend_lost(b) == 1);
@@ -1830,6 +1870,9 @@ static void check_realloc_oom_teardown_guards(const char *font, const char *cach
                 surface_destroyed_with_live_swapchain = 0;
                 realloc_failures = 0;
                 fail_all_realloc = true;
+                for (int i = 0; i < 7; i++) {
+                    umber_target_close(extra_t[i]);
+                }
                 umber_target_close(t);
                 fail_all_realloc = false;
                 assert(realloc_failures >= 1);
@@ -2770,6 +2813,299 @@ static bool stale_probe_cb(void *ctx) {
     return p->trigger_at > 0 && p->calls >= p->trigger_at;
 }
 
+static double monotonic_ms(void);
+
+static void check_poll_record_and_backend_info(wayland *wl, umber_backend *b, umber *g, const char *font,
+                                               const char *cache) {
+    char why[256] = "";
+    umber_record *rec = calloc(1, sizeof *rec);
+    umber_record *rec2 = calloc(1, sizeof *rec2);
+    assert(rec != NULL && rec2 != NULL);
+
+    /* 1. Invalid arguments and measure-only core handling. */
+    assert(umber_poll_record(NULL, rec) == UMBER_POLL_ERROR);
+    assert(umber_poll_record(g, NULL) == UMBER_POLL_ERROR);
+    umber *measure_only = umber_open(NULL, NULL, 0, why, sizeof why);
+    assert(measure_only != NULL);
+    assert(umber_poll_record(measure_only, rec) == UMBER_POLL_ERROR);
+    umber_backend_info info = {.device_generation = 99u};
+    assert(umber_backend_query_info(NULL, &info) == 0 && info.device_generation == 0u);
+    assert(umber_backend_query_info(b, NULL) == 0);
+    assert(umber_query_backend_info(NULL, &info) == 0);
+    assert(umber_query_backend_info(measure_only, &info) == 0 && info.device_generation == 0u);
+    umber_close(measure_only);
+
+    /* Zeroed record (core_id == 0) expires cleanly without blocking. */
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+
+    /* 2. Backend info snapshot invariants and match between backend/core queries. */
+    umber_backend_info b_info = {0}, g_info = {0};
+    assert(umber_backend_query_info(b, &b_info) == 1 && umber_query_backend_info(g, &g_info) == 1);
+    assert(memcmp(&b_info, &g_info, sizeof b_info) == 0);
+    assert(b_info.max_render_width > 0 && b_info.max_render_height > 0);
+    assert(!b_info.no_lenses && !b_info.lost && b_info.device_generation >= 1u);
+    assert(b_info.cache_id[0] != '\0');
+    for (const char *p = b_info.cache_id; *p != '\0'; p++) {
+        assert(*p != ' ' && *p != '\t' && *p != '\n' && *p != '\r');
+    }
+
+    /* 3. Non-blocking umber_poll_record(): pending -> complete -> expired, zero vkWaitForFences. */
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    umber_target *t = open_target(b, &win);
+    umber_recording(g, UMBER_RECORD_PASSES | UMBER_RECORD_ELEMENTS);
+    const umber_command fill = {
+        .kind = UMBER_FILL, .element = 77u, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(40, 80, 120, 255)};
+    const umber_frame fr = {.commands = &fill, .count = 1};
+    bool done = false;
+    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY | UMBER_RECORD_STALE | UMBER_RECORD_OUT_OF_DATE)) ==
+           0);
+
+    unsigned wf0 = wait_fences_calls;
+    force_fence_not_ready = true;
+    assert(umber_poll_record(g, rec) == UMBER_POLL_PENDING);
+    assert(wait_fences_calls == wf0);
+    force_fence_not_ready = false;
+
+    umber_poll_status st = UMBER_POLL_PENDING;
+    for (int tries = 0; tries < 500 && st == UMBER_POLL_PENDING; tries++) {
+        st = umber_poll_record(g, rec);
+        if (st == UMBER_POLL_PENDING) {
+            usleep(1000);
+        }
+    }
+    assert(st == UMBER_POLL_COMPLETE);
+    assert(wait_fences_calls == wf0);
+    assert((rec->flags & UMBER_RECORD_GPU_TIMED) != 0 && rec->gpu_ns > 0 && rec->pass_count > 0);
+    uint64_t saved_gpu = rec->gpu_ns;
+    /* Re-polling a settled record is idempotent and returns UMBER_POLL_EXPIRED without clearing timings. */
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+    assert(rec->gpu_ns == saved_gpu);
+    /* umber_finish and umber_forget_record remain safe after umber_poll_record. */
+    assert(umber_finish(g, rec) == 1);
+    umber_forget_record(g, rec);
+
+    /* 4. Forgotten record expires immediately on poll. */
+    done = false;
+    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    umber_forget_record(g, rec);
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+
+    /* 5. Zero-extent skip sets UMBER_RECORD_SKIPPED alone; present OUT_OF_DATE sets UMBER_RECORD_OUT_OF_DATE alone. */
+    assert(umber_target_resize(t, WIDTH + 1, HEIGHT));
+    zero_extent = true;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    zero_extent = false;
+    assert(!umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY | UMBER_RECORD_STALE | UMBER_RECORD_OUT_OF_DATE)) ==
+           UMBER_RECORD_SKIPPED);
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+
+    assert(umber_target_resize(t, WIDTH, HEIGHT));
+    present_out_of_date = true;
+    assert(umber_draw(g, t, &fr, rec) == 1);
+    assert(!present_out_of_date);
+    assert(!umber_vulkan_window_presented(t) && !umber_vulkan_window_busy(t));
+    assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY | UMBER_RECORD_STALE | UMBER_RECORD_OUT_OF_DATE)) ==
+           UMBER_RECORD_OUT_OF_DATE);
+    /* Out-of-date present was still submitted to GPU, so non-blocking poll completes cleanly. */
+    wf0 = wait_fences_calls;
+    st = UMBER_POLL_PENDING;
+    for (int tries = 0; tries < 500 && st == UMBER_POLL_PENDING; tries++) {
+        st = umber_poll_record(g, rec);
+        if (st == UMBER_POLL_PENDING) {
+            usleep(1000);
+        }
+    }
+    assert(st == UMBER_POLL_COMPLETE && wait_fences_calls == wf0);
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+
+    /* 6. Evicted slot expires cleanly without touching newer live slots. */
+    done = false;
+    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    for (int i = 0; i < 4; i++) {
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec2, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    }
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+    umber_forget_record(g, rec2);
+    umber_recording(g, 0);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+
+    /* 7. Cold vs warm cache_id stability, wrong-core expiry, device_generation bump, and poll device-loss error. */
+    char cold_dir[256];
+    snprintf(cold_dir, sizeof cold_dir, "%s/cache-id-probe-%d", cache, (int)test_profile);
+    (void)mkdir(cold_dir, 0700);
+    const char *const extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .validation = true,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .instance_extensions = extensions,
+        .instance_extension_count = sizeof extensions / sizeof *extensions,
+        .pipeline_cache_dir = cold_dir,
+        .get_instance_proc_addr = test_profile == NOTE_10 ? test_vk_proc : NULL,
+    };
+    const umber_face face = {.path = font, .weight = 400};
+    umber_backend *b1 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b1 != NULL);
+    umber_backend_info cold_info = {0};
+    assert(umber_backend_query_info(b1, &cold_info) == 1 && cold_info.device_generation == 1u);
+    umber *g1 = umber_open(b1, &face, 1, why, sizeof why);
+    assert(g1 != NULL);
+    umber_target *off1 = umber_offscreen_target(b1, 32, 32, why, sizeof why);
+    assert(off1 != NULL);
+    assert(umber_draw(g1, off1, &fr, rec) == 1 && umber_finish(g1, rec) == 1);
+    /* Wrong core rejects rec with UMBER_POLL_EXPIRED. */
+    assert(umber_poll_record(g, rec) == UMBER_POLL_EXPIRED);
+    /* Reopened core on same backend rejects previous core's record with UMBER_POLL_EXPIRED. */
+    assert(umber_draw(g1, off1, &fr, rec) == 1);
+    umber_close(g1);
+    g1 = umber_open(b1, &face, 1, why, sizeof why);
+    assert(g1 != NULL);
+    assert(umber_poll_record(g1, rec) == UMBER_POLL_EXPIRED);
+    /* Device loss during umber_poll_record returns UMBER_POLL_ERROR without calling vkWaitForFences. */
+    assert(umber_draw(g1, off1, &fr, rec) == 1);
+    wf0 = wait_fences_calls;
+    lose_device_on_fence_status = true;
+    assert(umber_poll_record(g1, rec) == UMBER_POLL_ERROR);
+    assert(!lose_device_on_fence_status && wait_fences_calls == wf0);
+    /* Next draw recovers the device and bumps device_generation and recovered_devices. */
+    assert(umber_draw(g1, off1, &fr, rec2) == 1 && umber_finish(g1, rec2) == 1);
+    umber_backend_info rec_info = {0};
+    assert(umber_backend_query_info(b1, &rec_info) == 1);
+    assert(rec_info.device_generation == 2u && rec_info.recovered_devices == 1u);
+    assert(strcmp(rec_info.cache_id, cold_info.cache_id) == 0);
+    umber_forget_record(g1, rec2);
+    umber_target_close(off1);
+    umber_close(g1);
+    zero_validation(b1);
+    umber_backend_close(b1);
+
+    /* Reopen against warm cache: pipeline_cache changes from absent -> loaded, cache_id stays identical. */
+    umber_backend *b2 = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b2 != NULL);
+    umber_backend_info warm_info = {0};
+    assert(umber_backend_query_info(b2, &warm_info) == 1);
+    assert(strstr(umber_vulkan_describe(b2), "pipeline_cache=loaded") != NULL);
+    assert(strcmp(warm_info.cache_id, cold_info.cache_id) == 0);
+    zero_validation(b2);
+    umber_backend_close(b2);
+
+    /* CPU without lenses produces no_lenses=true and a distinct cache_id. */
+    if (test_profile == NATIVE) {
+        opts.cpu_lenses = false;
+        umber_backend *b3 = umber_vulkan_open(&opts, why, sizeof why);
+        assert(b3 != NULL);
+        umber_backend_info nolens_info = {0};
+        assert(umber_backend_query_info(b3, &nolens_info) == 1);
+        assert(nolens_info.no_lenses && strcmp(nolens_info.cache_id, cold_info.cache_id) != 0);
+        zero_validation(b3);
+        umber_backend_close(b3);
+    }
+
+    free(rec);
+    free(rec2);
+    puts("Wayland umber_poll_record, UMBER_RECORD_OUT_OF_DATE and umber_backend_info OK");
+}
+
+static void check_bounded_swapchain_retirement(wayland *wl, umber_backend *b, umber *g) {
+    window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
+    VkSurfaceKHR surf = make_surface(&win, umber_vulkan_instance(b));
+    assert(surf != VK_NULL_HANDLE);
+    char why[256] = "";
+    const uint64_t bound_ns = UINT64_C(20000000); /* 20 ms bounded retirement check */
+    umber_window_options wo = {
+        .width = WIDTH,
+        .height = HEIGHT,
+        .transparent = true,
+        .vsync = true,
+        .make_surface = make_surface,
+        .surface_context = &win,
+        .acquire_timeout_ns = bound_ns,
+    };
+    umber_target *t = umber_window_target(b, surf, &wo, why, sizeof why);
+    assert(t != NULL);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    const umber_command fill = {
+        .kind = UMBER_FILL, .x = 0, .y = 0, .w = WIDTH, .h = HEIGHT, .colour = RGBA(70, 110, 150, 255)};
+    const umber_frame fr = {.commands = &fill, .count = 1};
+
+    bool done = false;
+    assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    unsigned idle0 = device_wait_idle_calls;
+
+    if (test_profile == NATIVE) {
+        /* present_fences=on: 6 consecutive swapchain rebuilds with held present fences use zero vkDeviceWaitIdle. */
+        held_fence_count = 0;
+        timeout_held_fences = true;
+        for (int i = 0; i < 6; i++) {
+            assert(last_present_fence != VK_NULL_HANDLE);
+            held_fences[held_fence_count++] = last_present_fence;
+            assert(umber_target_resize(t, WIDTH + i + 1, HEIGHT));
+            done = false;
+            assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        }
+        assert(device_wait_idle_calls == idle0);
+        assert(live_swapchain_count > 1);
+        held_fence_count = 0;
+        timeout_held_fences = false;
+        assert(umber_target_resize(t, WIDTH, HEIGHT));
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(device_wait_idle_calls == idle0);
+        /* Drain with frames_in_flight draws so all prior slot serials and present fences signal and reclaim. */
+        for (int i = 0; i < 2; i++) {
+            done = false;
+            assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        }
+        assert(live_swapchain_count == 1 && device_wait_idle_calls == idle0);
+    } else {
+        /* present_fences=off: stalled front-lane submit fence during resize skips vkDeviceWaitIdle cleanly in bounded time. */
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        VkFence stalled = last_frame_submit_fence;
+        assert(stalled != VK_NULL_HANDLE);
+        /* Draw one more frame on the OTHER front-lane slot so slot(stalled) remains submitted while next slot is free. */
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        VkFence stalled2 = last_frame_submit_fence;
+        assert(stalled2 != VK_NULL_HANDLE && stalled2 != stalled);
+
+        held_fences[0] = stalled2;
+        held_fence_count = 1;
+        timeout_held_fences = true;
+        assert(umber_target_resize(t, WIDTH + 4, HEIGHT));
+        double t0 = monotonic_ms();
+        assert(umber_draw(g, t, &fr, rec) == 1);
+        double elapsed_ms = monotonic_ms() - t0;
+        assert(elapsed_ms < 250.0);
+        assert(device_wait_idle_calls == idle0);
+        assert(!umber_vulkan_window_presented(t) && umber_vulkan_window_busy(t));
+        assert((rec->flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY)) == (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY));
+        assert(!umber_backend_lost(b) && live_swapchain_count == 2);
+
+        /* Releasing the stalled fence allows the next draw to reclaim the deferred swapchain cleanly. */
+        held_fence_count = 0;
+        timeout_held_fences = false;
+        done = false;
+        assert(draw_frame(g, t, &win, &fr, rec, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+        assert(umber_vulkan_window_presented(t) && live_swapchain_count == 1);
+    }
+
+    umber_forget_record(g, rec);
+    free(rec);
+    umber_target_close(t);
+    wl_surface_destroy(win.surface);
+    assert(wl_display_roundtrip(wl->display) >= 0);
+    zero_validation(b);
+    puts("Wayland bounded swapchain retirement OK");
+}
+
 static void check_pre_acquire_stale_check(wayland *wl, umber_backend *b, umber *g) {
     assert(strstr(umber_vulkan_describe(b), "present_wait=off") != NULL);
     window win = {wl->display, wl_compositor_create_surface(wl->compositor)};
@@ -3188,6 +3524,8 @@ static double cycle(wayland *wl, const char *font, const char *cache, bool valid
         check_window_extent_limits(wl, font, cache);
         check_submitted_capture(wl, b, g);
         check_bounded_wsi_wait(wl, b, g);
+        check_poll_record_and_backend_info(wl, b, g, font, cache);
+        check_bounded_swapchain_retirement(wl, b, g);
         check_pre_acquire_stale_check(wl, b, g);
         if (test_profile == NATIVE) {
             check_present_wait_pacing_mode(wl, font, cache, 2);
