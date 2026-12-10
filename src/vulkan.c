@@ -4808,14 +4808,32 @@ static void set_lens_extent(vk *v, int s, uint32_t idx, const image *im) {
     }
 }
 
+static bool is_bucket_side(int side, int max_side) {
+    return side == max_side || (side >= 64 && (side & (side - 1)) == 0);
+}
+
+static bool lens_pair_can_reuse(const image *low, int w, int h, int want_w, int want_h, int max_w, int max_h,
+                                bool bucketed, bool allow_hysteresis) {
+    if (low->image == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!bucketed) {
+        return low->w == w && low->h == h;
+    }
+    if (!allow_hysteresis) {
+        return low->w == want_w && low->h == want_h;
+    }
+    return want_w <= low->w && want_h <= low->h && low->w <= 2 * want_w && low->h <= 2 * want_h &&
+           is_bucket_side(low->w, max_w) && is_bucket_side(low->h, max_h);
+}
+
 static bool fit_lens_pair(vk *v, int s, image *low, image *other, uint32_t tex_slot, int w, int h, bool copy_only,
-                          bool bucketed) {
+                          bool bucketed, bool allow_hysteresis) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     int want_w = bucketed ? lens_pair_bucket_side(w, v->max_render_w) : w;
     int want_h = bucketed ? lens_pair_bucket_side(h, v->max_render_h) : h;
-    bool can_reuse = low->image != VK_NULL_HANDLE &&
-                     (bucketed ? (w <= low->w && h <= low->h && low->w <= 2 * want_w && low->h <= 2 * want_h)
-                               : (low->w == w && low->h == h));
+    bool can_reuse =
+        lens_pair_can_reuse(low, w, h, want_w, want_h, v->max_render_w, v->max_render_h, bucketed, allow_hysteresis);
     if (can_reuse) {
         low->active_w = w;
         low->active_h = h;
@@ -4866,7 +4884,7 @@ static bool fit_lens_pair(vk *v, int s, image *low, image *other, uint32_t tex_s
     return true;
 }
 
-static bool fit_lens(vk *v, int s, const umber_take *t, bool bucketed) {
+static bool fit_lens(vk *v, int s, const umber_take *t, bool bucketed, bool allow_hysteresis) {
     slot *r = &v->slots[s];
     uint32_t l = t->lens;
     VkImage old_low = r->low[l].image;
@@ -4876,7 +4894,7 @@ static bool fit_lens(vk *v, int s, const umber_take *t, bool bucketed) {
     int old_rim_w = r->rim_low[l].active_w;
     int old_rim_h = r->rim_low[l].active_h;
     if (!fit_lens_pair(v, s, &r->low[l], &r->other[l], lens_base(s) + l, t->region[2] / t->factor,
-                       t->region[3] / t->factor, t->copy_only, bucketed)) {
+                       t->region[3] / t->factor, t->copy_only, bucketed, allow_hysteresis)) {
         r->lens_cache[l].valid = false;
         set_lens_extent(v, s, l, NULL);
         return false;
@@ -4893,7 +4911,7 @@ static bool fit_lens(vk *v, int s, const umber_take *t, bool bucketed) {
         set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
     } else {
         ok = fit_lens_pair(v, s, &r->rim_low[l], &r->rim_other[l], rim_slot, t->rim_region[2] / t->rim_factor,
-                           t->rim_region[3] / t->rim_factor, false, bucketed);
+                           t->rim_region[3] / t->rim_factor, false, bucketed, allow_hysteresis);
         set_lens_extent(v, s, UMBER_MAX_LENSES + l, ok ? &r->rim_low[l] : NULL);
     }
     if (!ok || r->low[l].image != old_low || r->low[l].active_w != old_low_w || r->low[l].active_h != old_low_h ||
@@ -4912,50 +4930,175 @@ static uint64_t lens_pair_bytes(int w, int h, bool copy_only) {
     return (uint64_t)(uint32_t)w * (uint64_t)(uint32_t)h * (copy_only ? UINT64_C(8) : UINT64_C(16));
 }
 
-static uint64_t plan_bucketed_lens_bytes(const vk *v, const umber_plan *plan) {
+static uint64_t lens_image_bytes(const image *im) {
+    if (im->image == VK_NULL_HANDLE || im->w <= 0 || im->h <= 0) {
+        return 0;
+    }
+    return (uint64_t)(uint32_t)im->w * (uint64_t)(uint32_t)im->h * UINT64_C(8);
+}
+
+static uint64_t saturating_add_u64(uint64_t a, uint64_t b) {
+    return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+
+static uint64_t plan_bucketed_lens_bytes(const vk *v, int s, const umber_plan *plan, bool allow_hysteresis,
+                                         bool used[UMBER_MAX_LENSES]) {
+    const slot *r = &v->slots[s];
+    if (used != NULL) {
+        memset(used, 0, sizeof(bool) * UMBER_MAX_LENSES);
+    }
     uint64_t total = 0;
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
         if (o->kind != UMBER_OP_TAKE) {
             continue;
         }
         const umber_take *t = &o->take;
-        int w = lens_pair_bucket_side(t->region[2] / t->factor, v->max_render_w);
-        int h = lens_pair_bucket_side(t->region[3] / t->factor, v->max_render_h);
-        uint64_t main_b = lens_pair_bytes(w, h, t->copy_only);
-        total = main_b > UINT64_MAX - total ? UINT64_MAX : total + main_b;
+        uint32_t l = t->lens;
+        if (used != NULL && l < UMBER_MAX_LENSES) {
+            used[l] = true;
+        }
+        int w = t->region[2] / t->factor;
+        int h = t->region[3] / t->factor;
+        int want_w = lens_pair_bucket_side(w, v->max_render_w);
+        int want_h = lens_pair_bucket_side(h, v->max_render_h);
+        int eff_w = want_w;
+        int eff_h = want_h;
+        if (l < UMBER_MAX_LENSES && lens_pair_can_reuse(&r->low[l], w, h, want_w, want_h, v->max_render_w,
+                                                        v->max_render_h, true, allow_hysteresis)) {
+            eff_w = r->low[l].w;
+            eff_h = r->low[l].h;
+        }
+        total = saturating_add_u64(total, lens_pair_bytes(eff_w, eff_h, t->copy_only));
         if (t->has_rim) {
-            int rw = lens_pair_bucket_side(t->rim_region[2] / t->rim_factor, v->max_render_w);
-            int rh = lens_pair_bucket_side(t->rim_region[3] / t->rim_factor, v->max_render_h);
-            uint64_t rim_b = lens_pair_bytes(rw, rh, false);
-            total = rim_b > UINT64_MAX - total ? UINT64_MAX : total + rim_b;
+            int rw = t->rim_region[2] / t->rim_factor;
+            int rh = t->rim_region[3] / t->rim_factor;
+            int rwant_w = lens_pair_bucket_side(rw, v->max_render_w);
+            int rwant_h = lens_pair_bucket_side(rh, v->max_render_h);
+            int reff_w = rwant_w;
+            int reff_h = rwant_h;
+            if (l < UMBER_MAX_LENSES && lens_pair_can_reuse(&r->rim_low[l], rw, rh, rwant_w, rwant_h, v->max_render_w,
+                                                            v->max_render_h, true, allow_hysteresis)) {
+                reff_w = r->rim_low[l].w;
+                reff_h = r->rim_low[l].h;
+            }
+            total = saturating_add_u64(total, lens_pair_bytes(reff_w, reff_h, false));
         }
     }
     return total;
 }
 
-static void clear_slot_lens_pairs(vk *v, int s) {
+static uint64_t slot_unused_lens_bytes(const vk *v, int s, const bool used[UMBER_MAX_LENSES]) {
+    const slot *r = &v->slots[s];
+    uint64_t total = 0;
+    for (uint32_t l = 0; l < UMBER_MAX_LENSES; l++) {
+        if (used[l]) {
+            continue;
+        }
+        total = saturating_add_u64(total, lens_image_bytes(&r->low[l]));
+        total = saturating_add_u64(total, lens_image_bytes(&r->other[l]));
+        total = saturating_add_u64(total, lens_image_bytes(&r->rim_low[l]));
+        total = saturating_add_u64(total, lens_image_bytes(&r->rim_other[l]));
+    }
+    return total;
+}
+
+static void clear_slot_lens_at(vk *v, int s, uint32_t l) {
     slot *r = &v->slots[s];
     uint32_t base = lens_base(s);
+    if (r->low[l].image != VK_NULL_HANDLE) {
+        write_texture(v, base + l, &v->textures[UMBER_ATLAS], s);
+        free_image(v, &r->low[l]);
+    }
+    free_image(v, &r->other[l]);
+    if (r->rim_low[l].image != VK_NULL_HANDLE) {
+        write_texture(v, base + UMBER_MAX_LENSES + l, &v->textures[UMBER_ATLAS], s);
+        free_image(v, &r->rim_low[l]);
+    }
+    free_image(v, &r->rim_other[l]);
+    r->lens_cache[l].valid = false;
+    set_lens_extent(v, s, l, NULL);
+    set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
+}
+
+static void clear_slot_lens_pairs(vk *v, int s) {
     for (uint32_t l = 0; l < UMBER_MAX_LENSES; l++) {
-        if (r->low[l].image != VK_NULL_HANDLE) {
-            write_texture(v, base + l, &v->textures[UMBER_ATLAS], s);
-            free_image(v, &r->low[l]);
-        }
-        free_image(v, &r->other[l]);
-        if (r->rim_low[l].image != VK_NULL_HANDLE) {
-            write_texture(v, base + UMBER_MAX_LENSES + l, &v->textures[UMBER_ATLAS], s);
-            free_image(v, &r->rim_low[l]);
-        }
-        free_image(v, &r->rim_other[l]);
-        r->lens_cache[l].valid = false;
-        set_lens_extent(v, s, l, NULL);
-        set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
+        clear_slot_lens_at(v, s, l);
     }
 }
 
-static bool fit_plan_lenses_pass(vk *v, int s, const umber_plan *plan, bool bucketed) {
+static void free_unused_slot_lens_pairs(vk *v, int s, const bool used[UMBER_MAX_LENSES]) {
+    for (uint32_t l = 0; l < UMBER_MAX_LENSES; l++) {
+        if (!used[l]) {
+            clear_slot_lens_at(v, s, l);
+        }
+    }
+}
+
+static void free_mismatched_slot_lens_pairs(vk *v, int s, const umber_plan *plan, bool bucketed) {
+    slot *r = &v->slots[s];
+    uint32_t base = lens_base(s);
     for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
-        if (o->kind == UMBER_OP_TAKE && !fit_lens(v, s, &o->take, bucketed)) {
+        if (o->kind != UMBER_OP_TAKE) {
+            continue;
+        }
+        const umber_take *t = &o->take;
+        uint32_t l = t->lens;
+        if (l >= UMBER_MAX_LENSES) {
+            continue;
+        }
+        int w = t->region[2] / t->factor;
+        int h = t->region[3] / t->factor;
+        int want_w = bucketed ? lens_pair_bucket_side(w, v->max_render_w) : w;
+        int want_h = bucketed ? lens_pair_bucket_side(h, v->max_render_h) : h;
+        if (r->low[l].image != VK_NULL_HANDLE &&
+            !lens_pair_can_reuse(&r->low[l], w, h, want_w, want_h, v->max_render_w, v->max_render_h, bucketed, false)) {
+            write_texture(v, base + l, &v->textures[UMBER_ATLAS], s);
+            free_image(v, &r->low[l]);
+            free_image(v, &r->other[l]);
+            r->lens_cache[l].valid = false;
+            set_lens_extent(v, s, l, NULL);
+        } else if (t->copy_only) {
+            free_image(v, &r->other[l]);
+        }
+        if (!t->has_rim) {
+            if (r->rim_low[l].image != VK_NULL_HANDLE) {
+                write_texture(v, base + UMBER_MAX_LENSES + l, &v->textures[UMBER_ATLAS], s);
+                free_image(v, &r->rim_low[l]);
+            }
+            free_image(v, &r->rim_other[l]);
+            set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
+        } else {
+            int rw = t->rim_region[2] / t->rim_factor;
+            int rh = t->rim_region[3] / t->rim_factor;
+            int rwant_w = bucketed ? lens_pair_bucket_side(rw, v->max_render_w) : rw;
+            int rwant_h = bucketed ? lens_pair_bucket_side(rh, v->max_render_h) : rh;
+            if (r->rim_low[l].image != VK_NULL_HANDLE &&
+                !lens_pair_can_reuse(&r->rim_low[l], rw, rh, rwant_w, rwant_h, v->max_render_w, v->max_render_h,
+                                     bucketed, false)) {
+                write_texture(v, base + UMBER_MAX_LENSES + l, &v->textures[UMBER_ATLAS], s);
+                free_image(v, &r->rim_low[l]);
+                free_image(v, &r->rim_other[l]);
+                r->lens_cache[l].valid = false;
+                set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
+            }
+        }
+    }
+}
+
+static bool slot_has_lens_pairs(const vk *v, int s) {
+    const slot *r = &v->slots[s];
+    for (uint32_t l = 0; l < UMBER_MAX_LENSES; l++) {
+        if (r->low[l].image != VK_NULL_HANDLE || r->other[l].image != VK_NULL_HANDLE ||
+            r->rim_low[l].image != VK_NULL_HANDLE || r->rim_other[l].image != VK_NULL_HANDLE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fit_plan_lenses_pass(vk *v, int s, const umber_plan *plan, bool bucketed, bool allow_hysteresis) {
+    for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
+        if (o->kind == UMBER_OP_TAKE && !fit_lens(v, s, &o->take, bucketed, allow_hysteresis)) {
             return false;
         }
     }
@@ -4963,19 +5106,38 @@ static bool fit_plan_lenses_pass(vk *v, int s, const umber_plan *plan, bool buck
 }
 
 static bool fit_plan_lenses(vk *v, int s, const umber_plan *plan) {
-    bool try_bucketed = plan_bucketed_lens_bytes(v, plan) <= (uint64_t)LENS_BUCKET_BUDGET;
-    if (try_bucketed) {
-        if (fit_plan_lenses_pass(v, s, plan, true)) {
-            return true;
-        }
-        if (!v->starved || v->lost || v->device_lost || v->abandoned_device || v->unrecoverable) {
-            return false;
-        }
-        v->starved = false;
-        v->error[0] = '\0';
-        clear_slot_lens_pairs(v, s);
+    bool used[UMBER_MAX_LENSES] = {0};
+    uint64_t retained_used = plan_bucketed_lens_bytes(v, s, plan, true, used);
+    uint64_t unused_live = slot_unused_lens_bytes(v, s, used);
+    if (retained_used > (uint64_t)LENS_BUCKET_BUDGET || unused_live > (uint64_t)LENS_BUCKET_BUDGET - retained_used) {
+        free_unused_slot_lens_pairs(v, s, used);
     }
-    return fit_plan_lenses_pass(v, s, plan, false);
+    bool try_bucketed = true;
+    bool allow_hysteresis = true;
+    if (retained_used > (uint64_t)LENS_BUCKET_BUDGET) {
+        uint64_t fresh_used = plan_bucketed_lens_bytes(v, s, plan, false, NULL);
+        allow_hysteresis = false;
+        try_bucketed = fresh_used <= (uint64_t)LENS_BUCKET_BUDGET;
+    }
+    bool had_pairs = slot_has_lens_pairs(v, s);
+    if (!allow_hysteresis) {
+        free_mismatched_slot_lens_pairs(v, s, plan, try_bucketed);
+    }
+    if (fit_plan_lenses_pass(v, s, plan, try_bucketed, allow_hysteresis)) {
+        return true;
+    }
+    if ((!try_bucketed && !had_pairs) || !v->starved || v->lost || v->device_lost || v->abandoned_device ||
+        v->unrecoverable) {
+        return false;
+    }
+    v->starved = false;
+    v->error[0] = '\0';
+    clear_slot_lens_pairs(v, s);
+    if (!fit_plan_lenses_pass(v, s, plan, false, false)) {
+        return false;
+    }
+    v->recovered[RECOVERED_MEMORY]++;
+    return true;
 }
 
 typedef struct down_slice {
