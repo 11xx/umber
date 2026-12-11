@@ -46,6 +46,7 @@ static VkExtent2D forced_extent;
 static bool present_out_of_date;
 static bool lose_device_on_fence_status;
 static bool lose_device_on_query_results;
+static bool force_query_not_ready;
 static int fail_frame_submits;
 static bool fail_all_submits;
 static bool fail_wait_idle;
@@ -645,6 +646,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPoo
     if (lose_device_on_query_results) {
         lose_device_on_query_results = false;
         return VK_ERROR_DEVICE_LOST;
+    }
+    if (force_query_not_ready) {
+        return VK_NOT_READY;
     }
     return REAL(vkGetQueryPoolResults)(device, pool, first, count, data_size, data, stride, flags);
 }
@@ -2970,9 +2974,12 @@ static void check_poll_record_and_backend_info(wayland *wl, umber_backend *b, um
     assert(umber_poll_record(g, rec_copy) == UMBER_POLL_EXPIRED);
     assert(rec->gpu_ns == saved_gpu);
 
-    /* Next visible draw runs overlay with the polled record's credited element GPU time BEFORE umber_finish. */
+    /* Next visible draw runs overlay with the polled record's credited element GPU time BEFORE umber_finish,
+     * while suppressing query readbacks so an unsynchronized overlay copy would observe zero GPU time. */
     done = false;
+    force_query_not_ready = true;
     assert(draw_frame(g, t, &win, &fr, rec2, &done) && wl_display_roundtrip(wl->display) >= 0 && done);
+    force_query_not_ready = false;
     assert(ov_probe.seen && ov_probe.elem_gpu_ns == polled_elem_gpu);
     assert(umber_overlay(g, NULL, NULL) == 1);
 

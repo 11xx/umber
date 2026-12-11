@@ -5943,9 +5943,16 @@ int umber_finish(umber *g, umber_record *record) {
         snprintf(g->error, sizeof g->error, "%s", g->backend->ops->error(g->backend));
         return 0;
     }
-    credit_passes(g, record);
-    overlay_finish_record(g, record);
-    poll_live_remove(g, record->frame);
+    bool still_pending = false;
+    if (g->backend->ops->finished != NULL) {
+        umber_record probe = *record;
+        still_pending = g->backend->ops->finished(g->backend, &probe) == 0;
+    }
+    if (!still_pending) {
+        credit_passes(g, record);
+        overlay_finish_record(g, record);
+        poll_live_remove(g, record->frame);
+    }
     return 1;
 }
 

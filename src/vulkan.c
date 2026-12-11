@@ -1659,6 +1659,15 @@ static bool settle(vk *v, int s) {
     return settle_slot(v, s, true);
 }
 
+typedef enum settle_outcome {
+    SETTLE_OK = 0,
+    SETTLE_TIMEOUT,
+    SETTLE_ERROR,
+} settle_outcome;
+
+static settle_outcome settle_slots_bounded(vk *v, int first, int end, uint64_t timeout_ns, uint64_t start_ns);
+static settle_outcome wait_all_present_fences_bounded(vk *v, uint64_t timeout_ns, uint64_t start_ns);
+
 static void retire_both(vk *v, image *im, buffer *buf) {
     bool has_image = im != NULL && im->image != VK_NULL_HANDLE;
     bool has_buffer = buf != NULL && buf->buffer != VK_NULL_HANDLE;
@@ -1674,7 +1683,14 @@ static void retire_both(vk *v, image *im, buffer *buf) {
                   umber_base_mul_size((size_t)capacity, sizeof *v->retired, &bytes);
         retired *grown = ok ? realloc(v->retired, bytes) : NULL;
         if (grown == NULL) {
-            VkResult idle = v->abandoned_device ? VK_ERROR_OUT_OF_HOST_MEMORY : vkDeviceWaitIdle(v->device);
+            VkResult idle = VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (!v->abandoned_device) {
+                uint64_t start_ns = now_ns();
+                if (settle_slots_bounded(v, 0, SLOTS, TEARDOWN_FENCE_TIMEOUT_NS, start_ns) == SETTLE_OK &&
+                    wait_all_present_fences_bounded(v, TEARDOWN_FENCE_TIMEOUT_NS, start_ns) == SETTLE_OK) {
+                    idle = v->device_lost ? VK_ERROR_DEVICE_LOST : vkDeviceWaitIdle(v->device);
+                }
+            }
             if (idle == VK_ERROR_DEVICE_LOST) {
                 mark_device_lost(v);
             }
@@ -1838,12 +1854,6 @@ static presented *let_presentation_go(vk *v, presented *at, bool allow_inline_fa
 static void reclaim_presentation_bounded(vk *v, bool device_idled, bool queue_idled, bool wait_fences);
 static void reclaim_presentation(vk *v, bool idle);
 
-typedef enum settle_outcome {
-    SETTLE_OK = 0,
-    SETTLE_TIMEOUT,
-    SETTLE_ERROR,
-} settle_outcome;
-
 static bool has_deferred_idle_presentation(const vk *v) {
     for (uint32_t i = 0; i < v->presented_count; i++) {
         if (v->presented[i].needs_idle) {
@@ -1896,6 +1906,50 @@ static bool wait_presentation_fences_bounded(vk *v, presented *g, uint64_t timeo
     return false;
 }
 
+static settle_outcome wait_all_present_fences_bounded(vk *v, uint64_t timeout_ns, uint64_t start_ns) {
+    if (v->device_lost) {
+        return SETTLE_OK;
+    }
+    settle_outcome out = SETTLE_OK;
+    for (uint32_t i = 0; i < v->presented_count; i++) {
+        presented *g = &v->presented[i];
+        if (g->fence_count == 0) {
+            continue;
+        }
+        uint64_t rem = remaining_budget(timeout_ns, start_ns);
+        VkResult wf = rem > 0 ? vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, rem) : VK_TIMEOUT;
+        if (wf == VK_ERROR_DEVICE_LOST) {
+            mark_device_lost(v);
+            return SETTLE_OK;
+        }
+        if (wf == VK_TIMEOUT) {
+            out = SETTLE_TIMEOUT;
+        } else if (wf != VK_SUCCESS) {
+            check(v, wf, "a present's vkWaitForFences");
+            return SETTLE_ERROR;
+        }
+    }
+    for (target *t = v->targets; t != NULL; t = t->next) {
+        for (uint32_t i = 0; i < t->swap_count; i++) {
+            if (t->presented[i] == VK_NULL_HANDLE) {
+                continue;
+            }
+            uint64_t rem = remaining_budget(timeout_ns, start_ns);
+            VkResult wf = check_fence_done_timeout(v, t->presented[i], rem);
+            if (wf == VK_ERROR_DEVICE_LOST) {
+                return SETTLE_OK;
+            }
+            if (wf == VK_TIMEOUT) {
+                out = SETTLE_TIMEOUT;
+            } else if (wf != VK_SUCCESS) {
+                check(v, wf, "a present's vkWaitForFences");
+                return SETTLE_ERROR;
+            }
+        }
+    }
+    return v->device_lost ? SETTLE_OK : out;
+}
+
 static void abandon_unconfirmed_idle(vk *v) {
     v->abandoned_device = true;
     v->unrecoverable = true;
@@ -1912,6 +1966,10 @@ static settle_outcome reclaim_idle_presentation(vk *v, uint64_t budget_ns, uint6
     settle_outcome got = settle_slots_bounded(v, 0, SLOTS, budget_ns, start_ns);
     if (got != SETTLE_OK) {
         return got;
+    }
+    settle_outcome pres = wait_all_present_fences_bounded(v, budget_ns, start_ns);
+    if (pres != SETTLE_OK) {
+        return pres;
     }
     if (v->device_lost || v->lost) {
         reclaim_presentation_bounded(v, true, true, false);
@@ -1938,7 +1996,8 @@ static void let_presentation_now(vk *v, presented *g) {
     uint64_t start_ns = now_ns();
     int end_slot = (g->needs_idle || !v->own_queue) ? SLOTS : RING;
     settle_outcome got = settle_slots_bounded(v, 0, end_slot, TEARDOWN_FENCE_TIMEOUT_NS, start_ns);
-    bool settled = got == SETTLE_OK && wait_presentation_fences_bounded(v, g, TEARDOWN_FENCE_TIMEOUT_NS, start_ns);
+    bool settled = got == SETTLE_OK && wait_presentation_fences_bounded(v, g, TEARDOWN_FENCE_TIMEOUT_NS, start_ns) &&
+                   wait_all_present_fences_bounded(v, TEARDOWN_FENCE_TIMEOUT_NS, start_ns) == SETTLE_OK;
     bool did_device_idle = v->device_lost;
     bool did_queue_idle = v->device_lost;
     if (settled && !v->device_lost) {
@@ -2062,11 +2121,8 @@ static bool idle_front_queue_for_presentation(vk *v, uint64_t start_ns) {
     if (v->device_lost) {
         return true;
     }
-    for (uint32_t i = 0; i < v->presented_count; i++) {
-        presented *g = &v->presented[i];
-        if (!g->needs_idle && !wait_presentation_fences_bounded(v, g, TEARDOWN_FENCE_TIMEOUT_NS, start_ns)) {
-            return false;
-        }
+    if (wait_all_present_fences_bounded(v, TEARDOWN_FENCE_TIMEOUT_NS, start_ns) != SETTLE_OK) {
+        return false;
     }
     if (v->device_lost) {
         return true;
@@ -9553,7 +9609,10 @@ static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan
     }
     if (!back) {
         for (int k = RING; k < SLOTS; k++) {
-            finished(v, k);
+            bool bg_timed_out = false;
+            if (!settle_slot_timeout(v, k, 0, &bg_timed_out) && (!bg_timed_out || v->lost)) {
+                return false;
+            }
         }
         reclaim_presentation(v, false);
     }
@@ -10542,10 +10601,7 @@ static const char *op_error(umber_backend *b) {
 }
 
 static bool device_teardown_idle(vk *v, VkResult *idle_out) {
-    if (v->abandoned_device) {
-        *idle_out = VK_ERROR_OUT_OF_HOST_MEMORY;
-        return false;
-    }
+    bool was_abandoned = v->abandoned_device;
     bool all_slots_idle = true;
     uint64_t wait_start = now_ns();
     for (int s = 0; s < SLOTS; s++) {
@@ -10574,12 +10630,21 @@ static bool device_teardown_idle(vk *v, VkResult *idle_out) {
     }
     if (!all_slots_idle) {
         *idle_out = v->device_lost ? VK_ERROR_DEVICE_LOST : VK_TIMEOUT;
-        return v->device_lost;
+        return !was_abandoned && v->device_lost;
+    }
+    settle_outcome pres_st = wait_all_present_fences_bounded(v, TEARDOWN_FENCE_TIMEOUT_NS, wait_start);
+    if (pres_st != SETTLE_OK) {
+        *idle_out = v->device_lost ? VK_ERROR_DEVICE_LOST
+                                   : (pres_st == SETTLE_TIMEOUT ? VK_TIMEOUT : VK_ERROR_OUT_OF_HOST_MEMORY);
+        return !was_abandoned && v->device_lost;
     }
     VkResult idle = vkDeviceWaitIdle(v->device);
     *idle_out = idle;
     if (idle == VK_ERROR_DEVICE_LOST) {
         mark_device_lost(v);
+    }
+    if (was_abandoned) {
+        return false;
     }
     if (v->device_lost) {
         return true;
@@ -10590,39 +10655,13 @@ static bool device_teardown_idle(vk *v, VkResult *idle_out) {
         return false;
     }
     for (uint32_t i = 0; i < v->presented_count; i++) {
-        presented *g = &v->presented[i];
-        if (g->needs_idle && !queue_idle) {
-            return false;
-        }
-        if (g->fence_count == 0) {
-            continue;
-        }
-        uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, wait_start);
-        VkResult done = rem > 0 ? vkWaitForFences(v->device, g->fence_count, g->fences, VK_TRUE, rem) : VK_TIMEOUT;
-        if (done == VK_ERROR_DEVICE_LOST) {
-            mark_device_lost(v);
-            return true;
-        }
-        if (done != VK_SUCCESS) {
+        if (v->presented[i].needs_idle && !queue_idle) {
             return false;
         }
     }
     for (target *t = v->targets; t != NULL; t = t->next) {
         if (t->swapchain != VK_NULL_HANDLE && !v->present_fences && !queue_idle) {
             return false;
-        }
-        for (uint32_t i = 0; i < t->swap_count; i++) {
-            if (t->presented[i] == VK_NULL_HANDLE) {
-                continue;
-            }
-            uint64_t rem = remaining_budget(TEARDOWN_FENCE_TIMEOUT_NS, wait_start);
-            VkResult done = check_fence_done_timeout(v, t->presented[i], rem);
-            if (done == VK_ERROR_DEVICE_LOST) {
-                return true;
-            }
-            if (done != VK_SUCCESS) {
-                return false;
-            }
         }
     }
     return true;
