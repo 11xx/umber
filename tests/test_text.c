@@ -2935,6 +2935,126 @@ static void test_glyph_ink_cache_parity(const char *regular_path, const char *bo
     umber_text_close(warm);
 }
 
+static void assert_continuous_triple(umber *g, umber_target *t, mock_backend *mb, const char *sample, int weight,
+                                     uint32_t family, const float sz[3]) {
+    uint32_t len = (uint32_t)strlen(sample);
+    umber_extent ext[3];
+    umber_text_caret_rect carets[3];
+    umber_text_sel_rect sels[3];
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    for (int i = 0; i < 3; i++) {
+        ext[i] = umber_measure(g, sample, len, sz[i], weight, family, 0.0f, NULL, 0);
+        assert(ext[i].width > 0.0f && ext[i].line > 0.0f);
+        assert(umber_text_caret(g, sample, len, sz[i], weight, family, len / 2u, &carets[i]));
+        assert(carets[i].x > 0.0f && carets[i].height == ext[i].line);
+        assert(umber_text_selection_rects(g, sample, len, sz[i], weight, family, 2u, len - 2u, &sels[i], 1u) == 1u);
+        assert(sels[i].width > 0.0f && sels[i].height == ext[i].line);
+
+        umber_command c = {
+            .kind = UMBER_TEXT,
+            .x = 10.25f,
+            .y = 10.25f,
+            .w = ext[i].width,
+            .h = ext[i].line + 8.0f,
+            .colour = 0xffffffffu,
+            .ref = family,
+            .length = len,
+            .text = sample,
+            .p = {sz[i], (float)weight},
+        };
+        umber_frame fr = {.commands = &c, .count = 1};
+        assert(umber_draw(g, t, &fr, rec) == 1);
+        assert(rec->texts_past_box == 0 && rec->glyphs_drawn > 0);
+        assert(mb->first_quad[2] > mb->first_quad[0] && mb->first_quad[3] > mb->first_quad[1]);
+    }
+    for (int i = 1; i < 3; i++) {
+        assert(ext[i].width > ext[i - 1].width);
+        assert(ext[i].line > ext[i - 1].line);
+        assert(carets[i].x > carets[i - 1].x);
+        assert(sels[i].width > sels[i - 1].width);
+        float w_per_em0 = ext[0].width / sz[0];
+        float w_per_em = ext[i].width / sz[i];
+        float l_per_em0 = ext[0].line / sz[0];
+        float l_per_em = ext[i].line / sz[i];
+        float c_per_em0 = carets[0].x / sz[0];
+        float c_per_em = carets[i].x / sz[i];
+        float s_per_em0 = sels[0].width / sz[0];
+        float s_per_em = sels[i].width / sz[i];
+        assert(fabsf(w_per_em - w_per_em0) < 1e-4f * w_per_em0 + 1e-5f);
+        assert(fabsf(l_per_em - l_per_em0) < 1e-4f * l_per_em0 + 1e-5f);
+        assert(fabsf(c_per_em - c_per_em0) < 1e-4f * c_per_em0 + 1e-5f);
+        assert(fabsf(s_per_em - s_per_em0) < 1e-4f * s_per_em0 + 1e-5f);
+    }
+    free(rec);
+}
+
+static void test_continuous_scale_continuity(const char *regular, const char *bold) {
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    /* Family 0 has regular + real bold; family 1 has regular only (exercises synthetic bold). */
+    const umber_face faces[3] = {
+        {.path = regular, .family = 0, .weight = 400},
+        {.path = bold, .family = 0, .weight = 700},
+        {.path = regular, .family = 1, .weight = 400},
+    };
+    umber *g = umber_open(&mb.base, faces, 3, why, sizeof why);
+    umber_target *t = umber_offscreen_target(&mb.base, 4096, 512, why, sizeof why);
+    assert(g != NULL && t != NULL);
+    assert(!umber_text_continuous(NULL));
+    assert(!umber_text_continuous(g));
+
+    const char *sample = "Sphinx of black quartz 0123456789";
+
+    /* Even in default mode, fractional sizes across reference-strike boundaries (8/48/128) are continuous. */
+    const float ref_pairs[3][2] = {{7.99f, 8.01f}, {47.99f, 48.01f}, {127.99f, 128.01f}};
+    for (int p = 0; p < 3; p++) {
+        for (int mode = 0; mode < 3; mode++) {
+            int wt = mode == 0 ? 400 : 700;
+            uint32_t fam = mode == 2 ? 1u : 0u;
+            umber_extent a = umber_measure(g, sample, (uint32_t)strlen(sample), ref_pairs[p][0], wt, fam, 0, NULL, 0);
+            umber_extent b = umber_measure(g, sample, (uint32_t)strlen(sample), ref_pairs[p][1], wt, fam, 0, NULL, 0);
+            assert(b.width > a.width && b.line > a.line);
+            assert(fabsf(b.width / ref_pairs[p][1] - a.width / ref_pairs[p][0]) < 1e-4f * (a.width / ref_pairs[p][0]));
+            assert(fabsf(b.line / ref_pairs[p][1] - a.line / ref_pairs[p][0]) < 1e-4f * (a.line / ref_pairs[p][0]));
+        }
+    }
+
+    /* Prime hinted integer cache at 14.0f, then enable continuous mode and verify cache isolation. */
+    umber_extent hinted14 = umber_measure(g, sample, (uint32_t)strlen(sample), 14.0f, 400, 0, 0.0f, NULL, 0);
+    umber_set_text_continuous(g, true);
+    assert(umber_text_continuous(g));
+
+    const float boundaries[5][3] = {
+        {7.99f, 8.00f, 8.01f},
+        {13.99f, 14.00f, 14.01f},
+        {15.99f, 16.00f, 16.01f},
+        {47.99f, 48.00f, 48.01f},
+        {127.99f, 128.00f, 128.01f},
+    };
+    for (int b = 0; b < 5; b++) {
+        assert_continuous_triple(g, t, &mb, sample, 400, 0u, boundaries[b]); /* regular */
+        assert_continuous_triple(g, t, &mb, sample, 700, 0u, boundaries[b]); /* real bold */
+        assert_continuous_triple(g, t, &mb, sample, 700, 1u, boundaries[b]); /* synthetic bold */
+    }
+
+    /* Synthetic bold remains strictly wider than regular at every continuous size including 7.99 px. */
+    umber_extent reg799 = umber_measure(g, sample, (uint32_t)strlen(sample), 7.99f, 400, 1u, 0.0f, NULL, 0);
+    umber_extent sb799 = umber_measure(g, sample, (uint32_t)strlen(sample), 7.99f, 700, 1u, 0.0f, NULL, 0);
+    assert(sb799.width > reg799.width + 10.0f);
+
+    /* umber_faces() preserves continuous mode, and disabling restores hinted integer metrics cleanly. */
+    assert(umber_faces(g, faces, 3) == 1);
+    assert(umber_text_continuous(g));
+    umber_set_text_continuous(g, false);
+    assert(!umber_text_continuous(g));
+    umber_extent hinted14_again = umber_measure(g, sample, (uint32_t)strlen(sample), 14.0f, 400, 0, 0.0f, NULL, 0);
+    assert(extents_bitwise_equal(hinted14, hinted14_again));
+
+    umber_target_close(t);
+    umber_close(g);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -2951,6 +3071,7 @@ int main(int argc, char **argv) {
     test_mock_lenses_and_clipped_glyph_pixels(argv[1]);
     test_atlas_pinned_region_retry(argv[1]);
     test_fractional_scale(argv[1]);
+    test_continuous_scale_continuity(argv[1], argv[2]);
     test_sized_lru_and_long_text(argv[1]);
     test_run_keys(argv[1]);
     test_run_cache_fallback_weight(argv[1], argv[3]);

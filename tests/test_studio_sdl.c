@@ -132,6 +132,36 @@ static void test_popout_hidden_samples_live_flags(void) {
     puts("studio_sdl popout_hidden live flags OK");
 }
 
+static void test_f9_pin_mode_mapping_and_popout_passthrough(void) {
+    assert(umber_studio_sdl_map_key(SDLK_F9, SDL_KMOD_NONE) == UMBER_STUDIO_KEY_PINS);
+    assert(umber_studio_sdl_map_key(SDLK_F9, SDL_KMOD_SHIFT) == UMBER_STUDIO_KEY_PINS);
+    assert(umber_studio_sdl_map_key(SDLK_F9, SDL_KMOD_CTRL) == UMBER_STUDIO_KEY_NONE);
+    assert(umber_studio_sdl_map_key(SDLK_F9, SDL_KMOD_ALT) == UMBER_STUDIO_KEY_NONE);
+
+    SDL_Window *win = SDL_CreateWindow("Studio F9 Passthrough", 320, 420, SDL_WINDOW_HIDDEN);
+    assert(win != NULL);
+    umber_studio_config cfg = {0};
+    umber_studio_ctx *st = umber_studio_open(&cfg);
+    assert(st != NULL);
+    umber_studio_sdl_popout pop = {
+        .window = win,
+        .window_id = SDL_GetWindowID(win),
+        .width = 320,
+        .height = 420,
+    };
+    SDL_Event f9;
+    SDL_zero(f9);
+    f9.type = SDL_EVENT_KEY_DOWN;
+    f9.key.windowID = pop.window_id;
+    f9.key.key = SDLK_F9;
+    f9.key.mod = SDL_KMOD_NONE;
+    assert(umber_studio_sdl_popout_filter_event(&pop, st, &f9) == 0);
+
+    umber_studio_close(st);
+    SDL_DestroyWindow(win);
+    puts("studio_sdl f9 pin mode OK");
+}
+
 int main(void) {
     assert(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE));
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -140,6 +170,7 @@ int main(void) {
     }
     test_coalesce_preserves_motion_before_button_up();
     test_popout_hidden_samples_live_flags();
+    test_f9_pin_mode_mapping_and_popout_passthrough();
     SDL_Quit();
     return 0;
 }

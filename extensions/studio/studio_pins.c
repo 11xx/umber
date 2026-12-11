@@ -36,12 +36,14 @@ struct umber_studio_pins {
     umber_studio_pin_field draft;
     int card_top;
     int card_fits;
+    int card_cols;
     int card_wrapped;
     int card_caret_piece;
     int card_caret_col;
     int card_drawn;
     int hover_retake;
     int hover_remove;
+    int drop_click_active;
     umber_rect card_box;
     umber_rect retake_box;
     umber_rect remove_box;
@@ -448,6 +450,7 @@ umber_studio_pins *umber_studio_pins_open(void) {
     p->open_index = -1;
     p->pending_shot_index = -1;
     p->drag_index = -1;
+    p->card_cols = UMBER_STUDIO_PIN_COLUMNS;
     p->laid_density = 1.0f;
     return p;
 }
@@ -465,6 +468,7 @@ void umber_studio_pins_reset(umber_studio_pins *p) {
     p->open_index = -1;
     p->pending_shot_index = -1;
     p->drag_index = -1;
+    p->card_cols = UMBER_STUDIO_PIN_COLUMNS;
     p->laid_density = 1.0f;
 }
 
@@ -499,17 +503,28 @@ int umber_studio_pins_open_index(const umber_studio_pins *p) {
     return p != NULL ? p->open_index : -1;
 }
 
+static void pins_clear_card_state(umber_studio_pins *p) {
+    p->card_drawn = 0;
+    p->hover_retake = 0;
+    p->hover_remove = 0;
+    p->card_box = (umber_rect){0};
+    p->retake_box = (umber_rect){0};
+    p->remove_box = (umber_rect){0};
+}
+
 int umber_studio_pins_set_open(umber_studio_pins *p, int index) {
     if (p == NULL) {
         return 0;
     }
     if (index < 0 || index >= p->count) {
         p->open_index = -1;
-        p->card_drawn = 0;
+        pins_clear_card_state(p);
         return 1;
     }
     p->open_index = index;
     p->card_top = 0;
+    p->hover_retake = 0;
+    p->hover_remove = 0;
     umber_studio_field_open(&p->draft, p->items[index].text);
     return 1;
 }
@@ -543,7 +558,7 @@ int umber_studio_pins_remove(umber_studio_pins *p, int index) {
     p->count--;
     if (p->open_index == index) {
         p->open_index = -1;
-        p->card_drawn = 0;
+        pins_clear_card_state(p);
     } else if (p->open_index > index) {
         p->open_index--;
     }
@@ -951,17 +966,19 @@ static umber_rect place_open_card(const pin_laid *l, float w, float h, float lin
     float py = l->dot_y;
     float gap = 12.0f * d;
     float right = fmaxf(gap, l->badge.x + l->badge.w - px + 6.0f * d);
+    float left = fmaxf(gap, px - l->badge.x + 6.0f * d);
     float above = fmaxf(gap, py - l->badge.y + 6.0f * d);
+    float below = fmaxf(gap, l->badge.y + l->badge.h - py + 6.0f * d);
     float x = 0.0f;
     float y = 0.0f;
-    if (px + right + w <= (float)frame_w || px - gap - w >= 0.0f) {
-        x = px + right + w <= (float)frame_w ? px + right : px - gap - w;
+    if (px + right + w <= (float)frame_w || px - left - w >= 0.0f) {
+        x = px + right + w <= (float)frame_w ? px + right : px - left - w;
         y = fmaxf(0.0f, fminf(py - 2.0f * line, (float)frame_h - h));
     } else {
         x = fmaxf(0.0f, fminf(px - w * 0.5f, (float)frame_w - w));
-        y = py + gap + h <= (float)frame_h ? py + gap
-            : py - above - h >= 0.0f       ? py - above - h
-                                           : fmaxf(0.0f, (float)frame_h - h);
+        y = py + below + h <= (float)frame_h ? py + below
+            : py - above - h >= 0.0f         ? py - above - h
+                                             : fmaxf(0.0f, (float)frame_h - h);
     }
     return (umber_rect){roundf(x), roundf(y), w, h};
 }
@@ -975,24 +992,36 @@ static void draw_retake_icon(const umber_studio_canvas_ops *ops, umber_rect b, f
     float lens = roundf(b.h * 0.2f);
     ops->fill(ops->user, roundf(b.x + (b.w - lens) * 0.5f), roundf(body.y + (body.h - lens) * 0.5f), lens, lens,
               lens * 0.5f, st_rgba(240, 240, 240, 255));
+    float bump_h = roundf(b.h * 0.08f);
+    ops->fill(ops->user, roundf(b.x + b.w * 0.3f), body.y - bump_h, roundf(b.w * 0.18f), bump_h + stroke, roundf(d),
+              st_rgba(240, 240, 240, 255));
 }
 
-static void draw_card_body(umber_studio_pins *p, umber_studio_ctx *st, const umber_studio_canvas_ops *ops,
-                           umber_rect box, float d, int text_sz, float adv, float line, float pad, float head,
-                           float gap, int cols) {
-    size_t starts[512];
-    size_t ends[512];
-    int n = umber_studio_field_wrap(&p->draft, cols, starts, ends, 512);
-    if (n > 512) {
-        n = 512;
+static void draw_retake_tooltip(const umber_studio_canvas_ops *ops, umber_rect retake, int frame_w, int frame_h,
+                                float d, float hair, int text_sz, float adv, float line, float inset) {
+    const char *tip = "Retake screenshot";
+    float tw = ceilf((float)strlen(tip) * adv) + 2.0f * inset;
+    float th = line + roundf(8.0f * d);
+    float tx = roundf(fmaxf(0.0f, fminf(retake.x + retake.w - tw, (float)frame_w - tw)));
+    float ty = retake.y + retake.h + roundf(4.0f * d);
+    if (ty + th > (float)frame_h && retake.y - roundf(4.0f * d) - th >= 0.0f) {
+        ty = retake.y - roundf(4.0f * d) - th;
     }
-    int c_row = 0;
-    int c_col = 0;
-    umber_studio_field_caret_pos(&p->draft, cols, &c_row, &c_col);
+    if (ops->shadow != NULL) {
+        ops->shadow(ops->user, tx, ty + hair, tw, th, roundf(6.0f * d), 8.0f * d, st_rgba(0, 0, 0, 100));
+    }
+    ops->fill(ops->user, tx, ty, tw, th, roundf(6.0f * d), st_rgba(240, 240, 240, 250));
+    ops->text_mono(ops->user, tx + inset, ty, th, (float)text_sz, 400, st_rgba(16, 18, 22, 255), tip,
+                   (uint32_t)strlen(tip));
+}
+
+static void pins_clamp_card_scroll(umber_studio_pins *p, int n, int c_row, int c_col) {
     p->card_wrapped = n;
     p->card_caret_piece = c_row;
     p->card_caret_col = c_col;
-    p->card_fits = (int)fmaxf(1.0f, (box.h - 2.0f * pad - head - gap) / line);
+    if (p->card_fits <= 0) {
+        return;
+    }
     if (c_row >= 0) {
         if (c_row < p->card_top) {
             p->card_top = c_row;
@@ -1007,6 +1036,37 @@ static void draw_card_body(umber_studio_pins *p, umber_studio_ctx *st, const umb
     if (p->card_top < 0) {
         p->card_top = 0;
     }
+}
+
+static void pins_sync_card_scroll(umber_studio_pins *p) {
+    if (p == NULL || p->open_index < 0 || !p->card_drawn) {
+        return;
+    }
+    int cols = p->card_cols > 0 ? p->card_cols : UMBER_STUDIO_PIN_COLUMNS;
+    int n = umber_studio_field_wrap(&p->draft, cols, NULL, NULL, 512);
+    if (n > 512) {
+        n = 512;
+    }
+    int c_row = 0;
+    int c_col = 0;
+    umber_studio_field_caret_pos(&p->draft, cols, &c_row, &c_col);
+    pins_clamp_card_scroll(p, n, c_row, c_col);
+}
+
+static void draw_card_body(umber_studio_pins *p, umber_studio_ctx *st, const umber_studio_canvas_ops *ops,
+                           umber_rect box, float d, int text_sz, float adv, float line, float pad, float head,
+                           float gap, int cols) {
+    size_t starts[512];
+    size_t ends[512];
+    int n = umber_studio_field_wrap(&p->draft, cols, starts, ends, 512);
+    if (n > 512) {
+        n = 512;
+    }
+    int c_row = 0;
+    int c_col = 0;
+    umber_studio_field_caret_pos(&p->draft, cols, &c_row, &c_col);
+    p->card_fits = (int)fmaxf(1.0f, (box.h - 2.0f * pad - head - gap) / line);
+    pins_clamp_card_scroll(p, n, c_row, c_col);
     int32_t cclip[4] = {(int32_t)floorf(box.x), (int32_t)floorf(box.y), (int32_t)ceilf(box.w), (int32_t)ceilf(box.h)};
     if (ops->clip != NULL) {
         ops->clip(ops->user, cclip);
@@ -1078,6 +1138,7 @@ void umber_studio_pins_draw_card(umber_studio_pins *p, umber_studio_ctx *st, con
         int cols = UMBER_STUDIO_PIN_COLUMNS;
         float cw = fminf((float)frame_w, ceilf((float)cols * adv) + 2.0f * pad);
         int eff_cols = (int)fmaxf(8.0f, (cw - 2.0f * pad) / adv);
+        p->card_cols = eff_cols;
         int n = umber_studio_field_wrap(&p->draft, eff_cols, NULL, NULL, 512);
         float ch = fminf(pad + head + gap + (float)(n > 1 ? n : 1) * line + pad, (float)frame_h);
         umber_rect box = place_open_card(&p->laid[p->open_index], cw, ch, line, frame_w, frame_h, d);
@@ -1097,6 +1158,9 @@ void umber_studio_pins_draw_card(umber_studio_pins *p, umber_studio_ctx *st, con
         float inset = roundf(10.0f * d);
         float rem_w = ceilf(6.0f * adv) + 2.0f * inset;
         umber_rect rem = {retake.x - roundf(6.0f * d) - rem_w, box.y + pad, rem_w, side};
+        if (p->hover_remove) {
+            ops->fill(ops->user, rem.x, rem.y, rem.w, rem.h, roundf(6.0f * d), st_rgba(68, 42, 24, 255));
+        }
         ops->border(ops->user, rem.x, rem.y, rem.w, rem.h, hair, roundf(6.0f * d), st_rgba(255, 140, 0, 255));
         ops->text_mono(ops->user, rem.x + inset, rem.y, rem.h, (float)text_sz, 400, st_rgba(240, 240, 240, 255),
                        "Remove", 6);
@@ -1110,19 +1174,14 @@ void umber_studio_pins_draw_card(umber_studio_pins *p, umber_studio_ctx *st, con
                   0.0f, st_rgba(255, 255, 255, 24));
         draw_card_body(p, st, ops, box, d, text_sz, adv, line, pad, head, gap, eff_cols);
         if (p->hover_retake) {
-            const char *tip = "Retake screenshot";
-            float tw = ceilf((float)strlen(tip) * adv) + 2.0f * inset;
-            float th = line + roundf(8.0f * d);
-            float tx = roundf(fmaxf(0.0f, fminf(retake.x + retake.w - tw, (float)frame_w - tw)));
-            float ty = retake.y + retake.h + roundf(4.0f * d);
-            ops->fill(ops->user, tx, ty, tw, th, roundf(6.0f * d), st_rgba(240, 240, 240, 250));
-            ops->text_mono(ops->user, tx + inset, ty, th, (float)text_sz, 400, st_rgba(16, 18, 22, 255), tip,
-                           (uint32_t)strlen(tip));
+            draw_retake_tooltip(ops, retake, frame_w, frame_h, d, hair, text_sz, adv, line, inset);
         }
         p->card_box = (umber_rect){box.x / d, box.y / d, box.w / d, box.h / d};
         p->retake_box = (umber_rect){retake.x / d, retake.y / d, retake.w / d, retake.h / d};
         p->remove_box = (umber_rect){rem.x / d, rem.y / d, rem.w / d, rem.h / d};
         p->card_drawn = 1;
+    } else {
+        pins_clear_card_state(p);
     }
     draw_armed_banner(p, st, ops, frame_w, d, text_sz, adv, line);
 }
@@ -1143,6 +1202,8 @@ int umber_studio_pins_card_view(const umber_studio_pins *p, umber_studio_pin_car
             .card_box = p->card_box,
             .retake_box = p->retake_box,
             .remove_box = p->remove_box,
+            .hover_retake = p->hover_retake,
+            .hover_remove = p->hover_remove,
         };
     }
     return 1;
@@ -1165,8 +1226,110 @@ void umber_studio_pins_focus_lost(umber_studio_pins *p) {
     }
     p->drag_index = -1;
     p->drag_active = 0;
+    p->drop_click_active = 0;
     p->hover_retake = 0;
     p->hover_remove = 0;
+}
+
+static int pins_pointer_move(umber_studio_pins *p, float logical_x, float logical_y) {
+    int next_retake = p->card_drawn && umber_rect_contains_pixel(p->retake_box, logical_x, logical_y);
+    int next_remove = p->card_drawn && umber_rect_contains_pixel(p->remove_box, logical_x, logical_y);
+    int hover_changed = next_retake != p->hover_retake || next_remove != p->hover_remove;
+    p->hover_retake = next_retake;
+    p->hover_remove = next_remove;
+    if (p->drop_click_active) {
+        return UMBER_STUDIO_PIN_EV_CONSUMED;
+    }
+    if (p->drag_index >= 0 && p->drag_index < p->count) {
+        float dx = logical_x - p->drag_start_x;
+        float dy = logical_y - p->drag_start_y;
+        if (!p->drag_active && hypotf(dx, dy) > 4.0f) {
+            p->drag_active = 1;
+        }
+        if (p->drag_active) {
+            umber_studio_pin *pin = &p->items[p->drag_index];
+            pin->resolved_x = p->drag_orig_x + dx;
+            pin->resolved_y = p->drag_orig_y + dy;
+            if (pin->node_box.w > 0.5f && pin->node_box.h > 0.5f) {
+                pin->u = st_clampf(0.0f, 1.0f, (pin->resolved_x - pin->node_box.x) / pin->node_box.w);
+                pin->v = st_clampf(0.0f, 1.0f, (pin->resolved_y - pin->node_box.y) / pin->node_box.h);
+            }
+            p->laid_valid = 0;
+        }
+        return UMBER_STUDIO_PIN_EV_CONSUMED;
+    }
+    return hover_changed ? UMBER_STUDIO_PIN_EV_CONSUMED : UMBER_STUDIO_PIN_EV_NONE;
+}
+
+static int pins_pointer_up(umber_studio_pins *p, int *out_index) {
+    if (p->drop_click_active) {
+        p->drop_click_active = 0;
+        if (out_index != NULL && p->open_index >= 0) {
+            *out_index = p->open_index;
+        }
+        return UMBER_STUDIO_PIN_EV_CONSUMED;
+    }
+    if (p->drag_index >= 0) {
+        int idx = p->drag_index;
+        int moved = p->drag_active;
+        p->drag_index = -1;
+        p->drag_active = 0;
+        if (out_index != NULL) {
+            *out_index = idx;
+        }
+        if (moved) {
+            return UMBER_STUDIO_PIN_EV_MOVED;
+        }
+        umber_studio_pins_set_open(p, p->open_index == idx ? -1 : idx);
+        return p->open_index >= 0 ? UMBER_STUDIO_PIN_EV_OPENED : UMBER_STUDIO_PIN_EV_CLOSED;
+    }
+    return UMBER_STUDIO_PIN_EV_NONE;
+}
+
+static int pins_pointer_down(umber_studio_pins *p, float logical_x, float logical_y, int *out_index) {
+    if (p->open_index >= 0 && p->card_drawn) {
+        if (umber_rect_contains_pixel(p->retake_box, logical_x, logical_y)) {
+            int idx = p->open_index;
+            umber_studio_pins_request_retake(p, idx);
+            if (out_index != NULL) {
+                *out_index = idx;
+            }
+            return UMBER_STUDIO_PIN_EV_RETAKE_REQUEST;
+        }
+        if (umber_rect_contains_pixel(p->remove_box, logical_x, logical_y)) {
+            int idx = p->open_index;
+            umber_studio_pins_remove(p, idx);
+            if (out_index != NULL) {
+                *out_index = idx;
+            }
+            return UMBER_STUDIO_PIN_EV_REMOVED;
+        }
+        if (umber_rect_contains_pixel(p->card_box, logical_x, logical_y)) {
+            return UMBER_STUDIO_PIN_EV_CONSUMED;
+        }
+    }
+    int hit = umber_studio_pins_hit_test(p, logical_x, logical_y);
+    if (hit >= 0) {
+        p->drag_index = hit;
+        p->drag_active = 0;
+        p->drag_start_x = logical_x;
+        p->drag_start_y = logical_y;
+        p->drag_orig_x = p->items[hit].resolved_x;
+        p->drag_orig_y = p->items[hit].resolved_y;
+        p->drag_orig_u = p->items[hit].u;
+        p->drag_orig_v = p->items[hit].v;
+        if (out_index != NULL) {
+            *out_index = hit;
+        }
+        return UMBER_STUDIO_PIN_EV_CONSUMED;
+    }
+    if (p->armed) {
+        p->drop_click_active = 1;
+        p->drag_index = -1;
+        p->drag_active = 0;
+        return UMBER_STUDIO_PIN_EV_DROP_REQUEST;
+    }
+    return UMBER_STUDIO_PIN_EV_NONE;
 }
 
 int umber_studio_pins_pointer(umber_studio_pins *p, umber_studio_ctx *st, int kind, float logical_x, float logical_y,
@@ -1177,92 +1340,20 @@ int umber_studio_pins_pointer(umber_studio_pins *p, umber_studio_ctx *st, int ki
     if (p == NULL) {
         return UMBER_STUDIO_PIN_EV_NONE;
     }
+    (void)st;
     if (kind == UMBER_STUDIO_PTR_LEAVE) {
         umber_studio_pins_focus_lost(p);
         return UMBER_STUDIO_PIN_EV_NONE;
     }
     if (kind == UMBER_STUDIO_PTR_MOVE) {
-        p->hover_retake = p->card_drawn && umber_rect_contains_pixel(p->retake_box, logical_x, logical_y);
-        p->hover_remove = p->card_drawn && umber_rect_contains_pixel(p->remove_box, logical_x, logical_y);
-        if (p->drag_index >= 0 && p->drag_index < p->count) {
-            float dx = logical_x - p->drag_start_x;
-            float dy = logical_y - p->drag_start_y;
-            if (!p->drag_active && hypotf(dx, dy) > 4.0f) {
-                p->drag_active = 1;
-            }
-            if (p->drag_active) {
-                umber_studio_pin *pin = &p->items[p->drag_index];
-                pin->resolved_x = p->drag_orig_x + dx;
-                pin->resolved_y = p->drag_orig_y + dy;
-                if (pin->node_box.w > 0.5f && pin->node_box.h > 0.5f) {
-                    pin->u = st_clampf(0.0f, 1.0f, (pin->resolved_x - pin->node_box.x) / pin->node_box.w);
-                    pin->v = st_clampf(0.0f, 1.0f, (pin->resolved_y - pin->node_box.y) / pin->node_box.h);
-                }
-                p->laid_valid = 0;
-            }
-            return UMBER_STUDIO_PIN_EV_CONSUMED;
-        }
-        return UMBER_STUDIO_PIN_EV_NONE;
+        return pins_pointer_move(p, logical_x, logical_y);
     }
     if (kind == UMBER_STUDIO_PTR_UP) {
-        if (p->drag_index >= 0) {
-            int idx = p->drag_index;
-            int moved = p->drag_active;
-            p->drag_index = -1;
-            p->drag_active = 0;
-            if (out_index != NULL) {
-                *out_index = idx;
-            }
-            if (moved) {
-                return UMBER_STUDIO_PIN_EV_MOVED;
-            }
-            umber_studio_pins_set_open(p, p->open_index == idx ? -1 : idx);
-            return p->open_index >= 0 ? UMBER_STUDIO_PIN_EV_OPENED : UMBER_STUDIO_PIN_EV_CLOSED;
-        }
-        return UMBER_STUDIO_PIN_EV_NONE;
+        return pins_pointer_up(p, out_index);
     }
     if (kind == UMBER_STUDIO_PTR_DOWN) {
-        if (p->open_index >= 0 && p->card_drawn) {
-            if (umber_rect_contains_pixel(p->retake_box, logical_x, logical_y)) {
-                int idx = p->open_index;
-                umber_studio_pins_request_retake(p, idx);
-                if (out_index != NULL) {
-                    *out_index = idx;
-                }
-                return UMBER_STUDIO_PIN_EV_RETAKE_REQUEST;
-            }
-            if (umber_rect_contains_pixel(p->remove_box, logical_x, logical_y)) {
-                int idx = p->open_index;
-                umber_studio_pins_remove(p, idx);
-                if (out_index != NULL) {
-                    *out_index = idx;
-                }
-                return UMBER_STUDIO_PIN_EV_REMOVED;
-            }
-            if (umber_rect_contains_pixel(p->card_box, logical_x, logical_y)) {
-                return UMBER_STUDIO_PIN_EV_CONSUMED;
-            }
-        }
-        int hit = umber_studio_pins_hit_test(p, logical_x, logical_y);
-        if (hit >= 0) {
-            p->drag_index = hit;
-            p->drag_active = 0;
-            p->drag_start_x = logical_x;
-            p->drag_start_y = logical_y;
-            p->drag_orig_x = p->items[hit].resolved_x;
-            p->drag_orig_y = p->items[hit].resolved_y;
-            p->drag_orig_u = p->items[hit].u;
-            p->drag_orig_v = p->items[hit].v;
-            if (out_index != NULL) {
-                *out_index = hit;
-            }
-            return UMBER_STUDIO_PIN_EV_CONSUMED;
-        }
-        if (p->armed) {
-            return UMBER_STUDIO_PIN_EV_DROP_REQUEST;
-        }
+        return pins_pointer_down(p, logical_x, logical_y, out_index);
     }
-    (void)st;
     return UMBER_STUDIO_PIN_EV_NONE;
 }
 
@@ -1272,25 +1363,38 @@ int umber_studio_pins_text_input(umber_studio_pins *p, const char *utf8) {
     }
     if (umber_studio_field_insert(&p->draft, utf8, 0)) {
         st_strlcpy(p->items[p->open_index].text, p->draft.text, sizeof p->items[p->open_index].text);
+        pins_sync_card_scroll(p);
         return UMBER_STUDIO_PIN_EV_CONSUMED;
     }
     return UMBER_STUDIO_PIN_EV_NONE;
 }
 
 int umber_studio_pins_key(umber_studio_pins *p, int key_code, int mods) {
-    if (p == NULL || p->open_index < 0) {
+    if (p == NULL) {
         return UMBER_STUDIO_PIN_EV_NONE;
     }
-    int cols = UMBER_STUDIO_PIN_COLUMNS;
+    if (key_code == UMBER_STUDIO_KEY_PINS) {
+        p->armed = !p->armed;
+        return UMBER_STUDIO_PIN_EV_CONSUMED;
+    }
+    if (p->open_index < 0) {
+        if (key_code == UMBER_STUDIO_KEY_ESCAPE && p->armed) {
+            p->armed = 0;
+            return UMBER_STUDIO_PIN_EV_CONSUMED;
+        }
+        return UMBER_STUDIO_PIN_EV_NONE;
+    }
+    int cols = p->card_cols > 0 ? p->card_cols : UMBER_STUDIO_PIN_COLUMNS;
     if (key_code == UMBER_STUDIO_KEY_ESCAPE) {
         p->open_index = -1;
-        p->card_drawn = 0;
+        pins_clear_card_state(p);
         return UMBER_STUDIO_PIN_EV_CLOSED;
     }
     if (key_code == UMBER_STUDIO_KEY_ENTER) {
         if ((mods & UMBER_STUDIO_MOD_SHIFT) != 0) {
             umber_studio_field_edit(&p->draft, cols, UMBER_STUDIO_EDIT_NEWLINE);
             st_strlcpy(p->items[p->open_index].text, p->draft.text, sizeof p->items[p->open_index].text);
+            pins_sync_card_scroll(p);
             return UMBER_STUDIO_PIN_EV_CONSUMED;
         }
         st_strlcpy(p->items[p->open_index].text, p->draft.text, sizeof p->items[p->open_index].text);
@@ -1317,6 +1421,7 @@ int umber_studio_pins_key(umber_studio_pins *p, int key_code, int mods) {
     if (op >= 0) {
         umber_studio_field_edit(&p->draft, cols, op);
         st_strlcpy(p->items[p->open_index].text, p->draft.text, sizeof p->items[p->open_index].text);
+        pins_sync_card_scroll(p);
         return UMBER_STUDIO_PIN_EV_CONSUMED;
     }
     return UMBER_STUDIO_PIN_EV_NONE;

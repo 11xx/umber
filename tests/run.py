@@ -682,7 +682,34 @@ def main() -> int:
         ])
         run([str(text_bin), str(REGULAR), str(BOLD), str(FALLBACK)])
 
-        # 1a. Sanitized P0/P1-A span attribution, bitset batch_chunk parity, and lens cursor parity.
+        # 1a. Sanitized standalone zero-dependency lens-charge estimator + full core.c parity tests.
+        lens_standalone_bin = scratch / "test_lens_plan_standalone"
+        run([
+            CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
+            "-DUMBER_TEST_LENS_PLAN_STANDALONE",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}",
+            str(ROOT / "tests/test_lens_plan.c"),
+            str(ROOT / "src/lens_plan.c"),
+            "-lm",
+            "-o", str(lens_standalone_bin),
+        ])
+        run([str(lens_standalone_bin)])
+
+        lens_parity_bin = scratch / "test_lens_plan_parity"
+        run([
+            CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'src'}",
+            str(ROOT / "tests/test_lens_plan.c"),
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
+            "-o", str(lens_parity_bin),
+        ])
+        run([str(lens_parity_bin)])
+
+        # 1b. Sanitized P0/P1-A span attribution, bitset batch_chunk parity, and lens cursor parity.
         batch_spans_bin = scratch / "test_batch_spans"
         run([
             CC, "-std=c11", "-O0", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
@@ -892,6 +919,13 @@ def main() -> int:
                 '    umber_gate_governor_init(&gov, nullptr);\n'
                 '    assert(umber_gate_governor_observe(&gov, 400000u, 1u) == UMBER_GLASS_FULL);\n'
                 '    umber_frame empty{};\n'
+                '    umber_lens_estimate_input li{};\n'
+                '    li.w = 64.0f; li.h = 64.0f; li.lens.deviation = 4.0f; li.lens.opacity = 1.0f;\n'
+                '    umber_lens_estimate le = umber_estimate_lens(&li);\n'
+                '    assert(le.outcome == UMBER_LENS_GLASS && le.bytes > 0u);\n'
+                '    umber_frame_lens_summary fsum = umber_estimate_frame_lenses(&empty, UMBER_GLASS_FULL, 0u, 0u, nullptr, 0u, nullptr);\n'
+                '    assert(fsum.candidate_count == 0u && UMBER_LENS_BUDGET_BYTES == (UINT64_C(128) << 20));\n'
+                '    assert(!umber_text_continuous(nullptr));\n'
                 '    umber_gate_lens_summary lsum{};\n'
                 '    assert(umber_gate_lens_charge_frame(&empty, 320, 240, UMBER_GLASS_FULL, 0u, 0u, &lsum));\n'
                 '    assert(lsum.candidate_count == 0u);\n'

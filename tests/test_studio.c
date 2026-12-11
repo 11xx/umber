@@ -545,6 +545,109 @@ static void test_pins_grapheme_field_and_json(umber *measure_core, const char *s
     assert(umber_studio_pins_dragging(pins) == 0);
     assert(fabsf(umber_studio_pins_get(pins, 0)->resolved_x - 300.0f) < 0.5f);
 
+    /* Card placement clears both dot and badge across right, left, below, and above fallbacks. */
+    const float test_pts[4][2] = {
+        {100.0f, 200.0f}, /* right */
+        {720.0f, 200.0f}, /* left */
+        {210.0f, 90.0f},  /* below (narrow frame) */
+        {210.0f, 360.0f}, /* above (narrow frame) */
+    };
+    const int test_dims[4][2] = {{800, 600}, {800, 600}, {420, 440}, {420, 440}};
+    for (int k = 0; k < 4; k++) {
+        umber_rect canvas = {0.0f, 0.0f, (float)test_dims[k][0], (float)test_dims[k][1]};
+        umber_studio_pins_set_resolved(pins, 0, 1, test_pts[k][0], test_pts[k][1],
+                                       (umber_rect){test_pts[k][0] - 20.0f, test_pts[k][1] - 10.0f, 40.0f, 20.0f},
+                                       canvas);
+        umber_studio_pins_set_open(pins, 0);
+        umber_studio_pins_draw_marks(pins, st, &ops, canvas, test_dims[k][0], test_dims[k][1], 1.0f);
+        umber_studio_pins_draw_card(pins, st, &ops, canvas, test_dims[k][0], test_dims[k][1], 1.0f);
+        umber_rect badge_r = {0};
+        assert(umber_studio_pins_badge_rect(pins, 0, &badge_r, NULL) == 1);
+        assert(umber_studio_pins_card_view(pins, &cv) == 1);
+        assert(!rects_overlap(cv.card_box, badge_r));
+        umber_rect dot_box = {test_pts[k][0] - 2.0f, test_pts[k][1] - 2.0f, 4.0f, 4.0f};
+        assert(!rects_overlap(cv.card_box, dot_box));
+    }
+
+    /* Retake hover state toggles tooltip ("Retake screenshot") cleanly on PTR_MOVE. */
+    umber_studio_pins_set_resolved(pins, 0, 1, 100.0f, 200.0f, (umber_rect){80, 190, 40, 20},
+                                   (umber_rect){0, 0, 800, 600});
+    umber_studio_pins_set_open(pins, 0);
+    umber_studio_pins_draw_marks(pins, st, &ops, (umber_rect){0, 0, 800, 600}, 800, 600, 1.0f);
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 800, 600}, 800, 600, 1.0f);
+    assert(umber_studio_pins_card_view(pins, &cv) == 1 && cv.hover_retake == 0);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_MOVE, cv.retake_box.x + cv.retake_box.w * 0.5f,
+                                     cv.retake_box.y + cv.retake_box.h * 0.5f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(umber_studio_pins_card_view(pins, &cv) == 1 && cv.hover_retake == 1);
+    rc.count = 0;
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 800, 600}, 800, 600, 1.0f);
+    int saw_tip = 0;
+    for (int i = 0; i < rc.count; i++) {
+        if (rc.ops[i].kind == OP_TEXT_MONO && strcmp(rc.ops[i].text, "Retake screenshot") == 0) {
+            saw_tip = 1;
+            break;
+        }
+    }
+    assert(saw_tip == 1);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_MOVE, 1.0f, 1.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(umber_studio_pins_card_view(pins, &cv) == 1 && cv.hover_retake == 0);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_MOVE, 2.0f, 2.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_NONE);
+
+    /* Auto-scrolling card viewport keeps caret visible while typing and navigating up/down. */
+    umber_studio_pins_set_open(pins, 0);
+    umber_studio_pins_set_text(pins, 0, "L0");
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 800, 130}, 800, 130, 1.0f);
+    for (int ln = 1; ln <= 10; ln++) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "L%d", ln);
+        assert(umber_studio_pins_key(pins, UMBER_STUDIO_KEY_ENTER, UMBER_STUDIO_MOD_SHIFT) ==
+               UMBER_STUDIO_PIN_EV_CONSUMED);
+        assert(umber_studio_pins_text_input(pins, buf) == UMBER_STUDIO_PIN_EV_CONSUMED);
+        umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 800, 130}, 800, 130, 1.0f);
+        assert(umber_studio_pins_card_view(pins, &cv) == 1);
+        assert(cv.caret_visible == 1);
+    }
+    assert(cv.wrapped_count >= 11 && cv.fits < cv.wrapped_count && cv.top > 0);
+    for (int ln = 0; ln < 12; ln++) {
+        assert(umber_studio_pins_key(pins, UMBER_STUDIO_KEY_UP, 0) == UMBER_STUDIO_PIN_EV_CONSUMED);
+        assert(umber_studio_pins_card_view(pins, &cv) == 1 && cv.caret_visible == 1);
+    }
+    assert(cv.top == 0 && cv.caret_piece == 0);
+
+    /* F9 pin-mode toggle + click-to-drop opens card cleanly for immediate typing without release dismissal. */
+    umber_studio_pins_set_open(pins, -1);
+    assert(umber_studio_pins_armed(pins) == 0);
+    assert(umber_studio_pins_key(pins, UMBER_STUDIO_KEY_PINS, 0) == UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(umber_studio_pins_armed(pins) == 1);
+    assert(umber_studio_pins_key(pins, UMBER_STUDIO_KEY_ESCAPE, 0) == UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(umber_studio_pins_armed(pins) == 0);
+    assert(umber_studio_pins_key(pins, UMBER_STUDIO_KEY_PINS, 0) == UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(umber_studio_pins_armed(pins) == 1);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_DOWN, 520.0f, 340.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_DROP_REQUEST);
+    umber_studio_pin dropped = {.view = "library", .theme = "light", .node_id = 99, .u = 0.5f, .v = 0.5f};
+    snprintf(dropped.node_label, sizeof dropped.node_label, "dropped");
+    int drop_idx = umber_studio_pins_add(pins, &dropped);
+    assert(drop_idx >= 0 && umber_studio_pins_open_index(pins) == drop_idx);
+    umber_studio_pins_set_resolved(pins, drop_idx, 1, 520.0f, 340.0f, (umber_rect){500, 320, 40, 40},
+                                   (umber_rect){0, 0, 800, 600});
+    umber_studio_pins_set_armed(pins, 0);
+    /* Residual jitter and mouse-up of the drop click must be consumed without dismissing the open card! */
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_MOVE, 521.0f, 341.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_UP, 521.0f, 341.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(out_idx == drop_idx && umber_studio_pins_open_index(pins) == drop_idx && !umber_studio_pins_dragging(pins));
+    assert(umber_studio_pins_text_input(pins, "Immediate note") == UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(strcmp(umber_studio_pins_get(pins, drop_idx)->text, "Immediate note") == 0);
+    assert(umber_studio_pins_key(pins, UMBER_STUDIO_KEY_ENTER, 0) == UMBER_STUDIO_PIN_EV_SAVED);
+    /* Remove the extra dropped pin and restore pin 0 text so downstream JSON assertions stay intact. */
+    assert(umber_studio_pins_remove(pins, drop_idx) == 1);
+    assert(umber_studio_pins_set_text(pins, 0, "Note 1\nLine two") == 1);
+
     /* JSON round-trip for BOTH umber-pins/1 and muzaiten-pins/1! */
     char path1[512];
     char path2[512];
