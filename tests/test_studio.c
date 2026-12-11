@@ -549,7 +549,7 @@ static void test_pins_grapheme_field_and_json(umber *measure_core, const char *s
     const float test_pts[4][2] = {
         {100.0f, 200.0f}, /* right */
         {720.0f, 200.0f}, /* left */
-        {210.0f, 90.0f},  /* below (narrow frame) */
+        {210.0f, 90.0f}, /* below (narrow frame) */
         {210.0f, 360.0f}, /* above (narrow frame) */
     };
     const int test_dims[4][2] = {{800, 600}, {800, 600}, {420, 440}, {420, 440}};
@@ -577,8 +577,8 @@ static void test_pins_grapheme_field_and_json(umber *measure_core, const char *s
     umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 800, 600}, 800, 600, 1.0f);
     assert(umber_studio_pins_card_view(pins, &cv) == 1 && cv.hover_retake == 0);
     assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_MOVE, cv.retake_box.x + cv.retake_box.w * 0.5f,
-                                     cv.retake_box.y + cv.retake_box.h * 0.5f, &out_idx) ==
-           UMBER_STUDIO_PIN_EV_CONSUMED);
+                                     cv.retake_box.y + cv.retake_box.h * 0.5f,
+                                     &out_idx) == UMBER_STUDIO_PIN_EV_CONSUMED);
     assert(umber_studio_pins_card_view(pins, &cv) == 1 && cv.hover_retake == 1);
     rc.count = 0;
     umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 800, 600}, 800, 600, 1.0f);
@@ -667,6 +667,139 @@ static void test_pins_grapheme_field_and_json(umber *measure_core, const char *s
     remove(path2);
 
     umber_studio_pins_close(loaded);
+    umber_studio_pins_close(pins);
+    umber_studio_close(st);
+}
+
+static void test_pins_drop_switch_and_long_note(umber *measure_core) {
+    umber_studio_config cfg = {.measure_core = measure_core};
+    umber_studio_ctx *st = umber_studio_open(&cfg);
+    umber_studio_pins *pins = umber_studio_pins_open();
+    assert(st != NULL && pins != NULL);
+    rec_canvas rc = {0};
+    umber_studio_canvas_ops ops = make_rec_ops(&rc);
+    int out_idx = -1;
+
+    umber_studio_pin a = {.view = "v", .theme = "dark", .node_id = 10, .u = 0.5f, .v = 0.5f};
+    snprintf(a.node_label, sizeof a.node_label, "A");
+    umber_studio_pin b = {.view = "v", .theme = "dark", .node_id = 22, .u = 0.5f, .v = 0.5f};
+    snprintf(b.node_label, sizeof b.node_label, "B");
+    assert(umber_studio_pins_add(pins, &a) == 0);
+    assert(umber_studio_pins_add(pins, &b) == 1);
+    umber_studio_pins_set_resolved(pins, 0, 1, 200.0f, 150.0f, (umber_rect){180, 130, 40, 40},
+                                   (umber_rect){0, 0, 800, 600});
+    umber_studio_pins_set_resolved(pins, 1, 1, 500.0f, 350.0f, (umber_rect){480, 330, 40, 40},
+                                   (umber_rect){0, 0, 800, 600});
+    umber_studio_pins_draw_marks(pins, st, &ops, (umber_rect){0, 0, 800, 600}, 800, 600, 1.0f);
+
+    /* Switching open pin invalidates prior card hit boxes before repaint. */
+    umber_studio_pins_set_open(pins, 0);
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 800, 600}, 800, 600, 1.0f);
+    umber_studio_pin_card_view cv = {0};
+    assert(umber_studio_pins_card_view(pins, &cv) == 1);
+    umber_rect old_rem = cv.remove_box;
+    umber_studio_pins_set_open(pins, 1);
+    assert(umber_studio_pins_card_view(pins, &cv) == 0);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_DOWN, old_rem.x + 4.0f, old_rem.y + 4.0f, &out_idx) !=
+           UMBER_STUDIO_PIN_EV_REMOVED);
+    assert(umber_studio_pins_count(pins) == 2);
+
+    /* Missed drop release must not stick drag on the next click of an existing pin. */
+    umber_studio_pins_set_open(pins, -1);
+    umber_studio_pins_set_armed(pins, 1);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_DOWN, 650.0f, 500.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_DROP_REQUEST);
+    umber_studio_pins_set_armed(pins, 0);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_DOWN, 200.0f, 150.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_UP, 200.0f, 150.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_OPENED);
+    assert(umber_studio_pins_open_index(pins) == 0 && !umber_studio_pins_dragging(pins));
+    float orig_x = umber_studio_pins_get(pins, 0)->resolved_x;
+    umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_MOVE, 225.0f, 160.0f, &out_idx);
+    assert(fabsf(umber_studio_pins_get(pins, 0)->resolved_x - orig_x) < 1e-4f);
+
+    /* Long accepted note (605 bytes, 601 rows) scrolls past 512 and draws TAIL. */
+    char long_note[700];
+    long_note[0] = 'a';
+    memset(long_note + 1, '\n', 600);
+    memcpy(long_note + 601, "TAIL", 5);
+    umber_studio_pins_set_text(pins, 0, long_note);
+    umber_studio_pins_set_open(pins, 0);
+    rc.count = 0;
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 220, 130}, 220, 130, 1.0f);
+    assert(umber_studio_pins_card_view(pins, &cv) == 1);
+    assert(cv.wrapped_count == 601 && cv.caret_piece == 600 && cv.caret_visible == 1);
+    int saw_tail = 0;
+    for (int i = 0; i < rc.count; i++) {
+        if (rc.ops[i].kind == OP_TEXT_MONO && strcmp(rc.ops[i].text, "TAIL") == 0) {
+            saw_tail = 1;
+            break;
+        }
+    }
+    assert(saw_tail == 1);
+    umber_studio_pins_close(pins);
+    umber_studio_close(st);
+}
+
+static void test_pins_tight_viewport_and_leave(umber *measure_core) {
+    umber_studio_config cfg = {.measure_core = measure_core};
+    umber_studio_ctx *st = umber_studio_open(&cfg);
+    umber_studio_pins *pins = umber_studio_pins_open();
+    assert(st != NULL && pins != NULL);
+    rec_canvas rc = {0};
+    umber_studio_canvas_ops ops = make_rec_ops(&rc);
+    int out_idx = -1;
+    umber_studio_pin a = {.view = "v", .theme = "dark", .node_id = 10, .u = 0.5f, .v = 0.5f};
+    snprintf(a.node_label, sizeof a.node_label, "A");
+    assert(umber_studio_pins_add(pins, &a) == 0);
+    umber_studio_pins_set_resolved(pins, 0, 1, 100.0f, 30.0f, (umber_rect){80, 10, 40, 40},
+                                   (umber_rect){0, 0, 220, 58});
+    umber_studio_pins_set_text(pins, 0, "short");
+    umber_studio_pins_set_open(pins, 0);
+
+    /* 220x58 fully clipped body reports fits == 0, caret_visible == 0, and clamped tooltip. */
+    umber_studio_pins_draw_marks(pins, st, &ops, (umber_rect){0, 0, 220, 58}, 220, 58, 1.0f);
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 220, 58}, 220, 58, 1.0f);
+    umber_studio_pin_card_view cv = {0};
+    assert(umber_studio_pins_card_view(pins, &cv) == 1 && cv.fits == 0 && cv.caret_visible == 0);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_MOVE, cv.retake_box.x + 4.0f, cv.retake_box.y + 4.0f,
+                                     &out_idx) == UMBER_STUDIO_PIN_EV_CONSUMED);
+    rc.count = 0;
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 220, 58}, 220, 58, 1.0f);
+    int tip_checked = 0;
+    for (int i = 0; i < rc.count; i++) {
+        if (rc.ops[i].kind == OP_FILL && rc.ops[i].rgba == 0xFAF0F0F0u) {
+            assert(rc.ops[i].x >= 0.0f && rc.ops[i].y >= 0.0f);
+            assert(rc.ops[i].x + rc.ops[i].w <= 220.0f && rc.ops[i].y + rc.ops[i].h <= 58.0f);
+            tip_checked++;
+        }
+    }
+    assert(tip_checked == 1);
+
+    /* Narrow 130x130 tooltip fits horizontally; PTR_LEAVE returns CONSUMED once then NONE. */
+    umber_studio_pins_draw_marks(pins, st, &ops, (umber_rect){0, 0, 130, 130}, 130, 130, 1.0f);
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 130, 130}, 130, 130, 1.0f);
+    assert(umber_studio_pins_card_view(pins, &cv) == 1);
+    umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_MOVE, cv.retake_box.x + 2.0f, cv.retake_box.y + 2.0f,
+                              &out_idx);
+    rc.count = 0;
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 130, 130}, 130, 130, 1.0f);
+    tip_checked = 0;
+    for (int i = 0; i < rc.count; i++) {
+        if (rc.ops[i].kind == OP_FILL && rc.ops[i].rgba == 0xFAF0F0F0u) {
+            assert(rc.ops[i].x >= 0.0f && rc.ops[i].x + rc.ops[i].w <= 130.0f);
+            assert(rc.ops[i].y >= 0.0f && rc.ops[i].y + rc.ops[i].h <= 130.0f);
+            tip_checked++;
+        }
+    }
+    assert(tip_checked == 1);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_LEAVE, 0.0f, 0.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_CONSUMED);
+    assert(umber_studio_pins_pointer(pins, st, UMBER_STUDIO_PTR_LEAVE, 0.0f, 0.0f, &out_idx) ==
+           UMBER_STUDIO_PIN_EV_NONE);
+    umber_studio_pins_draw_card(pins, st, &ops, (umber_rect){0, 0, 0, 0}, 0, 0, 1.0f);
+    assert(umber_studio_pins_card_view(pins, &cv) == 1 && cv.fits == 0 && cv.caret_visible == 0);
     umber_studio_pins_close(pins);
     umber_studio_close(st);
 }
@@ -973,6 +1106,8 @@ int main(int argc, char **argv) {
     test_widgets_card_metrics_and_actions(mcore);
     test_questions_and_compact_actions(mcore);
     test_pins_grapheme_field_and_json(mcore, scratch_dir);
+    test_pins_drop_switch_and_long_note(mcore);
+    test_pins_tight_viewport_and_leave(mcore);
     test_isolate_and_thumb();
     test_vulkan_overlay_target_and_backdrops(font_path);
 

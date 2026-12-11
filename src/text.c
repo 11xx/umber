@@ -4,6 +4,7 @@
 #include "umber_base.h"
 
 #include <ft2build.h>
+#include FT_ADVANCES_H
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
 #include <hb-ft.h>
@@ -214,6 +215,7 @@ typedef struct glyph_ink {
 
 struct umber_text {
     FT_Library ft;
+    hb_font_funcs_t *unscaled_ft_funcs;
     face faces[MAX_FACES];
     int face_count;
     int family_count;
@@ -448,6 +450,9 @@ void umber_text_close(umber_text *t) {
     if (t->buffer != NULL) {
         hb_buffer_destroy(t->buffer);
     }
+    if (t->unscaled_ft_funcs != NULL) {
+        hb_font_funcs_destroy(t->unscaled_ft_funcs);
+    }
     FT_Done_FreeType(t->ft);
     free(t->glyph_index);
     free(t->glyphs);
@@ -671,6 +676,69 @@ static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px,
     return true;
 }
 
+static hb_position_t unscaled_ft_h_advance(hb_font_t *font, void *font_data, hb_codepoint_t gid, void *user_data) {
+    (void)font;
+    (void)user_data;
+    FT_Face ft = (FT_Face)font_data;
+    FT_Fixed adv = 0;
+    if (FT_Get_Advance(ft, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP, &adv) != 0) {
+        return 0;
+    }
+    int64_t scaled = (int64_t)adv * 64;
+    if (scaled > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (scaled < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (hb_position_t)scaled;
+}
+
+static void unscaled_ft_h_advances(hb_font_t *font, void *font_data, unsigned int count,
+                                   const hb_codepoint_t *first_glyph, unsigned int glyph_stride,
+                                   hb_position_t *first_advance, unsigned int advance_stride, void *user_data) {
+    for (unsigned int i = 0; i < count; i++) {
+        const hb_codepoint_t *g = (const hb_codepoint_t *)((const char *)first_glyph + (size_t)i * glyph_stride);
+        hb_position_t *a = (hb_position_t *)((char *)first_advance + (size_t)i * advance_stride);
+        *a = unscaled_ft_h_advance(font, font_data, *g, user_data);
+    }
+}
+
+static hb_position_t unscaled_ft_h_kerning(hb_font_t *font, void *font_data, hb_codepoint_t first,
+                                           hb_codepoint_t second, void *user_data) {
+    (void)font;
+    (void)user_data;
+    FT_Face ft = (FT_Face)font_data;
+    FT_Vector kern = {0, 0};
+    if (FT_Get_Kerning(ft, first, second, FT_KERNING_UNSCALED, &kern) != 0) {
+        return 0;
+    }
+    int64_t scaled = (int64_t)kern.x * 64;
+    if (scaled > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (scaled < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (hb_position_t)scaled;
+}
+
+static hb_font_funcs_t *unscaled_ft_funcs_of(umber_text *t) {
+    if (t->unscaled_ft_funcs != NULL) {
+        return t->unscaled_ft_funcs;
+    }
+    hb_font_funcs_t *funcs = hb_font_funcs_create();
+    if (funcs == hb_font_funcs_get_empty()) {
+        return NULL;
+    }
+    hb_font_funcs_set_glyph_h_advance_func(funcs, unscaled_ft_h_advance, NULL, NULL);
+    hb_font_funcs_set_glyph_h_advances_func(funcs, unscaled_ft_h_advances, NULL, NULL);
+    hb_font_funcs_set_glyph_h_kerning_func(funcs, unscaled_ft_h_kerning, NULL, NULL);
+    hb_font_funcs_make_immutable(funcs);
+    t->unscaled_ft_funcs = funcs;
+    return funcs;
+}
+
 static bool init_sized_harfbuzz(umber_text *t, sized *s, const face *f, int px, bool smooth, bool embolden,
                                 const char *what) {
     if (s->unscaled_metrics) {
@@ -693,6 +761,27 @@ static bool init_sized_harfbuzz(umber_text *t, sized *s, const face *f, int px, 
     }
     if (s->unscaled_metrics && FT_IS_SFNT(s->ft)) {
         hb_ot_font_set_funcs(s->hb);
+        int scale_u = (int)s->ft->units_per_EM * 64;
+        hb_font_set_scale(s->hb, scale_u, scale_u);
+        s->hb_to_px = (float)((double)px / (double)scale_u);
+    } else if (s->unscaled_metrics) {
+        hb_font_funcs_t *funcs = unscaled_ft_funcs_of(t);
+        if (funcs == NULL) {
+            if (t->error[0] == '\0') {
+                snprintf(t->error, sizeof t->error, "%s: no memory for unscaled HarfBuzz font funcs", what);
+            }
+            return false;
+        }
+        hb_font_t *sub = hb_font_create_sub_font(s->hb);
+        hb_font_destroy(s->hb);
+        s->hb = sub;
+        if (s->hb == hb_font_get_empty()) {
+            if (t->error[0] == '\0') {
+                snprintf(t->error, sizeof t->error, "%s: no memory for unscaled HarfBuzz sub-font", what);
+            }
+            return false;
+        }
+        hb_font_set_funcs(s->hb, funcs, s->ft, NULL);
         int scale_u = (int)s->ft->units_per_EM * 64;
         hb_font_set_scale(s->hb, scale_u, scale_u);
         s->hb_to_px = (float)((double)px / (double)scale_u);

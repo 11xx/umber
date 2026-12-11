@@ -4,6 +4,7 @@
 
 #include "umber.h"
 
+umber_lens_turn umber_lens_turn_from_angle(float degrees, float cx, float cy);
 void umber_lens_turned_bounds_f64(const umber_lens_turn *t, double x0, double y0, double x1, double y1, double out[4]);
 bool umber_lens_take_is_copy_only(const umber_lens *lens, bool legacy_sizing, uint32_t faults);
 bool umber_lens_take_has_rim_blur(const umber_lens *lens, float rim_softness, bool legacy_sizing, uint32_t faults);

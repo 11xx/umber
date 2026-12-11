@@ -1153,13 +1153,13 @@ static uint32_t span_end(uint32_t k, uint32_t count, uint32_t span) {
 }
 
 static turn turn_of(const umber_command *c, uint32_t k, uint32_t count) {
-    float a = c->p[0] * 3.14159265358979f / 180.0f;
+    umber_lens_turn lt = umber_lens_turn_from_angle(c->p[0], c->x + 0.5f * c->w, c->y + 0.5f * c->h);
     return (turn){
         .until = span_end(k, count, c->ref),
-        .cosine = cosf(a),
-        .sine = sinf(a),
-        .cx = c->x + 0.5f * c->w,
-        .cy = c->y + 0.5f * c->h,
+        .cosine = lt.cosine,
+        .sine = lt.sine,
+        .cx = lt.cx,
+        .cy = lt.cy,
     };
 }
 

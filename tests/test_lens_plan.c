@@ -8,6 +8,9 @@
 #endif
 
 #include <assert.h>
+#include <errno.h>
+#include <fenv.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,16 +126,17 @@ static void test_constants_and_single_lens(void) {
     umber_lens_estimate e_cap = umber_estimate_lens(&capped);
     assert(e_cap.outcome == UMBER_LENS_PAST_BUDGET && e_cap.bytes == UINT64_MAX);
 
-    /* Non-finite and overflow inputs must never crash or admit. */
+    /* Non-finite or non-positive rect geometry is unseen (0 bytes), matching frame/core visibility. */
     umber_lens_estimate_input bad = in;
     bad.x = NAN;
-    assert(umber_estimate_lens(&bad).outcome == UMBER_LENS_PAST_BUDGET && umber_estimate_lens(&bad).bytes == UINT64_MAX);
+    assert(umber_estimate_lens(&bad).outcome == UMBER_LENS_UNSEEN && umber_estimate_lens(&bad).bytes == 0u);
     bad = in;
     bad.w = -5.0f;
-    assert(umber_estimate_lens(&bad).outcome == UMBER_LENS_PAST_BUDGET);
+    assert(umber_estimate_lens(&bad).outcome == UMBER_LENS_UNSEEN && umber_estimate_lens(&bad).bytes == 0u);
     bad = in;
     bad.w = INFINITY;
-    assert(umber_estimate_lens(&bad).outcome == UMBER_LENS_PAST_BUDGET);
+    assert(umber_estimate_lens(&bad).outcome == UMBER_LENS_UNSEEN && umber_estimate_lens(&bad).bytes == 0u);
+    /* Finite rect with overflowing reach/bulge or non-finite rim must never admit. */
     bad = in;
     bad.bulge = 1e30f;
     bad.lens.reach = -1e30f;
@@ -343,8 +347,8 @@ static void test_core_frame_parity(void) {
      * rim-softness material, dome+fold tight-corner material, mitred material, opaque material with fallback,
      * clipped-out unseen material, backdrop-after lens, unnamed lens. */
     int32_t clips[8] = {
-        0, 0, 800, 600, /* clip 1: visible */
-        900, 900, 50, 50, /* clip 2: disjoint from [20, 20, 60, 40] */
+        0,   0,   800, 600, /* clip 1: visible */
+        900, 900, 50,  50, /* clip 2: disjoint from [20, 20, 60, 40] */
     };
     umber_lens lenses[4] = {
         {.deviation = 8.0f, .reach = 6.0f, .band = 10.0f, .scatter = 2.0f, .opacity = 1.0f, .backdrop = 1u},
@@ -358,7 +362,12 @@ static void test_core_frame_parity(void) {
          .span = 30.0f,
          .backdrop = 1u},
         {.deviation = 6.0f, .reach = 4.0f, .band = 8.0f, .scatter = 1.0f, .opacity = 1.0f, .backdrop = 99u},
-        {.deviation = 6.0f, .reach = 4.0f, .band = 8.0f, .scatter = 1.0f, .opacity = 1.0f, .backdrop = UMBER_BACKDROP_SCREEN},
+        {.deviation = 6.0f,
+         .reach = 4.0f,
+         .band = 8.0f,
+         .scatter = 1.0f,
+         .opacity = 1.0f,
+         .backdrop = UMBER_BACKDROP_SCREEN},
     };
     umber_material mats[5];
     for (int i = 0; i < 5; i++) {
@@ -415,7 +424,14 @@ static void test_core_frame_parity(void) {
         {.kind = UMBER_LENS, .clip = 1, .x = 20, .y = 20, .w = 60, .h = 40, .ref = 0u}, /* skipped unseen fallback */
         {.kind = UMBER_LENS, .clip = 1, .x = 400, .y = 140, .w = 80, .h = 60, .ref = 2u}, /* backdrop_after */
         {.kind = UMBER_LENS, .clip = 1, .x = 500, .y = 140, .w = 80, .h = 60, .ref = 99u}, /* unnamed */
-        {.kind = UMBER_MATERIAL, .clip = 1, .x = 600, .y = 140, .w = 120, .h = 80, .radii = {16, 16, 16, 16}, .ref = 5u},
+        {.kind = UMBER_MATERIAL,
+         .clip = 1,
+         .x = 600,
+         .y = 140,
+         .w = 120,
+         .h = 80,
+         .radii = {16, 16, 16, 16},
+         .ref = 5u},
     };
     umber_frame fr = {
         .commands = cmds,
@@ -465,11 +481,75 @@ static void test_core_frame_parity(void) {
 }
 #endif
 
+static void test_turn_conversion_and_edge_purity(void) {
+    /* Zero-area lenses in single/batch queries report UNSEEN with zero charge. */
+    umber_lens_estimate_input zero_w = {
+        .x = 10.0f,
+        .y = 10.0f,
+        .w = 0.0f,
+        .h = 60.0f,
+        .lens = {.deviation = 2.0f, .opacity = 1.0f, .backdrop = 1u},
+        .legacy_sizing = true,
+        .glass = UMBER_GLASS_FULL,
+    };
+    umber_lens_estimate z_est = umber_estimate_lens(&zero_w);
+    assert(z_est.outcome == UMBER_LENS_UNSEEN && z_est.bytes == 0u);
+
+    /* Non-finite turn angles (INFINITY, -INFINITY, FLT_MAX) must not set errno or FE_INVALID. */
+    umber_lens l = {.deviation = 2.0f, .opacity = 1.0f, .backdrop = 1u};
+    const float bad_angles[3] = {INFINITY, -INFINITY, FLT_MAX};
+    for (int i = 0; i < 3; i++) {
+        umber_command cmds[3] = {
+            {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 400, .h = 400, .colour = 0xFF203040u},
+            {.kind = UMBER_TURN, .x = 0, .y = 0, .w = 0, .h = 0, .ref = 1u, .p = {bad_angles[i]}},
+            {.kind = UMBER_LENS, .x = 100.0f, .y = 100.0f, .w = 100.0f, .h = 60.0f, .ref = 0u},
+        };
+        umber_frame fr = {.commands = cmds, .count = 3u, .lenses = &l, .lens_count = 1u};
+        errno = 0;
+        feclearexcept(FE_ALL_EXCEPT);
+        umber_lens_estimate out = {0};
+        uint32_t out_n = 0u;
+        umber_frame_lens_summary s = umber_estimate_frame_lenses(&fr, UMBER_GLASS_FULL, 0u, 0u, &out, 1u, &out_n);
+        assert(errno == 0);
+        assert(fetestexcept(FE_INVALID) == 0);
+        assert(s.admitted_count == 1u && out_n == 1u && out.outcome == UMBER_LENS_GLASS);
+    }
+
+    /* 17-degree turned lens matches core's exact pi/180 conversion (132x105 = 221760 bytes) and
+     * admits at max_render_width == 132. */
+    umber_command turn17[3] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 400, .h = 400, .colour = 0xFF203040u},
+        {.kind = UMBER_TURN, .x = 0, .y = 0, .w = 0, .h = 0, .ref = 1u, .p = {17.0f}},
+        {.kind = UMBER_LENS, .x = 134.0f, .y = 95.0f, .w = 100.0f, .h = 60.0f, .ref = 0u},
+    };
+    umber_frame fr17 = {.commands = turn17, .count = 3u, .lenses = &l, .lens_count = 1u};
+    umber_lens_estimate est17 = {0};
+    uint32_t est17_n = 0u;
+    umber_frame_lens_summary s17 =
+        umber_estimate_frame_lenses(&fr17, UMBER_GLASS_FULL, 132u, 400u, &est17, 1u, &est17_n);
+    assert(s17.admitted_count == 1u && est17_n == 1u && est17.outcome == UMBER_LENS_GLASS);
+    assert(est17.region[0] == 73 && est17.region[1] == 121 && est17.region[2] == 132 && est17.region[3] == 105);
+    assert(est17.bytes == UINT64_C(221760));
+}
+
 int main(void) {
     test_constants_and_single_lens();
     test_batch_limits();
+    test_turn_conversion_and_edge_purity();
 #ifndef UMBER_TEST_LENS_PLAN_STANDALONE
     test_core_frame_parity();
+    /* Verify 17-degree turned lens admission boundary directly against core.c. */
+    {
+        umber_lens l17 = {.deviation = 2.0f, .opacity = 1.0f, .backdrop = 1u};
+        umber_command c17[3] = {
+            {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 400, .h = 400, .colour = 0xFF203040u},
+            {.kind = UMBER_TURN, .x = 0, .y = 0, .w = 0, .h = 0, .ref = 1u, .p = {17.0f}},
+            {.kind = UMBER_LENS, .x = 134.0f, .y = 95.0f, .w = 100.0f, .h = 60.0f, .ref = 0u},
+        };
+        umber_frame f17 = {.commands = c17, .count = 3u, .lenses = &l17, .lens_count = 1u};
+        verify_frame_parity(&f17, UMBER_GLASS_FULL, 132u, 400u, 400, 400);
+        verify_frame_parity(&f17, UMBER_GLASS_FULL, 131u, 400u, 400, 400);
+    }
     printf("test_lens_plan parity OK\n");
 #else
     printf("test_lens_plan standalone OK\n");

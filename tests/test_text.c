@@ -40,10 +40,10 @@ hb_bool_t __wrap_hb_buffer_allocation_successful(hb_buffer_t *buffer) {
     return __real_hb_buffer_allocation_successful(buffer);
 }
 
-hb_bool_t __real_hb_shape_full(hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features,
-                             unsigned count, const char *const *shapers);
-hb_bool_t __wrap_hb_shape_full(hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features,
-                             unsigned count, const char *const *shapers) {
+hb_bool_t __real_hb_shape_full(hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features, unsigned count,
+                               const char *const *shapers);
+hb_bool_t __wrap_hb_shape_full(hb_font_t *font, hb_buffer_t *buffer, const hb_feature_t *features, unsigned count,
+                               const char *const *shapers) {
     hb_shape_calls++;
     hb_bool_t shaped = __real_hb_shape_full(font, buffer, features, count, shapers);
     if (fail_hb_shape) {
@@ -69,7 +69,9 @@ typedef struct mock_backend {
     float last_text_contrast;
 } mock_backend;
 
-static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) { return 1; }
+static int mock_image(umber_backend *b, uint32_t slot, int w, int h, const uint8_t *rgba) {
+    return 1;
+}
 static void mock_drop(umber_backend *b, uint32_t slot) {}
 static umber_target *mock_offscreen(umber_backend *b, int w, int h, int bg, char *why, size_t n) {
     umber_target *t = calloc(1, sizeof *t);
@@ -77,16 +79,26 @@ static umber_target *mock_offscreen(umber_backend *b, int w, int h, int bg, char
     t->background = bg;
     return t;
 }
-static int mock_resize(umber_target *t, int w, int h) { return 1; }
+static int mock_resize(umber_target *t, int w, int h) {
+    return 1;
+}
 static void mock_size(const umber_target *t, int *w, int *h) {
     *w = 256;
     *h = 256;
 }
 static void mock_capture(umber_target *t) {}
-static int mock_captured(const umber_target *t, int *w, int *h) { return 0; }
-static int mock_read(umber_target *t, uint8_t *rgba, size_t cap) { return 0; }
-static int mock_done(umber_target *t) { return 0; }
-static void mock_close_target(umber_target *t) { free(t); }
+static int mock_captured(const umber_target *t, int *w, int *h) {
+    return 0;
+}
+static int mock_read(umber_target *t, uint8_t *rgba, size_t cap) {
+    return 0;
+}
+static int mock_done(umber_target *t) {
+    return 0;
+}
+static void mock_close_target(umber_target *t) {
+    free(t);
+}
 static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan, umber_record *rec) {
     mock_backend *m = (mock_backend *)b;
     m->last_instances = plan->instance_count;
@@ -121,12 +133,24 @@ static int mock_frame(umber_backend *b, umber_target *t, const umber_plan *plan,
     }
     return UMBER_FRAME_DRAWN;
 }
-static int mock_apart(umber_backend *b) { return 0; }
-static int mock_lost(umber_backend *b) { return 0; }
-static int mock_ready(umber_target *t) { return 1; }
-static int mock_finish(umber_backend *b, umber_record *rec) { return 1; }
-static uint64_t mock_memory(umber_backend *b) { return 0; }
-static const char *mock_error(umber_backend *b) { return ""; }
+static int mock_apart(umber_backend *b) {
+    return 0;
+}
+static int mock_lost(umber_backend *b) {
+    return 0;
+}
+static int mock_ready(umber_target *t) {
+    return 1;
+}
+static int mock_finish(umber_backend *b, umber_record *rec) {
+    return 1;
+}
+static uint64_t mock_memory(umber_backend *b) {
+    return 0;
+}
+static const char *mock_error(umber_backend *b) {
+    return "";
+}
 static void mock_destroy(umber_backend *b) {}
 
 static const umber_backend_ops MOCK_OPS = {
@@ -361,10 +385,21 @@ static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
     umber_command cmds[] = {
         {.kind = UMBER_LENS, .element = 10, .x = 0, .y = 0, .w = 40, .h = 40, .ref = 0},
         {.kind = UMBER_FILL, .element = 11, .x = 0, .y = 0, .w = 40, .h = 40, .colour = 0xffffffffu},
-        {.kind = UMBER_TEXT, .element = 20, .clip = 1, .x = 10, .y = 10, .w = 100, .h = 20,
-         .colour = 0xffffffffu, .p = {16.0f, 400.0f, 0.0f}, .ref = 0, .length = 4, .text = word},
+        {.kind = UMBER_TEXT,
+         .element = 20,
+         .clip = 1,
+         .x = 10,
+         .y = 10,
+         .w = 100,
+         .h = 20,
+         .colour = 0xffffffffu,
+         .p = {16.0f, 400.0f, 0.0f},
+         .ref = 0,
+         .length = 4,
+         .text = word},
     };
-    umber_frame frame = {.commands = cmds, .count = 3, .clips = clips, .clip_count = 1, .lenses = &lens, .lens_count = 1};
+    umber_frame frame = {
+        .commands = cmds, .count = 3, .clips = clips, .clip_count = 1, .lenses = &lens, .lens_count = 1};
     umber_record *rec = calloc(1, sizeof *rec);
     assert(rec != NULL);
     assert(umber_draw(g, t, &frame, rec) == 1);
@@ -384,8 +419,17 @@ static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
     assert(found_text);
 
     /* Fractional clipped glyph (< 1 px wide strip) must count outward-rounded pixels, not truncate to 0. */
-    umber_command frac_cmd = {.kind = UMBER_TEXT, .element = 25, .x = 10.25f, .y = 10.0f, .w = 40, .h = 20,
-                              .colour = 0xffffffffu, .p = {12.5f, 400.0f, 0.0f}, .ref = 0, .length = 1, .text = "M"};
+    umber_command frac_cmd = {.kind = UMBER_TEXT,
+                              .element = 25,
+                              .x = 10.25f,
+                              .y = 10.0f,
+                              .w = 40,
+                              .h = 20,
+                              .colour = 0xffffffffu,
+                              .p = {12.5f, 400.0f, 0.0f},
+                              .ref = 0,
+                              .length = 1,
+                              .text = "M"};
     umber_frame frac_unclipped = {.commands = &frac_cmd, .count = 1};
     assert(umber_draw(g, t, &frac_unclipped, rec) == 1);
     float qx1 = mb.first_quad[2];
@@ -411,8 +455,17 @@ static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
     }
     big[63] = '\0';
     for (int px = 90; px <= 140; px += 2) {
-        umber_command tc = {.kind = UMBER_TEXT, .element = 30, .x = 0, .y = 0, .w = 2000, .h = 200,
-                            .colour = 0xffffffffu, .p = {(float)px, 400.0f, 0.0f}, .ref = 0, .length = 63, .text = big};
+        umber_command tc = {.kind = UMBER_TEXT,
+                            .element = 30,
+                            .x = 0,
+                            .y = 0,
+                            .w = 2000,
+                            .h = 200,
+                            .colour = 0xffffffffu,
+                            .p = {(float)px, 400.0f, 0.0f},
+                            .ref = 0,
+                            .length = 63,
+                            .text = big};
         umber_frame tf = {.commands = &tc, .count = 1};
         assert(umber_draw(g, t, &tf, rec) == 1);
         assert(rec->glyph_bytes < (uint64_t)UMBER_ATLAS_SIDE * UMBER_ATLAS_SIDE);
@@ -434,8 +487,8 @@ static void test_atlas_pinned_region_retry(const char *regular) {
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && t != NULL && rec != NULL);
     /* These glyphs need the large region, which fits two at a time. */
-    umber_command c = {.kind = UMBER_TEXT, .w = 2000, .h = 1200, .colour = 0xffffffffu,
-                       .text = "HM", .length = 2, .p = {800, 400}};
+    umber_command c = {
+        .kind = UMBER_TEXT, .w = 2000, .h = 1200, .colour = 0xffffffffu, .text = "HM", .length = 2, .p = {800, 400}};
     umber_frame frame = {.commands = &c, .count = 1};
     assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 2);
     c.text = "MA";
@@ -460,8 +513,14 @@ static void test_fractional_scale(const char *regular) {
     umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && t != NULL && rec != NULL);
-    umber_command c = {.kind = UMBER_TEXT, .x = 10.25f, .y = 10.25f, .h = 40,
-                       .colour = 0xffffffffu, .length = 4, .text = "MMMM", .p = {12, 400}};
+    umber_command c = {.kind = UMBER_TEXT,
+                       .x = 10.25f,
+                       .y = 10.25f,
+                       .h = 40,
+                       .colour = 0xffffffffu,
+                       .length = 4,
+                       .text = "MMMM",
+                       .p = {12, 400}};
     umber_frame frame = {.commands = &c, .count = 1};
     umber_extent prior = {0};
     float prior_width = 0;
@@ -476,8 +535,8 @@ static void test_fractional_scale(const char *regular) {
         c.w = e.width;
         char fit[5];
         umber_extent fitted;
-        assert(umber_ellipsize(g, c.text, c.length, c.p[0], 400, 0, c.w, UMBER_ELLIPSIZE_END,
-                               fit, sizeof fit, &fitted));
+        assert(
+            umber_ellipsize(g, c.text, c.length, c.p[0], 400, 0, c.w, UMBER_ELLIPSIZE_END, fit, sizeof fit, &fitted));
         assert(strcmp(fit, c.text) == 0 && fitted.width == c.w && fitted.line == e.line);
         assert(umber_draw(g, t, &frame, rec));
         assert(rec->texts_past_box == 0 && rec->glyphs_drawn == 4 && rec->atlas_evictions == 0);
@@ -517,8 +576,7 @@ static void test_shared_atlas_index(const char *regular, const char *emoji) {
     for (int i = 0; i < MONO_GLYPHS; i++) {
         mono[i] = (char)('!' + i);
     }
-    umber_command c = {.kind = UMBER_TEXT, .w = 1024, .h = 32, .colour = 0xffffffffu,
-                       .text = mono, .p = {9, 400}};
+    umber_command c = {.kind = UMBER_TEXT, .w = 1024, .h = 32, .colour = 0xffffffffu, .text = mono, .p = {9, 400}};
     umber_frame frame = {.commands = &c, .count = 1};
     uint32_t filled = 0;
     for (uint32_t k = 0; filled < INDEX_LIMIT; k++) {
@@ -549,8 +607,8 @@ static void test_strike_scale(const char *emoji) {
     umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && t != NULL && rec != NULL);
-    umber_command c = {.kind = UMBER_TEXT, .w = 200, .h = 120, .colour = 0xffffffffu,
-                       .text = "😀", .length = 4, .p = {47.99f, 400}};
+    umber_command c = {
+        .kind = UMBER_TEXT, .w = 200, .h = 120, .colour = 0xffffffffu, .text = "😀", .length = 4, .p = {47.99f, 400}};
     umber_frame frame = {.commands = &c, .count = 1};
     umber_extent prior = {0};
     float width = 0, height = 0;
@@ -563,8 +621,8 @@ static void test_strike_scale(const char *emoji) {
         c.w = e.width;
         char fit[5];
         umber_extent fitted;
-        assert(umber_ellipsize(g, c.text, c.length, c.p[0], 400, 0, c.w, UMBER_ELLIPSIZE_END,
-                               fit, sizeof fit, &fitted));
+        assert(
+            umber_ellipsize(g, c.text, c.length, c.p[0], 400, 0, c.w, UMBER_ELLIPSIZE_END, fit, sizeof fit, &fitted));
         assert(strcmp(fit, c.text) == 0 && fitted.width == c.w && fitted.line == e.line);
         assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 1 && rec->texts_past_box == 0);
         float w = mb.first_quad[2] - mb.first_quad[0], h = mb.first_quad[3] - mb.first_quad[1];
@@ -596,8 +654,13 @@ static void test_fractional_emoji_pack(const char *regular, const char *emoji) {
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && native != NULL && t != NULL && native_target != NULL && rec != NULL);
     const char text[] = "😀😁😂😃😄😅😆😇😈😉";
-    umber_command c = {.kind = UMBER_TEXT, .w = 1024, .h = 160, .colour = 0xffffffffu,
-                       .text = text, .length = sizeof text - 1, .p = {23.5f, 400}};
+    umber_command c = {.kind = UMBER_TEXT,
+                       .w = 1024,
+                       .h = 160,
+                       .colour = 0xffffffffu,
+                       .text = text,
+                       .length = sizeof text - 1,
+                       .p = {23.5f, 400}};
     umber_frame frame = {.commands = &c, .count = 1};
 
     assert(umber_draw(g, t, &frame, rec));
@@ -635,8 +698,13 @@ static void test_sized_lru_and_long_text(const char *regular) {
 
     char line[5000];
     memset(line, 'A', sizeof line);
-    umber_command c = {.kind = UMBER_TEXT, .w = 100000, .h = 32, .colour = 0xffffffffu,
-                       .length = sizeof line, .text = line, .p = {16, 400}};
+    umber_command c = {.kind = UMBER_TEXT,
+                       .w = 100000,
+                       .h = 32,
+                       .colour = 0xffffffffu,
+                       .length = sizeof line,
+                       .text = line,
+                       .p = {16, 400}};
     umber_frame frame = {.commands = &c, .count = 1};
     assert(umber_draw(g, t, &frame, rec));
     assert(rec->glyphs_drawn == sizeof line && mb.last_instances == sizeof line && rec->atlas_misses == 1);
@@ -685,8 +753,8 @@ static void test_run_keys(const char *regular) {
     assert(g != NULL && t != NULL && rec != NULL);
     collide_run_keys = true;
     char bytes[] = "AAAA";
-    umber_command c = {.kind = UMBER_TEXT, .w = 100, .h = 32, .colour = 0xffffffffu,
-                       .length = 4, .text = bytes, .p = {16, 400}};
+    umber_command c = {
+        .kind = UMBER_TEXT, .w = 100, .h = 32, .colour = 0xffffffffu, .length = 4, .text = bytes, .p = {16, 400}};
     umber_frame frame = {.commands = &c, .count = 1};
     unicode_script_calls = 0;
     assert(umber_draw(g, t, &frame, rec) && rec->glyphs_drawn == 4 && unicode_script_calls == 4);
@@ -731,8 +799,13 @@ static void test_run_cache_fallback_weight(const char *regular, const char *fall
 
     /* U+2023 is absent from Liberation Mono (400) and present in Noto Sans Mono (500). */
     const char text[] = "A\xe2\x80\xa3";
-    umber_command c = {.kind = UMBER_TEXT, .w = 200, .h = 32, .colour = 0xffffffffu,
-                       .length = sizeof text - 1, .text = text, .p = {16.0f, 400.0f}};
+    umber_command c = {.kind = UMBER_TEXT,
+                       .w = 200,
+                       .h = 32,
+                       .colour = 0xffffffffu,
+                       .length = sizeof text - 1,
+                       .text = text,
+                       .p = {16.0f, 400.0f}};
     umber_frame frame = {.commands = &c, .count = 1};
     assert(umber_draw(warm, tw, &frame, rw) && rw->runs_shaped == 1);
 
@@ -1249,8 +1322,8 @@ static void test_uax29_grapheme_and_word_boundaries(void) {
                          "\x91\xA6";
     const size_t m_starts[] = {0u, 6u, 7u, 31u, 32u, 38u, 41u, 47u, 48u, 60u, 61u, 71u, 72u, 80u, 88u};
     const size_t m_ends[] = {6u, 7u, 31u, 32u, 38u, 41u, 47u, 48u, 60u, 61u, 71u, 72u, 80u, 88u, 113u};
-    const bool m_space[] = {false, true,  false, true,  false, false, false, true,
-                            false, true,  false, true,  false, false, false};
+    const bool m_space[] = {false, true, false, true, false, false, false, true,
+                            false, true, false, true, false, false, false};
     assert(sizeof multi - 1u == 113u);
     check_uax29_word_runs(multi, sizeof multi - 1u, m_starts, m_ends, m_space, sizeof m_starts / sizeof *m_starts);
 
@@ -1355,7 +1428,9 @@ static void test_malformed_utf8_text(const char *regular, const char *fallback) 
         const char *bytes;
         uint32_t len;
     } samples[] = {
-        {"\x80" "A", 2u},
+        {"\x80"
+         "A",
+         2u},
         {"\xC0\xAF", 2u},
         {"\xE0\x80\xAF", 3u},
         {"\xF0\x80\x80\xAF", 4u},
@@ -1382,8 +1457,13 @@ static void test_malformed_utf8_text(const char *regular, const char *fallback) 
                                    &ell_ext));
             assert(strlen(out) == samples[i].len && memcmp(out, buf, samples[i].len) == 0);
         }
-        umber_command cmd = {.kind = UMBER_TEXT, .w = 200, .h = 32, .colour = 0xffffffffu, .length = samples[i].len,
-                             .text = buf, .p = {16.0f, 400.0f}};
+        umber_command cmd = {.kind = UMBER_TEXT,
+                             .w = 200,
+                             .h = 32,
+                             .colour = 0xffffffffu,
+                             .length = samples[i].len,
+                             .text = buf,
+                             .p = {16.0f, 400.0f}};
         umber_frame fr = {.commands = &cmd, .count = 1};
         assert(umber_draw(g, t, &fr, rec) == 1);
         free(buf);
@@ -1708,8 +1788,13 @@ static void test_measure_cache_parity_and_truncation(const char *regular, const 
         assert(pg != NULL && pt != NULL && prec != NULL);
         const char *kern_line = "office waffle AVATAR WAVE To-do";
         umber_extent kl = umber_measure(pg, kern_line, (uint32_t)strlen(kern_line), 20.5f, 400, 0, 0.0f, NULL, 0);
-        umber_command kc = {.kind = UMBER_TEXT, .w = kl.width, .h = 40.0f, .colour = 0xffffffffu,
-                            .length = (uint32_t)strlen(kern_line), .text = kern_line, .p = {20.5f, 400.0f}};
+        umber_command kc = {.kind = UMBER_TEXT,
+                            .w = kl.width,
+                            .h = 40.0f,
+                            .colour = 0xffffffffu,
+                            .length = (uint32_t)strlen(kern_line),
+                            .text = kern_line,
+                            .p = {20.5f, 400.0f}};
         umber_frame kf = {.commands = &kc, .count = 1};
         assert(umber_draw(pg, pt, &kf, prec) == 1 && prec->texts_past_box == 0 && prec->glyphs_drawn > 0);
         free(prec);
@@ -1822,9 +1907,8 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
         umber_text_begin(t, true);
         for (int j = 0; j < ONESHOT_PER_ROUND; j++) {
             int seq = r * ONESHOT_PER_ROUND + j;
-            int n = snprintf(transient, sizeof transient,
-                             "stream[%05d] transient payload token-%d delta-%d value=%d", seq, seq * 3, seq % 97,
-                             seq * 7);
+            int n = snprintf(transient, sizeof transient, "stream[%05d] transient payload token-%d delta-%d value=%d",
+                             seq, seq * 3, seq % 97, seq * 7);
             assert(n > 0 && (size_t)n < sizeof transient);
             if ((j & 1) == 0) {
                 umber_extent te = {0};
@@ -2060,8 +2144,8 @@ static void test_generational_cache_pressure_and_benchmark(const char *regular, 
                percentile_sorted(oneshot_hot_us, ONESHOT_ROUNDS, 0.50),
                percentile_sorted(oneshot_hot_us, ONESHOT_ROUNDS, 0.95),
                percentile_sorted(oneshot_hot_us, ONESHOT_ROUNDS, 0.99), oneshot_hot_us[ONESHOT_ROUNDS - 1],
-               (unsigned long long)st_phase_a.run_nursery_resets,
-               (unsigned long long)st_phase_a.measure_nursery_resets, (unsigned long long)st_phase_a.run_cache_resets);
+               (unsigned long long)st_phase_a.run_nursery_resets, (unsigned long long)st_phase_a.measure_nursery_resets,
+               (unsigned long long)st_phase_a.run_cache_resets);
         printf("bench rotating_pressure (100_hot, 6400_transient): p50_us=%.2f p95_us=%.2f p99_us=%.2f max_us=%.2f "
                "run_hot_rotations=%llu run_evictions=%llu run_resets=%llu\n",
                percentile_sorted(rotate_hot_us, ROTATE_ROUNDS, 0.50),
@@ -2088,10 +2172,24 @@ static void test_sparse_atlas_dirty_and_clip_cull(const char *regular, const cha
     umber_recording(g, UMBER_RECORD_DIAGNOSTICS);
 
     umber_command sparse_cmds[2] = {
-        {.kind = UMBER_TEXT, .x = 4, .y = 4, .w = 64, .h = 32, .colour = 0xffffffffu,
-         .text = "A", .length = 1, .p = {16.0f, 400.0f}},
-        {.kind = UMBER_TEXT, .x = 4, .y = 40, .w = 900, .h = 900, .colour = 0xffffffffu,
-         .text = "|", .length = 1, .p = {700.0f, 400.0f}},
+        {.kind = UMBER_TEXT,
+         .x = 4,
+         .y = 4,
+         .w = 64,
+         .h = 32,
+         .colour = 0xffffffffu,
+         .text = "A",
+         .length = 1,
+         .p = {16.0f, 400.0f}},
+        {.kind = UMBER_TEXT,
+         .x = 4,
+         .y = 40,
+         .w = 900,
+         .h = 900,
+         .colour = 0xffffffffu,
+         .text = "|",
+         .length = 1,
+         .p = {700.0f, 400.0f}},
     };
     umber_frame sparse_fr = {.commands = sparse_cmds, .count = 2};
     assert(umber_draw(g, t, &sparse_fr, rec) == 1);
@@ -2117,14 +2215,27 @@ static void test_sparse_atlas_dirty_and_clip_cull(const char *regular, const cha
     const char *cap_glyphs[24] = {".", ",", ":", ";", "'", "`", "-", "_", "!", "|", "i", "l",
                                   "I", "1", "j", "t", "r", "f", "c", "e", "o", "a", "s", "z"};
     /* Warm wide glyphs first, then trigger distant shelf wraps in one frame to exceed UMBER_ATLAS_DIRTY_MAX. */
-    umber_command warm_cmd = {.kind = UMBER_TEXT, .x = 0, .y = 0, .w = 4000, .h = 200, .colour = 0xffffffffu,
-                              .text = "WWWWWWWWWWWWWWWWWWWW", .length = 20, .p = {110.0f, 400.0f}};
+    umber_command warm_cmd = {.kind = UMBER_TEXT,
+                              .x = 0,
+                              .y = 0,
+                              .w = 4000,
+                              .h = 200,
+                              .colour = 0xffffffffu,
+                              .text = "WWWWWWWWWWWWWWWWWWWW",
+                              .length = 20,
+                              .p = {110.0f, 400.0f}};
     umber_frame warm_fr = {.commands = &warm_cmd, .count = 1};
     assert(umber_draw(g, t, &warm_fr, rec) == 1);
     for (int i = 0; i < 24; i++) {
-        cap_cmds[i] = (umber_command){
-            .kind = UMBER_TEXT, .x = 0, .y = 0, .w = 200, .h = 200, .colour = 0xffffffffu,
-            .text = cap_glyphs[i], .length = 1, .p = {(float)(80 + i * 2), 400.0f}};
+        cap_cmds[i] = (umber_command){.kind = UMBER_TEXT,
+                                      .x = 0,
+                                      .y = 0,
+                                      .w = 200,
+                                      .h = 200,
+                                      .colour = 0xffffffffu,
+                                      .text = cap_glyphs[i],
+                                      .length = 1,
+                                      .p = {(float)(80 + i * 2), 400.0f}};
     }
     umber_frame cap_fr = {.commands = cap_cmds, .count = 24};
     assert(umber_draw(g, t, &cap_fr, rec) == 1);
@@ -2151,18 +2262,66 @@ static void test_sparse_atlas_dirty_and_clip_cull(const char *regular, const cha
     const char *long_str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const char *short_str = "ab";
     umber_command culled_cmds[6] = {
-        {.kind = UMBER_TEXT, .x = -300, .y = 100, .w = 10, .h = 32, .clip = 1, .colour = 0xffffffffu,
-         .text = long_str, .length = (uint32_t)strlen(long_str), .p = {16.0f, 400.0f}},
-        {.kind = UMBER_TEXT, .x = 400, .y = 100, .w = 400, .h = 32, .clip = 1, .colour = 0xffffffffu,
-         .text = short_str, .length = (uint32_t)strlen(short_str), .p = {17.5f, 400.0f, 1.0f}},
-        {.kind = UMBER_TEXT, .x = 100, .y = -80, .w = 300, .h = 32, .clip = 1, .colour = 0xffffffffu,
-         .text = "Hello\xe2\x80\xa3World", .length = 13, .p = {18.0f, 400.0f}},
-        {.kind = UMBER_TEXT, .x = 100, .y = 400, .w = 300, .h = 32, .clip = 1, .colour = 0xffffffffu,
-         .text = "pqrstuvwxyz", .length = 11, .p = {20.0f, 400.0f}},
-        {.kind = UMBER_TEXT, .x = 100, .y = 100, .w = 5, .h = 32, .clip = 2, .colour = 0xffffffffu,
-         .text = "EmptyClip", .length = 9, .p = {16.0f, 400.0f}},
-        {.kind = UMBER_TEXT, .x = 100, .y = 0, .w = 500, .h = 24, .clip = 1, .colour = 0xffffffffu,
-         .text = "FractionalAbove", .length = 15, .p = {14.25f, 400.0f}},
+        {.kind = UMBER_TEXT,
+         .x = -300,
+         .y = 100,
+         .w = 10,
+         .h = 32,
+         .clip = 1,
+         .colour = 0xffffffffu,
+         .text = long_str,
+         .length = (uint32_t)strlen(long_str),
+         .p = {16.0f, 400.0f}},
+        {.kind = UMBER_TEXT,
+         .x = 400,
+         .y = 100,
+         .w = 400,
+         .h = 32,
+         .clip = 1,
+         .colour = 0xffffffffu,
+         .text = short_str,
+         .length = (uint32_t)strlen(short_str),
+         .p = {17.5f, 400.0f, 1.0f}},
+        {.kind = UMBER_TEXT,
+         .x = 100,
+         .y = -80,
+         .w = 300,
+         .h = 32,
+         .clip = 1,
+         .colour = 0xffffffffu,
+         .text = "Hello\xe2\x80\xa3World",
+         .length = 13,
+         .p = {18.0f, 400.0f}},
+        {.kind = UMBER_TEXT,
+         .x = 100,
+         .y = 400,
+         .w = 300,
+         .h = 32,
+         .clip = 1,
+         .colour = 0xffffffffu,
+         .text = "pqrstuvwxyz",
+         .length = 11,
+         .p = {20.0f, 400.0f}},
+        {.kind = UMBER_TEXT,
+         .x = 100,
+         .y = 100,
+         .w = 5,
+         .h = 32,
+         .clip = 2,
+         .colour = 0xffffffffu,
+         .text = "EmptyClip",
+         .length = 9,
+         .p = {16.0f, 400.0f}},
+        {.kind = UMBER_TEXT,
+         .x = 100,
+         .y = 0,
+         .w = 500,
+         .h = 24,
+         .clip = 1,
+         .colour = 0xffffffffu,
+         .text = "FractionalAbove",
+         .length = 15,
+         .p = {14.25f, 400.0f}},
     };
     umber_frame culled_fr = {.commands = culled_cmds, .count = 6, .clips = &clips[0][0], .clip_count = 2};
     assert(umber_draw(g, t, &culled_fr, rec) == 1);
@@ -2173,8 +2332,15 @@ static void test_sparse_atlas_dirty_and_clip_cull(const char *regular, const cha
     /* Partially visible line: only glyphs near/inside clip rasterize; distant suffix stays unrasterized. */
     const char *partial = "abcdeFGHIJKLMNOPQRSTUVWXYZ";
     int32_t left_clip[4] = {0, 0, 26, 40};
-    umber_command part_cmd = {.kind = UMBER_TEXT, .x = 0, .y = 0, .w = 400, .h = 32, .clip = 1,
-                              .colour = 0xffffffffu, .text = partial, .length = (uint32_t)strlen(partial),
+    umber_command part_cmd = {.kind = UMBER_TEXT,
+                              .x = 0,
+                              .y = 0,
+                              .w = 400,
+                              .h = 32,
+                              .clip = 1,
+                              .colour = 0xffffffffu,
+                              .text = partial,
+                              .length = (uint32_t)strlen(partial),
                               .p = {16.0f, 400.0f}};
     umber_frame part_fr = {.commands = &part_cmd, .count = 1, .clips = left_clip, .clip_count = 1};
     assert(umber_draw(g, t, &part_fr, rec) == 1);
@@ -2380,8 +2546,8 @@ static void test_text_geometry_queries(const char *regular, const char *bold, co
     const int weights[] = {400, 700};
     for (size_t si = 0; si < sizeof sizes / sizeof *sizes; si++) {
         for (size_t wi = 0; wi < sizeof weights / sizeof *weights; wi++) {
-            assert_ltr_geometry_roundtrip(g, ascii, ascii_len, sizes[si], weights[wi], 0, ascii_bounds,
-                                          ascii_len + 1u, 1.5f);
+            assert_ltr_geometry_roundtrip(g, ascii, ascii_len, sizes[si], weights[wi], 0, ascii_bounds, ascii_len + 1u,
+                                          1.5f);
         }
     }
 
@@ -2587,7 +2753,8 @@ static void test_text_geometry_rtl_and_bidi(const char *regular, const char *fal
         assert(ca0.x > ca2.x && ca2.x > ca4.x && ca4.x == 0.0f);
 
         /* ZWNJ stays inside the Arabic fallback run (1 single HarfBuzz shaping call). */
-        const char *zwnj_fa = "\xD9\x85\xDB\x8C\xE2\x80\x8C\xD8\xAE\xD9\x88\xD8\xA7\xD9\x87\xD9\x85"; /* می‌خواهم */
+        const char *zwnj_fa =
+            "\xD9\x85\xDB\x8C\xE2\x80\x8C\xD8\xAE\xD9\x88\xD8\xA7\xD9\x87\xD9\x85"; /* می‌خواهم */
         uint32_t zwnj_len = (uint32_t)strlen(zwnj_fa);
         hb_shape_calls = 0;
         umber_extent ez_fb = umber_measure(ag, zwnj_fa, zwnj_len, 18.0f, 400, 0, 0.0f, NULL, 0);
@@ -2678,7 +2845,8 @@ static void test_multiscript_fallback_and_thai(const char *regular, const char *
     assert(g != NULL);
 
     /* Bundled fallback (family 1) + Cyrillic/Greek/musical note (bundled in family 0). */
-    const char *tri = "A\xE2\x80\xA3" "B";
+    const char *tri = "A\xE2\x80\xA3"
+                      "B";
     const uint32_t tri_bounds[] = {0, 1, 4, 5};
     assert_ltr_geometry_roundtrip(g, tri, 5, 16.0f, 400, 0, tri_bounds, 4, 1.5f);
     const char *cyr_grk = "\xD0\x9F\xD1\x80 \xCE\xA9 \xE2\x99\xAA"; /* Пр Ω ♪ */
@@ -2897,9 +3065,10 @@ static void test_glyph_ink_cache_parity(const char *regular_path, const char *bo
         for (int w = 0; w < 2; w++) {
             for (int i = 0; i < 12; i++) {
                 char buf[768];
-                int n = snprintf(buf, sizeof buf, "Item %02d Antidisestablishmentarianism Incomprehensibilities "
-                                                  "Counterrevolutionaries Honorificabilitudinitatibus "
-                                                  "Antidisestablishmentarianism Incomprehensibilities %02d",
+                int n = snprintf(buf, sizeof buf,
+                                 "Item %02d Antidisestablishmentarianism Incomprehensibilities "
+                                 "Counterrevolutionaries Honorificabilitudinitatibus "
+                                 "Antidisestablishmentarianism Incomprehensibilities %02d",
                                  i, i * 7 + s);
                 assert(n > 0 && (size_t)n < sizeof buf);
                 umber_extent ext_warm = {0}, ext_cold = {0};
@@ -2919,8 +3088,8 @@ static void test_glyph_ink_cache_parity(const char *regular_path, const char *bo
     /* Churn past MAX_SIZED (256) sized faces to verify fresh serials never collide with evicted ink entries. */
     for (int px = 10; px < 290; px++) {
         umber_extent e = {0};
-        assert(umber_text_measure(warm, "Resize churn parity check 0123456789", 36, (float)px, 400, 0, 0.0f, NULL, 0,
-                                  &e));
+        assert(
+            umber_text_measure(warm, "Resize churn parity check 0123456789", 36, (float)px, 400, 0, 0.0f, NULL, 0, &e));
         assert(e.width > 0.0f && e.line > 0.0f);
     }
     umber_extent after_evict = {0}, cold_ref = {0};
@@ -2928,8 +3097,8 @@ static void test_glyph_ink_cache_parity(const char *regular_path, const char *bo
                               &after_evict));
     umber_text *cold = umber_text_open(faces, 3, why, sizeof why);
     assert(cold != NULL);
-    assert(umber_text_measure(cold, "Post-eviction exact ink parity check", 36, 14.0f, 400, 0, 0.0f, NULL, 0,
-                              &cold_ref));
+    assert(
+        umber_text_measure(cold, "Post-eviction exact ink parity check", 36, 14.0f, 400, 0, 0.0f, NULL, 0, &cold_ref));
     assert(after_evict.width == cold_ref.width && after_evict.line == cold_ref.line);
     umber_text_close(cold);
     umber_text_close(warm);
@@ -3026,11 +3195,8 @@ static void test_continuous_scale_continuity(const char *regular, const char *bo
     assert(umber_text_continuous(g));
 
     const float boundaries[5][3] = {
-        {7.99f, 8.00f, 8.01f},
-        {13.99f, 14.00f, 14.01f},
-        {15.99f, 16.00f, 16.01f},
-        {47.99f, 48.00f, 48.01f},
-        {127.99f, 128.00f, 128.01f},
+        {7.99f, 8.00f, 8.01f},    {13.99f, 14.00f, 14.01f},    {15.99f, 16.00f, 16.01f},
+        {47.99f, 48.00f, 48.01f}, {127.99f, 128.00f, 128.01f},
     };
     for (int b = 0; b < 5; b++) {
         assert_continuous_triple(g, t, &mb, sample, 400, 0u, boundaries[b]); /* regular */
@@ -3042,6 +3208,28 @@ static void test_continuous_scale_continuity(const char *regular, const char *bo
     umber_extent reg799 = umber_measure(g, sample, (uint32_t)strlen(sample), 7.99f, 400, 1u, 0.0f, NULL, 0);
     umber_extent sb799 = umber_measure(g, sample, (uint32_t)strlen(sample), 7.99f, 700, 1u, 0.0f, NULL, 0);
     assert(sb799.width > reg799.width + 10.0f);
+
+    /* If a native Type 1 (.pfb) font is available on the host, verify continuous scaling is also
+     * strike-independent and monotonic for non-SFNT scalable faces. */
+    const char *pfb_path = "/usr/share/texmf-dist/fonts/type1/SIL/andika/andk-Regular.pfb";
+    FILE *pfb_probe = fopen(pfb_path, "rb");
+    if (pfb_probe != NULL) {
+        fclose(pfb_probe);
+        umber_face pfb_faces[1] = {{.path = pfb_path, .weight = 400, .family = 0}};
+        assert(umber_faces(g, pfb_faces, 1) == 1);
+        umber_set_text_continuous(g, true);
+        const char *pfb_sample = "jAV office ffij";
+        const float pfb_triples[3][3] = {
+            {nextafterf(8.0f, 0.0f), 8.0f, nextafterf(8.0f, INFINITY)},
+            {47.99f, 48.00f, 48.01f},
+            {127.99f, 128.00f, 128.01f},
+        };
+        for (int b = 0; b < 3; b++) {
+            assert_continuous_triple(g, t, &mb, pfb_sample, 400, 0u, pfb_triples[b]);
+            assert_continuous_triple(g, t, &mb, pfb_sample, 700, 0u, pfb_triples[b]);
+        }
+        assert(umber_faces(g, faces, 3) == 1);
+    }
 
     /* umber_faces() preserves continuous mode, and disabling restores hinted integer metrics cleanly. */
     assert(umber_faces(g, faces, 3) == 1);

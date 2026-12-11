@@ -6,7 +6,6 @@
 #include <string.h>
 
 static const double DOME_SLOPE_K = 1.53960071783900203869; /* 8 / (3 * sqrt(3)) */
-static const float TURN_DEG_TO_RAD = 3.14159265358979f / 180.0f;
 
 static float san_finite(float x, float def) {
     return isfinite(x) ? x : def;
@@ -26,6 +25,16 @@ static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
 
 static bool turn_is_non_identity(const umber_lens_turn *t) {
     return t != NULL && t->active && !(t->sine == 0.0f && t->cosine == 1.0f);
+}
+
+/* Shared turn-angle conversion matching core.c: multiply by pi before dividing by 180, and
+ * return identity without invoking libm when the radian product is non-finite. */
+umber_lens_turn umber_lens_turn_from_angle(float degrees, float cx, float cy) {
+    float a = degrees * 3.14159265358979f / 180.0f;
+    if (!isfinite(a)) {
+        return (umber_lens_turn){.active = true, .cosine = 1.0f, .sine = 0.0f, .cx = cx, .cy = cy};
+    }
+    return (umber_lens_turn){.active = true, .cosine = cosf(a), .sine = sinf(a), .cx = cx, .cy = cy};
 }
 
 void umber_lens_turned_bounds_f64(const umber_lens_turn *t, double x0, double y0, double x1, double y1, double out[4]) {
@@ -260,7 +269,8 @@ umber_lens_estimate umber_estimate_lens(const umber_lens_estimate_input *input) 
         est.outcome = UMBER_LENS_DISABLED;
         return est;
     }
-    if (input->unseen) {
+    if (input->unseen || !isfinite(input->x) || !isfinite(input->y) || !isfinite(input->w) || !isfinite(input->h) ||
+        !(input->w > 0.0f && input->h > 0.0f)) {
         est.outcome = UMBER_LENS_UNSEEN;
         return est;
     }
@@ -376,15 +386,8 @@ static uint32_t frame_unturned_end(const umber_frame *frame, const umber_command
 static const umber_lens_turn *frame_turn_at(frame_turn_state *st, const umber_frame *frame, const umber_command *c,
                                             uint32_t k) {
     if (c->kind == UMBER_TURN) {
-        float a = c->p[0] * TURN_DEG_TO_RAD;
         st->until = span_end(k, frame->count, c->ref);
-        st->turn = (umber_lens_turn){
-            .active = true,
-            .cosine = cosf(a),
-            .sine = sinf(a),
-            .cx = c->x + 0.5f * c->w,
-            .cy = c->y + 0.5f * c->h,
-        };
+        st->turn = umber_lens_turn_from_angle(c->p[0], c->x + 0.5f * c->w, c->y + 0.5f * c->h);
     }
     bool active = k < st->until && k >= st->unturned && c->kind != UMBER_TURN && c->kind != UMBER_TEXT;
     uint32_t fb_end = frame_unturned_end(frame, c, k);

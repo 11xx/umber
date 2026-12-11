@@ -444,13 +444,17 @@ typedef struct umber_frame_lens_summary {
     bool over_budget;
 } umber_frame_lens_summary;
 
-/* Side-effect-free pre-build estimator for one lens or transmissive material backdrop take. */
+/* Side-effect-free pre-build estimator for one lens or transmissive material backdrop take.
+ * Uses caller-supplied visibility (input->unseen, lens.opacity, positive finite w/h) and faults;
+ * does not evaluate clip culling or frame command-order (UMBER_LENS_BACKDROP_AFTER). */
 umber_lens_estimate umber_estimate_lens(const umber_lens_estimate_input *input);
-/* Side-effect-free batch estimator applying the 64-lens and 128 MiB admission limits in order. */
+/* Side-effect-free batch estimator applying the 64-lens and 128 MiB admission limits in order.
+ * Uses per-item caller-supplied visibility and faults; does not check frame command order. */
 umber_frame_lens_summary umber_estimate_lenses(const umber_lens_estimate_input *inputs, uint32_t count,
                                                umber_lens_estimate *out_items, uint32_t out_capacity,
                                                uint32_t *out_count);
-/* Side-effect-free frame estimator matching core's plan_frame_lenses() over an umber_frame. */
+/* Side-effect-free frame estimator matching core's plan_frame_lenses() over an umber_frame for a
+ * blur- and lens-capable, fault-free (faults == 0) backend under the given glass tier and caps. */
 umber_frame_lens_summary umber_estimate_frame_lenses(const umber_frame *frame, umber_glass glass,
                                                      uint32_t max_render_width, uint32_t max_render_height,
                                                      umber_lens_estimate *out_items, uint32_t out_capacity,
@@ -468,7 +472,8 @@ umber_text_optics umber_text_optics_default(void);
 void umber_set_text_optics(umber *g, umber_text_optics optics);
 /* Returns G's active text optics (or defaults when G is NULL). */
 umber_text_optics umber_text_optics_get(const umber *g);
-/* Enables continuous unhinted scaling across whole-pixel sizes (default false keeps hinted integer sizes). */
+/* Enables continuous unhinted layout scaling (metrics, advances, carets, selections) across whole-pixel
+ * and strike boundaries (default false keeps hinted integer sizes). */
 void umber_set_text_continuous(umber *g, bool continuous);
 /* Returns whether continuous-scale text mode is active on G (false when G is NULL). */
 bool umber_text_continuous(const umber *g);
