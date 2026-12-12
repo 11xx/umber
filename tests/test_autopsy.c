@@ -3473,8 +3473,8 @@ static bool material_eq_exact(const umber_material *a, const umber_material *b) 
            a->frost_space == b->frost_space && a->refraction == b->refraction && a->ior == b->ior &&
            memcmp(a->absorption, b->absorption, sizeof a->absorption) == 0 && a->rim_band == b->rim_band &&
            a->rim_curve == b->rim_curve && a->edge_gain == b->edge_gain && a->rim_scatter == b->rim_scatter &&
-           a->rim_softness == b->rim_softness && a->vivid == b->vivid && memcmp(a->tint, b->tint, sizeof a->tint) == 0 &&
-           a->light_anchor == b->light_anchor &&
+           a->rim_softness == b->rim_softness && a->vivid == b->vivid &&
+           memcmp(a->tint, b->tint, sizeof a->tint) == 0 && a->light_anchor == b->light_anchor &&
            memcmp(a->rim_light_colour, b->rim_light_colour, sizeof a->rim_light_colour) == 0 &&
            memcmp(a->rim_light_colour2, b->rim_light_colour2, sizeof a->rim_light_colour2) == 0 &&
            a->rim_light_width == b->rim_light_width && a->rim_light_angle == b->rim_light_angle &&
@@ -5432,24 +5432,38 @@ static void test_p2b_compact_capture_replay_parity(const char *font_path, const 
     char texts[NTEXT][32];
     uint32_t n = 0;
     for (int i = 0; i < NRECT; i++) {
-        cmds[n++] = (umber_command){
-            .kind = UMBER_FILL, .element = (uint32_t)(1 + i),
-            .x = (float)((i % 6) * 30 + 6), .y = (float)((i / 6) * 28 + 6), .w = 26, .h = 24,
-            .colour = RGBA(36 + i * 7, 50 + i * 5, 80 + i * 3, i < 16 ? 255 : 180)};
+        cmds[n++] = (umber_command){.kind = UMBER_FILL,
+                                    .element = (uint32_t)(1 + i),
+                                    .x = (float)((i % 6) * 30 + 6),
+                                    .y = (float)((i / 6) * 28 + 6),
+                                    .w = 26,
+                                    .h = 24,
+                                    .colour = RGBA(36 + i * 7, 50 + i * 5, 80 + i * 3, i < 16 ? 255 : 180)};
     }
     for (int i = 0; i < NTEXT; i++) {
         snprintf(texts[i], sizeof texts[i], "autopsy-row-%02d: OK", i);
-        cmds[n++] = (umber_command){
-            .kind = UMBER_TEXT, .element = (uint32_t)(100 + i),
-            .x = 8.0f, .y = (float)(8 + i * 14), .w = 176.0f, .h = 14.0f,
-            .colour = RGBA(235, 240, 250, 255), .p = {11.0f, 400.0f, 0, 0},
-            .ref = 0, .length = (uint32_t)strlen(texts[i]), .text = texts[i]};
+        cmds[n++] = (umber_command){.kind = UMBER_TEXT,
+                                    .element = (uint32_t)(100 + i),
+                                    .x = 8.0f,
+                                    .y = (float)(8 + i * 14),
+                                    .w = 176.0f,
+                                    .h = 14.0f,
+                                    .colour = RGBA(235, 240, 250, 255),
+                                    .p = {11.0f, 400.0f, 0, 0},
+                                    .ref = 0,
+                                    .length = (uint32_t)strlen(texts[i]),
+                                    .text = texts[i]};
     }
     cmds[n++] = (umber_command){
         .kind = UMBER_MATERIAL, .element = 200, .x = 132, .y = 84, .w = 50, .h = 34, .radii = {8, 8, 8, 8}, .ref = 0};
     umber_frame fr = {
-        .commands = cmds, .count = n, .clear = RGBA(12, 16, 22, 255),
-        .materials = &mat, .material_count = 1, .placements = &pl, .placement_count = 1,
+        .commands = cmds,
+        .count = n,
+        .clear = RGBA(12, 16, 22, 255),
+        .materials = &mat,
+        .material_count = 1,
+        .placements = &pl,
+        .placement_count = 1,
     };
 
     size_t bytes = (size_t)W * (size_t)H * 4u;
@@ -5468,7 +5482,12 @@ static void test_p2b_compact_capture_replay_parity(const char *font_path, const 
     char path[512];
     snprintf(path, sizeof path, "%s/p2b-compact.umbf", scratch);
     umber_capture src = {
-        .width = W, .height = H, .faces = &face, .face_count = 1, .frames = &fr, .frame_count = 1,
+        .width = W,
+        .height = H,
+        .faces = &face,
+        .face_count = 1,
+        .frames = &fr,
+        .frame_count = 1,
     };
     assert(umber_capture_write(path, &src, why, sizeof why) == 1);
     umber_capture loaded = {0};
@@ -5559,32 +5578,89 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
 
     const char *txt = "V4";
     umber_command f0_cmds[6] = {
-        {.kind = UMBER_IMAGE, .element = 1, .x = 0, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 3,
-         .plane = 0, .reflect = 0},
-        {.kind = UMBER_TEXT, .element = 2, .x = 4, .y = 4, .w = 40, .h = 16, .colour = UINT32_MAX,
-         .p = {12.0f, 700.0f, 0.0f}, .ref = 2, .length = 2, .text = txt, .plane = 0, .reflect = 1},
-        {.kind = UMBER_MATERIAL, .element = 10, .x = 12, .y = 12, .w = 64, .h = 48, .radii = {8, 8, 8, 8}, .ref = 0,
-         .plane = 1, .reflect = UMBER_UNREFLECTED},
-        {.kind = UMBER_LENS, .element = 11, .x = 84, .y = 12, .w = 56, .h = 48, .radii = {8, 8, 8, 8}, .ref = 0,
-         .plane = 2, .reflect = 31},
-        {.kind = UMBER_FILL, .element = 12, .x = 10, .y = 70, .w = 40, .h = 20, .colour = RGBA(200, 40, 60, 255),
-         .plane = 65535, .reflect = 42},
-        {.kind = UMBER_MATERIAL, .element = 13, .x = 60, .y = 70, .w = 40, .h = 20, .ref = 1,
-         .plane = 0, .reflect = 1},
+        {.kind = UMBER_IMAGE,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = 32,
+         .h = 32,
+         .colour = UINT32_MAX,
+         .ref = 3,
+         .plane = 0,
+         .reflect = 0},
+        {.kind = UMBER_TEXT,
+         .element = 2,
+         .x = 4,
+         .y = 4,
+         .w = 40,
+         .h = 16,
+         .colour = UINT32_MAX,
+         .p = {12.0f, 700.0f, 0.0f},
+         .ref = 2,
+         .length = 2,
+         .text = txt,
+         .plane = 0,
+         .reflect = 1},
+        {.kind = UMBER_MATERIAL,
+         .element = 10,
+         .x = 12,
+         .y = 12,
+         .w = 64,
+         .h = 48,
+         .radii = {8, 8, 8, 8},
+         .ref = 0,
+         .plane = 1,
+         .reflect = UMBER_UNREFLECTED},
+        {.kind = UMBER_LENS,
+         .element = 11,
+         .x = 84,
+         .y = 12,
+         .w = 56,
+         .h = 48,
+         .radii = {8, 8, 8, 8},
+         .ref = 0,
+         .plane = 2,
+         .reflect = 31},
+        {.kind = UMBER_FILL,
+         .element = 12,
+         .x = 10,
+         .y = 70,
+         .w = 40,
+         .h = 20,
+         .colour = RGBA(200, 40, 60, 255),
+         .plane = 65535,
+         .reflect = 42},
+        {.kind = UMBER_MATERIAL, .element = 13, .x = 60, .y = 70, .w = 40, .h = 20, .ref = 1, .plane = 0, .reflect = 1},
     };
     umber_command f1_cmds[1] = {
         {.kind = UMBER_FILL, .element = 20, .x = 0, .y = 0, .w = 160, .h = 100, .colour = RGBA(12, 18, 24, 255)},
     };
     umber_frame rt_frames[2] = {
         {
-            .commands = f0_cmds, .count = 6, .lenses = lenses, .lens_count = 1, .clear = RGBA(8, 10, 14, 255),
-            .materials = mats, .material_count = 2, .placements = pls, .placement_count = 2, .studio = &studio,
+            .commands = f0_cmds,
+            .count = 6,
+            .lenses = lenses,
+            .lens_count = 1,
+            .clear = RGBA(8, 10, 14, 255),
+            .materials = mats,
+            .material_count = 2,
+            .placements = pls,
+            .placement_count = 2,
+            .studio = &studio,
         },
         {.commands = f1_cmds, .count = 1, .clear = RGBA(4, 6, 8, 255)},
     };
     umber_capture rt_cap = {
-        .width = 160, .height = 100, .faces = faces, .face_count = 2, .images = imgs, .image_count = 1,
-        .names = names, .name_count = 2, .frames = rt_frames, .frame_count = 2,
+        .width = 160,
+        .height = 100,
+        .faces = faces,
+        .face_count = 2,
+        .images = imgs,
+        .image_count = 1,
+        .names = names,
+        .name_count = 2,
+        .frames = rt_frames,
+        .frame_count = 2,
     };
     assert(umber_capture_write(path, &rt_cap, why, sizeof why) == 1);
     FILE *fp = fopen(path, "rb");
@@ -5618,13 +5694,26 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
 
     /* 2. Lens-only v4 upgrade (no materials/placements/studio) and exact byte size verification. */
     umber_lens lo_lens = {
-        .deviation = 5.0f, .reach = 4.0f, .band = 8.0f, .scatter = 1.0f, .opacity = 1.0f,
-        .tint = {0.9f, 0.95f, 1.0f, 0.2f}, .backdrop = UMBER_BACKDROP_SCREEN, .rim_curve = 0.25f,
+        .deviation = 5.0f,
+        .reach = 4.0f,
+        .band = 8.0f,
+        .scatter = 1.0f,
+        .opacity = 1.0f,
+        .tint = {0.9f, 0.95f, 1.0f, 0.2f},
+        .backdrop = UMBER_BACKDROP_SCREEN,
+        .rim_curve = 0.25f,
         .reflect_sources = 0x5u,
     };
     umber_command lo_cmds[2] = {
-        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 64, .h = 64, .colour = RGBA(10, 20, 30, 255),
-         .plane = 0, .reflect = UMBER_UNREFLECTED},
+        {.kind = UMBER_FILL,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = 64,
+         .h = 64,
+         .colour = RGBA(10, 20, 30, 255),
+         .plane = 0,
+         .reflect = UMBER_UNREFLECTED},
         {.kind = UMBER_LENS, .element = 2, .x = 8, .y = 8, .w = 48, .h = 48, .ref = 0, .plane = 1, .reflect = 0},
     };
     umber_frame lo_fr = {.commands = lo_cmds, .count = 2, .lenses = &lo_lens, .lens_count = 1};
@@ -5674,36 +5763,115 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
     ss_pls[1].backdrop = UMBER_BACKDROP_SCREEN;
     ss_pls[1].reflect_sources = 0u;
     umber_lens ss_lens = {
-        .deviation = 5.0f, .reach = 6.0f, .band = 10.0f, .scatter = 1.0f, .opacity = 1.0f,
-        .tint = {0.9f, 0.95f, 1.0f, 0.2f}, .backdrop = UMBER_BACKDROP_SCREEN, .rim_curve = 0.4f,
+        .deviation = 5.0f,
+        .reach = 6.0f,
+        .band = 10.0f,
+        .scatter = 1.0f,
+        .opacity = 1.0f,
+        .tint = {0.9f, 0.95f, 1.0f, 0.2f},
+        .backdrop = UMBER_BACKDROP_SCREEN,
+        .rim_curve = 0.4f,
         .reflect_sources = 1u << 1,
     };
     umber_command ss_cmds[9] = {
-        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = (float)W, .h = (float)H,
-         .colour = RGBA(14, 18, 28, 255), .plane = 0, .reflect = 0},
-        {.kind = UMBER_MATERIAL, .element = 10, .x = 12, .y = 16, .w = 68, .h = 72, .radii = {10, 10, 10, 10},
-         .ref = 0, .plane = 1},
-        {.kind = UMBER_FILL, .element = 11, .x = 64, .y = 24, .w = 24, .h = 56,
-         .colour = RGBA(0, 235, 235, 255), .plane = 1, .reflect = 0},
-        {.kind = UMBER_MATERIAL, .element = 12, .x = 58, .y = 20, .w = 62, .h = 68, .radii = {10, 10, 10, 10},
-         .ref = 1, .plane = 2},
-        {.kind = UMBER_LENS, .element = 13, .x = 126, .y = 20, .w = 56, .h = 68, .radii = {10, 10, 10, 10},
-         .ref = 0, .plane = 1},
-        {.kind = UMBER_FILL, .element = 20, .x = 24, .y = 30, .w = 32, .h = 32,
-         .colour = RGBA(240, 30, 40, 255), .plane = 0, .reflect = 0},
-        {.kind = UMBER_FILL, .element = 21, .x = 30, .y = 58, .w = 28, .h = 24,
-         .colour = RGBA(30, 240, 60, 255), .plane = 0, .reflect = UMBER_UNREFLECTED},
-        {.kind = UMBER_FILL, .element = 22, .x = 134, .y = 32, .w = 36, .h = 36,
-         .colour = RGBA(30, 90, 245, 255), .plane = 0, .reflect = 1},
-        {.kind = UMBER_FILL, .element = 99, .x = 4, .y = 102, .w = 24, .h = 18,
-         .colour = RGBA(230, 190, 40, 255), .plane = 0, .reflect = UMBER_UNREFLECTED},
+        {.kind = UMBER_FILL,
+         .element = 1,
+         .x = 0,
+         .y = 0,
+         .w = (float)W,
+         .h = (float)H,
+         .colour = RGBA(14, 18, 28, 255),
+         .plane = 0,
+         .reflect = 0},
+        {.kind = UMBER_MATERIAL,
+         .element = 10,
+         .x = 12,
+         .y = 16,
+         .w = 68,
+         .h = 72,
+         .radii = {10, 10, 10, 10},
+         .ref = 0,
+         .plane = 1},
+        {.kind = UMBER_FILL,
+         .element = 11,
+         .x = 64,
+         .y = 24,
+         .w = 24,
+         .h = 56,
+         .colour = RGBA(0, 235, 235, 255),
+         .plane = 1,
+         .reflect = 0},
+        {.kind = UMBER_MATERIAL,
+         .element = 12,
+         .x = 58,
+         .y = 20,
+         .w = 62,
+         .h = 68,
+         .radii = {10, 10, 10, 10},
+         .ref = 1,
+         .plane = 2},
+        {.kind = UMBER_LENS,
+         .element = 13,
+         .x = 126,
+         .y = 20,
+         .w = 56,
+         .h = 68,
+         .radii = {10, 10, 10, 10},
+         .ref = 0,
+         .plane = 1},
+        {.kind = UMBER_FILL,
+         .element = 20,
+         .x = 24,
+         .y = 30,
+         .w = 32,
+         .h = 32,
+         .colour = RGBA(240, 30, 40, 255),
+         .plane = 0,
+         .reflect = 0},
+        {.kind = UMBER_FILL,
+         .element = 21,
+         .x = 30,
+         .y = 58,
+         .w = 28,
+         .h = 24,
+         .colour = RGBA(30, 240, 60, 255),
+         .plane = 0,
+         .reflect = UMBER_UNREFLECTED},
+        {.kind = UMBER_FILL,
+         .element = 22,
+         .x = 134,
+         .y = 32,
+         .w = 36,
+         .h = 36,
+         .colour = RGBA(30, 90, 245, 255),
+         .plane = 0,
+         .reflect = 1},
+        {.kind = UMBER_FILL,
+         .element = 99,
+         .x = 4,
+         .y = 102,
+         .w = 24,
+         .h = 18,
+         .colour = RGBA(230, 190, 40, 255),
+         .plane = 0,
+         .reflect = UMBER_UNREFLECTED},
     };
     umber_frame ss_fr = {
-        .commands = ss_cmds, .count = 9, .lenses = &ss_lens, .lens_count = 1, .clear = RGBA(6, 8, 12, 255),
-        .materials = &glass, .material_count = 1, .placements = ss_pls, .placement_count = 2,
+        .commands = ss_cmds,
+        .count = 9,
+        .lenses = &ss_lens,
+        .lens_count = 1,
+        .clear = RGBA(6, 8, 12, 255),
+        .materials = &glass,
+        .material_count = 1,
+        .placements = ss_pls,
+        .placement_count = 2,
     };
     umber_capture_name ss_names[4] = {
-        {10, "mat-plane1"}, {12, "mat-plane2"}, {13, "lens-plane1"}, {99, "footer-pill"},
+        {10, "mat-plane1"},
+        {12, "mat-plane2"},
+        {13, "lens-plane1"},
+        {99, "footer-pill"},
     };
     size_t px_bytes = (size_t)W * (size_t)H * 4u;
     uint8_t *live_px = calloc(px_bytes, 1);
@@ -5724,8 +5892,14 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
     char ss_path[512];
     snprintf(ss_path, sizeof ss_path, "%s/v4_screen_space.umbf", dir);
     umber_capture ss_cap = {
-        .width = W, .height = H, .faces = &face, .face_count = 1, .names = ss_names, .name_count = 4,
-        .frames = &ss_fr, .frame_count = 1,
+        .width = W,
+        .height = H,
+        .faces = &face,
+        .face_count = 1,
+        .names = ss_names,
+        .name_count = 4,
+        .frames = &ss_fr,
+        .frame_count = 1,
     };
     assert(umber_capture_write(ss_path, &ss_cap, why, sizeof why) == 1);
     assert(umber_capture_read(ss_path, &loaded, why, sizeof why) == 1);
@@ -5743,8 +5917,11 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
     umber_faults(g, 0u);
     umber_autopsy_report rep = {0};
     umber_autopsy_options aopts = {
-        .rounds = 2, .warmup_disabled = true, .glass = UMBER_GLASS_FULL,
-        .optimizer_disable = UMBER_OPT_NO_BATCH, .verify_optimizer_pixels = true,
+        .rounds = 2,
+        .warmup_disabled = true,
+        .glass = UMBER_GLASS_FULL,
+        .optimizer_disable = UMBER_OPT_NO_BATCH,
+        .verify_optimizer_pixels = true,
     };
     assert(umber_autopsy_run(g, t, &loaded, &aopts, &rep, why, sizeof why) == 1);
     assert(rep.full.lenses == 3 && rep.full.lens_fallbacks == 0 && rep.full.pass_breaks == 0);
@@ -5754,7 +5931,11 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
     uint32_t drop99 = 99;
     umber_autopsy_report rep_f = {0};
     umber_autopsy_options fopts = {
-        .rounds = 2, .warmup_disabled = true, .no_elements = true, .no_primitives = true, .glass = UMBER_GLASS_FULL,
+        .rounds = 2,
+        .warmup_disabled = true,
+        .no_elements = true,
+        .no_primitives = true,
+        .glass = UMBER_GLASS_FULL,
         .filter = {.without_elements = &drop99, .without_element_count = 1},
     };
     assert(umber_autopsy_run(g, t, &loaded, &fopts, &rep_f, why, sizeof why) == 1);
@@ -5780,10 +5961,10 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
     umber_material_placement p4 = umber_default_placement(0);
     p4.backdrop = UMBER_BACKDROP_SCREEN;
     p4.reflect_sources = 3u;
-    umber_command c4 = {.kind = UMBER_MATERIAL, .element = 1, .x = 4, .y = 4, .w = 40, .h = 40, .ref = 0,
-                        .plane = 1, .reflect = 2};
-    umber_frame fr4 = {.commands = &c4, .count = 1, .materials = &m0, .material_count = 1,
-                       .placements = &p4, .placement_count = 1};
+    umber_command c4 = {
+        .kind = UMBER_MATERIAL, .element = 1, .x = 4, .y = 4, .w = 40, .h = 40, .ref = 0, .plane = 1, .reflect = 2};
+    umber_frame fr4 = {
+        .commands = &c4, .count = 1, .materials = &m0, .material_count = 1, .placements = &p4, .placement_count = 1};
     umber_capture cap4 = {.width = 64, .height = 64, .frames = &fr4, .frame_count = 1};
     assert(umber_capture_write(bad_path, &cap4, why, sizeof why) == 1);
     fp = fopen(bad_path, "rb");
@@ -5816,8 +5997,8 @@ static void test_v4_capture_screen_space_and_parity(const char *font_path, const
     /* Minimal v3 capture: reject placement_record_bytes=88 and forged UMBER_BACKDROP_SCREEN. */
     umber_material_placement p3 = umber_default_placement(0);
     umber_command c3 = {.kind = UMBER_MATERIAL, .element = 1, .x = 4, .y = 4, .w = 40, .h = 40, .ref = 0};
-    umber_frame fr3 = {.commands = &c3, .count = 1, .materials = &m0, .material_count = 1,
-                       .placements = &p3, .placement_count = 1};
+    umber_frame fr3 = {
+        .commands = &c3, .count = 1, .materials = &m0, .material_count = 1, .placements = &p3, .placement_count = 1};
     umber_capture cap3 = {.width = 64, .height = 64, .frames = &fr3, .frame_count = 1};
     assert(umber_capture_write(bad_path, &cap3, why, sizeof why) == 1);
     fp = fopen(bad_path, "rb");
@@ -5888,16 +6069,48 @@ static void test_face_blob_deduplication(const char *font_path, const char *dir)
     const char *s1 = "Group0 Fam1";
     const char *s2 = "Group1 Fam2";
     umber_command txt_cmds[3] = {
-        {.kind = UMBER_TEXT, .element = 1, .x = 8, .y = 8, .w = 180, .h = 24, .colour = UINT32_MAX,
-         .p = {14.0f, 400.0f, 0.0f}, .ref = 0, .length = (uint32_t)strlen(s0), .text = s0},
-        {.kind = UMBER_TEXT, .element = 2, .x = 8, .y = 36, .w = 180, .h = 24, .colour = UINT32_MAX,
-         .p = {14.0f, 500.0f, 0.0f}, .ref = 1, .length = (uint32_t)strlen(s1), .text = s1},
-        {.kind = UMBER_TEXT, .element = 3, .x = 8, .y = 64, .w = 180, .h = 24, .colour = UINT32_MAX,
-         .p = {14.0f, 700.0f, 0.0f}, .ref = 2, .length = (uint32_t)strlen(s2), .text = s2},
+        {.kind = UMBER_TEXT,
+         .element = 1,
+         .x = 8,
+         .y = 8,
+         .w = 180,
+         .h = 24,
+         .colour = UINT32_MAX,
+         .p = {14.0f, 400.0f, 0.0f},
+         .ref = 0,
+         .length = (uint32_t)strlen(s0),
+         .text = s0},
+        {.kind = UMBER_TEXT,
+         .element = 2,
+         .x = 8,
+         .y = 36,
+         .w = 180,
+         .h = 24,
+         .colour = UINT32_MAX,
+         .p = {14.0f, 500.0f, 0.0f},
+         .ref = 1,
+         .length = (uint32_t)strlen(s1),
+         .text = s1},
+        {.kind = UMBER_TEXT,
+         .element = 3,
+         .x = 8,
+         .y = 64,
+         .w = 180,
+         .h = 24,
+         .colour = UINT32_MAX,
+         .p = {14.0f, 700.0f, 0.0f},
+         .ref = 2,
+         .length = (uint32_t)strlen(s2),
+         .text = s2},
     };
     umber_frame txt_fr = {.commands = txt_cmds, .count = 3, .clear = RGBA(10, 14, 20, 255)};
     umber_capture six_cap = {
-        .width = 220, .height = 100, .faces = six_faces, .face_count = 6, .frames = &txt_fr, .frame_count = 1,
+        .width = 220,
+        .height = 100,
+        .faces = six_faces,
+        .face_count = 6,
+        .frames = &txt_fr,
+        .frame_count = 1,
     };
     assert(umber_capture_write(path, &six_cap, why, sizeof why) == 1);
 
@@ -5968,7 +6181,12 @@ static void test_face_blob_deduplication(const char *font_path, const char *dir)
         {.path = font_path, .index = 5, .weight = 700, .family = 5, .group = 1},
     };
     umber_capture mixed_cap = {
-        .width = 64, .height = 64, .faces = mixed_faces, .face_count = 7, .frames = &empty_fr, .frame_count = 1,
+        .width = 64,
+        .height = 64,
+        .faces = mixed_faces,
+        .face_count = 7,
+        .frames = &empty_fr,
+        .frame_count = 1,
     };
     assert(umber_capture_write(path, &mixed_cap, why, sizeof why) == 1);
     fp = fopen(path, "rb");
@@ -6001,7 +6219,12 @@ static void test_face_blob_deduplication(const char *font_path, const char *dir)
         {.data = alt_blob2, .size = sizeof alt_blob2, .index = 1, .weight = 700, .family = 1, .group = 1},
     };
     umber_capture uniq_cap = {
-        .width = 64, .height = 64, .faces = uniq_faces, .face_count = 2, .frames = &empty_fr, .frame_count = 1,
+        .width = 64,
+        .height = 64,
+        .faces = uniq_faces,
+        .face_count = 2,
+        .frames = &empty_fr,
+        .frame_count = 1,
     };
     assert(umber_capture_write(path, &uniq_cap, why, sizeof why) == 1);
     fp = fopen(path, "rb");
@@ -6036,12 +6259,21 @@ static void test_face_blob_deduplication(const char *font_path, const char *dir)
     umber_face many_faces[100];
     for (uint32_t i = 0; i < 100; i++) {
         many_faces[i] = (umber_face){
-            .data = big_blob, .size = big_sz, .index = (long)(i % 4u), .weight = 400, .family = (int)i,
+            .data = big_blob,
+            .size = big_sz,
+            .index = (long)(i % 4u),
+            .weight = 400,
+            .family = (int)i,
             .group = (int)(i / 10u),
         };
     }
     umber_capture many_cap = {
-        .width = 64, .height = 64, .faces = many_faces, .face_count = 100, .frames = &empty_fr, .frame_count = 1,
+        .width = 64,
+        .height = 64,
+        .faces = many_faces,
+        .face_count = 100,
+        .frames = &empty_fr,
+        .frame_count = 1,
     };
     assert(umber_capture_write(path, &many_cap, why, sizeof why) == 1);
     fp = fopen(path, "rb");
@@ -6065,7 +6297,12 @@ static void test_face_blob_deduplication(const char *font_path, const char *dir)
         {.data = SMALL_BLOB, .size = sizeof SMALL_BLOB, .index = 2, .weight = 700, .family = 2, .group = 1},
     };
     umber_capture neg_cap = {
-        .width = 64, .height = 64, .faces = neg_faces, .face_count = 3, .frames = &empty_fr, .frame_count = 1,
+        .width = 64,
+        .height = 64,
+        .faces = neg_faces,
+        .face_count = 3,
+        .frames = &empty_fr,
+        .frame_count = 1,
     };
     assert(umber_capture_write(bad_path, &neg_cap, why, sizeof why) == 1);
     fp = fopen(bad_path, "rb");
@@ -6372,7 +6609,7 @@ static bool clk_vk_trigger_loss(void) {
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL clk_vk_queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits,
-                                                         VkFence fence) {
+                                                          VkFence fence) {
     if (clk_vk_trigger_loss()) {
         return VK_ERROR_DEVICE_LOST;
     }
@@ -6381,7 +6618,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL clk_vk_queue_submit(VkQueue queue, uint32_
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL clk_vk_queue_submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *submits,
-                                                          VkFence fence) {
+                                                           VkFence fence) {
     if (clk_vk_trigger_loss()) {
         return VK_ERROR_DEVICE_LOST;
     }
@@ -6640,11 +6877,21 @@ static void test_clock_device_proof_positive(const umber_capture *cap) {
     assert(umber_device_info(oa.core, &ida) == 1 && ida.generation == 1 && ida.kind == UMBER_DEVICE_DISCRETE_GPU);
     assert(umber_device_info(ob.core, &idb) == 1 && idb.generation == 1 && idb.kind == UMBER_DEVICE_INTEGRATED_GPU);
     umber_autopsy_slot slots[2] = {
-        {.core = oa.core, .target = oa.target,
-         .options = {.rounds = 3, .warmup = 1, .seed = 7, .no_primitives = true, .no_elements = true,
+        {.core = oa.core,
+         .target = oa.target,
+         .options = {.rounds = 3,
+                     .warmup = 1,
+                     .seed = 7,
+                     .no_primitives = true,
+                     .no_elements = true,
                      .profile_name = "devA-vk13"}},
-        {.core = ob.core, .target = ob.target,
-         .options = {.rounds = 3, .warmup = 1, .seed = 7, .no_primitives = true, .no_elements = true,
+        {.core = ob.core,
+         .target = ob.target,
+         .options = {.rounds = 3,
+                     .warmup = 1,
+                     .seed = 7,
+                     .no_primitives = true,
+                     .no_elements = true,
                      .profile_name = "devB-vk11"}},
     };
     umber_autopsy_report reps[2] = {0};
@@ -6680,12 +6927,22 @@ static void test_clock_device_proof_positive(const umber_capture *cap) {
 #if TEST_HAVE_VK_DRM && TEST_HAVE_VK_PCI
     /* DRM render-only (no primary) and PCI BDF-only (no DRM extension) under inverted card indices. */
     vk_clock_inject_cfg render_only_a = {
-        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-        .adv_drm = true, .has_primary = false, .has_render = true, .render_major = 226, .render_minor = 129,
+        .active = true,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true,
+        .has_primary = false,
+        .has_render = true,
+        .render_major = 226,
+        .render_minor = 129,
     };
     vk_clock_inject_cfg pci_only_a = {
-        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 2, .pci_function = 0,
+        .active = true,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_pci = true,
+        .pci_domain = 0,
+        .pci_bus = 0,
+        .pci_device = 2,
+        .pci_function = 0,
     };
     oa = open_clk_vk_owner(&render_only_a, false, false, 0);
     ob = open_clk_vk_owner(&pci_only_a, false, false, UMBER_VULKAN_COMPAT_VK11);
@@ -6702,8 +6959,13 @@ static void test_clock_device_proof_positive(const umber_capture *cap) {
     close_clk_vk_owner(&ob);
 #elif TEST_HAVE_VK_DRM
     vk_clock_inject_cfg render_only_a = {
-        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-        .adv_drm = true, .has_primary = false, .has_render = true, .render_major = 226, .render_minor = 129,
+        .active = true,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true,
+        .has_primary = false,
+        .has_render = true,
+        .render_major = 226,
+        .render_minor = 129,
     };
     oa = open_clk_vk_owner(&render_only_a, false, false, 0);
     umber_autopsy_options ropts = {.rounds = 3, .warmup = 1, .seed = 7, .no_primitives = true, .no_elements = true};
@@ -6824,12 +7086,21 @@ static void test_clock_device_proof_refusals_and_overrides(const umber_capture *
     add_drm_nodes("0000:00:02.0", 0, 128, "733\n");
     add_drm_nodes("0000:00:03.0", 1, 129, "1291\n");
     vk_clock_inject_cfg cpu_with_ids = {
-        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_CPU,
-        .adv_drm = TEST_HAVE_VK_DRM != 0, .has_primary = true, .primary_major = 226, .primary_minor = 0,
-        .adv_pci = TEST_HAVE_VK_PCI != 0, .pci_domain = 0, .pci_bus = 0, .pci_device = 2, .pci_function = 0,
+        .active = true,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_CPU,
+        .adv_drm = TEST_HAVE_VK_DRM != 0,
+        .has_primary = true,
+        .primary_major = 226,
+        .primary_minor = 0,
+        .adv_pci = TEST_HAVE_VK_PCI != 0,
+        .pci_domain = 0,
+        .pci_bus = 0,
+        .pci_device = 2,
+        .pci_function = 0,
     };
     vk_clock_inject_cfg unid_gpu = {
-        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .active = true,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
     };
     clk_vk_owner o = open_clk_vk_owner(&cpu_with_ids, true, false, 0);
     umber_autopsy_report r = {0};
@@ -6847,9 +7118,17 @@ static void test_clock_device_proof_refusals_and_overrides(const umber_capture *
 #if TEST_HAVE_VK_DRM && TEST_HAVE_VK_PCI
     /* 2. Conflicting DRM vs PCI identity -> unavailable. */
     vk_clock_inject_cfg conflict = {
-        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-        .adv_drm = true, .has_primary = true, .primary_major = 226, .primary_minor = 0,
-        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 3, .pci_function = 0,
+        .active = true,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_drm = true,
+        .has_primary = true,
+        .primary_major = 226,
+        .primary_minor = 0,
+        .adv_pci = true,
+        .pci_domain = 0,
+        .pci_bus = 0,
+        .pci_device = 3,
+        .pci_function = 0,
     };
     o = open_clk_vk_owner(&conflict, false, false, 0);
     assert(umber_autopsy_run(o.core, o.target, cap, &opts, &r, why, sizeof why) == 1);
@@ -6892,8 +7171,13 @@ static void test_clock_device_proof_refusals_and_overrides(const umber_capture *
     add_drm_nodes("0000:00:02.0", 0, 128, "733\n");
     add_drm_nodes("0000:00:02.0", 1, 129, "1291\n");
     vk_clock_inject_cfg pci_ambig = {
-        .active = true, .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-        .adv_pci = true, .pci_domain = 0, .pci_bus = 0, .pci_device = 2, .pci_function = 0,
+        .active = true,
+        .device_type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        .adv_pci = true,
+        .pci_domain = 0,
+        .pci_bus = 0,
+        .pci_device = 2,
+        .pci_function = 0,
     };
     clk_vk_owner o_amb = open_clk_vk_owner(&pci_ambig, false, false, 0);
     assert(umber_autopsy_run(o_amb.core, o_amb.target, cap, &opts, &r, why, sizeof why) == 1);
@@ -6978,10 +7262,8 @@ static void test_clock_device_proof_refusals_and_overrides(const umber_capture *
     umber_autopsy_free(&r);
 
     static const char *const BAD_EXPLICIT[] = {
-        "551 MHz trailing\n",
-        "0: 300Mhz \n1: 733Mhz * garbage\n",
-        "0: 300Mhz *\n1: 733Mhz *\n",
-        "0: 300Mhz \n1: 733Mhz \n",
+        "551 MHz trailing\n",         "0: 300Mhz \n1: 733Mhz * garbage\n",
+        "0: 300Mhz *\n1: 733Mhz *\n", "0: 300Mhz \n1: 733Mhz \n",
         "0: bad\n1: 733Mhz *\n",
     };
     for (size_t i = 0; i < sizeof BAD_EXPLICIT / sizeof *BAD_EXPLICIT; i++) {
@@ -7030,6 +7312,12 @@ static void hook_repoint_devfreq_device(void *ctx) {
     mk_link("/sys/devices/pci0000:00/0000:00:03.0", dev_link);
 }
 
+static void hook_replace_clock(void *ctx) {
+    const char *path = ctx;
+    assert(unlink(path) == 0);
+    write_small_text(path, "1291\n");
+}
+
 static void hook_write_malformed_clock(void *ctx) {
     const char *path = (const char *)ctx;
     write_small_text(path, "733 garbage\n");
@@ -7061,9 +7349,12 @@ static void test_clock_device_proof_ownership_and_parsing(const umber_capture *c
     ma->gpu_timed = true;
     ma->has_identity = true;
     ma->identity = (umber_device_identity){
-        .generation = 1, .kind = UMBER_DEVICE_DISCRETE_GPU,
+        .generation = 1,
+        .kind = UMBER_DEVICE_DISCRETE_GPU,
         .flags = UMBER_DEVICE_ID_DRM_PRIMARY | UMBER_DEVICE_ID_PCI_BDF,
-        .drm_primary_major = 226, .drm_primary_minor = 0, .pci_device = 2,
+        .drm_primary_major = 226,
+        .drm_primary_minor = 0,
+        .pci_device = 2,
     };
     umber *core_a = umber_open(&ma->base, NULL, 0, why, sizeof why);
     umber_target *target_a = umber_offscreen_target(&ma->base, 64, 64, why, sizeof why);
@@ -7293,14 +7584,20 @@ static void test_clock_device_proof_ownership_and_parsing(const umber_capture *c
     m0->has_identity = true;
     m1->has_identity = true;
     m0->identity = (umber_device_identity){
-        .generation = 1, .kind = UMBER_DEVICE_DISCRETE_GPU,
+        .generation = 1,
+        .kind = UMBER_DEVICE_DISCRETE_GPU,
         .flags = UMBER_DEVICE_ID_DRM_PRIMARY | UMBER_DEVICE_ID_PCI_BDF,
-        .drm_primary_major = 226, .drm_primary_minor = 0, .pci_device = 2,
+        .drm_primary_major = 226,
+        .drm_primary_minor = 0,
+        .pci_device = 2,
     };
     m1->identity = (umber_device_identity){
-        .generation = 1, .kind = UMBER_DEVICE_DISCRETE_GPU,
+        .generation = 1,
+        .kind = UMBER_DEVICE_DISCRETE_GPU,
         .flags = UMBER_DEVICE_ID_DRM_PRIMARY | UMBER_DEVICE_ID_PCI_BDF,
-        .drm_primary_major = 226, .drm_primary_minor = 1, .pci_device = 3,
+        .drm_primary_major = 226,
+        .drm_primary_minor = 1,
+        .pci_device = 3,
     };
     umber *g0 = umber_open(&m0->base, NULL, 0, why, sizeof why);
     umber_target *t0 = umber_offscreen_target(&m0->base, 64, 64, why, sizeof why);
@@ -7372,6 +7669,19 @@ static void test_clock_device_proof_ownership_and_parsing(const umber_capture *c
     write_small_text(a_gt, "733\n");
     m0->watch_frame_calls = 0;
     m0->midrun_hook = hook_write_malformed_clock;
+    m0->midrun_ctx = (void *)a_gt;
+    m0->midrun_at_frame = 3;
+    assert(umber_autopsy_run(g0, t0, cap, &mopts, &r, why, sizeof why) == 1);
+    assert(m0->midrun_hook == NULL);
+    assert_clock_unavailable(&r, true);
+    assert(r.full.gpu.p50_ns > 0.0);
+    umber_autopsy_free(&r);
+
+    /* Replacing a readable file at its original path must not mix samples. */
+    setup_two_endpoints();
+    write_small_text(a_gt, "733\n");
+    m0->watch_frame_calls = 0;
+    m0->midrun_hook = hook_replace_clock;
     m0->midrun_ctx = (void *)a_gt;
     m0->midrun_at_frame = 3;
     assert(umber_autopsy_run(g0, t0, cap, &mopts, &r, why, sizeof why) == 1);
@@ -7598,7 +7908,8 @@ static void test_clock_device_proof_midrun_and_recovery(const umber_capture *cap
 }
 
 static void run_clock_device_proof_child(const char *dir) {
-    umber_command cmd = {.kind = UMBER_FILL, .element = 1, .x = 4, .y = 6, .w = 32, .h = 24, .colour = RGBA(56, 129, 224, 255)};
+    umber_command cmd = {
+        .kind = UMBER_FILL, .element = 1, .x = 4, .y = 6, .w = 32, .h = 24, .colour = RGBA(56, 129, 224, 255)};
     umber_frame fr = {.clear = RGBA(17, 34, 51, 255), .commands = &cmd, .count = 1};
     umber_capture cap = {.width = 64, .height = 64, .frames = &fr, .frame_count = 1};
     test_clock_device_proof_positive(&cap);

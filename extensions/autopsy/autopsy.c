@@ -3119,6 +3119,10 @@ typedef struct slot_clock {
     clock_source_kind src_kind;
     clock_format fmt;
     bool invalidated;
+#if defined(__linux__)
+    int endpoint_fd;
+    bool pinned;
+#endif
     char *path;
     char *gpu_dev;
     char *owner_dir;
@@ -3128,6 +3132,11 @@ typedef struct slot_clock {
 } slot_clock;
 
 static void slot_clock_free(slot_clock *clk) {
+#if defined(__linux__)
+    if (clk->pinned) {
+        close(clk->endpoint_fd);
+    }
+#endif
     free(clk->path);
     free(clk->gpu_dev);
     free(clk->owner_dir);
@@ -3878,12 +3887,16 @@ typedef struct bound_clock_choice {
     clock_format fmt;
     double mhz;
     char *canon_path;
+    int endpoint_fd;
     char *owner_dir;
     char *kgsl_dir;
     char *leaf;
 } bound_clock_choice;
 
 static void bound_clock_choice_free(bound_clock_choice *c) {
+    if (c->canon_path != NULL) {
+        close(c->endpoint_fd);
+    }
     free(c->canon_path);
     free(c->owner_dir);
     free(c->kgsl_dir);
@@ -3912,13 +3925,17 @@ static clock_cand_status record_owned_clock_candidate(const char *owner_dir, con
         return CLOCK_CAND_INVALID;
     }
     double mhz = read_strict_clock_fd(fd, fmt);
-    close(fd);
     if (mhz <= 0.0) {
+        close(fd);
         free(canon);
         return CLOCK_CAND_INVALID;
     }
     if (chosen->canon_path != NULL) {
-        if (strcmp(chosen->canon_path, canon) == 0) {
+        struct stat original, current;
+        bool same = fstat(chosen->endpoint_fd, &original) == 0 && fstat(fd, &current) == 0 &&
+                    original.st_dev == current.st_dev && original.st_ino == current.st_ino;
+        close(fd);
+        if (same && strcmp(chosen->canon_path, canon) == 0) {
             free(canon);
             return CLOCK_CAND_OK;
         }
@@ -3926,6 +3943,9 @@ static clock_cand_status record_owned_clock_candidate(const char *owner_dir, con
         free(canon);
         return CLOCK_CAND_INVALID;
     }
+    /* Retain the open object so unlink and reuse of its name cannot
+       substitute a new clock between samples, even after inode reuse. */
+    chosen->endpoint_fd = fd;
     chosen->canon_path = canon;
     chosen->owner_dir = dup_string(owner_dir);
     chosen->leaf = dup_string(leaf);
@@ -4041,6 +4061,8 @@ static double resolve_bound_sysfs_clock(const umber_device_identity *id, slot_cl
     out_clk->mode = CLOCK_MODE_AUTO;
     out_clk->src_kind = chosen.src_kind;
     out_clk->fmt = chosen.fmt;
+    out_clk->endpoint_fd = chosen.endpoint_fd;
+    out_clk->pinned = true;
     out_clk->path = chosen.canon_path;
     out_clk->gpu_dev = gpu_dev;
     out_clk->owner_dir = chosen.owner_dir;
@@ -4099,7 +4121,10 @@ static double read_auto_clock_mhz(const slot_clock *clk) {
         free(cur_canon);
         return 0.0;
     }
-    bool same = cur_canon != NULL && strcmp(cur_canon, clk->path) == 0;
+    struct stat original, current;
+    bool same = cur_canon != NULL && strcmp(cur_canon, clk->path) == 0 && clk->pinned &&
+                fstat(clk->endpoint_fd, &original) == 0 && fstat(fd, &current) == 0 &&
+                original.st_dev == current.st_dev && original.st_ino == current.st_ino;
     free(cur_canon);
     if (!same) {
         close(fd);
