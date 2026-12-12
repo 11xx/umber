@@ -12,8 +12,8 @@ tools/calibration/run.sh "$HOME/.cache/umber-frames" gpu
 
 The `cpu` selector requires a Vulkan CPU device. Both profiles must support timestamps.
 The output includes frame observations, provenance, a summary, and separate Autopsy
-run and comparison outputs. Check the actual device in `device.txt`. The two tools may
-choose different devices unless a single ICD is selected. A clock marked unavailable
+run and comparison outputs. The reporter checks device and driver names across all three profiles. Select a
+single ICD and check the physical device when adapters have identical names. A clock marked unavailable
 cannot support a frequency-normalized claim.
 
 ## Interpreting an observation

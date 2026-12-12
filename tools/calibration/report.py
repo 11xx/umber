@@ -65,12 +65,16 @@ def frames(rows):
     previous_end = 0
     first = None
     glyphs = None
-    for row in rows:
+    for pos, row in enumerate(rows):
         name, arm, phase = (row[k] for k in ("case", "arm", "phase"))
         values = {k: int(v) for k, v in row.items() if k not in ("case", "arm", "phase")}
         require(min(values.values()) >= 0, "negative counter")
         r, order, index = (values[k] for k in ("round", "order", "index"))
         require(name in CASES and arm in ("A", "B") and r < 4, "unknown population")
+        block, sample = divmod(pos, 57)
+        sequence = list(CASES)[::-1] if r & 1 else list(CASES)
+        require((r, name, order, index) == (block // 8, sequence[(block // 2) % 4], block % 2, sample),
+                "wrong physical sample order")
         require(order == (int(arm == "B") ^ ((r + list(CASES).index(name)) & 1)), "wrong arm order")
         group = grouped[name, r, arm]
         require(index == len(group) and index < 57, "missing or duplicate sample")
@@ -123,9 +127,12 @@ def frames(rows):
             "host_delay_resolved": resolved, "instrumented_plans_bypassed": True}
 
 
-def cli_reports(run, compare):
+def cli_reports(device, run, compare):
     require(run["format"] == "umber-autopsy/2" and compare["format"] == "umber-autopsy-compare/2",
             "incorrect Autopsy format")
+    require(run["profile"] == "vk13/full", "wrong run profile")
+    identity = device.partition(" frames_in_flight=")[0]
+    require(identity.startswith("device=") and " driver=" in identity, "missing device metadata")
     runs = compare["runs"]
     require([r["profile"] for r in runs] == ["vk13/full", "vk11/full"] and len(compare["diffs"]) == 1,
             "wrong comparison")
@@ -133,6 +140,7 @@ def cli_reports(run, compare):
     require(diff["base_profile"] == runs[0]["profile"] and diff["candidate_profile"] == runs[1]["profile"],
             "comparison direction mismatch")
     for r in [run, *runs]:
+        require(r["backend"].partition(" frames_in_flight=")[0] == identity, "inconsistent device or driver")
         require((r["width"], r["height"], r["frame_count"], r["rounds"], r["warmup"], r["seed"]) ==
                 (960, 540, 1, 4, 2, 7), "Autopsy input mismatch")
         require(r["gpu_available"] and r["gpu_samples"] == 4, "insufficient GPU observations")
@@ -160,7 +168,7 @@ def main():
     path = args.directory
     report = read_tsv(path / "frames.tsv", frames)
     report["device"] = (path / "device.txt").read_text().strip()
-    report["autopsy"] = cli_reports(*(json.loads((path / filename).read_text())
+    report["autopsy"] = cli_reports(report["device"], *(json.loads((path / filename).read_text())
                                       for filename in ("autopsy.json", "compare.json")))
     if args.compute:
         report["compute"] = read_tsv(args.compute, compute_samples, args.skip_blocks)
