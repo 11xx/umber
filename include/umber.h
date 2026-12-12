@@ -478,6 +478,12 @@ void umber_set_text_continuous(umber *g, bool continuous);
 /* Returns whether continuous-scale text mode is active on G (false when G is NULL). */
 bool umber_text_continuous(const umber *g);
 
+#define UMBER_HAS_TEXT_QUARTER 1
+/* At hinted sizes, round horizontal glyph origins to quarter pixels for monochrome outlines
+ * and whole pixels for other strikes. The default floors origins. Remeasure after changing
+ * this setting, since ink bounds can change. Fractional and continuous sizes are unaffected. */
+void umber_set_text_quarter(umber *g, bool enabled);
+
 /* Opens one core on BACKEND (or NULL to measure only), copying FACES.
  * A backend accepts one live core at a time.
  * Returns NULL and writes WHY (non-NULL when why_size > 0) on failure. */

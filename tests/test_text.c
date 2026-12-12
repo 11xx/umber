@@ -478,7 +478,7 @@ static void test_mock_lenses_and_clipped_glyph_pixels(const char *regular) {
     umber_close(g);
 }
 
-static void test_atlas_pinned_region_retry(const char *regular) {
+static void test_atlas_pinned_region_retry(const char *regular, bool quarter) {
     mock_backend mb = {.base = {.ops = &MOCK_OPS}};
     char why[256] = "";
     umber_face face = {.path = regular};
@@ -486,6 +486,7 @@ static void test_atlas_pinned_region_retry(const char *regular) {
     umber_target *t = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
     umber_record *rec = calloc(1, sizeof *rec);
     assert(g != NULL && t != NULL && rec != NULL);
+    umber_set_text_quarter(g, quarter);
     /* These glyphs need the large region, which fits two at a time. */
     umber_command c = {
         .kind = UMBER_TEXT, .w = 2000, .h = 1200, .colour = 0xffffffffu, .text = "HM", .length = 2, .p = {800, 400}};
@@ -2974,6 +2975,111 @@ static void test_multiscript_fallback_and_thai(const char *regular, const char *
     umber_close(g);
 }
 
+static void test_quarter_layout(const char *regular) {
+    _Static_assert(UMBER_HAS_TEXT_QUARTER == 1, "quarter positioning feature flag");
+    umber_set_text_quarter(NULL, true);
+    mock_backend mb = {.base = {.ops = &MOCK_OPS}};
+    char why[256] = "";
+    umber_face face = {.path = regular, .weight = 400};
+    umber *g = umber_open(&mb.base, &face, 1, why, sizeof why);
+    umber_target *target = umber_offscreen_target(&mb.base, 256, 256, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(g && target && rec);
+
+    /* The second A in Liberation Mono at 11 px reaches into column 13 at the rounded phase. */
+    int32_t strip[] = {13, 0, 1, 24};
+    umber_command cmd = {.kind = UMBER_TEXT,
+                         .clip = 1,
+                         .w = 13,
+                         .h = 24,
+                         .colour = 0xffffffffu,
+                         .p = {11, 400},
+                         .length = 2,
+                         .text = "AA"};
+    umber_frame frame = {.commands = &cmd, .count = 1, .clips = strip, .clip_count = 1};
+    umber_text_caret_rect caret;
+    assert(umber_text_caret(g, "AA", 2, 11, 400, 0, 2, &caret));
+    umber_extent frac = umber_measure(g, "AA", 2, 11.5f, 400, 0, 0, NULL, 0);
+    for (int i = 0; i < 4; i++) {
+        bool quarter = i % 2 != 0;
+        if (i > 0) {
+            umber_set_text_quarter(g, quarter);
+        }
+        umber_extent e = umber_measure(g, "AA", 2, 11, 400, 0, 0, NULL, 0);
+        assert(e.width == (quarter ? 14 : 13));
+        assert(extents_bitwise_equal(frac, umber_measure(g, "AA", 2, 11.5f, 400, 0, 0, NULL, 0)));
+        umber_text_caret_rect end;
+        assert(umber_text_caret(g, "AA", 2, 11, 400, 0, 2, &end));
+        assert(end.x == caret.x && end.height == caret.height);
+        uint32_t at = 0;
+        e = umber_measure(g, "AAA AA", 6, 11, 400, 0, 39, &at, 1);
+        assert(e.lines == (quarter ? 2u : 1u) && (!quarter || at == 4));
+        char fit[16];
+        assert(umber_ellipsize(g, "AAA AA", 6, 11, 400, 0, 39, UMBER_ELLIPSIZE_END, fit, sizeof fit, &e));
+        assert(!strcmp(fit, quarter ? "AAA A…" : "AAA AA") && e.width == 39);
+        assert(umber_ellipsize(g, "AAA AA", 6, 11, 400, 0, 40, UMBER_ELLIPSIZE_END, fit, sizeof fit, &e));
+        assert(!strcmp(fit, "AAA AA") && e.width == (quarter ? 40 : 39));
+        for (int draw = 0; draw < 2; draw++) {
+            assert(umber_draw(g, target, &frame, rec));
+            assert(rec->texts_past_box == quarter && rec->glyphs_drawn == quarter);
+            if (quarter) {
+                assert(mb.first_quad[0] == 13 && mb.first_quad[2] == 14);
+                const uint8_t *atlas = umber_atlas_pixels(&mb.base, NULL, NULL, NULL);
+                int col = (int)(mb.first_uv[2] * UMBER_ATLAS_SIDE) - 1;
+                int row = (int)(mb.first_uv[1] * UMBER_ATLAS_SIDE);
+                bool ink = false;
+                for (; row < (int)(mb.first_uv[3] * UMBER_ATLAS_SIDE); row++) {
+                    ink |= atlas[row * UMBER_ATLAS_SIDE + col] != 0;
+                }
+                assert(ink);
+            }
+        }
+    }
+
+    assert(umber_faces(g, &face, 1));
+    assert(umber_measure(g, "AA", 2, 11, 400, 0, 0, NULL, 0).width == 14);
+    umber_set_text_continuous(g, true);
+    umber_extent continuous = umber_measure(g, "AA", 2, 11, 400, 0, 0, NULL, 0);
+    umber_set_text_quarter(g, false);
+    assert(extents_bitwise_equal(continuous, umber_measure(g, "AA", 2, 11, 400, 0, 0, NULL, 0)));
+    free(rec);
+    umber_target_close(target);
+    umber_close(g);
+}
+
+static void test_quarter_run_phases(const char *regular, const char *fallback) {
+    char why[256] = "";
+    umber_face faces[] = {{.path = regular, .weight = 400}, {.path = fallback, .family = 1, .weight = 400}};
+    umber_text *t = umber_text_open(faces, 2, why, sizeof why);
+    assert(t);
+    umber_text_set_quarter(t, true);
+    umber_placed *out = NULL;
+    int capacity = 0;
+    float right = 0;
+    const float box[] = {0, 0, 64, 24};
+    const float clip[] = {13, 0, 14, 24};
+    umber_text_begin(t, true);
+    assert(umber_text_place(t, "AAAA", 4, 11, 400, 0, box, NULL, false, &out, &capacity, &right) == 4);
+    for (int i = 1; i < 4; i++) {
+        for (int j = 0; j < i; j++) {
+            assert(memcmp(out[i].uv, out[j].uv, sizeof out[i].uv) != 0);
+        }
+    }
+    umber_placed first = out[0], second = out[1];
+    /* U+2023 selects the fallback family. Its advance changes the phase of a cached single A. */
+    for (int i = 0; i < 4; i++) {
+        const float *partial = i % 2 ? clip : NULL;
+        int n = umber_text_place(t, "A", 1, 11, 400, 0, box, NULL, false, &out, &capacity, &right);
+        assert(n == 1 && right == 7 && !memcmp(out[0].uv, first.uv, sizeof first.uv));
+        n = umber_text_place(t, "‣A", 4, 11, 400, 0, box, partial, false, &out, &capacity, &right);
+        assert(n >= 1 && right == 14 && out[n - 1].quad[2] == right);
+        assert(!memcmp(out[n - 1].uv, second.uv, sizeof second.uv));
+    }
+    umber_text_end(t);
+    free(out);
+    umber_text_close(t);
+}
+
 static void test_text_optics_api(const char *regular) {
     umber_text_optics def = umber_text_optics_default();
     assert(def.gamma >= 1.0f && def.gamma <= 3.0f && def.contrast >= 0.0f && def.contrast <= 1.0f);
@@ -3257,7 +3363,8 @@ int main(int argc, char **argv) {
     test_ellipsize_shaping_failures(argv[1]);
     test_text_numeric_domain(argv[1], argv[2]);
     test_mock_lenses_and_clipped_glyph_pixels(argv[1]);
-    test_atlas_pinned_region_retry(argv[1]);
+    test_atlas_pinned_region_retry(argv[1], false);
+    test_atlas_pinned_region_retry(argv[1], true);
     test_fractional_scale(argv[1]);
     test_continuous_scale_continuity(argv[1], argv[2]);
     test_sized_lru_and_long_text(argv[1]);
@@ -3270,6 +3377,8 @@ int main(int argc, char **argv) {
     test_text_geometry_queries(argv[1], argv[2], argv[3]);
     test_text_geometry_rtl_and_bidi(argv[1], argv[3]);
     test_multiscript_fallback_and_thai(argv[1], argv[2], argv[3]);
+    test_quarter_layout(argv[1]);
+    test_quarter_run_phases(argv[1], argv[3]);
     test_text_optics_api(argv[1]);
     test_glyph_ink_cache_parity(argv[1], argv[2], argv[3]);
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
