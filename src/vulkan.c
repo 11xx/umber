@@ -4207,6 +4207,7 @@ typedef struct recovery_plan {
     const umber_plan *orig;
     umber_record *rec;
     target *active;
+    bool active_empty;
     umber_plan rebuilt;
     bool rebuilt_valid;
     bool dirty_core;
@@ -4432,13 +4433,16 @@ static bool stage_active_window(vk *v, recovery_plan *rp) {
         return true;
     }
     target *t = rp->active;
-    if (t->surface == VK_NULL_HANDLE || !t->base.dynamic_extent || t->surface_lost || t->restore_surface_lost ||
-        t->restore_extent.width == 0 || t->restore_extent.height == 0) {
+    rp->active_empty = false;
+    if (t->surface == VK_NULL_HANDLE || !t->base.dynamic_extent || t->surface_lost || t->restore_surface_lost) {
         return true;
     }
     bool empty = false;
+    /* The staging query decides this draw. An empty preflight can already be
+       outdated, and an empty staging result defers acquisition to the next draw. */
     if (make_swapchain(v, t, NULL, &empty, NULL)) {
         if (empty) {
+            rp->active_empty = true;
             t->stale = true;
         }
         return true;
@@ -9820,6 +9824,10 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
         t->capture_presented = capture_presented;
         if (broken(v)) {
             if (!recover(v, &rp) || rp.replan_failed) {
+                break;
+            }
+            if (rp.active_empty) {
+                drawn = UMBER_FRAME_SKIPPED;
                 break;
             }
             if (rp.rebuilt_valid) {
