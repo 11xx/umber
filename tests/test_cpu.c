@@ -375,11 +375,140 @@ static void test_text_optics_and_geometry(const char *regular_path, const char *
     umber_cpu_close(c);
 }
 
+static void test_quarter_phases(umber_cpu *c) {
+    /* At 12 px Liberation Mono advances by 7.203125 px. Cancel the integer part of each space
+     * to compare the same O at quarter phases 0, 1, 2, 2, 3 and 0 (with a carry). */
+    enum { W = 56, H = 26 };
+    uint8_t images[6][W * H * 4];
+    umber_command cmd = {.kind = UMBER_TEXT, .w = W, .h = H, .colour = 0xffffffff, .p = {12, 400, 1}};
+    umber_frame f = {.commands = &cmd, .count = 1};
+    for (int i = 0; i < 6; i++) {
+        cmd.text = &"     O"[5 - i];
+        cmd.length = (uint32_t)i + 1;
+        cmd.x = 40 - 7 * i - (i == 5);
+        assert(umber_cpu_draw(c, &f, images[i], W, H));
+    }
+    assert(memcmp(images[0], images[5], sizeof images[0]) == 0);
+    assert(memcmp(images[2], images[3], sizeof images[0]) == 0);
+    const int distinct[] = {0, 1, 2, 4};
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < i; j++) {
+            assert(memcmp(images[distinct[i]], images[distinct[j]], sizeof images[0]) != 0);
+        }
+    }
+}
+
+static void test_quarter_alignment(umber_cpu *c) {
+    enum { W = 64, H = 32 };
+    uint8_t ink[W * H * 4], pen[W * H * 4], clipped[W * H * 4];
+    umber_command cmd = {.kind = UMBER_TEXT,
+                         .x = 7.625f,
+                         .w = 1,
+                         .h = H,
+                         .colour = 0xffffffff,
+                         .p = {12, 400},
+                         .text = "_OOOO",
+                         .length = 5};
+    int32_t clip[] = {8, 12, 17, 7};
+    umber_frame f = {.commands = &cmd, .count = 1, .clips = clip, .clip_count = 1};
+    assert(umber_cpu_draw(c, &f, ink, W, H));
+    cmd.p[2] = 1;
+    assert(umber_cpu_draw(c, &f, pen, W, H));
+    cmd.clip = 1;
+    assert(umber_cpu_draw(c, &f, clipped, W, H));
+    unsigned overhang = 0, visible = 0;
+    for (int y = 0; y < H; y++) {
+        overhang += px_at(pen, W, 7, y)[3];
+        assert(px_at(ink, W, 7, y)[3] == 0);
+        for (int x = 0; x < W; x++) {
+            uint8_t a = px_at(pen, W, x, y)[3];
+            if (x + 1 < W) {
+                assert(a == px_at(ink, W, x + 1, y)[3]);
+            }
+            bool inside = x >= 8 && x < 25 && y >= 12 && y < 19;
+            assert(px_at(clipped, W, x, y)[3] == (inside ? a : 0));
+            if (x >= 10 && inside) {
+                visible += a;
+            }
+        }
+    }
+    assert(overhang && visible);
+}
+
+static void test_quarter_text(const char *regular) {
+    _Static_assert(UMBER_CPU_HAS_TEXT_QUARTER == 1, "quarter text feature macro");
+    enum { W = 56, H = 24 };
+    uint8_t stock[W * H * 4], quarter[W * H * 4], again[W * H * 4];
+    umber_face face = {.path = regular, .weight = 400};
+    char why[128] = "";
+    umber_cpu *c = umber_cpu_open(&face, 1, why, sizeof why);
+    umber_cpu *other = umber_cpu_open(&face, 1, why, sizeof why);
+    assert(c && other);
+    umber_command cmd = {.kind = UMBER_TEXT,
+                         .x = 5,
+                         .y = 4,
+                         .w = 29,
+                         .h = 14,
+                         .colour = 0xffffffff,
+                         .p = {12, 400},
+                         .text = "OOOO",
+                         .length = 4};
+    int32_t clip[] = {5, 4, 29, 14};
+    umber_frame f = {.commands = &cmd, .count = 1, .clips = clip, .clip_count = 1};
+    assert(umber_cpu_draw(c, &f, stock, W, H));
+    umber_cpu_set_text_quarter(NULL, true);
+    umber_cpu_set_text_quarter(c, true);
+    assert(umber_cpu_draw(c, &f, quarter, W, H));
+    assert(memcmp(stock, quarter, sizeof stock) != 0);
+    assert(umber_cpu_draw(other, &f, again, W, H));
+    assert(memcmp(stock, again, sizeof stock) == 0);
+    umber_cpu_set_text_quarter(other, true);
+    assert(umber_cpu_draw(other, &f, again, W, H));
+    assert(memcmp(quarter, again, sizeof quarter) == 0);
+    umber_cpu_close(other);
+
+    /* The fourth O needs the 29th pixel. The exact clip keeps all ink. */
+    cmd.clip = 1;
+    assert(umber_cpu_draw(c, &f, again, W, H));
+    assert(memcmp(quarter, again, sizeof quarter) == 0);
+    clip[2]--;
+    assert(umber_cpu_draw(c, &f, again, W, H));
+    assert(memcmp(quarter, again, sizeof quarter) != 0);
+    cmd.clip = 0;
+
+    umber_text_caret_rect a, b;
+    assert(umber_cpu_text_caret(c, cmd.text, 4, 12, 400, 0, 1, &a));
+    assert(umber_cpu_text_caret(c, cmd.text, 4, 12, 400, 0, 4, &b));
+    assert(a.x == 7.203125f && b.x == 4 * a.x && a.height == 14);
+    umber_text_hit_result hit;
+    assert(umber_cpu_text_hit(c, cmd.text, 4, 12, 400, 0, a.x + 1, &hit));
+    assert(hit.byte_offset == 1 && hit.caret_x == a.x);
+    umber_text_sel_rect sel;
+    assert(umber_cpu_text_selection_rects(c, cmd.text, 4, 12, 400, 0, 1, 4, &sel, 1) == 1);
+    assert(sel.x == a.x && sel.width == b.x - a.x && sel.height == a.height);
+    assert(umber_cpu_text_caret(c, cmd.text, 4, 12, 700, 0, 4, &a));
+    assert(a.x == b.x + 4);
+    cmd.p[1] = 700;
+    assert(umber_cpu_draw(c, &f, again, W, H));
+    assert(memcmp(quarter, again, sizeof quarter) != 0);
+    cmd.p[1] = 400;
+    test_quarter_phases(c);
+    test_quarter_alignment(c);
+    umber_cpu_set_text_quarter(c, false);
+    assert(umber_cpu_draw(c, &f, again, W, H));
+    assert(memcmp(stock, again, sizeof stock) == 0);
+    umber_cpu_set_text_quarter(c, true);
+    assert(umber_cpu_draw(c, &f, again, W, H));
+    assert(memcmp(quarter, again, sizeof quarter) == 0);
+    umber_cpu_close(c);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 4);
     test_open_close_and_shapes();
     test_dynamic_image_slots();
     test_text_optics_and_geometry(argv[1], argv[2], argv[3]);
+    test_quarter_text(argv[1]);
     printf("test_cpu OK\n");
     return 0;
 }
