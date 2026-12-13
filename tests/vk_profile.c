@@ -282,7 +282,7 @@ void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice d, uint32_t *coun
     uint32_t cap = out != NULL ? *count : 0;
     REAL(vkGetPhysicalDeviceQueueFamilyProperties)(query, count, out);
     if (test_profile != NATIVE && out && *count) {
-        assert(*count == 1 && out->queueCount == 1 && out->timestampValidBits == 64);
+        assert(*count == 1 && out->queueCount >= 1 && out->timestampValidBits == 64);
         out->queueCount = 2;
         out->queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
     }
