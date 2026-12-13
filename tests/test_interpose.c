@@ -92,6 +92,134 @@ static const char *fail_pipe_entry;
 static int fail_pipe_blend; /* 0: any, 1: OVER, 2: PUNCH */
 static atomic_uint fail_pipe_hits;
 
+enum { LAYOUT_AUDIT_CAP = 256 };
+static pthread_mutex_t layout_audit_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool audit_pipeline_layouts;
+static struct {
+    VkDevice device;
+    VkShaderModule module;
+    uint32_t required_sets;
+} audited_modules[LAYOUT_AUDIT_CAP];
+static struct {
+    VkDevice device;
+    VkPipelineLayout layout;
+    uint32_t set_count;
+} audited_layouts[LAYOUT_AUDIT_CAP];
+static uint32_t audited_pipelines_checked;
+static uint32_t audited_layout_failures;
+
+static uint32_t spirv_required_descriptor_sets(const uint32_t *words, size_t code_size) {
+    if (words == NULL || code_size < 20 || (code_size & 3u) != 0) {
+        return 0;
+    }
+    size_t count = code_size / 4u;
+    if (words[0] != 0x07230203u) {
+        return 0;
+    }
+    bool has_set = false;
+    uint32_t max_set = 0;
+    for (size_t i = 5; i < count;) {
+        uint32_t header = words[i];
+        uint32_t wc = header >> 16;
+        uint32_t op = header & 0xffffu;
+        if (wc == 0 || i + wc > count) {
+            break;
+        }
+        /* SpvOpDecorate (71) <Target> SpvDecorationDescriptorSet (34) <Set> */
+        if (op == 71u && wc >= 4u && words[i + 2] == 34u) {
+            uint32_t set = words[i + 3];
+            if (!has_set || set > max_set) {
+                max_set = set;
+                has_set = true;
+            }
+        }
+        i += wc;
+    }
+    return has_set ? max_set + 1u : 0u;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
+                                                    const VkAllocationCallbacks *allocator, VkShaderModule *out) {
+    VkResult r = REAL(vkCreateShaderModule)(device, info, allocator, out);
+    if (r == VK_SUCCESS && out != NULL && *out != VK_NULL_HANDLE && info != NULL) {
+        uint32_t req = spirv_required_descriptor_sets(info->pCode, info->codeSize);
+        pthread_mutex_lock(&layout_audit_lock);
+        if (audit_pipeline_layouts) {
+            bool stored = false;
+            for (int i = 0; i < LAYOUT_AUDIT_CAP; i++) {
+                if (audited_modules[i].module == VK_NULL_HANDLE ||
+                    (audited_modules[i].device == device && audited_modules[i].module == *out)) {
+                    audited_modules[i].device = device;
+                    audited_modules[i].module = *out;
+                    audited_modules[i].required_sets = req;
+                    stored = true;
+                    break;
+                }
+            }
+            assert(stored);
+        }
+        pthread_mutex_unlock(&layout_audit_lock);
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyShaderModule(VkDevice device, VkShaderModule module,
+                                                 const VkAllocationCallbacks *allocator) {
+    if (module != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&layout_audit_lock);
+        for (int i = 0; i < LAYOUT_AUDIT_CAP; i++) {
+            if (audited_modules[i].device == device && audited_modules[i].module == module) {
+                audited_modules[i].device = VK_NULL_HANDLE;
+                audited_modules[i].module = VK_NULL_HANDLE;
+                audited_modules[i].required_sets = 0;
+            }
+        }
+        pthread_mutex_unlock(&layout_audit_lock);
+    }
+    REAL(vkDestroyShaderModule)(device, module, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo *info,
+                                                      const VkAllocationCallbacks *allocator,
+                                                      VkPipelineLayout *out) {
+    VkResult r = REAL(vkCreatePipelineLayout)(device, info, allocator, out);
+    if (r == VK_SUCCESS && out != NULL && *out != VK_NULL_HANDLE && info != NULL) {
+        pthread_mutex_lock(&layout_audit_lock);
+        if (audit_pipeline_layouts) {
+            bool stored = false;
+            for (int i = 0; i < LAYOUT_AUDIT_CAP; i++) {
+                if (audited_layouts[i].layout == VK_NULL_HANDLE ||
+                    (audited_layouts[i].device == device && audited_layouts[i].layout == *out)) {
+                    audited_layouts[i].device = device;
+                    audited_layouts[i].layout = *out;
+                    audited_layouts[i].set_count = info->setLayoutCount;
+                    stored = true;
+                    break;
+                }
+            }
+            assert(stored);
+        }
+        pthread_mutex_unlock(&layout_audit_lock);
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout layout,
+                                                   const VkAllocationCallbacks *allocator) {
+    if (layout != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&layout_audit_lock);
+        for (int i = 0; i < LAYOUT_AUDIT_CAP; i++) {
+            if (audited_layouts[i].device == device && audited_layouts[i].layout == layout) {
+                audited_layouts[i].device = VK_NULL_HANDLE;
+                audited_layouts[i].layout = VK_NULL_HANDLE;
+                audited_layouts[i].set_count = 0;
+            }
+        }
+        pthread_mutex_unlock(&layout_audit_lock);
+    }
+    REAL(vkDestroyPipelineLayout)(device, layout, allocator);
+}
+
 #ifdef UMBER_TEST_WRAP_MALLOC
 static atomic_size_t fail_calloc_elem_size;
 static atomic_uint fail_calloc_count;
@@ -844,6 +972,39 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipe
                                                          const VkGraphicsPipelineCreateInfo *infos,
                                                          const VkAllocationCallbacks *allocator, VkPipeline *out) {
     for (uint32_t i = 0; i < count; i++) {
+        pthread_mutex_lock(&layout_audit_lock);
+        if (audit_pipeline_layouts) {
+            bool found_layout = false;
+            uint32_t layout_sets = 0;
+            for (int k = 0; k < LAYOUT_AUDIT_CAP; k++) {
+                if (audited_layouts[k].device == device && audited_layouts[k].layout == infos[i].layout) {
+                    layout_sets = audited_layouts[k].set_count;
+                    found_layout = true;
+                    break;
+                }
+            }
+            assert(found_layout);
+            for (uint32_t j = 0; j < infos[i].stageCount; j++) {
+                bool found_mod = false;
+                uint32_t req_sets = 0;
+                for (int k = 0; k < LAYOUT_AUDIT_CAP; k++) {
+                    if (audited_modules[k].device == device && audited_modules[k].module == infos[i].pStages[j].module) {
+                        req_sets = audited_modules[k].required_sets;
+                        found_mod = true;
+                        break;
+                    }
+                }
+                assert(found_mod);
+                audited_pipelines_checked++;
+                if (layout_sets < req_sets) {
+                    fprintf(stderr,
+                            "pipeline layout descriptor-set mismatch for %s: layout has %u sets, module declares %u\n",
+                            infos[i].pStages[j].pName, layout_sets, req_sets);
+                    audited_layout_failures++;
+                }
+            }
+        }
+        pthread_mutex_unlock(&layout_audit_lock);
         for (uint32_t j = 0; j < infos[i].stageCount; j++) {
             const char *entry = infos[i].pStages[j].pName;
             if (fail_pipe_device != VK_NULL_HANDLE && device == fail_pipe_device && fail_pipe_entry != NULL &&
@@ -7745,6 +7906,124 @@ static void run_lens_mixed_slot_oom_pixel_parity_case(uint32_t compat_flags) {
     umber_backend_close(b);
 }
 
+static void run_pipeline_layout_audit_case(const char *font_path, uint32_t compat_flags) {
+    pthread_mutex_lock(&layout_audit_lock);
+    memset(audited_modules, 0, sizeof audited_modules);
+    memset(audited_layouts, 0, sizeof audited_layouts);
+    audited_pipelines_checked = 0;
+    audited_layout_failures = 0;
+    audit_pipeline_layouts = true;
+    pthread_mutex_unlock(&layout_audit_lock);
+
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .cpu = true,
+        .cpu_lenses = true,
+        .validation = true,
+        .compat_flags = compat_flags,
+    };
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber_face face = {.path = font_path, .weight = 400};
+    umber *g = umber_open(b, &face, 1, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 128, 128, why, sizeof why);
+    assert(g != NULL && t != NULL);
+
+    uint8_t img[8 * 8 * 4];
+    memset(img, 0xff, sizeof img);
+    assert(umber_image(g, 1, 8, 8, img));
+
+    umber_lens lens = {
+        .deviation = 4.0f,
+        .reach = 6.0f,
+        .band = 8.0f,
+        .opacity = 1.0f,
+        .tint = {1.0f, 1.0f, 1.0f, 0.2f},
+        .backdrop = UMBER_BACKDROP_SCREEN,
+    };
+    umber_material mats[3];
+    memset(mats, 0, sizeof mats);
+    mats[0].base_colour[0] = 0.2f;
+    mats[0].base_colour[1] = 0.6f;
+    mats[0].base_colour[2] = 0.9f;
+    mats[0].base_colour[3] = 1.0f;
+    mats[1].base_colour[0] = 0.3f;
+    mats[1].base_colour[1] = 0.8f;
+    mats[1].base_colour[2] = 0.4f;
+    mats[1].base_colour[3] = 1.0f;
+    mats[1].emission[0] = 0.9f;
+    mats[1].emission[1] = 0.3f;
+    mats[1].emission[2] = 0.1f;
+    mats[1].emission[3] = 1.0f;
+    mats[1].emission_glow = 8.0f;
+    mats[2].transmission = 1.0f;
+    mats[2].frost = 4.0f;
+    mats[2].frost_space = UMBER_FROST_EXACT;
+    mats[2].refraction = 1.0f;
+    mats[2].ior = 1.5f;
+    mats[2].rim_band = 8.0f;
+    mats[2].tint[0] = 1.0f;
+    mats[2].tint[1] = 1.0f;
+    mats[2].tint[2] = 1.0f;
+    mats[2].tint[3] = 0.25f;
+    umber_material_placement pls[3] = {
+        {.material = 0, .opacity = 1.0f},
+        {.material = 1, .opacity = 1.0f},
+        {.material = 2, .backdrop = UMBER_BACKDROP_SCREEN, .opacity = 1.0f},
+    };
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL, .x = 0, .y = 0, .w = 128, .h = 24, .colour = 0xffffffffu, .plane = 0},
+        {.kind = UMBER_FILL, .x = 4, .y = 28, .w = 32, .h = 24, .colour = 0x804080c0u, .plane = 0},
+        {.kind = UMBER_FILL, .x = 40, .y = 28, .w = 32, .h = 24, .radii = {8, 8, 8, 8}, .colour = 0xff2030c0u, .plane = 0},
+        {.kind = UMBER_BORDER, .x = 76, .y = 28, .w = 32, .h = 24, .radii = {6, 6, 6, 6}, .colour = 0xffc03020u, .p = {2.0f, 0, 0, 0}, .plane = 0},
+        {.kind = UMBER_IMAGE, .x = 4, .y = 56, .w = 24, .h = 24, .radii = {4, 4, 4, 4}, .colour = 0xffffffffu, .ref = 1, .plane = 0},
+        {.kind = UMBER_TEXT, .x = 4, .y = 4, .w = 100, .h = 20, .colour = 0xff101010u, .p = {14.0f, 400.0f, 0, 0}, .text = "Umber", .length = 5, .plane = 0},
+        {.kind = UMBER_PUNCH, .x = 32, .y = 56, .w = 16, .h = 16, .radii = {4, 4, 4, 4}, .plane = 0},
+        {.kind = UMBER_MATERIAL, .x = 52, .y = 56, .w = 28, .h = 24, .radii = {6, 6, 6, 6}, .ref = 0, .plane = 0},
+        {.kind = UMBER_MATERIAL, .x = 84, .y = 56, .w = 28, .h = 24, .radii = {6, 6, 6, 6}, .ref = 1, .plane = 0},
+        {.kind = UMBER_LENS, .x = 8, .y = 84, .w = 48, .h = 36, .radii = {10, 10, 10, 10}, .ref = 0, .plane = 1},
+        {.kind = UMBER_MATERIAL, .x = 64, .y = 84, .w = 52, .h = 36, .radii = {10, 10, 10, 10}, .ref = 2, .plane = 1},
+    };
+    umber_frame fr = {
+        .commands = cmds,
+        .count = (uint32_t)(sizeof cmds / sizeof cmds[0]),
+        .lenses = &lens,
+        .lens_count = 1,
+        .materials = mats,
+        .material_count = 3,
+        .placements = pls,
+        .placement_count = 3,
+        .clear = 0xfff3f5f7u,
+    };
+    umber_record *rec = calloc(1, sizeof *rec);
+    assert(rec != NULL);
+    assert(umber_draw(g, t, &fr, rec) && umber_finish(g, rec));
+    free(rec);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+
+    pthread_mutex_lock(&layout_audit_lock);
+    uint32_t checked = audited_pipelines_checked;
+    uint32_t failures = audited_layout_failures;
+    audit_pipeline_layouts = false;
+    pthread_mutex_unlock(&layout_audit_lock);
+    assert(checked >= 16);
+    assert(failures == 0);
+}
+
+static void test_pipeline_layout_covers_module_descriptor_sets(const char *font_path) {
+    run_pipeline_layout_audit_case(font_path, 0u);
+    run_pipeline_layout_audit_case(font_path, UMBER_VULKAN_COMPAT_VK11);
+    puts("pipeline_layout_covers_module_descriptor_sets (bindless + vk11): OK");
+}
+
 static void test_lens_pair_capacity_reuse_zero_allocs(void) {
     run_lens_reuse_alloc_case(0u);
     run_lens_reuse_alloc_case(UMBER_VULKAN_COMPAT_VK11);
@@ -7825,6 +8104,7 @@ int main(int argc, char **argv) {
     test_elevated_opaque_replay();
     test_clear_take_without_blur_pipeline();
     test_lens_pair_capacity_reuse_zero_allocs();
+    test_pipeline_layout_covers_module_descriptor_sets(argv[1]);
     printf("test_interpose OK\n");
     return 0;
 }
