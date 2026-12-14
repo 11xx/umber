@@ -569,6 +569,7 @@ int umber_target_read(umber_target *target, uint8_t *rgba, size_t capacity);
 /* Closes TARGET; window targets block for pending presents. Safe on NULL. */
 void umber_target_close(umber_target *target);
 
+/* Flags for umber_image_ex/take/subrect; if OPAQUE and TRANSPARENT are both set, TRANSPARENT wins. */
 typedef enum umber_image_flag {
     UMBER_IMAGE_OPAQUE = 1u << 0, /* caller guarantees all alpha == 255; skip CPU alpha scan */
     UMBER_IMAGE_TRANSPARENT = 1u << 1, /* caller guarantees image has alpha; skip CPU alpha scan */

@@ -10529,6 +10529,7 @@ static void evict(vk *v, uint32_t slot_number) {
 }
 
 static void lose_volatile(vk *v, uint32_t slot_number) {
+    v->given_at[slot_number] = ++v->images_given;
     v->volatile_image[slot_number] = false;
     v->image_lost[slot_number] = true;
     v->base.image_loss_generation++;
@@ -11189,6 +11190,7 @@ static void reset_device_images(vk *v) {
             v->evicted[i] = true;
             v->evicted_count++;
         } else if (v->volatile_image[i]) {
+            v->given_at[i] = ++v->images_given;
             v->volatile_image[i] = false;
             v->image_lost[i] = true;
             v->base.image_loss_generation++;

@@ -8141,6 +8141,36 @@ static void test_phase_b_inplace_and_volatile_recovery(void) {
     assert(fb[(8 * 64 + 24) * 4 + 0] == 240u && fb[(8 * 64 + 24) * 4 + 1] == 210u);
     assert(fb[(8 * 64 + 40) * 4 + 0] == 0u && fb[(8 * 64 + 40) * 4 + 2] == 0u);
 
+    /* 4. Kept-frame replay must lose capture (not draw atlas texels) after volatile device loss or reclaim. */
+    umber_target *t2 = umber_offscreen_target(b, 8, 8, why, sizeof why);
+    assert(t2 != NULL);
+    for (int mode = 0; mode < 2; mode++) {
+        assert(umber_image_ex(g, 2u, 32, 32, blue, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) == 1);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &fr_both, NULL));
+        if (mode == 1) {
+            uint8_t *big = calloc(1024u * 512u, 4u);
+            assert(big != NULL);
+            deny_allocations = true;
+            assert(umber_image(g, 10u, 1024, 512, big) == 0);
+            deny_allocations = false;
+            free(big);
+            assert(umber_image_was_lost(g, 2u) == 1);
+            assert(umber_draw(g, t2, &fr1, NULL) && umber_draw(g, t2, &fr1, NULL));
+            lose_fence = true;
+            (void)umber_target_ready(t2);
+            assert(!lose_fence);
+        } else {
+            lose_fence = true;
+        }
+        int cw = 0, ch = 0;
+        assert(umber_target_captured(t, &cw, &ch) == 1);
+        assert(umber_target_read(t, fb, 64u * 32u * 4u) == 0);
+        assert(!lose_fence && umber_target_captured(t, &cw, &ch) == 0);
+        assert(umber_image_was_lost(g, 2u) == 1 && umber_has_image(g, 2u) == 0);
+    }
+    umber_target_close(t2);
+
     /* umber_image_drop clears lost state on volatile slot 2. */
     umber_image_drop(g, 2u);
     assert(umber_image_was_lost(g, 2u) == 0 && umber_has_image(g, 2u) == 0);
