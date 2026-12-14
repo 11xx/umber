@@ -217,6 +217,116 @@ static void test_dynamic_image_slots(void) {
     umber_cpu_close(c);
 }
 
+typedef struct cpu_take_ctx {
+    int frees;
+    uint8_t *last_ptr;
+} cpu_take_ctx;
+
+static void cpu_take_free(void *ctx, uint8_t *rgba) {
+    cpu_take_ctx *t = (cpu_take_ctx *)ctx;
+    t->frees++;
+    t->last_ptr = rgba;
+    free(rgba);
+}
+
+static void fill_solid(uint8_t *dst, int pixels, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    for (int i = 0; i < pixels; i++) {
+        dst[4 * i + 0] = r;
+        dst[4 * i + 1] = g;
+        dst[4 * i + 2] = b;
+        dst[4 * i + 3] = a;
+    }
+}
+
+static void test_dynamic_images_phase_b(void) {
+    char why[128] = "";
+    umber_cpu *c = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(c != NULL);
+
+    /* 1. umber_cpu_set_image_ex flags, same-size overwrite, and invalid flags. */
+    uint8_t atlas[16 * 16 * 4];
+    fill_solid(atlas, 16 * 16, 10u, 20u, 30u, 255u);
+    assert(!umber_cpu_set_image_ex(c, 1u, 16, 16, atlas, 1u << 10));
+    assert(umber_cpu_set_image_ex(c, 1u, 16, 16, atlas, UMBER_IMAGE_OPAQUE | UMBER_IMAGE_VOLATILE));
+
+    /* 2. Sub-image atlas patching + bounds validation + UV crop rendering. */
+    uint8_t tile_tl[8 * 8 * 4];
+    uint8_t tile_br[8 * 8 * 4];
+    fill_solid(tile_tl, 8 * 8, 220u, 40u, 30u, 255u);
+    fill_solid(tile_br, 8 * 8, 30u, 210u, 90u, 255u);
+    assert(umber_cpu_set_image_subrect(c, 1u, 0, 0, 8, 8, tile_tl, UMBER_IMAGE_OPAQUE));
+    assert(umber_cpu_set_image_subrect(c, 1u, 8, 8, 8, 8, tile_br, UMBER_IMAGE_OPAQUE));
+    /* Out-of-bounds, empty slot, and unknown flag must fail without corrupting slot 1. */
+    assert(!umber_cpu_set_image_subrect(c, 1u, -1, 0, 4, 4, tile_tl, 0u));
+    assert(!umber_cpu_set_image_subrect(c, 1u, 12, 0, 8, 8, tile_tl, 0u));
+    assert(!umber_cpu_set_image_subrect(c, 1u, 0, 12, 8, 8, tile_tl, 0u));
+    assert(!umber_cpu_set_image_subrect(c, 1u, 0, 0, 0, 4, tile_tl, 0u));
+    assert(!umber_cpu_set_image_subrect(c, 1u, 0, 0, 4, 4, tile_tl, 1u << 8));
+    assert(!umber_cpu_set_image_subrect(c, 2u, 0, 0, 4, 4, tile_tl, 0u));
+
+    uint8_t fb[32 * 16 * 4];
+    umber_command cmds[3] = {
+        {.kind = UMBER_IMAGE,
+         .x = 0.0f,
+         .y = 0.0f,
+         .w = 16.0f,
+         .h = 16.0f,
+         .colour = RGBA(255, 255, 255, 255),
+         .ref = 1u},
+        {.kind = UMBER_IMAGE,
+         .x = 16.0f,
+         .y = 0.0f,
+         .w = 8.0f,
+         .h = 8.0f,
+         .colour = RGBA(255, 255, 255, 255),
+         .p = {0.0f, 0.0f, 0.5f, 0.5f},
+         .ref = 1u},
+        {.kind = UMBER_IMAGE,
+         .x = 24.0f,
+         .y = 8.0f,
+         .w = 8.0f,
+         .h = 8.0f,
+         .colour = RGBA(255, 255, 255, 255),
+         .p = {0.5f, 0.5f, 1.0f, 1.0f},
+         .ref = 1u},
+    };
+    umber_frame fr = {.commands = cmds, .count = 3u, .clear = RGBA(0, 0, 0, 255)};
+    assert(umber_cpu_draw(c, &fr, fb, 32, 16));
+    assert(px_at(fb, 32, 3, 3)[0] == 220u && px_at(fb, 32, 3, 3)[1] == 40u);
+    assert(px_at(fb, 32, 12, 3)[0] == 10u && px_at(fb, 32, 12, 3)[2] == 30u);
+    assert(px_at(fb, 32, 12, 12)[1] == 210u && px_at(fb, 32, 12, 12)[2] == 90u);
+    assert(px_at(fb, 32, 20, 4)[0] == 220u && px_at(fb, 32, 20, 4)[1] == 40u);
+    assert(px_at(fb, 32, 28, 12)[1] == 210u && px_at(fb, 32, 28, 12)[2] == 90u);
+
+    /* 3. Ownership-transfer upload helper (custom free_fn on adopt/drop/close/error + NULL free_fn). */
+    cpu_take_ctx ctx = {0};
+    uint8_t *owned1 = malloc(4u * 4u * 4u);
+    assert(owned1 != NULL);
+    fill_solid(owned1, 16, 100u, 150u, 200u, 255u);
+    assert(umber_cpu_set_image_take(c, 5u, 4, 4, owned1, cpu_take_free, &ctx, UMBER_IMAGE_OPAQUE));
+    assert(ctx.frees == 0);
+    umber_cpu_drop_image(c, 5u);
+    assert(ctx.frees == 1 && ctx.last_ptr == owned1);
+
+    uint8_t *owned_err = malloc(4u * 4u * 4u);
+    assert(owned_err != NULL);
+    assert(!umber_cpu_set_image_take(c, 0u, 4, 4, owned_err, cpu_take_free, &ctx, 0u));
+    assert(ctx.frees == 2 && ctx.last_ptr == owned_err);
+    assert(!umber_cpu_set_image_take(c, 5u, 4, 4, NULL, cpu_take_free, &ctx, 0u));
+    assert(ctx.frees == 2);
+
+    uint8_t *owned2 = malloc(4u * 4u * 4u);
+    assert(owned2 != NULL);
+    fill_solid(owned2, 16, 12u, 34u, 56u, 255u);
+    assert(umber_cpu_set_image_take(c, 6u, 4, 4, owned2, cpu_take_free, &ctx, 0u));
+    uint8_t *owned_std = malloc(4u * 4u * 4u);
+    assert(owned_std != NULL);
+    fill_solid(owned_std, 16, 78u, 90u, 12u, 255u);
+    assert(umber_cpu_set_image_take(c, 7u, 4, 4, owned_std, NULL, NULL, 0u));
+    umber_cpu_close(c);
+    assert(ctx.frees == 3 && ctx.last_ptr == owned2);
+}
+
 static void test_text_optics_and_geometry(const char *regular_path, const char *bold_path, const char *fallback_path) {
     size_t mem_sz = 0u;
     uint8_t *mem_font = read_file_bytes(regular_path, &mem_sz);
@@ -507,6 +617,7 @@ int main(int argc, char **argv) {
     assert(argc >= 4);
     test_open_close_and_shapes();
     test_dynamic_image_slots();
+    test_dynamic_images_phase_b();
     test_text_optics_and_geometry(argv[1], argv[2], argv[3]);
     test_quarter_text(argv[1]);
     printf("test_cpu OK\n");

@@ -10249,6 +10249,224 @@ static void test_lens_capacity_reuse_and_no_padding_bleed(void) {
     umber_backend_close(b);
 }
 
+typedef struct vk_take_ctx {
+    int frees;
+    uint8_t *last_ptr;
+} vk_take_ctx;
+
+static void vk_take_free(void *ctx, uint8_t *rgba) {
+    vk_take_ctx *t = (vk_take_ctx *)ctx;
+    t->frees++;
+    t->last_ptr = rgba;
+    free(rgba);
+}
+
+static void fill_rgba_solid(uint8_t *dst, int pixels, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    for (int i = 0; i < pixels; i++) {
+        dst[4 * i + 0] = r;
+        dst[4 * i + 1] = g;
+        dst[4 * i + 2] = b;
+        dst[4 * i + 3] = a;
+    }
+}
+
+static void test_phase_b_images(void) {
+    enum { W = 128, H = 64 };
+    char why[512] = "";
+    umber_vulkan_options opts = {
+        .frames_in_flight = 2,
+        .cpu = test_profile == NATIVE,
+        .cpu_lenses = true,
+        .get_instance_proc_addr = test_vk_proc,
+        .validation = true,
+    };
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, W, H, why, sizeof why);
+    umber_target *bg = umber_background_target(b, W, H, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    uint8_t *fb = malloc((size_t)W * (size_t)H * 4u);
+    assert(g != NULL && t != NULL && bg != NULL && rec != NULL && fb != NULL);
+    umber_recording(g, UMBER_RECORD_KINDS);
+
+    /* 1. OPAQUE / TRANSPARENT flags skip CPU alpha scan; OPAQUE|TRANSPARENT stays conservatively non-opaque. */
+    uint8_t semi[16 * 16 * 4];
+    uint8_t solid[16 * 16 * 4];
+    fill_rgba_solid(semi, 16 * 16, 20u, 180u, 60u, 128u);
+    fill_rgba_solid(solid, 16 * 16, 20u, 180u, 60u, 255u);
+    assert(umber_image_ex(g, 1u, 16, 16, semi, UMBER_IMAGE_OPAQUE) == 1);
+    assert(umber_image_ex(g, 2u, 16, 16, solid, UMBER_IMAGE_TRANSPARENT) == 1);
+    assert(umber_image_ex(g, 3u, 16, 16, solid, UMBER_IMAGE_OPAQUE | UMBER_IMAGE_TRANSPARENT) == 1);
+    assert(umber_image_ex(g, 4u, 16, 16, solid, 1u << 10) == 0);
+    assert(!umber_has_image(g, 4u));
+    umber_command flag_cmds[6] = {
+        {.kind = UMBER_FILL, .element = 1, .x = 0, .y = 0, .w = 32, .h = 32, .colour = RGBA(200, 10, 10, 255)},
+        {.kind = UMBER_IMAGE, .element = 2, .x = 0, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 1u},
+        {.kind = UMBER_FILL, .element = 3, .x = 40, .y = 0, .w = 32, .h = 32, .colour = RGBA(200, 10, 10, 255)},
+        {.kind = UMBER_IMAGE, .element = 4, .x = 40, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 2u},
+        {.kind = UMBER_FILL, .element = 5, .x = 80, .y = 0, .w = 32, .h = 32, .colour = RGBA(200, 10, 10, 255)},
+        {.kind = UMBER_IMAGE, .element = 6, .x = 80, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 3u},
+    };
+    umber_frame flag_fr = {.commands = flag_cmds, .count = 6u, .clear = RGBA(0, 0, 0, 255)};
+    assert(umber_draw(g, t, &flag_fr, rec) && umber_finish(g, rec));
+    /* Slot 1 (OPAQUE hint) culls its fill; slots 2 and 3 (TRANSPARENT / both) keep theirs. */
+    assert(rec->kind_instances[UMBER_STAT_FILL] == 2u);
+
+    /* 2. Volatile image renders identically to normal image and supports same-size in-place updates + BG/FRONT sync. */
+    uint8_t red[16 * 16 * 4];
+    uint8_t green[16 * 16 * 4];
+    uint8_t blue[16 * 16 * 4];
+    fill_rgba_solid(red, 16 * 16, 220u, 30u, 20u, 255u);
+    fill_rgba_solid(green, 16 * 16, 20u, 210u, 40u, 255u);
+    fill_rgba_solid(blue, 16 * 16, 30u, 60u, 230u, 255u);
+    assert(umber_image_ex(g, 5u, 16, 16, red, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) == 1);
+    assert(umber_has_image(g, 5u) == 1 && umber_image_was_lost(g, 5u) == 0);
+    umber_command single_cmd = {
+        .kind = UMBER_IMAGE, .element = 10, .x = 0, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 5u};
+    umber_frame single_fr = {.commands = &single_cmd, .count = 1u, .clear = RGBA(0, 0, 0, 255)};
+    /* Draw on BACKGROUND, then immediately update slot 5 in-place and draw on FRONT without waiting. */
+    assert(umber_draw(g, bg, &single_fr, NULL));
+    assert(umber_image_ex(g, 5u, 16, 16, green, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) == 1);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &single_fr, rec));
+    /* Back-to-back in-place update while previous FRONT frame is still in flight. */
+    assert(umber_image_ex(g, 5u, 16, 16, blue, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) == 1);
+    assert(umber_finish(g, rec) && umber_target_read(t, fb, (size_t)W * (size_t)H * 4u));
+    assert(px(fb, W, 16, 16)[0] == 20u && px(fb, W, 16, 16)[1] == 210u && px(fb, W, 16, 16)[2] == 40u);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &single_fr, rec) && umber_finish(g, rec) &&
+           umber_target_read(t, fb, (size_t)W * (size_t)H * 4u));
+    assert(px(fb, W, 16, 16)[0] == 30u && px(fb, W, 16, 16)[1] == 60u && px(fb, W, 16, 16)[2] == 230u);
+
+    /* 3. Atlas subrect updates (multi-tile batch + follow-up patch + UV crop + bounds check + opacity drop). */
+    uint8_t base32[32 * 32 * 4];
+    uint8_t q0[16 * 16 * 4];
+    uint8_t q1[16 * 16 * 4];
+    uint8_t q2[16 * 16 * 4];
+    uint8_t patch8[8 * 8 * 4];
+    fill_rgba_solid(base32, 32 * 32, 10u, 10u, 10u, 255u);
+    fill_rgba_solid(q0, 16 * 16, 230u, 20u, 20u, 255u);
+    fill_rgba_solid(q1, 16 * 16, 20u, 220u, 30u, 255u);
+    fill_rgba_solid(q2, 16 * 16, 30u, 40u, 230u, 255u);
+    fill_rgba_solid(patch8, 8 * 8, 240u, 200u, 10u, 128u);
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t slot = (uint32_t)(10 + pass);
+        uint32_t fl = pass == 0 ? UMBER_IMAGE_OPAQUE : (UMBER_IMAGE_OPAQUE | UMBER_IMAGE_VOLATILE);
+        assert(umber_image_ex(g, slot, 32, 32, base32, fl) == 1);
+        assert(umber_image_subrect(g, slot, 0, 0, 16, 16, q0, UMBER_IMAGE_OPAQUE) == 1);
+        assert(umber_image_subrect(g, slot, 16, 0, 16, 16, q1, UMBER_IMAGE_OPAQUE) == 1);
+        assert(umber_image_subrect(g, slot, 0, 16, 16, 16, q2, UMBER_IMAGE_OPAQUE) == 1);
+        /* Out-of-bounds and bad flags rejected without corrupting slot. */
+        assert(umber_image_subrect(g, slot, -1, 0, 8, 8, patch8, 0u) == 0);
+        assert(umber_image_subrect(g, slot, 28, 0, 8, 8, patch8, 0u) == 0);
+        assert(umber_image_subrect(g, slot, 0, 28, 8, 8, patch8, 0u) == 0);
+        assert(umber_image_subrect(g, slot, 0, 0, 0, 8, patch8, 0u) == 0);
+        assert(umber_image_subrect(g, slot, 0, 0, 8, 8, patch8, 1u << 12) == 0);
+        assert(umber_image_subrect(g, 99u, 0, 0, 8, 8, patch8, 0u) == 0);
+
+        umber_command atlas_cmds[4] = {
+            {.kind = UMBER_FILL, .element = 20, .x = 0, .y = 0, .w = 32, .h = 32, .colour = RGBA(100, 100, 100, 255)},
+            {.kind = UMBER_IMAGE, .element = 21, .x = 0, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = slot},
+            {.kind = UMBER_IMAGE,
+             .element = 22,
+             .x = 40,
+             .y = 0,
+             .w = 16,
+             .h = 16,
+             .colour = UINT32_MAX,
+             .p = {0.5f, 0.0f, 1.0f, 0.5f},
+             .ref = slot},
+            {.kind = UMBER_IMAGE,
+             .element = 23,
+             .x = 64,
+             .y = 0,
+             .w = 16,
+             .h = 16,
+             .colour = UINT32_MAX,
+             .p = {0.0f, 0.5f, 0.5f, 1.0f},
+             .ref = slot},
+        };
+        umber_frame atlas_fr = {.commands = atlas_cmds, .count = 4u, .clear = RGBA(0, 0, 0, 255)};
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &atlas_fr, rec) && umber_finish(g, rec) &&
+               umber_target_read(t, fb, (size_t)W * (size_t)H * 4u));
+        assert(rec->kind_instances[UMBER_STAT_FILL] == 0u);
+        assert(px(fb, W, 8, 8)[0] == 230u && px(fb, W, 8, 8)[1] == 20u);
+        assert(px(fb, W, 24, 8)[1] == 220u && px(fb, W, 24, 8)[2] == 30u);
+        assert(px(fb, W, 8, 24)[2] == 230u);
+        assert(px(fb, W, 24, 24)[0] == 10u && px(fb, W, 24, 24)[1] == 10u);
+        assert(px(fb, W, 48, 8)[1] == 220u && px(fb, W, 48, 8)[2] == 30u);
+        assert(px(fb, W, 72, 8)[2] == 230u && px(fb, W, 72, 8)[0] == 30u);
+
+        /* Single 8x8 translucent patch clears occluder status and uploads only 256 image bytes. */
+        assert(umber_image_subrect(g, slot, 20, 20, 8, 8, patch8, 0u) == 1);
+        umber_target_capture(t);
+        assert(umber_draw(g, t, &atlas_fr, rec) && umber_finish(g, rec) &&
+               umber_target_read(t, fb, (size_t)W * (size_t)H * 4u));
+        assert(rec->kind_instances[UMBER_STAT_FILL] == 1u);
+        assert(rec->image_bytes == 8u * 8u * 4u);
+        assert(px(fb, W, 24, 24)[0] > 150u && px(fb, W, 24, 24)[1] > 130u);
+    }
+
+    /* 4. umber_image_take ownership contract across volatile, non-volatile, error, NULL, and backend close. */
+    vk_take_ctx tctx = {0};
+    uint8_t *vbuf = malloc(16u * 16u * 4u);
+    assert(vbuf != NULL);
+    fill_rgba_solid(vbuf, 16 * 16, 180u, 90u, 220u, 255u);
+    assert(umber_image_take(g, 20u, 16, 16, vbuf, vk_take_free, &tctx, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) ==
+           1);
+    assert(tctx.frees == 1 && tctx.last_ptr == vbuf);
+
+    uint8_t *kbuf = malloc(16u * 16u * 4u);
+    assert(kbuf != NULL);
+    fill_rgba_solid(kbuf, 16 * 16, 60u, 190u, 240u, 255u);
+    assert(umber_image_take(g, 21u, 16, 16, kbuf, vk_take_free, &tctx, UMBER_IMAGE_OPAQUE) == 1);
+    assert(tctx.frees == 1);
+    umber_command take_cmds[2] = {
+        {.kind = UMBER_IMAGE, .element = 30, .x = 0, .y = 0, .w = 16, .h = 16, .colour = UINT32_MAX, .ref = 20u},
+        {.kind = UMBER_IMAGE, .element = 31, .x = 20, .y = 0, .w = 16, .h = 16, .colour = UINT32_MAX, .ref = 21u},
+    };
+    umber_frame take_fr = {.commands = take_cmds, .count = 2u, .clear = RGBA(0, 0, 0, 255)};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &take_fr, rec) && umber_finish(g, rec) &&
+           umber_target_read(t, fb, (size_t)W * (size_t)H * 4u));
+    assert(px(fb, W, 8, 8)[0] == 180u && px(fb, W, 8, 8)[2] == 220u);
+    assert(px(fb, W, 28, 8)[1] == 190u && px(fb, W, 28, 8)[2] == 240u);
+    umber_image_drop(g, 21u);
+    assert(tctx.frees == 2 && tctx.last_ptr == kbuf);
+
+    uint8_t *ebuf = malloc(16u * 16u * 4u);
+    assert(ebuf != NULL);
+    assert(umber_image_take(g, 0u, 16, 16, ebuf, vk_take_free, &tctx, 0u) == 0);
+    assert(tctx.frees == 3 && tctx.last_ptr == ebuf);
+    uint8_t *ebuf2 = malloc(16u * 16u * 4u);
+    assert(ebuf2 != NULL);
+    assert(umber_image_take(g, 22u, 0, 16, ebuf2, vk_take_free, &tctx, 0u) == 0);
+    assert(tctx.frees == 4 && tctx.last_ptr == ebuf2);
+    assert(umber_image_take(g, 22u, 16, 16, NULL, vk_take_free, &tctx, 0u) == 0);
+    assert(tctx.frees == 4);
+
+    uint8_t *close_buf = malloc(16u * 16u * 4u);
+    uint8_t *std_buf = malloc(16u * 16u * 4u);
+    assert(close_buf != NULL && std_buf != NULL);
+    fill_rgba_solid(close_buf, 16 * 16, 10u, 20u, 30u, 255u);
+    fill_rgba_solid(std_buf, 16 * 16, 40u, 50u, 60u, 255u);
+    assert(umber_image_take(g, 23u, 16, 16, close_buf, vk_take_free, &tctx, 0u) == 1);
+    assert(umber_image_take(g, 24u, 16, 16, std_buf, NULL, NULL, 0u) == 1);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(fb);
+    free(rec);
+    umber_target_close(bg);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    assert(tctx.frees == 5 && tctx.last_ptr == close_buf);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s FONT.ttf CACHE_DIR [ICD_LIBRARY]\n", argv[0]);
@@ -10301,6 +10519,7 @@ int main(int argc, char **argv) {
     test_temporal_coherence_and_backdrop_reuse(argv[1]);
     test_lens_capacity_reuse_and_no_padding_bleed();
     test_text_optics_rendering(argv[1]);
+    test_phase_b_images();
     const char *emoji = getenv("UMBER_TEST_COLOUR_FONT");
     if (emoji != NULL) {
         test_colour_atlas(argv[1], emoji);
@@ -10353,6 +10572,7 @@ int main(int argc, char **argv) {
     test_temporal_coherence_and_backdrop_reuse(argv[1]);
     test_lens_capacity_reuse_and_no_padding_bleed();
     test_text_optics_rendering(argv[1]);
+    test_phase_b_images();
     printf("Note 10+ Vulkan 1.1: all shapes, 19-image page split, R8 and colour glyphs, "
            "Full/Reduced/Fallback pixels OK (max delta %d LSB)\n",
            max_channel_delta);

@@ -534,10 +534,17 @@ static bool track_lens_image_ops;
 static uint32_t lens_image_creates;
 static uint32_t lens_image_destroys;
 static uint32_t lens_memory_allocs;
+static bool track_rgba_image_ops;
+static uint32_t rgba_image_creates;
+static uint32_t rgba_image_destroys;
 
 VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAllocationCallbacks *a, VkImage *image) {
     if (track_lens_image_ops && info->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
         lens_image_creates++;
+    }
+    if (track_rgba_image_ops && info->format == VK_FORMAT_R8G8B8A8_UNORM &&
+        (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
+        rgba_image_creates++;
     }
     if (track_elevation_resources && info->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
         elevation_float_images++;
@@ -565,6 +572,9 @@ VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAlloca
 void vkDestroyImage(VkDevice d, VkImage image, const VkAllocationCallbacks *a) {
     if (track_lens_image_ops && image != VK_NULL_HANDLE) {
         lens_image_destroys++;
+    }
+    if (track_rgba_image_ops && image != VK_NULL_HANDLE) {
+        rgba_image_destroys++;
     }
     REAL(vkDestroyImage)(d, image, a);
 }
@@ -624,10 +634,16 @@ static atomic_size_t fail_malloc_eexist_size;
 static atomic_bool arm_malloc_fail_on_link_fallback;
 static atomic_bool arm_malloc_fail_on_tmpfile_fallback;
 static atomic_uint malloc_oom_hits;
+static atomic_size_t track_large_malloc_min;
+static atomic_uint large_malloc_hits;
 
 void *__real_malloc(size_t size);
 void *__wrap_malloc(size_t size);
 void *__wrap_malloc(size_t size) {
+    size_t min_sz = atomic_load(&track_large_malloc_min);
+    if (min_sz != 0 && size >= min_sz) {
+        large_malloc_hits++;
+    }
     size_t want = atomic_load(&fail_malloc_exact_size);
     if (want != 0 && size == want && atomic_compare_exchange_strong(&fail_malloc_exact_size, &want, 0)) {
         malloc_oom_hits++;
@@ -8018,6 +8034,173 @@ static void run_pipeline_layout_audit_case(const char *font_path, uint32_t compa
     assert(failures == 0);
 }
 
+static void test_phase_b_inplace_and_volatile_recovery(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    umber_target *t = umber_offscreen_target(b, 64, 32, why, sizeof why);
+    umber_record *rec = calloc(1, sizeof *rec);
+    uint8_t *fb = malloc(64u * 32u * 4u);
+    assert(g != NULL && t != NULL && rec != NULL && fb != NULL);
+
+    /* 1. In-place same-size update: zero VkImage handle churn; resize falls back cleanly. */
+    uint8_t red[32 * 32 * 4];
+    uint8_t green[32 * 32 * 4];
+    uint8_t blue[32 * 32 * 4];
+    uint8_t patch[16 * 16 * 4];
+    fill_solid_rgba(red, 32 * 32, 220u, 20u, 20u, 255u);
+    fill_solid_rgba(green, 32 * 32, 20u, 220u, 30u, 255u);
+    fill_solid_rgba(blue, 32 * 32, 30u, 40u, 230u, 255u);
+    fill_solid_rgba(patch, 16 * 16, 240u, 210u, 10u, 255u);
+
+    rgba_image_creates = 0;
+    rgba_image_destroys = 0;
+    track_rgba_image_ops = true;
+    assert(umber_image_ex(g, 1u, 32, 32, red, UMBER_IMAGE_OPAQUE) == 1);
+    assert(rgba_image_creates == 1 && rgba_image_destroys == 0);
+
+    umber_command c1 = {.kind = UMBER_IMAGE, .x = 0, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 1u};
+    umber_frame fr1 = {.commands = &c1, .count = 1u, .clear = 0xff000000u};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr1, rec) && umber_finish(g, rec) && umber_target_read(t, fb, 64u * 32u * 4u));
+    assert(fb[(8 * 64 + 8) * 4 + 0] == 220u);
+
+    /* Same-size updates (regular, subrect, volatile) reuse the resident VkImage with zero churn. */
+    assert(umber_image_ex(g, 1u, 32, 32, green, UMBER_IMAGE_OPAQUE) == 1);
+    assert(umber_image_subrect(g, 1u, 16, 0, 16, 16, patch, UMBER_IMAGE_OPAQUE) == 1);
+    assert(rgba_image_creates == 1 && rgba_image_destroys == 0);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr1, rec) && umber_finish(g, rec) && umber_target_read(t, fb, 64u * 32u * 4u));
+    assert(fb[(8 * 64 + 8) * 4 + 1] == 220u);
+    assert(fb[(8 * 64 + 24) * 4 + 0] == 240u && fb[(8 * 64 + 24) * 4 + 1] == 210u);
+
+    assert(umber_image_ex(g, 1u, 32, 32, blue, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) == 1);
+    assert(rgba_image_creates == 1 && rgba_image_destroys == 0);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr1, rec) && umber_finish(g, rec) && umber_target_read(t, fb, 64u * 32u * 4u));
+    assert(fb[(8 * 64 + 8) * 4 + 2] == 230u);
+
+    /* Dimension change cleanly allocates a new VkImage and retires the old one. */
+    uint8_t wide[64 * 32 * 4];
+    fill_solid_rgba(wide, 64 * 32, 180u, 100u, 220u, 255u);
+    assert(umber_image_ex(g, 1u, 64, 32, wide, UMBER_IMAGE_OPAQUE) == 1);
+    assert(rgba_image_creates == 2);
+    track_rgba_image_ops = false;
+
+    /* 2. VRAM reclaim drops volatile slot 2 cleanly while non-volatile slot 1 restores with its subrect. */
+    assert(umber_image_ex(g, 1u, 32, 32, green, UMBER_IMAGE_OPAQUE) == 1);
+    assert(umber_image_subrect(g, 1u, 16, 0, 16, 16, patch, UMBER_IMAGE_OPAQUE) == 1);
+    assert(umber_image_ex(g, 2u, 32, 32, red, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) == 1);
+    umber_command both[2] = {
+        {.kind = UMBER_IMAGE, .x = 0, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 1u},
+        {.kind = UMBER_IMAGE, .x = 32, .y = 0, .w = 32, .h = 32, .colour = UINT32_MAX, .ref = 2u},
+    };
+    umber_frame fr_both = {.commands = both, .count = 2u, .clear = 0xff000000u};
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_both, rec) && umber_finish(g, rec) && umber_target_read(t, fb, 64u * 32u * 4u));
+    assert(fb[(8 * 64 + 40) * 4 + 0] == 220u);
+
+    uint8_t *oversize = calloc(1024u * 512u, 4u);
+    assert(oversize != NULL);
+    deny_allocations = true;
+    assert(umber_image(g, 10u, 1024, 512, oversize) == 0);
+    deny_allocations = false;
+    free(oversize);
+
+    assert(umber_has_image(g, 1u) == 1 && umber_image_was_lost(g, 1u) == 0);
+    assert(umber_has_image(g, 2u) == 0 && umber_image_was_lost(g, 2u) == 1);
+    assert(umber_image_subrect(g, 2u, 0, 0, 8, 8, patch, 0u) == 0);
+
+    /* Drawing with lost slot 2 omits it cleanly and restores non-volatile slot 1 including its subrect. */
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_both, rec) && umber_finish(g, rec) && umber_target_read(t, fb, 64u * 32u * 4u));
+    assert(fb[(8 * 64 + 8) * 4 + 1] == 220u);
+    assert(fb[(8 * 64 + 24) * 4 + 0] == 240u && fb[(8 * 64 + 24) * 4 + 1] == 210u);
+    assert(fb[(8 * 64 + 40) * 4 + 0] == 0u && fb[(8 * 64 + 40) * 4 + 1] == 0u && fb[(8 * 64 + 40) * 4 + 2] == 0u);
+
+    /* Re-uploading volatile slot 2 clears lost state and renders new pixels. */
+    assert(umber_image_ex(g, 2u, 32, 32, blue, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) == 1);
+    assert(umber_has_image(g, 2u) == 1 && umber_image_was_lost(g, 2u) == 0);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_both, rec) && umber_finish(g, rec) && umber_target_read(t, fb, 64u * 32u * 4u));
+    assert(fb[(8 * 64 + 40) * 4 + 2] == 230u);
+
+    /* 3. Device reset (VK_ERROR_DEVICE_LOST) loses volatile slot 2 while restoring slot 1. */
+    assert(umber_draw(g, t, &fr_both, NULL));
+    lose_fence = true;
+    (void)umber_target_ready(t);
+    assert(!lose_fence);
+    umber_target_capture(t);
+    assert(umber_draw(g, t, &fr_both, rec) && umber_finish(g, rec) && umber_target_read(t, fb, 64u * 32u * 4u));
+    assert(rec->recovered_devices >= 1u);
+    assert(umber_has_image(g, 1u) == 1 && umber_image_was_lost(g, 1u) == 0);
+    assert(umber_has_image(g, 2u) == 0 && umber_image_was_lost(g, 2u) == 1);
+    assert(fb[(8 * 64 + 8) * 4 + 1] == 220u);
+    assert(fb[(8 * 64 + 24) * 4 + 0] == 240u && fb[(8 * 64 + 24) * 4 + 1] == 210u);
+    assert(fb[(8 * 64 + 40) * 4 + 0] == 0u && fb[(8 * 64 + 40) * 4 + 2] == 0u);
+
+    /* umber_image_drop clears lost state on volatile slot 2. */
+    umber_image_drop(g, 2u);
+    assert(umber_image_was_lost(g, 2u) == 0 && umber_has_image(g, 2u) == 0);
+
+    uint32_t errors = 0, warnings = 0;
+    umber_vulkan_validation(b, &errors, &warnings);
+    assert(errors == 0 && warnings == 0);
+    free(fb);
+    free(rec);
+    umber_target_close(t);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("phase_b_inplace_and_volatile_recovery: OK");
+}
+
+#ifdef UMBER_TEST_WRAP_MALLOC
+static int oom_take_frees;
+static void oom_take_free_cb(void *ctx, uint8_t *rgba) {
+    (void)ctx;
+    oom_take_frees++;
+    free(rgba);
+}
+
+static void test_volatile_and_take_zero_kept_alloc(void) {
+    char why[512] = "";
+    umber_vulkan_options opts = {.frames_in_flight = 2, .cpu = true, .validation = true};
+    umber_backend *b = umber_vulkan_open(&opts, why, sizeof why);
+    assert(b != NULL);
+    umber *g = umber_open(b, NULL, 0, why, sizeof why);
+    assert(g != NULL);
+
+    enum { SIDE = 256, BYTES = SIDE * SIDE * 4 };
+    uint8_t *src = malloc(BYTES);
+    uint8_t *owned = malloc(BYTES);
+    assert(src != NULL && owned != NULL);
+    fill_solid_rgba(src, SIDE * SIDE, 10u, 20u, 30u, 255u);
+    fill_solid_rgba(owned, SIDE * SIDE, 40u, 50u, 60u, 255u);
+
+    /* Volatile upload must perform zero host kept-mirror mallocs of image size. */
+    atomic_store(&large_malloc_hits, 0u);
+    atomic_store(&track_large_malloc_min, (size_t)BYTES);
+    assert(umber_image_ex(g, 1u, SIDE, SIDE, src, UMBER_IMAGE_VOLATILE | UMBER_IMAGE_OPAQUE) == 1);
+    assert(atomic_load(&large_malloc_hits) == 0u);
+
+    /* Non-volatile umber_image_take must adopt owned buffer directly with zero kept-mirror mallocs. */
+    oom_take_frees = 0;
+    assert(umber_image_take(g, 2u, SIDE, SIDE, owned, oom_take_free_cb, NULL, UMBER_IMAGE_OPAQUE) == 1);
+    assert(atomic_load(&large_malloc_hits) == 0u);
+    assert(oom_take_frees == 0);
+    atomic_store(&track_large_malloc_min, 0u);
+
+    umber_image_drop(g, 2u);
+    assert(oom_take_frees == 1);
+    free(src);
+    umber_close(g);
+    umber_backend_close(b);
+    puts("volatile_and_take_zero_kept_alloc: OK");
+}
+#endif
+
 static void test_pipeline_layout_covers_module_descriptor_sets(const char *font_path) {
     run_pipeline_layout_audit_case(font_path, 0u);
     run_pipeline_layout_audit_case(font_path, UMBER_VULKAN_COMPAT_VK11);
@@ -8054,6 +8237,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "--cache-oom") == 0) {
         test_pipeline_cache_oom();
         test_queue_family_calloc_oom();
+        test_volatile_and_take_zero_kept_alloc();
         printf("test_interpose cache OOM OK\n");
         return 0;
     }
@@ -8105,6 +8289,7 @@ int main(int argc, char **argv) {
     test_clear_take_without_blur_pipeline();
     test_lens_pair_capacity_reuse_zero_allocs();
     test_pipeline_layout_covers_module_descriptor_sets(argv[1]);
+    test_phase_b_inplace_and_volatile_recovery();
     printf("test_interpose OK\n");
     return 0;
 }
