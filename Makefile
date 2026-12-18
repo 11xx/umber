@@ -208,6 +208,10 @@ check-install:
 	  '  if (gl.w != 96 || gl.h != 48 || umber_gate_governor_observe(&gov, 400000u, 1u) != UMBER_GLASS_FULL) return 9;' \
 	  '  umber_cpu *cpu = umber_cpu_open(NULL, 0, why, sizeof why);' \
 	  '  if (!cpu) return 10;' \
+	  '  uint8_t pxbuf[16] = {0}; umber_frame cf = {.clear = 0xFF112233u};' \
+	  '  umber_cpu_target ct = {.pixels = pxbuf, .width = 2, .height = 2, .stride = 8u, .format = UMBER_CPU_FORMAT_ARGB8888};' \
+	  '  umber_cpu_rect cr = {.x = 0, .y = 0, .w = 1, .h = 1};' \
+	  '  if (!umber_cpu_draw_target(cpu, &cf, &ct) || !umber_cpu_draw_damaged(cpu, &cf, &ct, &cr, 1u)) return 15;' \
 	  '  umber_cpu_close(cpu);' \
 	  '  umber *g = umber_open(NULL, NULL, 0, why, sizeof why);' \
 	  '  if (!g) return 3;' \

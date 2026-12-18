@@ -811,6 +811,250 @@ static void test_cpu_cluster_cache_parity_and_bench(const char *regular, const c
     umber_cpu_close(warm);
 }
 
+static uint32_t read_u32_pixel(const uint8_t *buf, size_t stride, int x, int y) {
+    uint32_t v = 0u;
+    memcpy(&v, buf + (size_t)y * stride + (size_t)x * 4u, 4u);
+    return v;
+}
+
+static bool point_in_any_rect(int x, int y, const umber_cpu_rect *rects, uint32_t count) {
+    for (uint32_t i = 0u; i < count; i++) {
+        int64_t x0 = (int64_t)rects[i].x;
+        int64_t y0 = (int64_t)rects[i].y;
+        int64_t x1 = x0 + (int64_t)rects[i].w;
+        int64_t y1 = y0 + (int64_t)rects[i].h;
+        if (rects[i].w > 0 && rects[i].h > 0 && (int64_t)x >= x0 && (int64_t)x < x1 && (int64_t)y >= y0 &&
+            (int64_t)y < y1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_native_formats_and_damage(const char *regular_font, const char *bold_font, const char *fallback_font) {
+    umber_face faces[3] = {
+        {.path = regular_font, .family = 0, .weight = 400},
+        {.path = bold_font, .family = 0, .weight = 700},
+        {.path = fallback_font, .family = 1, .weight = 400},
+    };
+    char why[128] = "";
+    umber_cpu *c = umber_cpu_open(faces, 3, why, sizeof why);
+    assert(c != NULL);
+
+    uint8_t img_rgba[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) {
+        img_rgba[i * 4 + 0] = (uint8_t)(40 + i * 12);
+        img_rgba[i * 4 + 1] = (uint8_t)(200 - i * 8);
+        img_rgba[i * 4 + 2] = (uint8_t)(80 + (i & 3) * 40);
+        img_rgba[i * 4 + 3] = (i % 3 == 0) ? 180u : 255u;
+    }
+    assert(umber_cpu_set_image(c, 1u, 4, 4, img_rgba));
+
+    enum { W = 128, H = 96, STRIDE = W * 4 + 28 };
+    /* Validation checks */
+    uint8_t small[16] = {0};
+    umber_frame empty_fr = {.clear = RGBA(10, 20, 30, 255)};
+    umber_cpu_target bad_t = {.pixels = small, .width = 2, .height = 2, .stride = 4u, .format = UMBER_CPU_FORMAT_RGBA8};
+    assert(!umber_cpu_draw_target(c, &empty_fr, &bad_t));
+    bad_t.stride = 8u;
+    bad_t.format = (umber_cpu_format)99;
+    assert(!umber_cpu_draw_target(c, &empty_fr, &bad_t));
+    bad_t.format = UMBER_CPU_FORMAT_ARGB8888;
+    assert(!umber_cpu_draw_damaged(c, &empty_fr, &bad_t, NULL, 1u));
+    memset(small, 0x5Au, sizeof small);
+    assert(umber_cpu_draw_damaged(c, &empty_fr, &bad_t, NULL, 0u));
+    for (size_t i = 0u; i < sizeof small; i++) {
+        assert(small[i] == 0x5Au);
+    }
+
+    /* Check exact premultiplied ARGB8888 and opaque XRGB8888 values */
+    uint8_t pbuf[4 * 4 * 4];
+    umber_command premul_cmds[] = {
+        {.kind = UMBER_FILL, .x = 0.0f, .y = 0.0f, .w = 2.0f, .h = 2.0f, .colour = RGBA(200, 100, 50, 128)},
+        {.kind = UMBER_FILL, .x = 1.0f, .y = 0.0f, .w = 2.0f, .h = 2.0f, .colour = RGBA(255, 255, 255, 128)},
+        {.kind = UMBER_PUNCH, .x = 2.0f, .y = 1.0f, .w = 1.0f, .h = 1.0f},
+    };
+    umber_frame premul_fr = {.commands = premul_cmds, .count = 3u, .clear = RGBA(0, 0, 0, 0)};
+    umber_cpu_target argb_t = {
+        .pixels = pbuf, .width = 4, .height = 4, .stride = 16u, .format = UMBER_CPU_FORMAT_ARGB8888};
+    assert(umber_cpu_draw_target(c, &premul_fr, &argb_t));
+    uint32_t p00 = read_u32_pixel(pbuf, 16u, 0, 0);
+    assert(p00 == ((UINT32_C(128) << 24) | (UINT32_C(100) << 16) | (UINT32_C(50) << 8) | UINT32_C(25)));
+    uint32_t p10 = read_u32_pixel(pbuf, 16u, 1, 0);
+    assert(((p10 >> 24) & 0xFFu) == 192u && ((p10 >> 16) & 0xFFu) == 178u);
+    assert(read_u32_pixel(pbuf, 16u, 2, 1) == 0u);
+    assert(read_u32_pixel(pbuf, 16u, 3, 3) == 0u);
+
+    umber_cpu_target xrgb_t = {
+        .pixels = pbuf, .width = 4, .height = 4, .stride = 16u, .format = UMBER_CPU_FORMAT_XRGB8888};
+    assert(umber_cpu_draw_target(c, &premul_fr, &xrgb_t));
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            assert((read_u32_pixel(pbuf, 16u, x, y) >> 24) == 0xFFu);
+        }
+    }
+    assert((read_u32_pixel(pbuf, 16u, 0, 0) & 0xFFFFFFu) == (p00 & 0xFFFFFFu));
+    assert(read_u32_pixel(pbuf, 16u, 2, 1) == UINT32_C(0xFF000000));
+
+    /* Full scene with every primitive kind + stock & quarter text + clips + padding stride */
+    int32_t clips[4] = {6, 6, 114, 82};
+    umber_material mats[1] = {umber_default_material()};
+    mats[0].base_colour[0] = 0.2f;
+    mats[0].base_colour[1] = 0.6f;
+    mats[0].base_colour[2] = 0.9f;
+    mats[0].base_colour[3] = 0.85f;
+    umber_material_placement pls[1] = {umber_default_placement(0u)};
+
+    const char *label = "Damage Parity 123";
+    umber_command cmds[] = {
+        {.kind = UMBER_FILL,
+         .x = 2.0f,
+         .y = 2.0f,
+         .w = 124.0f,
+         .h = 92.0f,
+         .radii = {12.0f, 12.0f, 12.0f, 12.0f},
+         .colour = RGBA(28, 32, 42, 235)},
+        {.kind = UMBER_SHADOW,
+         .x = 12.0f,
+         .y = 14.0f,
+         .w = 48.0f,
+         .h = 30.0f,
+         .radii = {6.0f, 6.0f, 6.0f, 6.0f},
+         .colour = RGBA(0, 0, 0, 180),
+         .p = {10.0f}},
+        {.kind = UMBER_GRADIENT,
+         .x = 12.0f,
+         .y = 14.0f,
+         .w = 48.0f,
+         .h = 30.0f,
+         .radii = {6.0f, 6.0f, 6.0f, 6.0f},
+         .colour = RGBA(40, 90, 220, 220),
+         .colour2 = RGBA(220, 80, 120, 240),
+         .p = {35.0f}},
+        {.kind = UMBER_BORDER,
+         .x = 12.0f,
+         .y = 14.0f,
+         .w = 48.0f,
+         .h = 30.0f,
+         .radii = {6.0f, 6.0f, 6.0f, 6.0f},
+         .colour = RGBA(255, 255, 255, 220),
+         .colour2 = RGBA(100, 200, 255, 255),
+         .p = {2.0f, 45.0f, (float)UMBER_BORDER_SPECULAR, 0.4f}},
+        {.kind = UMBER_ARC,
+         .x = 70.0f,
+         .y = 12.0f,
+         .w = 34.0f,
+         .h = 34.0f,
+         .colour = RGBA(255, 200, 40, 255),
+         .p = {4.0f, 0.1f, 0.65f}},
+        {.kind = UMBER_IMAGE,
+         .x = 104.0f,
+         .y = 16.0f,
+         .w = 18.0f,
+         .h = 18.0f,
+         .radii = {4.0f, 4.0f, 4.0f, 4.0f},
+         .colour = RGBA(255, 255, 255, 255),
+         .ref = 1u},
+        {.kind = UMBER_MATERIAL, .x = 74.0f, .y = 50.0f, .w = 36.0f, .h = 16.0f, .ref = 0u},
+        {.kind = UMBER_PUNCH, .x = 20.0f, .y = 22.0f, .w = 8.0f, .h = 8.0f, .radii = {2.0f, 2.0f, 2.0f, 2.0f}},
+        {.kind = UMBER_TEXT,
+         .clip = 1u,
+         .x = 10.0f,
+         .y = 56.0f,
+         .w = 108.0f,
+         .h = 26.0f,
+         .colour = RGBA(240, 244, 248, 255),
+         .p = {15.0f, 400.0f, 0.0f},
+         .text = label,
+         .length = (uint32_t)strlen(label)},
+    };
+    umber_frame fr = {
+        .commands = cmds,
+        .count = (uint32_t)(sizeof cmds / sizeof *cmds),
+        .clips = clips,
+        .clip_count = 1u,
+        .clear = RGBA(0, 0, 0, 0),
+        .materials = mats,
+        .material_count = 1u,
+        .placements = pls,
+        .placement_count = 1u,
+    };
+
+    const umber_cpu_rect dmg[] = {
+        {.x = -10, .y = -5, .w = 42, .h = 40}, /* crosses top-left border */
+        {.x = 22, .y = 18, .w = 30, .h = 25}, /* overlaps rect 0 */
+        {.x = 68, .y = 10, .w = 56, .h = 28}, /* disjoint top-right */
+        {.x = 14, .y = 52, .w = 96, .h = 34}, /* text + material band */
+        {.x = 200, .y = 200, .w = 20, .h = 20}, /* completely out of bounds */
+        {.x = 10, .y = 10, .w = 0, .h = 10}, /* empty */
+        {.x = INT32_MAX - 2, .y = 10, .w = 10, .h = 10}, /* signed overflow guard */
+    };
+    const uint32_t dmg_count = (uint32_t)(sizeof dmg / sizeof *dmg);
+    const umber_cpu_format fmts[3] = {UMBER_CPU_FORMAT_RGBA8, UMBER_CPU_FORMAT_ARGB8888, UMBER_CPU_FORMAT_XRGB8888};
+
+    uint8_t *full_raw = malloc((size_t)H * (size_t)STRIDE + 8u);
+    uint8_t *part_raw = malloc((size_t)H * (size_t)STRIDE + 8u);
+    assert(full_raw != NULL && part_raw != NULL);
+    /* Unaligned +1 offset verifies zero alignment UB across all formats. */
+    uint8_t *full_buf = full_raw + 1;
+    uint8_t *part_buf = part_raw + 1;
+
+    for (int quarter = 0; quarter <= 1; quarter++) {
+        umber_cpu_set_text_quarter(c, quarter != 0);
+        for (int fi = 0; fi < 3; fi++) {
+            memset(full_buf, 0xA5, (size_t)H * (size_t)STRIDE);
+            memset(part_buf, 0x3C, (size_t)H * (size_t)STRIDE);
+            umber_cpu_target full_t = {
+                .pixels = full_buf, .width = W, .height = H, .stride = STRIDE, .format = fmts[fi]};
+            umber_cpu_target part_t = {
+                .pixels = part_buf, .width = W, .height = H, .stride = STRIDE, .format = fmts[fi]};
+
+            assert(umber_cpu_draw_target(c, &fr, &full_t));
+            assert(umber_cpu_draw_damaged(c, &fr, &part_t, dmg, dmg_count));
+
+            int inside_checked = 0;
+            int outside_checked = 0;
+            for (int y = 0; y < H; y++) {
+                const uint8_t *frow = full_buf + (size_t)y * (size_t)STRIDE;
+                const uint8_t *prow = part_buf + (size_t)y * (size_t)STRIDE;
+                for (int x = 0; x < W; x++) {
+                    if (point_in_any_rect(x, y, dmg, dmg_count)) {
+                        assert(memcmp(frow + (size_t)x * 4u, prow + (size_t)x * 4u, 4u) == 0);
+                        inside_checked++;
+                    } else {
+                        for (int k = 0; k < 4; k++) {
+                            assert(prow[(size_t)x * 4u + (size_t)k] == 0x3Cu);
+                        }
+                        outside_checked++;
+                    }
+                }
+                /* Row stride padding bytes must remain completely untouched. */
+                for (size_t pad = (size_t)W * 4u; pad < (size_t)STRIDE; pad++) {
+                    assert(frow[pad] == 0xA5u);
+                    assert(prow[pad] == 0x3Cu);
+                }
+            }
+            assert(inside_checked > 0 && outside_checked > 0);
+        }
+    }
+
+    /* Confirm umber_cpu_draw matches UMBER_CPU_FORMAT_RGBA8 draw_target byte-for-byte. */
+    uint8_t *legacy_buf = calloc((size_t)W * (size_t)H, 4u);
+    uint8_t *target_buf = calloc((size_t)W * (size_t)H, 4u);
+    assert(legacy_buf != NULL && target_buf != NULL);
+    assert(umber_cpu_draw(c, &fr, legacy_buf, W, H));
+    umber_cpu_target tight_rgba = {
+        .pixels = target_buf, .width = W, .height = H, .stride = (size_t)W * 4u, .format = UMBER_CPU_FORMAT_RGBA8};
+    assert(umber_cpu_draw_target(c, &fr, &tight_rgba));
+    assert(memcmp(legacy_buf, target_buf, (size_t)W * (size_t)H * 4u) == 0);
+
+    free(legacy_buf);
+    free(target_buf);
+    free(full_raw);
+    free(part_raw);
+    umber_cpu_close(c);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 4);
     test_open_close_and_shapes();
@@ -819,6 +1063,7 @@ int main(int argc, char **argv) {
     test_text_optics_and_geometry(argv[1], argv[2], argv[3]);
     test_quarter_text(argv[1]);
     test_cpu_cluster_cache_parity_and_bench(argv[1], argv[2], argv[3]);
+    test_native_formats_and_damage(argv[1], argv[2], argv[3]);
     printf("test_cpu OK\n");
     return 0;
 }

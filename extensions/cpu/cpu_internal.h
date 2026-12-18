@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -144,11 +145,100 @@ static inline void cpu_blend_pixel(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t
     dst[3] = (uint8_t)(out_a > 255u ? 255u : out_a);
 }
 
-bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, int w, int h, float fx0, float fy0,
-                                float fx1, float fy1, int *x0, int *y0, int *x1, int *y1);
+typedef struct cpu_surface {
+    uint8_t *pixels;
+    int width;
+    int height;
+    size_t stride;
+    umber_cpu_format format;
+    int clip_x0;
+    int clip_y0;
+    int clip_x1;
+    int clip_y1;
+} cpu_surface;
+
+static inline void cpu_pack_clear_pixel(const uint8_t c[4], umber_cpu_format fmt, uint8_t out[4]) {
+    if (fmt == UMBER_CPU_FORMAT_RGBA8) {
+        memcpy(out, c, 4u);
+        return;
+    }
+    uint32_t a = c[3];
+    uint32_t pr = a == 255u ? c[0] : ((uint32_t)c[0] * a + 127u) / 255u;
+    uint32_t pg = a == 255u ? c[1] : ((uint32_t)c[1] * a + 127u) / 255u;
+    uint32_t pb = a == 255u ? c[2] : ((uint32_t)c[2] * a + 127u) / 255u;
+    uint32_t oa = fmt == UMBER_CPU_FORMAT_XRGB8888 ? 255u : a;
+    uint32_t px = (oa << 24) | (pr << 16) | (pg << 8) | pb;
+    memcpy(out, &px, 4u);
+}
+
+static inline void cpu_blend_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, uint8_t sr, uint8_t sg, uint8_t sb,
+                                       uint32_t sa) {
+    if (fmt == UMBER_CPU_FORMAT_RGBA8) {
+        cpu_blend_pixel(dst, sr, sg, sb, sa);
+        return;
+    }
+    if (sa == 0u) {
+        return;
+    }
+    if (sa >= 255u) {
+        uint32_t px = (UINT32_C(255) << 24) | ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | (uint32_t)sb;
+        memcpy(dst, &px, 4u);
+        return;
+    }
+    uint32_t dpx = 0u;
+    memcpy(&dpx, dst, 4u);
+    uint32_t db = dpx & 0xFFu;
+    uint32_t dg = (dpx >> 8) & 0xFFu;
+    uint32_t dr = (dpx >> 16) & 0xFFu;
+    uint32_t da = (dpx >> 24) & 0xFFu;
+    uint32_t inv = 255u - sa;
+    uint32_t r = ((uint32_t)sr * sa + dr * inv + 127u) / 255u;
+    uint32_t g = ((uint32_t)sg * sa + dg * inv + 127u) / 255u;
+    uint32_t b = ((uint32_t)sb * sa + db * inv + 127u) / 255u;
+    uint32_t oa = 255u;
+    if (fmt == UMBER_CPU_FORMAT_ARGB8888) {
+        oa = sa + (da * inv + 127u) / 255u;
+        if (oa > 255u) {
+            oa = 255u;
+        }
+    }
+    uint32_t opx = (oa << 24) | (r << 16) | (g << 8) | b;
+    memcpy(dst, &opx, 4u);
+}
+
+static inline void cpu_punch_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, float cov) {
+    if (fmt == UMBER_CPU_FORMAT_RGBA8) {
+        if (cov >= 1.0f) {
+            dst[0] = dst[1] = dst[2] = dst[3] = 0u;
+        } else {
+            uint32_t keep = (uint32_t)((1.0f - cov) * 255.0f + 0.5f);
+            for (int k = 0; k < 4; k++) {
+                dst[k] = (uint8_t)(((uint32_t)dst[k] * keep + 127u) / 255u);
+            }
+        }
+        return;
+    }
+    if (cov >= 1.0f) {
+        uint32_t px = fmt == UMBER_CPU_FORMAT_XRGB8888 ? UINT32_C(0xFF000000) : 0u;
+        memcpy(dst, &px, 4u);
+        return;
+    }
+    uint32_t dpx = 0u;
+    memcpy(&dpx, dst, 4u);
+    uint32_t keep = (uint32_t)((1.0f - cov) * 255.0f + 0.5f);
+    uint32_t b = ((dpx & 0xFFu) * keep + 127u) / 255u;
+    uint32_t g = (((dpx >> 8) & 0xFFu) * keep + 127u) / 255u;
+    uint32_t r = (((dpx >> 16) & 0xFFu) * keep + 127u) / 255u;
+    uint32_t a = fmt == UMBER_CPU_FORMAT_XRGB8888 ? 255u : ((((dpx >> 24) & 0xFFu) * keep + 127u) / 255u);
+    uint32_t opx = (a << 24) | (r << 16) | (g << 8) | b;
+    memcpy(dst, &opx, 4u);
+}
+
+bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, const cpu_surface *surf, float fx0,
+                                float fy0, float fx1, float fy1, int *x0, int *y0, int *x1, int *y1);
 bool umber_cpu_priv_text_init(umber_cpu *c, const umber_face *faces, int face_count, char *why, size_t why_size);
 void umber_cpu_priv_text_deinit(umber_cpu *c);
-void umber_cpu_priv_draw_text(umber_cpu *c, uint8_t *rgba, int w, int h, const umber_frame *frame,
+void umber_cpu_priv_draw_text(umber_cpu *c, const cpu_surface *surf, const umber_frame *frame,
                               const umber_command *cmd);
 
 #endif

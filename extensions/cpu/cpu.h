@@ -50,8 +50,39 @@ bool umber_cpu_set_image_subrect(umber_cpu *c, uint32_t slot, int x, int y, int 
 /* Drops any image held in SLOT; safe on NULL or empty slots. */
 void umber_cpu_drop_image(umber_cpu *c, uint32_t slot);
 
+/* Pixel layout for caller-owned umber_cpu_target buffers. */
+typedef enum umber_cpu_format {
+    UMBER_CPU_FORMAT_RGBA8 = 0, /* 4-byte R, G, B, A matching umber_cpu_draw */
+    UMBER_CPU_FORMAT_ARGB8888 = 1, /* native-endian premultiplied wl_shm ARGB8888 (0xAARRGGBB) */
+    UMBER_CPU_FORMAT_XRGB8888 = 2, /* native-endian opaque wl_shm XRGB8888 (0xFFRRGGBB) */
+} umber_cpu_format;
+
+/* Integer pixel rectangle for damage-limited rasterization. */
+typedef struct umber_cpu_rect {
+    int32_t x;
+    int32_t y;
+    int32_t w;
+    int32_t h;
+} umber_cpu_rect;
+
+/* Caller-owned raster target with explicit byte stride and pixel format. */
+typedef struct umber_cpu_target {
+    uint8_t *pixels;
+    int width;
+    int height;
+    size_t stride; /* bytes per row; must be >= (size_t)width * 4 */
+    umber_cpu_format format;
+} umber_cpu_target;
+
 /* Rasterizes FRAME into straight-alpha RGBA8 target RGBA (W * H * 4 bytes, R low). */
 bool umber_cpu_draw(umber_cpu *c, const umber_frame *frame, uint8_t *rgba, int w, int h);
+
+/* Rasterizes FRAME across TARGET using TARGET->format and TARGET->stride. */
+bool umber_cpu_draw_target(umber_cpu *c, const umber_frame *frame, const umber_cpu_target *target);
+
+/* Rasterizes FRAME only within DAMAGE[0..DAMAGE_COUNT-1], leaving pixels outside untouched. */
+bool umber_cpu_draw_damaged(umber_cpu *c, const umber_frame *frame, const umber_cpu_target *target,
+                            const umber_cpu_rect *damage, uint32_t damage_count);
 
 /* Hit-tests pixel X relative to run start against shaped single-line UTF-8 TEXT. */
 bool umber_cpu_text_hit(umber_cpu *c, const char *text, uint32_t length, float size, int weight, uint32_t family,

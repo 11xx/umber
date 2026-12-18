@@ -39,8 +39,8 @@ static bool radii_sharp(const float r[4]) {
     return r[0] <= 0.01f && r[1] <= 0.01f && r[2] <= 0.01f && r[3] <= 0.01f;
 }
 
-bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, int w, int h, float fx0, float fy0,
-                                float fx1, float fy1, int *x0, int *y0, int *x1, int *y1) {
+bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, const cpu_surface *surf, float fx0,
+                                float fy0, float fx1, float fy1, int *x0, int *y0, int *x1, int *y1) {
     if (!isfinite(fx0) || !isfinite(fy0) || !isfinite(fx1) || !isfinite(fy1)) {
         return false;
     }
@@ -48,10 +48,10 @@ bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, int
     double dy0 = floor((double)fy0);
     double dx1 = ceil((double)fx1);
     double dy1 = ceil((double)fy1);
-    int cx0 = 0;
-    int cy0 = 0;
-    int cx1 = w;
-    int cy1 = h;
+    int cx0 = surf->clip_x0;
+    int cy0 = surf->clip_y0;
+    int cx1 = surf->clip_x1;
+    int cy1 = surf->clip_y1;
     if (clip_idx > 0u && frame->clips != NULL && (uint32_t)clip_idx <= frame->clip_count) {
         const int32_t *cl = &frame->clips[(size_t)(clip_idx - 1u) * 4u];
         int64_t rx0 = (int64_t)cl[0];
@@ -59,19 +59,20 @@ bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, int
         int64_t rx1 = rx0 + (int64_t)cl[2];
         int64_t ry1 = ry0 + (int64_t)cl[3];
         if (rx0 > cx0) {
-            cx0 = rx0 > w ? w : (int)rx0;
+            cx0 = rx0 > cx1 ? cx1 : (int)rx0;
         }
         if (ry0 > cy0) {
-            cy0 = ry0 > h ? h : (int)ry0;
+            cy0 = ry0 > cy1 ? cy1 : (int)ry0;
         }
         if (rx1 < cx1) {
-            cx1 = rx1 < 0 ? 0 : (int)rx1;
+            cx1 = rx1 < cx0 ? cx0 : (int)rx1;
         }
         if (ry1 < cy1) {
-            cy1 = ry1 < 0 ? 0 : (int)ry1;
+            cy1 = ry1 < cy0 ? cy0 : (int)ry1;
         }
     }
-    if (dx1 <= (double)cx0 || dy1 <= (double)cy0 || dx0 >= (double)cx1 || dy0 >= (double)cy1) {
+    if (cx0 >= cx1 || cy0 >= cy1 || dx1 <= (double)cx0 || dy1 <= (double)cy0 || dx0 >= (double)cx1 ||
+        dy0 >= (double)cy1) {
         return false;
     }
     *x0 = dx0 > (double)cx0 ? (int)dx0 : cx0;
@@ -81,28 +82,27 @@ bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, int
     return *x0 < *x1 && *y0 < *y1;
 }
 
-static void draw_sharp_fill_fast(uint8_t *rgba, int w, int x0, int y0, int x1, int y1, const uint8_t c0[4]) {
+static void draw_sharp_fill_fast(const cpu_surface *surf, int x0, int y0, int x1, int y1, const uint8_t c0[4]) {
     if (c0[3] == 255u) {
+        uint8_t px[4];
+        cpu_pack_clear_pixel(c0, surf->format, px);
         for (int y = y0; y < y1; y++) {
-            uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x0) * 4u;
+            uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
             for (int x = x0; x < x1; x++, p += 4) {
-                p[0] = c0[0];
-                p[1] = c0[1];
-                p[2] = c0[2];
-                p[3] = 255u;
+                memcpy(p, px, 4u);
             }
         }
     } else if (c0[3] > 0u) {
         for (int y = y0; y < y1; y++) {
-            uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x0) * 4u;
+            uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
             for (int x = x0; x < x1; x++, p += 4) {
-                cpu_blend_pixel(p, c0[0], c0[1], c0[2], c0[3]);
+                cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], c0[3]);
             }
         }
     }
 }
 
-static void draw_fill_or_gradient(uint8_t *rgba, int w, int h, const umber_frame *frame, const umber_command *cmd,
+static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd,
                                   bool is_grad) {
     if (!isfinite(cmd->w) || !isfinite(cmd->h) || cmd->w <= 0.0f || cmd->h <= 0.0f) {
         return;
@@ -111,7 +111,7 @@ static void draw_fill_or_gradient(uint8_t *rgba, int w, int h, const umber_frame
     int y0 = 0;
     int x1 = 0;
     int y1 = 0;
-    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, w, h, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
+    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
                                     &x1, &y1)) {
         return;
     }
@@ -121,7 +121,7 @@ static void draw_fill_or_gradient(uint8_t *rgba, int w, int h, const umber_frame
     cpu_unpack_rgba(cmd->colour2, c1);
     if (!is_grad && radii_sharp(cmd->radii) && cmd->x == floorf(cmd->x) && cmd->y == floorf(cmd->y) &&
         cmd->w == floorf(cmd->w) && cmd->h == floorf(cmd->h)) {
-        draw_sharp_fill_fast(rgba, w, x0, y0, x1, y1, c0);
+        draw_sharp_fill_fast(surf, x0, y0, x1, y1, c0);
         return;
     }
     float cx = cmd->x + cmd->w * 0.5f;
@@ -140,7 +140,7 @@ static void draw_fill_or_gradient(uint8_t *rgba, int w, int h, const umber_frame
     }
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x0) * 4u;
+        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
         for (int x = x0; x < x1; x++, p += 4) {
             float px = ((float)x + 0.5f) - cx;
             float cov = cpu_clampf(0.5f - sd_rounded_box(px, py, hx, hy, cmd->radii), 0.0f, 1.0f);
@@ -158,7 +158,7 @@ static void draw_fill_or_gradient(uint8_t *rgba, int w, int h, const umber_frame
                 b = lerp_u8(c0[2], c1[2], t);
                 a = lerp_u8(c0[3], c1[3], t);
             }
-            cpu_blend_pixel(p, r, g, b, (uint32_t)((float)a * cov + 0.5f));
+            cpu_blend_pixel_fmt(p, surf->format, r, g, b, (uint32_t)((float)a * cov + 0.5f));
         }
     }
 }
@@ -186,7 +186,7 @@ static void eval_border_colour(const uint8_t c0[4], const uint8_t c1[4], float m
     }
 }
 
-static void draw_border(uint8_t *rgba, int w, int h, const umber_frame *frame, const umber_command *cmd) {
+static void draw_border(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd) {
     float bw = cmd->p[0];
     if (!isfinite(cmd->w) || !isfinite(cmd->h) || !isfinite(bw) || cmd->w <= 0.0f || cmd->h <= 0.0f || bw <= 0.0f) {
         return;
@@ -195,7 +195,7 @@ static void draw_border(uint8_t *rgba, int w, int h, const umber_frame *frame, c
     int y0 = 0;
     int x1 = 0;
     int y1 = 0;
-    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, w, h, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
+    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
                                     &x1, &y1)) {
         return;
     }
@@ -216,7 +216,7 @@ static void draw_border(uint8_t *rgba, int w, int h, const umber_frame *frame, c
     float hy = cmd->h * 0.5f;
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x0) * 4u;
+        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
         for (int x = x0; x < x1; x++, p += 4) {
             float px = ((float)x + 0.5f) - cx;
             float d = sd_rounded_box(px, py, hx, hy, cmd->radii);
@@ -230,12 +230,12 @@ static void draw_border(uint8_t *rgba, int w, int h, const umber_frame *frame, c
             uint8_t col[4];
             float t = cpu_clampf((px * gdx + py * gdy) * ginv + 0.5f, 0.0f, 1.0f);
             eval_border_colour(c0, c1, mode, tail, t, col);
-            cpu_blend_pixel(p, col[0], col[1], col[2], (uint32_t)((float)col[3] * cov + 0.5f));
+            cpu_blend_pixel_fmt(p, surf->format, col[0], col[1], col[2], (uint32_t)((float)col[3] * cov + 0.5f));
         }
     }
 }
 
-static void draw_shadow(uint8_t *rgba, int w, int h, const umber_frame *frame, const umber_command *cmd) {
+static void draw_shadow(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd) {
     if (!isfinite(cmd->w) || !isfinite(cmd->h) || cmd->w <= 0.0f || cmd->h <= 0.0f) {
         return;
     }
@@ -246,7 +246,7 @@ static void draw_shadow(uint8_t *rgba, int w, int h, const umber_frame *frame, c
     int y0 = 0;
     int x1 = 0;
     int y1 = 0;
-    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, w, h, cmd->x - pad, cmd->y - pad, cmd->x + cmd->w + pad,
+    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, cmd->x - pad, cmd->y - pad, cmd->x + cmd->w + pad,
                                     cmd->y + cmd->h + pad, &x0, &y0, &x1, &y1)) {
         return;
     }
@@ -262,19 +262,19 @@ static void draw_shadow(uint8_t *rgba, int w, int h, const umber_frame *frame, c
     float inv_s = 1.0f / (sigma * CPU_SQRT2);
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x0) * 4u;
+        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
         for (int x = x0; x < x1; x++, p += 4) {
             float px = ((float)x + 0.5f) - cx;
             float cov = 0.5f * erfcf(sd_rounded_box(px, py, hx, hy, cmd->radii) * inv_s);
             if (cov <= 0.002f) {
                 continue;
             }
-            cpu_blend_pixel(p, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
+            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
         }
     }
 }
 
-static void draw_arc(uint8_t *rgba, int w, int h, const umber_frame *frame, const umber_command *cmd) {
+static void draw_arc(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd) {
     if (!isfinite(cmd->w) || !isfinite(cmd->h) || !isfinite(cmd->p[0]) || !isfinite(cmd->p[2]) || cmd->w <= 0.0f ||
         cmd->h <= 0.0f || cmd->p[0] <= 0.0f || cmd->p[2] <= 0.0f) {
         return;
@@ -283,7 +283,7 @@ static void draw_arc(uint8_t *rgba, int w, int h, const umber_frame *frame, cons
     int y0 = 0;
     int x1 = 0;
     int y1 = 0;
-    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, w, h, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
+    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
                                     &x1, &y1)) {
         return;
     }
@@ -300,7 +300,7 @@ static void draw_arc(uint8_t *rgba, int w, int h, const umber_frame *frame, cons
     float sweep_turn = cmd->p[2];
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x0) * 4u;
+        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
         for (int x = x0; x < x1; x++, p += 4) {
             float px = ((float)x + 0.5f) - cx;
             float dist = hypotf(px, py);
@@ -317,12 +317,12 @@ static void draw_arc(uint8_t *rgba, int w, int h, const umber_frame *frame, cons
                     continue;
                 }
             }
-            cpu_blend_pixel(p, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
+            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
         }
     }
 }
 
-static void draw_punch(uint8_t *rgba, int w, int h, const umber_frame *frame, const umber_command *cmd) {
+static void draw_punch(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd) {
     if (!isfinite(cmd->w) || !isfinite(cmd->h) || cmd->w <= 0.0f || cmd->h <= 0.0f) {
         return;
     }
@@ -330,7 +330,7 @@ static void draw_punch(uint8_t *rgba, int w, int h, const umber_frame *frame, co
     int y0 = 0;
     int x1 = 0;
     int y1 = 0;
-    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, w, h, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
+    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
                                     &x1, &y1)) {
         return;
     }
@@ -340,21 +340,14 @@ static void draw_punch(uint8_t *rgba, int w, int h, const umber_frame *frame, co
     float hy = cmd->h * 0.5f;
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = rgba + ((size_t)y * (size_t)w + (size_t)x0) * 4u;
+        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
         for (int x = x0; x < x1; x++, p += 4) {
             float px = ((float)x + 0.5f) - cx;
             float cov = cpu_clampf(0.5f - sd_rounded_box(px, py, hx, hy, cmd->radii), 0.0f, 1.0f);
             if (cov <= 0.0f) {
                 continue;
             }
-            if (cov >= 1.0f) {
-                p[0] = p[1] = p[2] = p[3] = 0u;
-            } else {
-                uint32_t keep = (uint32_t)((1.0f - cov) * 255.0f + 0.5f);
-                for (int k = 0; k < 4; k++) {
-                    p[k] = (uint8_t)(((uint32_t)p[k] * keep + 127u) / 255u);
-                }
-            }
+            cpu_punch_pixel_fmt(p, surf->format, cov);
         }
     }
 }
@@ -379,7 +372,7 @@ static void sample_bilinear_rgba(const uint8_t *row0, const uint8_t *row1, int m
     }
 }
 
-static void draw_image(const umber_cpu *c, uint8_t *rgba, int w, int h, const umber_frame *frame,
+static void draw_image(const umber_cpu *c, const cpu_surface *surf, const umber_frame *frame,
                        const umber_command *cmd) {
     if (!isfinite(cmd->w) || !isfinite(cmd->h) || cmd->w <= 0.0f || cmd->h <= 0.0f) {
         return;
@@ -395,7 +388,7 @@ static void draw_image(const umber_cpu *c, uint8_t *rgba, int w, int h, const um
     int y0 = 0;
     int x1 = 0;
     int y1 = 0;
-    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, w, h, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
+    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h, &x0, &y0,
                                     &x1, &y1)) {
         return;
     }
@@ -436,7 +429,7 @@ static void draw_image(const umber_cpu *c, uint8_t *rgba, int w, int h, const um
         uint32_t wy0 = 256u - wy1;
         const uint8_t *row0 = img->rgba + (size_t)iy0 * (size_t)img->width * 4u;
         const uint8_t *row1 = img->rgba + (size_t)iy1 * (size_t)img->width * 4u;
-        uint8_t *dst = rgba + ((size_t)y * (size_t)w + (size_t)x0) * 4u;
+        uint8_t *dst = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
         for (int x = x0; x < x1; x++, dst += 4) {
             float px_abs = (float)x + 0.5f;
             float px = px_abs - cx;
@@ -459,7 +452,7 @@ static void draw_image(const umber_cpu *c, uint8_t *rgba, int w, int h, const um
                 }
             }
             uint32_t sa = cov >= 0.999f ? tex[3] : (uint32_t)((float)tex[3] * cov + 0.5f);
-            cpu_blend_pixel(dst, (uint8_t)tex[0], (uint8_t)tex[1], (uint8_t)tex[2], sa);
+            cpu_blend_pixel_fmt(dst, surf->format, (uint8_t)tex[0], (uint8_t)tex[1], (uint8_t)tex[2], sa);
         }
     }
 }
@@ -632,21 +625,58 @@ void umber_cpu_drop_image(umber_cpu *c, uint32_t slot) {
     c->images[slot] = (cpu_image_entry){0};
 }
 
-bool umber_cpu_draw(umber_cpu *c, const umber_frame *frame, uint8_t *rgba, int w, int h) {
-    if (c == NULL || frame == NULL || rgba == NULL || w <= 0 || h <= 0 ||
-        (frame->count > 0u && frame->commands == NULL)) {
+static bool validate_cpu_target(const umber_cpu_target *target) {
+    if (target == NULL || target->pixels == NULL || target->width <= 0 || target->height <= 0) {
         return false;
     }
-    uint8_t clear_c[4];
-    cpu_unpack_rgba(frame->clear, clear_c);
-    size_t total = (size_t)w * (size_t)h;
-    for (size_t i = 0u; i < total; i++) {
-        uint8_t *p = rgba + i * 4u;
-        p[0] = clear_c[0];
-        p[1] = clear_c[1];
-        p[2] = clear_c[2];
-        p[3] = clear_c[3];
+    if (target->format != UMBER_CPU_FORMAT_RGBA8 && target->format != UMBER_CPU_FORMAT_ARGB8888 &&
+        target->format != UMBER_CPU_FORMAT_XRGB8888) {
+        return false;
     }
+    if ((size_t)target->width > SIZE_MAX / 4u) {
+        return false;
+    }
+    size_t row_bytes = (size_t)target->width * 4u;
+    if (target->stride < row_bytes || (size_t)target->height > SIZE_MAX / target->stride) {
+        return false;
+    }
+    return true;
+}
+
+static bool clamp_damage_rect(const umber_cpu_rect *r, int w, int h, int *x0, int *y0, int *x1, int *y1) {
+    if (r->w <= 0 || r->h <= 0) {
+        return false;
+    }
+    int64_t rx0 = (int64_t)r->x;
+    int64_t ry0 = (int64_t)r->y;
+    int64_t rx1 = rx0 + (int64_t)r->w;
+    int64_t ry1 = ry0 + (int64_t)r->h;
+    if (rx1 <= 0 || ry1 <= 0 || rx0 >= (int64_t)w || ry0 >= (int64_t)h) {
+        return false;
+    }
+    *x0 = rx0 > 0 ? (int)rx0 : 0;
+    *y0 = ry0 > 0 ? (int)ry0 : 0;
+    *x1 = rx1 < (int64_t)w ? (int)rx1 : w;
+    *y1 = ry1 < (int64_t)h ? (int)ry1 : h;
+    return *x0 < *x1 && *y0 < *y1;
+}
+
+static void clear_surface_rect(const cpu_surface *surf, const uint8_t px[4]) {
+    size_t row_bytes = (size_t)(surf->clip_x1 - surf->clip_x0) * 4u;
+    bool all_zero = px[0] == 0u && px[1] == 0u && px[2] == 0u && px[3] == 0u;
+    for (int y = surf->clip_y0; y < surf->clip_y1; y++) {
+        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)surf->clip_x0 * 4u;
+        if (all_zero) {
+            memset(p, 0, row_bytes);
+        } else {
+            for (int x = surf->clip_x0; x < surf->clip_x1; x++, p += 4) {
+                memcpy(p, px, 4u);
+            }
+        }
+    }
+}
+
+static void draw_surface_commands(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf) {
     uint32_t skip = 0u;
     for (uint32_t i = 0u; i < frame->count; i++) {
         if (i < skip) {
@@ -655,28 +685,28 @@ bool umber_cpu_draw(umber_cpu *c, const umber_frame *frame, uint8_t *rgba, int w
         const umber_command *cmd = &frame->commands[i];
         switch (cmd->kind) {
         case UMBER_FILL:
-            draw_fill_or_gradient(rgba, w, h, frame, cmd, false);
+            draw_fill_or_gradient(surf, frame, cmd, false);
             break;
         case UMBER_GRADIENT:
-            draw_fill_or_gradient(rgba, w, h, frame, cmd, true);
+            draw_fill_or_gradient(surf, frame, cmd, true);
             break;
         case UMBER_BORDER:
-            draw_border(rgba, w, h, frame, cmd);
+            draw_border(surf, frame, cmd);
             break;
         case UMBER_SHADOW:
-            draw_shadow(rgba, w, h, frame, cmd);
+            draw_shadow(surf, frame, cmd);
             break;
         case UMBER_ARC:
-            draw_arc(rgba, w, h, frame, cmd);
+            draw_arc(surf, frame, cmd);
             break;
         case UMBER_PUNCH:
-            draw_punch(rgba, w, h, frame, cmd);
+            draw_punch(surf, frame, cmd);
             break;
         case UMBER_TEXT:
-            umber_cpu_priv_draw_text(c, rgba, w, h, frame, cmd);
+            umber_cpu_priv_draw_text(c, surf, frame, cmd);
             break;
         case UMBER_IMAGE:
-            draw_image(c, rgba, w, h, frame, cmd);
+            draw_image(c, surf, frame, cmd);
             break;
         case UMBER_MATERIAL:
             if (frame->placements != NULL && cmd->ref < frame->placement_count) {
@@ -692,7 +722,7 @@ bool umber_cpu_draw(umber_cpu *c, const umber_frame *frame, uint8_t *rgba, int w
                         umber_command fb = *cmd;
                         fb.kind = UMBER_FILL;
                         fb.colour = pack_material_rgba(trans ? mat->fallback_colour : mat->base_colour, op);
-                        draw_fill_or_gradient(rgba, w, h, frame, &fb, false);
+                        draw_fill_or_gradient(surf, frame, &fb, false);
                     }
                     if (!trans && pl->fallbacks > 0u) {
                         uint32_t rem = frame->count - i - 1u;
@@ -706,5 +736,85 @@ bool umber_cpu_draw(umber_cpu *c, const umber_frame *frame, uint8_t *rgba, int w
             break;
         }
     }
+}
+
+static bool damage_covered_later(const umber_cpu_rect *damage, uint32_t count, uint32_t idx, int w, int h, int x0,
+                                 int y0, int x1, int y1) {
+    if (count > 32u) {
+        return false;
+    }
+    for (uint32_t k = idx + 1u; k < count; k++) {
+        int lx0 = 0;
+        int ly0 = 0;
+        int lx1 = 0;
+        int ly1 = 0;
+        if (clamp_damage_rect(&damage[k], w, h, &lx0, &ly0, &lx1, &ly1) && lx0 <= x0 && ly0 <= y0 && lx1 >= x1 &&
+            ly1 >= y1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool umber_cpu_draw_damaged(umber_cpu *c, const umber_frame *frame, const umber_cpu_target *target,
+                            const umber_cpu_rect *damage, uint32_t damage_count) {
+    if (c == NULL || frame == NULL || !validate_cpu_target(target) || (frame->count > 0u && frame->commands == NULL) ||
+        (damage_count > 0u && damage == NULL)) {
+        return false;
+    }
+    if (damage_count == 0u) {
+        return true;
+    }
+    uint8_t clear_c[4];
+    uint8_t clear_px[4];
+    cpu_unpack_rgba(frame->clear, clear_c);
+    cpu_pack_clear_pixel(clear_c, target->format, clear_px);
+    cpu_surface surf = {
+        .pixels = target->pixels,
+        .width = target->width,
+        .height = target->height,
+        .stride = target->stride,
+        .format = target->format,
+    };
+    for (uint32_t d = 0u; d < damage_count; d++) {
+        int x0 = 0;
+        int y0 = 0;
+        int x1 = 0;
+        int y1 = 0;
+        if (!clamp_damage_rect(&damage[d], target->width, target->height, &x0, &y0, &x1, &y1)) {
+            continue;
+        }
+        if (damage_covered_later(damage, damage_count, d, target->width, target->height, x0, y0, x1, y1)) {
+            continue;
+        }
+        surf.clip_x0 = x0;
+        surf.clip_y0 = y0;
+        surf.clip_x1 = x1;
+        surf.clip_y1 = y1;
+        clear_surface_rect(&surf, clear_px);
+        draw_surface_commands(c, frame, &surf);
+    }
     return true;
+}
+
+bool umber_cpu_draw_target(umber_cpu *c, const umber_frame *frame, const umber_cpu_target *target) {
+    if (target == NULL) {
+        return false;
+    }
+    umber_cpu_rect full = {.x = 0, .y = 0, .w = target->width, .h = target->height};
+    return umber_cpu_draw_damaged(c, frame, target, &full, 1u);
+}
+
+bool umber_cpu_draw(umber_cpu *c, const umber_frame *frame, uint8_t *rgba, int w, int h) {
+    if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 4u) {
+        return false;
+    }
+    umber_cpu_target target = {
+        .pixels = rgba,
+        .width = w,
+        .height = h,
+        .stride = (size_t)w * 4u,
+        .format = UMBER_CPU_FORMAT_RGBA8,
+    };
+    return umber_cpu_draw_target(c, frame, &target);
 }

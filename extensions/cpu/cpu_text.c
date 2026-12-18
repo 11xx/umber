@@ -640,29 +640,29 @@ static void build_mono_alpha_lut(const uint8_t col[4], umber_text_optics optics,
     }
 }
 
-static void blit_glyph(uint8_t *rgba, int w, int dst_x, int dst_y, int rx0, int ry0, int rx1, int ry1,
+static void blit_glyph(const cpu_surface *surf, int dst_x, int dst_y, int rx0, int ry0, int rx1, int ry1,
                        const cpu_glyph_entry *ge, const uint8_t col[4], const uint8_t alpha_lut[256]) {
     if (ge->is_color) {
         for (int row = ry0; row < ry1; row++) {
             const uint8_t *src = ge->bitmap + ((size_t)row * (size_t)ge->width + (size_t)rx0) * 4u;
-            uint8_t *dst = rgba + ((size_t)(dst_y + row) * (size_t)w + (size_t)(dst_x + rx0)) * 4u;
+            uint8_t *dst = surf->pixels + (size_t)(dst_y + row) * surf->stride + (size_t)(dst_x + rx0) * 4u;
             for (int cx = rx0; cx < rx1; cx++, src += 4, dst += 4) {
                 if (src[3] == 0u) {
                     continue;
                 }
                 uint32_t sa = col[3] == 255u ? (uint32_t)src[3] : (((uint32_t)col[3] * (uint32_t)src[3] + 127u) / 255u);
-                cpu_blend_pixel(dst, src[0], src[1], src[2], sa);
+                cpu_blend_pixel_fmt(dst, surf->format, src[0], src[1], src[2], sa);
             }
         }
         return;
     }
     for (int row = ry0; row < ry1; row++) {
         const uint8_t *src = ge->bitmap + (size_t)row * (size_t)ge->width + (size_t)rx0;
-        uint8_t *dst = rgba + ((size_t)(dst_y + row) * (size_t)w + (size_t)(dst_x + rx0)) * 4u;
+        uint8_t *dst = surf->pixels + (size_t)(dst_y + row) * surf->stride + (size_t)(dst_x + rx0) * 4u;
         for (int cx = rx0; cx < rx1; cx++, src++, dst += 4) {
             uint8_t sa = alpha_lut[*src];
             if (sa != 0u) {
-                cpu_blend_pixel(dst, col[0], col[1], col[2], sa);
+                cpu_blend_pixel_fmt(dst, surf->format, col[0], col[1], col[2], sa);
             }
         }
     }
@@ -728,12 +728,13 @@ static float glyph_advance(hb_position_t value, const cpu_strike *s) {
     return (float)value / 64.0f + (value ? (float)s->smear : 0.0f);
 }
 
-static bool draw_text_run(umber_cpu *c, uint8_t *rgba, int w, int x0, int y0, int x1, int y1, const cpu_strike *s,
+static bool draw_text_run(umber_cpu *c, const cpu_surface *surf, int x0, int y0, int x1, int y1, const cpu_strike *s,
                           float baseline, const uint8_t col[4], const uint8_t alpha_lut[256], float *io_pen_x,
                           float origin, float *measure_left) {
     FT_Face f = c->faces[s->face_idx].ft_face;
     bool quarter = c->text_quarter;
     bool phases = quarter && FT_IS_SCALABLE(f) && !FT_HAS_COLOR(f);
+    float margin = s->px > 16 ? (float)s->px : 16.0f;
     unsigned int count = 0u;
     hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(c->hb_buf, &count);
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(c->hb_buf, &count);
@@ -744,7 +745,7 @@ static bool draw_text_run(umber_cpu *c, uint8_t *rgba, int w, int x0, int y0, in
         float gx = quarter ? base + (pen_x + offset) * s->scale : pen_x + offset * s->scale;
         float oy = -((float)pos[i].y_offset / 64.0f) * s->scale;
         pen_x += glyph_advance(pos[i].x_advance, s) * (quarter ? 1 : s->scale);
-        if (!quarter && gx > (float)x1 + 16.0f) {
+        if (!quarter && gx > (float)x1 + margin) {
             return false;
         }
         /* Round the full pen, including offsets and preceding runs, before splitting off the carry. */
@@ -774,12 +775,12 @@ static bool draw_text_run(umber_cpu *c, uint8_t *rgba, int w, int x0, int y0, in
         int rx1 = (int64_t)dst_x + ge->width > x1 ? (x1 - dst_x) : ge->width;
         int ry1 = (int64_t)dst_y + ge->height > y1 ? (y1 - dst_y) : ge->height;
         if (rx0 < rx1 && ry0 < ry1) {
-            blit_glyph(rgba, w, dst_x, dst_y, rx0, ry0, rx1, ry1, ge, col, alpha_lut);
+            blit_glyph(surf, dst_x, dst_y, rx0, ry0, rx1, ry1, ge, col, alpha_lut);
         }
     }
 
     *io_pen_x = quarter ? base + pen_x * s->scale : pen_x;
-    return quarter || pen_x <= (float)x1 + 16.0f;
+    return quarter || pen_x <= (float)x1 + margin;
 }
 
 static int clamp_text_px(float size) {
@@ -790,7 +791,7 @@ static int clamp_text_px(float size) {
     return (int)lroundf(clamped);
 }
 
-void umber_cpu_priv_draw_text(umber_cpu *c, uint8_t *rgba, int w, int h, const umber_frame *frame,
+void umber_cpu_priv_draw_text(umber_cpu *c, const cpu_surface *surf, const umber_frame *frame,
                               const umber_command *cmd) {
     if (!isfinite(cmd->x) || !isfinite(cmd->y) || !isfinite(cmd->w) || !isfinite(cmd->h) || cmd->text == NULL ||
         cmd->length == 0u || c->face_count <= 0) {
@@ -812,9 +813,9 @@ void umber_cpu_priv_draw_text(umber_cpu *c, uint8_t *rgba, int w, int h, const u
     int x1 = 0;
     int y1 = 0;
     bool stock = !c->text_quarter;
-    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, w, h, stock ? cmd->x : 0, stock ? cmd->y : 0,
-                                    stock ? cmd->x + cmd->w : (float)w, stock ? cmd->y + cmd->h : (float)h, &x0, &y0,
-                                    &x1, &y1)) {
+    if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, stock ? cmd->x : 0.0f, stock ? cmd->y : 0.0f,
+                                    stock ? cmd->x + cmd->w : (float)surf->width,
+                                    stock ? cmd->y + cmd->h : (float)surf->height, &x0, &y0, &x1, &y1)) {
         return;
     }
     cpu_face_entry *primary_fe = &c->faces[primary_idx];
@@ -840,7 +841,7 @@ void umber_cpu_priv_draw_text(umber_cpu *c, uint8_t *rgba, int w, int h, const u
                 continue;
             }
             cpu_strike strike = run_strike(c, run.face_idx, px, weight);
-            if (!draw_text_run(c, rgba, w, x0, y0, x1, y1, &strike, baseline, col, alpha_lut, &pen_x, origin,
+            if (!draw_text_run(c, surf, x0, y0, x1, y1, &strike, baseline, col, alpha_lut, &pen_x, origin,
                                pass ? NULL : &left)) {
                 return;
             }

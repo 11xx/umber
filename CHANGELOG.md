@@ -3,6 +3,10 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.5.0
+
+- CPU rasterizer native `wl_shm` formats and damage-limited drawing (`umber_cpu_format`, `umber_cpu_rect`, `umber_cpu_target`, `umber_cpu_draw_target`, `umber_cpu_draw_damaged` in `extensions/cpu/cpu.h`, `extensions/cpu/cpu.c`, `extensions/cpu/cpu_text.c`): supports direct rasterization into premultiplied `UMBER_CPU_FORMAT_ARGB8888`, opaque `UMBER_CPU_FORMAT_XRGB8888`, and `UMBER_CPU_FORMAT_RGBA8` buffers with explicit row stride, plus scissored multi-rectangle damage drawing that leaves pixels outside the requested rectangles untouched while producing bit-for-bit identical output inside them.
+
 ## 0.1.4.0
 
 - Autopsy UMBF v4 capture format (`UMBER_CAPTURE_VERSION_V4` in `extensions/autopsy/autopsy.h`, `extensions/autopsy/autopsy.c`): persists screen-space reflection fields (`UMBER_BACKDROP_SCREEN`, `umber_command.plane`, `umber_command.reflect`, `umber_lens.reflect_sources`, and `umber_material_placement.reflect_sources`) in 68-byte lens, 80-byte command, and 88-byte material-placement records when any screen-space reflection feature is present while keeping v1–v3 captures byte-for-byte unchanged otherwise, rejects forged screen-space backdrop references in v1–v3 captures and non-zero reserved command bytes in v4 captures, and preserves `UMBER_BACKDROP_SCREEN` across autopsy filtering and ablation (`remap_kept_command`) with unreflected parent-plane fallback sentinels.
