@@ -16,7 +16,56 @@
 
 enum {
     CPU_GLYPH_CACHE_SLOTS = 2048,
+    CPU_CLUSTER_CACHE_SLOTS = 128,
+    CPU_CLUSTER_CACHE_BUCKETS = 256,
+    CPU_CLUSTER_CACHE_MAX_KEY_BYTES = 64 << 10,
+    CPU_CLUSTER_CACHE_MAX_BYTES = 4 << 20,
+    CPU_CLUSTER_NONE = -1,
 };
+
+typedef struct cpu_cluster_span {
+    float vis_x0;
+    float vis_x1;
+    uint32_t byte_start;
+    uint32_t byte_end;
+    bool rtl;
+} cpu_cluster_span;
+
+typedef struct cpu_cluster_key {
+    int px;
+    int weight;
+    uint32_t family;
+    uint32_t length;
+    bool text_quarter;
+} cpu_cluster_key;
+
+typedef struct cpu_cluster_entry {
+    uint64_t hash;
+    cpu_cluster_key key;
+    void *storage;
+    cpu_cluster_span *clusters;
+    char *text;
+    uint32_t count;
+    float advance;
+    float line_height;
+    bool monotonic_ltr;
+    size_t bytes;
+    int16_t lru_prev;
+    int16_t lru_next;
+    int16_t hash_prev;
+    int16_t hash_next;
+    bool active;
+} cpu_cluster_entry;
+
+typedef struct cpu_cluster_cache {
+    cpu_cluster_entry entries[CPU_CLUSTER_CACHE_SLOTS];
+    int16_t buckets[CPU_CLUSTER_CACHE_BUCKETS];
+    int16_t lru_head;
+    int16_t lru_tail;
+    int16_t free_head;
+    uint32_t count;
+    size_t bytes;
+} cpu_cluster_cache;
 
 typedef struct cpu_image_entry {
     int width;
@@ -60,6 +109,9 @@ struct umber_cpu {
     uint32_t image_cap;
     umber_text_optics text_optics;
     bool text_quarter;
+    cpu_cluster_cache cluster_cache;
+    cpu_cluster_span *cluster_scratch;
+    uint32_t cluster_scratch_cap;
 };
 
 static inline float cpu_clampf(float v, float lo, float hi) {

@@ -62,6 +62,9 @@ typedef struct umber_text_stats {
     uint64_t measure_hot_rotations;
     uint64_t measure_evictions;
     uint64_t measure_promotions;
+    uint64_t cluster_hits;
+    uint64_t cluster_misses;
+    uint64_t cluster_evictions;
 } umber_text_stats;
 
 void umber_text_take(umber_text *t, umber_record *record);

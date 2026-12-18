@@ -48,6 +48,11 @@ enum {
     DIRTY_MERGE_OVERHEAD = 512,
     INK_CACHE_SETS = 2048,
     INK_CACHE_WAYS = 2,
+    CLUSTER_CACHE_SLOTS = 128,
+    CLUSTER_CACHE_BUCKETS = 256,
+    CLUSTER_CACHE_MAX_KEY_BYTES = 64 << 10,
+    CLUSTER_CACHE_MAX_BYTES = 4 << 20,
+    CLUSTER_NONE = -1,
 };
 
 static const uint64_t GOLDEN_64 = 0x9E3779B97F4A7C15ULL;
@@ -224,6 +229,53 @@ typedef struct glyph_ink {
     float left, width, top, height;
 } glyph_ink;
 
+typedef struct text_cluster {
+    uint32_t byte_start;
+    uint32_t byte_end;
+    float x0;
+    float x1;
+    bool rtl;
+} text_cluster;
+
+typedef struct cluster_key {
+    uint64_t generation;
+    uint32_t size_bits;
+    int px;
+    uint32_t family;
+    int weight;
+    uint32_t length;
+    bool smooth;
+    bool quarter;
+} cluster_key;
+
+typedef struct cluster_entry {
+    uint64_t hash;
+    cluster_key key;
+    void *storage;
+    text_cluster *clusters;
+    char *text;
+    uint32_t count;
+    float advance;
+    float line_height;
+    bool monotonic_ltr;
+    size_t bytes;
+    int16_t lru_prev;
+    int16_t lru_next;
+    int16_t hash_prev;
+    int16_t hash_next;
+    bool active;
+} cluster_entry;
+
+typedef struct cluster_cache {
+    cluster_entry entries[CLUSTER_CACHE_SLOTS];
+    int16_t buckets[CLUSTER_CACHE_BUCKETS];
+    int16_t lru_head;
+    int16_t lru_tail;
+    int16_t free_head;
+    uint32_t count;
+    size_t bytes;
+} cluster_cache;
+
 struct umber_text {
     FT_Library ft;
     hb_font_funcs_t *unscaled_ft_funcs;
@@ -265,10 +317,11 @@ struct umber_text {
     int split_capacity;
     placed_run *place_runs;
     int place_runs_capacity;
-    struct text_cluster *clusters;
+    text_cluster *clusters;
     uint32_t clusters_capacity;
     uint32_t *cluster_cuts;
     uint32_t cluster_cuts_capacity;
+    cluster_cache cluster_cache;
     hb_buffer_t *buffer;
     char error[256];
     bool measuring;
@@ -391,6 +444,29 @@ static void measure_gen_free(measure_gen *g) {
     free(g->breaks);
 }
 
+static void cluster_cache_init(cluster_cache *cc) {
+    memset(cc, 0, sizeof *cc);
+    for (int i = 0; i < CLUSTER_CACHE_BUCKETS; i++) {
+        cc->buckets[i] = CLUSTER_NONE;
+    }
+    for (int i = 0; i < CLUSTER_CACHE_SLOTS; i++) {
+        cc->entries[i].lru_prev = CLUSTER_NONE;
+        cc->entries[i].lru_next = (i + 1 < CLUSTER_CACHE_SLOTS) ? (int16_t)(i + 1) : CLUSTER_NONE;
+        cc->entries[i].hash_prev = CLUSTER_NONE;
+        cc->entries[i].hash_next = CLUSTER_NONE;
+    }
+    cc->lru_head = CLUSTER_NONE;
+    cc->lru_tail = CLUSTER_NONE;
+    cc->free_head = 0;
+}
+
+static void cluster_cache_free(cluster_cache *cc) {
+    for (int i = 0; i < CLUSTER_CACHE_SLOTS; i++) {
+        free(cc->entries[i].storage);
+    }
+    cluster_cache_init(cc);
+}
+
 umber_text *umber_text_open(const umber_face *faces, int count, char *why, size_t why_size) {
     umber_text *t = calloc(1, sizeof *t);
     FT_Error started = t != NULL ? FT_Init_FreeType(&t->ft) : 0;
@@ -403,6 +479,7 @@ umber_text *umber_text_open(const umber_face *faces, int count, char *why, size_
     t->face_generation = 1;
     t->glyph_epoch = 1;
     t->last_sized = -1;
+    cluster_cache_init(&t->cluster_cache);
     if (count > MAX_FACES) {
         snprintf(why, why_size, "%d faces given, and a core holds at most %d", count, MAX_FACES);
         umber_text_close(t);
@@ -476,6 +553,7 @@ void umber_text_close(umber_text *t) {
     measure_gen_free(&t->measure_nursery);
     measure_gen_free(&t->measure_hot[0]);
     measure_gen_free(&t->measure_hot[1]);
+    cluster_cache_free(&t->cluster_cache);
     free(t->split);
     free(t->place_runs);
     free(t->clusters);
@@ -2342,14 +2420,6 @@ static bool regional_indicator(uint32_t cp) {
     return cp >= 0x1f1e6 && cp <= 0x1f1ff;
 }
 
-typedef struct text_cluster {
-    uint32_t byte_start;
-    uint32_t byte_end;
-    float x0;
-    float x1;
-    bool rtl;
-} text_cluster;
-
 static bool ensure_clusters(umber_text *t, uint32_t need) {
     if (need <= t->clusters_capacity) {
         return true;
@@ -2499,14 +2569,13 @@ static bool collect_run_clusters(umber_text *t, sized *s, const char *text, cons
     return true;
 }
 
-static bool layout_clusters(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
-                            uint32_t *count_out, float *advance_out, float *line_height_out) {
+static bool layout_clusters(umber_text *t, const char *text, uint32_t length, text_scale scale, int weight,
+                            uint32_t family, uint32_t *count_out, float *advance_out, float *line_height_out) {
     if (t->error[0] != '\0') {
         return false;
     }
     bool prev_measuring = t->measuring;
     t->measuring = true;
-    text_scale scale = scale_for(t, size);
     int main_face = line_face(t, family, weight);
     sized *line = main_face >= 0 ? sized_for(t, main_face, scale.px, weight, scale.smooth) : NULL;
     if (t->error[0] != '\0') {
@@ -2549,19 +2618,321 @@ static bool layout_clusters(umber_text *t, const char *text, uint32_t length, fl
     return true;
 }
 
-bool umber_text_query_hit(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
-                          float x, umber_text_hit_result *out) {
+static bool clusters_are_monotonic_ltr(const text_cluster *clusters, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        const text_cluster *c = &clusters[i];
+        if (c->rtl || c->byte_start >= c->byte_end || !isfinite(c->x0) || !isfinite(c->x1) || c->x0 > c->x1) {
+            return false;
+        }
+        if (i > 0u) {
+            const text_cluster *prev = &clusters[i - 1u];
+            if (prev->x0 > c->x0 || prev->x1 > c->x1 || prev->byte_end > c->byte_start) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static cluster_key cluster_make_key(const umber_text *t, text_scale scale, int weight, uint32_t family,
+                                    uint32_t length) {
+    float norm_size = scale.size == 0.0f ? 0.0f : scale.size;
+    cluster_key key = {
+        .generation = t->face_generation,
+        .px = scale.px,
+        .family = family,
+        .weight = weight,
+        .length = length,
+        .smooth = scale.smooth,
+        .quarter = t->quarter && !scale.smooth,
+    };
+    memcpy(&key.size_bits, &norm_size, sizeof key.size_bits);
+    return key;
+}
+
+static bool cluster_key_equal(const cluster_key *a, const cluster_key *b) {
+    return a->generation == b->generation && a->size_bits == b->size_bits && a->px == b->px && a->family == b->family &&
+           a->weight == b->weight && a->length == b->length && a->smooth == b->smooth && a->quarter == b->quarter;
+}
+
+static uint64_t hash_cluster_key(const char *text, const cluster_key *key) {
+    uint64_t h = 0x517CC1B727220A95ULL ^ (key->generation * GOLDEN_64);
+    h = (h ^ ((uint64_t)key->size_bits << 32 | (uint32_t)key->px)) * 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 31;
+    h = (h ^ ((uint64_t)key->family << 32 | (uint32_t)key->weight)) * 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    uint64_t flags = (key->smooth ? 1ULL : 0ULL) | (key->quarter ? 2ULL : 0ULL);
+    h = (h ^ ((uint64_t)key->length << 2 | flags)) * 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 31;
+    const uint8_t *p = (const uint8_t *)text;
+    uint32_t n = key->length;
+    while (n >= 8u) {
+        uint64_t v = 0;
+        memcpy(&v, p, sizeof v);
+        h = (h ^ v) * 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 31;
+        p += 8;
+        n -= 8u;
+    }
+    if (n > 0u) {
+        uint64_t tail = 0;
+        memcpy(&tail, p, n);
+        h = (h ^ tail) * 0x94D049BB133111EBULL;
+    }
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+#ifdef UMBER_TEST_RUN_HASH
+    h = umber_test_run_hash(h);
+#endif
+    return h == 0 ? 1u : h;
+}
+
+static void cluster_lru_unlink(cluster_cache *cc, int16_t idx) {
+    cluster_entry *e = &cc->entries[idx];
+    if (e->lru_prev != CLUSTER_NONE) {
+        cc->entries[e->lru_prev].lru_next = e->lru_next;
+    } else {
+        cc->lru_head = e->lru_next;
+    }
+    if (e->lru_next != CLUSTER_NONE) {
+        cc->entries[e->lru_next].lru_prev = e->lru_prev;
+    } else {
+        cc->lru_tail = e->lru_prev;
+    }
+    e->lru_prev = CLUSTER_NONE;
+    e->lru_next = CLUSTER_NONE;
+}
+
+static void cluster_lru_push_front(cluster_cache *cc, int16_t idx) {
+    cluster_entry *e = &cc->entries[idx];
+    e->lru_prev = CLUSTER_NONE;
+    e->lru_next = cc->lru_head;
+    if (cc->lru_head != CLUSTER_NONE) {
+        cc->entries[cc->lru_head].lru_prev = idx;
+    } else {
+        cc->lru_tail = idx;
+    }
+    cc->lru_head = idx;
+}
+
+static void cluster_hash_unlink(cluster_cache *cc, int16_t idx) {
+    cluster_entry *e = &cc->entries[idx];
+    uint32_t bucket = (uint32_t)e->hash & (CLUSTER_CACHE_BUCKETS - 1u);
+    if (e->hash_prev != CLUSTER_NONE) {
+        cc->entries[e->hash_prev].hash_next = e->hash_next;
+    } else {
+        cc->buckets[bucket] = e->hash_next;
+    }
+    if (e->hash_next != CLUSTER_NONE) {
+        cc->entries[e->hash_next].hash_prev = e->hash_prev;
+    }
+    e->hash_prev = CLUSTER_NONE;
+    e->hash_next = CLUSTER_NONE;
+}
+
+static void cluster_hash_push(cluster_cache *cc, int16_t idx) {
+    cluster_entry *e = &cc->entries[idx];
+    uint32_t bucket = (uint32_t)e->hash & (CLUSTER_CACHE_BUCKETS - 1u);
+    int16_t head = cc->buckets[bucket];
+    e->hash_prev = CLUSTER_NONE;
+    e->hash_next = head;
+    if (head != CLUSTER_NONE) {
+        cc->entries[head].hash_prev = idx;
+    }
+    cc->buckets[bucket] = idx;
+}
+
+static void cluster_evict_tail(cluster_cache *cc, uint64_t *evictions) {
+    int16_t idx = cc->lru_tail;
+    if (idx == CLUSTER_NONE) {
+        return;
+    }
+    cluster_entry *e = &cc->entries[idx];
+    cluster_lru_unlink(cc, idx);
+    cluster_hash_unlink(cc, idx);
+    free(e->storage);
+    cc->bytes -= e->bytes;
+    cc->count--;
+    *e = (cluster_entry){
+        .lru_prev = CLUSTER_NONE,
+        .lru_next = cc->free_head,
+        .hash_prev = CLUSTER_NONE,
+        .hash_next = CLUSTER_NONE,
+    };
+    cc->free_head = idx;
+    if (evictions != NULL) {
+        (*evictions)++;
+    }
+}
+
+static const cluster_entry *cluster_cache_lookup(umber_text *t, uint64_t hash, const cluster_key *key,
+                                                 const char *text) {
+    cluster_cache *cc = &t->cluster_cache;
+    uint32_t bucket = (uint32_t)hash & (CLUSTER_CACHE_BUCKETS - 1u);
+    for (int16_t idx = cc->buckets[bucket]; idx != CLUSTER_NONE; idx = cc->entries[idx].hash_next) {
+        cluster_entry *e = &cc->entries[idx];
+        if (e->hash == hash && cluster_key_equal(&e->key, key) &&
+            (key->length == 0u || memcmp(e->text, text, key->length) == 0)) {
+            if (idx != cc->lru_head) {
+                cluster_lru_unlink(cc, idx);
+                cluster_lru_push_front(cc, idx);
+            }
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static const cluster_entry *cluster_cache_store(umber_text *t, uint64_t hash, const cluster_key *key, const char *text,
+                                                const text_cluster *clusters, uint32_t count, float advance,
+                                                float line_height, bool monotonic_ltr) {
+    size_t clusters_bytes = 0;
+    size_t payload_bytes = 0;
+    if (!umber_base_mul_size((size_t)count, sizeof *clusters, &clusters_bytes) ||
+        !umber_base_add_size(clusters_bytes, (size_t)key->length, &payload_bytes) ||
+        payload_bytes > (size_t)CLUSTER_CACHE_MAX_BYTES) {
+        return NULL;
+    }
+    void *storage = payload_bytes > 0u ? malloc(payload_bytes) : NULL;
+    if (payload_bytes > 0u && storage == NULL) {
+        return NULL;
+    }
+    cluster_cache *cc = &t->cluster_cache;
+    while (cc->lru_tail != CLUSTER_NONE &&
+           (cc->count >= CLUSTER_CACHE_SLOTS || cc->bytes > (size_t)CLUSTER_CACHE_MAX_BYTES - payload_bytes)) {
+        cluster_evict_tail(cc, &t->stats.cluster_evictions);
+    }
+    if (cc->free_head == CLUSTER_NONE) {
+        free(storage);
+        return NULL;
+    }
+    text_cluster *dst_clusters = count > 0u ? (text_cluster *)storage : NULL;
+    char *dst_text = key->length > 0u ? (char *)storage + clusters_bytes : NULL;
+    if (count > 0u) {
+        memcpy(dst_clusters, clusters, clusters_bytes);
+    }
+    if (key->length > 0u) {
+        memcpy(dst_text, text, key->length);
+    }
+    int16_t idx = cc->free_head;
+    cc->free_head = cc->entries[idx].lru_next;
+    cc->entries[idx] = (cluster_entry){
+        .hash = hash,
+        .key = *key,
+        .storage = storage,
+        .clusters = dst_clusters,
+        .text = dst_text,
+        .count = count,
+        .advance = advance,
+        .line_height = line_height,
+        .monotonic_ltr = monotonic_ltr,
+        .bytes = payload_bytes,
+        .lru_prev = CLUSTER_NONE,
+        .lru_next = CLUSTER_NONE,
+        .hash_prev = CLUSTER_NONE,
+        .hash_next = CLUSTER_NONE,
+        .active = true,
+    };
+    cluster_lru_push_front(cc, idx);
+    cluster_hash_push(cc, idx);
+    cc->count++;
+    cc->bytes += payload_bytes;
+    return &cc->entries[idx];
+}
+
+typedef struct cluster_view {
+    const text_cluster *clusters;
+    uint32_t count;
+    float advance;
+    float line_height;
+    bool monotonic_ltr;
+} cluster_view;
+
+static bool acquire_clusters(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                             cluster_view *out) {
+    if (t->error[0] != '\0') {
+        return false;
+    }
+    text_scale scale = scale_for(t, size);
+    cluster_key key = cluster_make_key(t, scale, weight, family, length);
+    bool cacheable = length <= CLUSTER_CACHE_MAX_KEY_BYTES;
+    uint64_t hash = 0;
+    if (cacheable) {
+        hash = hash_cluster_key(text, &key);
+        const cluster_entry *hit = cluster_cache_lookup(t, hash, &key, text);
+        if (hit != NULL) {
+            t->stats.cluster_hits++;
+            *out = (cluster_view){
+                .clusters = hit->clusters,
+                .count = hit->count,
+                .advance = hit->advance,
+                .line_height = hit->line_height,
+                .monotonic_ltr = hit->monotonic_ltr,
+            };
+            return true;
+        }
+    }
+    t->stats.cluster_misses++;
     uint32_t count = 0;
     float advance = 0.0f;
     float line_height = 0.0f;
-    if (!layout_clusters(t, text, length, size, weight, family, &count, &advance, &line_height)) {
+    if (!layout_clusters(t, text, length, scale, weight, family, &count, &advance, &line_height)) {
         return false;
     }
+    bool mono = clusters_are_monotonic_ltr(t->clusters, count);
+    if (cacheable) {
+        const cluster_entry *stored =
+            cluster_cache_store(t, hash, &key, text, t->clusters, count, advance, line_height, mono);
+        if (stored != NULL) {
+            *out = (cluster_view){
+                .clusters = stored->clusters,
+                .count = stored->count,
+                .advance = stored->advance,
+                .line_height = stored->line_height,
+                .monotonic_ltr = stored->monotonic_ltr,
+            };
+            return true;
+        }
+    }
+    *out = (cluster_view){
+        .clusters = t->clusters,
+        .count = count,
+        .advance = advance,
+        .line_height = line_height,
+        .monotonic_ltr = mono,
+    };
+    return true;
+}
+
+static uint32_t clusters_lower_bound_end(const text_cluster *clusters, uint32_t count, uint32_t byte_offset) {
+    uint32_t lo = 0;
+    uint32_t hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if (clusters[mid].byte_end > byte_offset) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    return lo;
+}
+
+bool umber_text_query_hit(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
+                          float x, umber_text_hit_result *out) {
+    cluster_view view = {0};
+    if (!acquire_clusters(t, text, length, size, weight, family, &view)) {
+        return false;
+    }
+    uint32_t count = view.count;
     if (count == 0) {
         *out = (umber_text_hit_result){.byte_offset = 0, .caret_x = 0.0f, .trailing = false};
         return true;
     }
-    const text_cluster *clusters = t->clusters;
+    const text_cluster *clusters = view.clusters;
     if (x <= clusters[0].x0) {
         const text_cluster *c = &clusters[0];
         *out = (umber_text_hit_result){
@@ -2581,10 +2952,24 @@ bool umber_text_query_hit(umber_text *t, const char *text, uint32_t length, floa
         return true;
     }
     uint32_t idx = count - 1u;
-    for (uint32_t i = 0; i < count; i++) {
-        if (x < clusters[i].x1) {
-            idx = i;
-            break;
+    if (view.monotonic_ltr) {
+        uint32_t lo = 0;
+        uint32_t hi = count - 1u;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2u;
+            if (x < clusters[mid].x1) {
+                hi = mid;
+            } else {
+                lo = mid + 1u;
+            }
+        }
+        idx = lo;
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            if (x < clusters[i].x1) {
+                idx = i;
+                break;
+            }
         }
     }
     const text_cluster *c = &clusters[idx];
@@ -2608,21 +2993,32 @@ bool umber_text_query_hit(umber_text *t, const char *text, uint32_t length, floa
 
 bool umber_text_query_caret(umber_text *t, const char *text, uint32_t length, float size, int weight, uint32_t family,
                             uint32_t byte_offset, umber_text_caret_rect *out) {
-    uint32_t count = 0;
-    float advance = 0.0f;
-    float line_height = 0.0f;
-    if (!layout_clusters(t, text, length, size, weight, family, &count, &advance, &line_height)) {
+    cluster_view view = {0};
+    if (!acquire_clusters(t, text, length, size, weight, family, &view)) {
         return false;
     }
     if (byte_offset > length) {
         byte_offset = length;
     }
     float cx = 0.0f;
-    if (count > 0) {
-        const text_cluster *clusters = t->clusters;
+    if (view.count > 0) {
+        const text_cluster *clusters = view.clusters;
         bool found = false;
-        if (byte_offset == length) {
-            for (uint32_t i = count; i > 0; i--) {
+        if (view.monotonic_ltr) {
+            if (byte_offset == length) {
+                if (clusters[view.count - 1u].byte_end == length) {
+                    cx = clusters[view.count - 1u].x1;
+                    found = true;
+                }
+            } else {
+                uint32_t lo = clusters_lower_bound_end(clusters, view.count, byte_offset);
+                if (lo < view.count && byte_offset >= clusters[lo].byte_start) {
+                    cx = clusters[lo].x0;
+                    found = true;
+                }
+            }
+        } else if (byte_offset == length) {
+            for (uint32_t i = view.count; i > 0; i--) {
                 const text_cluster *c = &clusters[i - 1u];
                 if (c->byte_end == length) {
                     cx = c->rtl ? c->x0 : c->x1;
@@ -2631,7 +3027,7 @@ bool umber_text_query_caret(umber_text *t, const char *text, uint32_t length, fl
                 }
             }
         } else {
-            for (uint32_t i = 0; i < count; i++) {
+            for (uint32_t i = 0; i < view.count; i++) {
                 const text_cluster *c = &clusters[i];
                 if (byte_offset >= c->byte_start && byte_offset < c->byte_end) {
                     cx = c->rtl ? c->x1 : c->x0;
@@ -2641,10 +3037,10 @@ bool umber_text_query_caret(umber_text *t, const char *text, uint32_t length, fl
             }
         }
         if (!found) {
-            cx = advance;
+            cx = view.advance;
         }
     }
-    *out = (umber_text_caret_rect){.x = cx, .y = 0.0f, .height = line_height};
+    *out = (umber_text_caret_rect){.x = cx, .y = 0.0f, .height = view.line_height};
     return true;
 }
 
@@ -2665,19 +3061,21 @@ uint32_t umber_text_query_selection(umber_text *t, const char *text, uint32_t le
     if (length == 0 || start_byte == end_byte) {
         return 0;
     }
-    uint32_t count = 0;
-    float advance = 0.0f;
-    float line_height = 0.0f;
-    if (!layout_clusters(t, text, length, size, weight, family, &count, &advance, &line_height)) {
+    cluster_view view = {0};
+    if (!acquire_clusters(t, text, length, size, weight, family, &view)) {
         return 0;
     }
-    const text_cluster *clusters = t->clusters;
+    const text_cluster *clusters = view.clusters;
+    uint32_t start_idx = view.monotonic_ltr ? clusters_lower_bound_end(clusters, view.count, start_byte) : 0u;
     uint32_t rect_count = 0;
     bool open = false;
     float cur_x0 = 0.0f;
     float cur_x1 = 0.0f;
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = start_idx; i < view.count; i++) {
         const text_cluster *c = &clusters[i];
+        if (view.monotonic_ltr && c->byte_start >= end_byte) {
+            break;
+        }
         if (!(c->byte_start < end_byte && c->byte_end > start_byte) || c->x1 <= c->x0) {
             continue;
         }
@@ -2688,8 +3086,8 @@ uint32_t umber_text_query_selection(umber_text *t, const char *text, uint32_t le
         } else {
             if (open) {
                 if (out_rects != NULL && rect_count < capacity) {
-                    out_rects[rect_count] =
-                        (umber_text_sel_rect){.x = cur_x0, .y = 0.0f, .width = cur_x1 - cur_x0, .height = line_height};
+                    out_rects[rect_count] = (umber_text_sel_rect){
+                        .x = cur_x0, .y = 0.0f, .width = cur_x1 - cur_x0, .height = view.line_height};
                 }
                 rect_count++;
             }
@@ -2701,7 +3099,7 @@ uint32_t umber_text_query_selection(umber_text *t, const char *text, uint32_t le
     if (open) {
         if (out_rects != NULL && rect_count < capacity) {
             out_rects[rect_count] =
-                (umber_text_sel_rect){.x = cur_x0, .y = 0.0f, .width = cur_x1 - cur_x0, .height = line_height};
+                (umber_text_sel_rect){.x = cur_x0, .y = 0.0f, .width = cur_x1 - cur_x0, .height = view.line_height};
         }
         rect_count++;
     }

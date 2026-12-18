@@ -3349,6 +3349,387 @@ static void test_continuous_scale_continuity(const char *regular, const char *bo
     umber_close(g);
 }
 
+static bool float_bits_equal(float a, float b) {
+    uint32_t ba = 0, bb = 0;
+    memcpy(&ba, &a, sizeof ba);
+    memcpy(&bb, &b, sizeof bb);
+    return ba == bb;
+}
+
+static void assert_hit_bitwise_equal(umber_text_hit_result a, umber_text_hit_result b) {
+    assert(a.byte_offset == b.byte_offset);
+    assert(float_bits_equal(a.caret_x, b.caret_x));
+    assert(a.trailing == b.trailing);
+}
+
+static void assert_caret_bitwise_equal(umber_text_caret_rect a, umber_text_caret_rect b) {
+    assert(float_bits_equal(a.x, b.x));
+    assert(float_bits_equal(a.y, b.y));
+    assert(float_bits_equal(a.height, b.height));
+}
+
+static void assert_sel_bitwise_equal(const umber_text_sel_rect *a, uint32_t na, const umber_text_sel_rect *b,
+                                     uint32_t nb) {
+    assert(na == nb);
+    for (uint32_t i = 0; i < na; i++) {
+        assert(float_bits_equal(a[i].x, b[i].x));
+        assert(float_bits_equal(a[i].y, b[i].y));
+        assert(float_bits_equal(a[i].width, b[i].width));
+        assert(float_bits_equal(a[i].height, b[i].height));
+    }
+}
+
+static void assert_query_cold_warm_parity(umber *warm, const umber_face *faces, int face_count, const char *text,
+                                          uint32_t len, float size, int weight, uint32_t family, bool continuous,
+                                          bool quarter) {
+    char why[256] = "";
+    umber *cold = umber_open(NULL, faces, face_count, why, sizeof why);
+    assert(cold != NULL);
+    umber_set_text_continuous(cold, continuous);
+    umber_set_text_quarter(cold, quarter);
+    umber_set_text_continuous(warm, continuous);
+    umber_set_text_quarter(warm, quarter);
+
+    /* Prime warm cache on the first query, then verify subsequent warm queries perform zero shaping. */
+    umber_text_caret_rect c_end_warm = {0}, c_end_cold = {0};
+    assert(umber_text_caret(warm, text, len, size, weight, family, len, &c_end_warm));
+    assert(umber_text_caret(cold, text, len, size, weight, family, len, &c_end_cold));
+    assert_caret_bitwise_equal(c_end_warm, c_end_cold);
+
+    uint32_t saved_shapes = hb_shape_calls;
+    float max_x = c_end_cold.x;
+    for (uint32_t b = 0; b <= len; b++) {
+        umber_text_caret_rect cw = {0}, cc = {0};
+        assert(umber_text_caret(warm, text, len, size, weight, family, b, &cw));
+        uint32_t shapes_after_warm = hb_shape_calls;
+        assert(shapes_after_warm == saved_shapes);
+        assert(umber_text_caret(cold, text, len, size, weight, family, b, &cc));
+        saved_shapes = hb_shape_calls;
+        assert_caret_bitwise_equal(cw, cc);
+        if (cc.x > max_x) {
+            max_x = cc.x;
+        }
+    }
+    umber_text_caret_rect cw_clamp = {0}, cc_clamp = {0};
+    assert(umber_text_caret(warm, text, len, size, weight, family, len + 77u, &cw_clamp));
+    assert(hb_shape_calls == saved_shapes);
+    assert(umber_text_caret(cold, text, len, size, weight, family, len + 77u, &cc_clamp));
+    saved_shapes = hb_shape_calls;
+    assert_caret_bitwise_equal(cw_clamp, cc_clamp);
+
+    /* Hit-test sweep from before start to past end, including exact caret boundaries and midpoints. */
+    float span = max_x > 1.0f ? max_x : 16.0f;
+    for (int step = -2; step <= 42; step++) {
+        float x = (float)step * (span / 40.0f);
+        umber_text_hit_result hw = {0}, hc = {0};
+        assert(umber_text_hit(warm, text, len, size, weight, family, x, &hw));
+        assert(hb_shape_calls == saved_shapes);
+        assert(umber_text_hit(cold, text, len, size, weight, family, x, &hc));
+        saved_shapes = hb_shape_calls;
+        assert_hit_bitwise_equal(hw, hc);
+    }
+
+    /* Selection rects across forward, reversed, mid-cluster, partial, full, and truncated-capacity queries. */
+    const uint32_t pts[6] = {0u, len > 1u ? 1u : len, len / 3u, len / 2u, (len * 3u) / 4u, len};
+    for (int i = 0; i < 6; i++) {
+        for (int j = 0; j < 6; j++) {
+            umber_text_sel_rect sw[8] = {0}, sc[8] = {0};
+            uint32_t nw = umber_text_selection_rects(warm, text, len, size, weight, family, pts[i], pts[j], sw, 8);
+            assert(hb_shape_calls == saved_shapes);
+            uint32_t nc = umber_text_selection_rects(cold, text, len, size, weight, family, pts[i], pts[j], sc, 8);
+            saved_shapes = hb_shape_calls;
+            assert(nw == nc);
+            uint32_t cap = nw < 8u ? nw : 8u;
+            assert_sel_bitwise_equal(sw, cap, sc, cap);
+            uint32_t nw0 = umber_text_selection_rects(warm, text, len, size, weight, family, pts[i], pts[j], NULL, 0);
+            assert(hb_shape_calls == saved_shapes && nw0 == nc);
+        }
+    }
+
+    umber_close(cold);
+}
+
+static void test_cluster_cache_parity_and_eviction(const char *regular, const char *bold, const char *fallback) {
+    char why[256] = "";
+    umber_face faces[3] = {
+        {.path = regular, .family = 0, .weight = 400, .group = 0},
+        {.path = bold, .family = 0, .weight = 700, .group = 0},
+        {.path = fallback, .family = 1, .weight = 400, .group = 0},
+    };
+    umber *warm = umber_open(NULL, faces, 3, why, sizeof why);
+    assert(warm != NULL);
+
+    /* 1. Bit-for-bit cold vs warm parity across ASCII, UTF-8, combining marks, ZWJ emoji, and BiDi. */
+    const char *ascii = "The quick brown fox jumps over 1234567890!";
+    const char *utf8 = "caf\xC3\xA9 \xCE\xB1\xCE\xB2\xCE\xB3 \xE2\x94\x80\xE2\x94\x82 ok";
+    const char *combining = "cafe\xCC\x81 a\xCC\x80\xCC\x81 e\xCC\x82!";
+    const char *zwj_emoji = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7 "
+                            "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD \xF0\x9F\x87\xBA\xF0\x9F\x87\xB8 ok";
+    const char *samples[] = {ascii, utf8, combining, zwj_emoji, ""};
+    for (size_t i = 0; i < sizeof samples / sizeof *samples; i++) {
+        uint32_t slen = (uint32_t)strlen(samples[i]);
+        assert_query_cold_warm_parity(warm, faces, 3, samples[i], slen, 16.0f, 400, 0, false, false);
+        assert_query_cold_warm_parity(warm, faces, 3, samples[i], slen, 19.5f, 700, 0, false, false);
+        assert_query_cold_warm_parity(warm, faces, 3, samples[i], slen, 16.0f, 400, 0, true, false);
+        assert_query_cold_warm_parity(warm, faces, 3, samples[i], slen, 16.0f, 400, 0, false, true);
+        assert_query_cold_warm_parity(warm, faces, 3, samples[i], slen, 16.0f, 400, 1, false, false);
+    }
+
+    /* Unregistered family stays safe and bit-identical between cold and warm. */
+    assert_query_cold_warm_parity(warm, faces, 3, "fallback", 8, 16.0f, 400, 99, false, false);
+
+    /* Proportional ligatures & kerning parity when a proportional font is installed. */
+    const char *propo = find_proportional_font();
+    if (propo != NULL) {
+        umber_face pfaces[2] = {
+            {.path = propo, .family = 0, .weight = 400, .group = 0},
+            {.path = fallback, .family = 1, .weight = 400, .group = 0},
+        };
+        umber *pwarm = umber_open(NULL, pfaces, 2, why, sizeof why);
+        assert(pwarm != NULL);
+        const char *ligs = "fi fl ffi AV office";
+        assert_query_cold_warm_parity(pwarm, pfaces, 2, ligs, (uint32_t)strlen(ligs), 24.0f, 400, 0, false, false);
+        assert_query_cold_warm_parity(pwarm, pfaces, 2, ligs, (uint32_t)strlen(ligs), 24.0f, 400, 0, true, false);
+        umber_close(pwarm);
+    }
+
+    /* RTL Hebrew & mixed BiDi parity (non-monotonic fallback still hits cache with zero re-shaping). */
+    umber_face bidi_faces[2] = {
+        {.path = fallback, .family = 0, .weight = 400, .group = 0},
+        {.path = regular, .family = 1, .weight = 400, .group = 0},
+    };
+    umber *bwarm = umber_open(NULL, bidi_faces, 2, why, sizeof why);
+    assert(bwarm != NULL);
+    const char *heb = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+    const char *bidi = "abc \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D def";
+    assert_query_cold_warm_parity(bwarm, bidi_faces, 2, heb, (uint32_t)strlen(heb), 18.0f, 400, 0, false, false);
+    assert_query_cold_warm_parity(bwarm, bidi_faces, 2, bidi, (uint32_t)strlen(bidi), 18.0f, 400, 0, false, false);
+    umber_close(bwarm);
+
+    const char *arabic = find_arabic_font();
+    if (arabic != NULL) {
+        umber_face afaces[2] = {
+            {.path = regular, .family = 0, .weight = 400, .group = 0},
+            {.path = arabic, .family = 1, .weight = 400, .group = 0},
+        };
+        umber *awarm = umber_open(NULL, afaces, 2, why, sizeof why);
+        assert(awarm != NULL);
+        const char *mix_ar = "hi \xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 \xD9\x84\xD8\xA7 ok";
+        assert_query_cold_warm_parity(awarm, afaces, 2, mix_ar, (uint32_t)strlen(mix_ar), 18.0f, 400, 0, false, false);
+        umber_close(awarm);
+    }
+
+    /* 2. Font replacement via umber_faces() cleanly invalidates cached cluster layouts. */
+    umber_face swapped_faces[2] = {
+        {.path = fallback, .family = 0, .weight = 400, .group = 0},
+        {.path = bold, .family = 0, .weight = 700, .group = 0},
+    };
+    assert(umber_faces(warm, swapped_faces, 2) == 1);
+    assert_query_cold_warm_parity(warm, swapped_faces, 2, ascii, (uint32_t)strlen(ascii), 16.0f, 400, 0, false, false);
+    umber_close(warm);
+
+    /* 3. Hash collision safety: forced same hash distinguishes equal-length strings by exact bytes. */
+    umber_text *t = umber_text_open(faces, 3, why, sizeof why);
+    assert(t != NULL);
+    collide_run_keys = true;
+    const char *col_a = "AlphaBeta0001";
+    const char *col_b = "WWWWWiiii0002";
+    umber_text_caret_rect ca1 = {0}, cb1 = {0}, ca2 = {0}, cb2 = {0};
+    assert(umber_text_query_caret(t, col_a, 13, 16.0f, 400, 0, 5, &ca1));
+    assert(umber_text_query_caret(t, col_b, 13, 16.0f, 400, 0, 5, &cb1));
+    hb_shape_calls = 0;
+    assert(umber_text_query_caret(t, col_a, 13, 16.0f, 400, 0, 5, &ca2));
+    assert(umber_text_query_caret(t, col_b, 13, 16.0f, 400, 0, 5, &cb2));
+    assert(hb_shape_calls == 0);
+    assert_caret_bitwise_equal(ca1, ca2);
+    assert_caret_bitwise_equal(cb1, cb2);
+    collide_run_keys = false;
+    umber_text_close(t);
+
+    /* 4. LRU slot eviction (128 slots): MRU promoted entry survives while true LRU is evicted. */
+    t = umber_text_open(faces, 3, why, sizeof why);
+    assert(t != NULL);
+    umber_text_caret_rect c0 = {0}, c1 = {0}, cr = {0};
+    char key[64];
+    for (int i = 0; i < 128; i++) {
+        int n = snprintf(key, sizeof key, "lru-slot-entry-%04d", i);
+        assert(n > 0);
+        assert(umber_text_query_caret(t, key, (uint32_t)n, 16.0f, 400, 0, (uint32_t)n, &cr));
+        if (i == 0) {
+            c0 = cr;
+        } else if (i == 1) {
+            c1 = cr;
+        }
+    }
+    umber_text_stats st0 = {0}, st1 = {0}, st2 = {0};
+    umber_text_stats_get(t, &st0);
+    assert(st0.cluster_misses == 128u && st0.cluster_hits == 0u && st0.cluster_evictions == 0u);
+
+    /* Promote entry 0 to MRU; entry 1 becomes the LRU victim. */
+    hb_shape_calls = 0;
+    assert(umber_text_query_caret(t, "lru-slot-entry-0000", 19, 16.0f, 400, 0, 19, &cr));
+    assert(hb_shape_calls == 0);
+    assert_caret_bitwise_equal(cr, c0);
+
+    /* Insert entry 128 -> evicts entry 1, keeping entry 0 warm. */
+    assert(umber_text_query_caret(t, "lru-slot-entry-0128", 19, 16.0f, 400, 0, 19, &cr));
+    umber_text_stats_get(t, &st1);
+    assert(st1.cluster_evictions == 1u);
+
+    hb_shape_calls = 0;
+    assert(umber_text_query_caret(t, "lru-slot-entry-0000", 19, 16.0f, 400, 0, 19, &cr));
+    assert(hb_shape_calls == 0);
+    assert_caret_bitwise_equal(cr, c0);
+
+    /* Entry 1 was evicted, so querying it must miss and re-shape, still matching c1 bit-for-bit. */
+    hb_shape_calls = 0;
+    assert(umber_text_query_caret(t, "lru-slot-entry-0001", 19, 16.0f, 400, 0, 19, &cr));
+    assert(hb_shape_calls > 0);
+    assert_caret_bitwise_equal(cr, c1);
+    umber_text_stats_get(t, &st2);
+    assert(st2.cluster_misses == st1.cluster_misses + 1u);
+
+    /* 5. Byte-budget eviction (4 MiB cap reached with <128 entries) & giant outlier (>64 KiB) uncached fallback. */
+    size_t chunk_len = 16384u;
+    char *chunk = malloc(chunk_len);
+    assert(chunk != NULL);
+    memset(chunk, 'A', chunk_len);
+    umber_text_stats sb0 = {0}, sb1 = {0};
+    umber_text_stats_get(t, &sb0);
+    for (int i = 0; i < 20; i++) {
+        chunk[0] = (char)('A' + i);
+        assert(umber_text_query_caret(t, chunk, (uint32_t)chunk_len, 16.0f, 400, 0, (uint32_t)chunk_len, &cr));
+        assert(cr.x > 10000.0f);
+    }
+    umber_text_stats_get(t, &sb1);
+    assert(sb1.cluster_evictions > sb0.cluster_evictions);
+    free(chunk);
+
+    /* Keep a warm sentinel, then query a >64 KiB outlier string: sentinel must NOT be evicted. */
+    assert(umber_text_query_caret(t, "outlier-sentinel", 16, 16.0f, 400, 0, 16, &cr));
+    size_t giant_len = 70000u;
+    char *giant = malloc(giant_len);
+    assert(giant != NULL);
+    memset(giant, 'M', giant_len);
+    umber_text_caret_rect g_end = {0}, g_mid = {0};
+    umber_text_hit_result g_hit = {0};
+    umber_text_sel_rect g_sel = {0};
+    assert(umber_text_query_caret(t, giant, (uint32_t)giant_len, 16.0f, 400, 0, (uint32_t)giant_len, &g_end));
+    assert(umber_text_query_caret(t, giant, (uint32_t)giant_len, 16.0f, 400, 0, 35000u, &g_mid));
+    assert(g_mid.x > 0.0f && g_mid.x < g_end.x);
+    assert(umber_text_query_hit(t, giant, (uint32_t)giant_len, 16.0f, 400, 0, g_mid.x + 1.0f, &g_hit));
+    assert(g_hit.byte_offset == 35000u);
+    assert(umber_text_query_selection(t, giant, (uint32_t)giant_len, 16.0f, 400, 0, 1000u, 2000u, &g_sel, 1) == 1u);
+    assert(g_sel.width > 0.0f);
+    free(giant);
+
+    hb_shape_calls = 0;
+    umber_text_caret_rect sent_again = {0};
+    assert(umber_text_query_caret(t, "outlier-sentinel", 16, 16.0f, 400, 0, 16, &sent_again));
+    assert(hb_shape_calls == 0);
+    assert_caret_bitwise_equal(sent_again, cr);
+    umber_text_close(t);
+}
+
+static void test_drag_selection_benchmark(const char *regular, const char *bold, const char *fallback) {
+    char why[256] = "";
+    umber_face faces[3] = {
+        {.path = regular, .family = 0, .weight = 400, .group = 0},
+        {.path = bold, .family = 0, .weight = 700, .group = 0},
+        {.path = fallback, .family = 1, .weight = 400, .group = 0},
+    };
+    enum { LINE_LEN = 4096, MOTION_EVENTS = 200 };
+    char line[LINE_LEN + 1];
+    const char *pat =
+        "static bool umber_drag_selection_bench(uint32_t idx, float x) { return idx > 0 && x >= 0.0f; }  ";
+    size_t pat_len = strlen(pat);
+    for (size_t i = 0; i < LINE_LEN; i++) {
+        line[i] = pat[i % pat_len];
+    }
+    line[LINE_LEN] = '\0';
+
+    /* Reference caret bounds and cold baseline (uncached per-query shaping). */
+    umber_text *cold_t = umber_text_open(faces, 3, why, sizeof why);
+    assert(cold_t != NULL);
+    umber_text_caret_rect end_c = {0};
+    assert(umber_text_query_caret(cold_t, line, LINE_LEN, 16.0f, 400, 0, LINE_LEN, &end_c));
+    float total_w = end_c.x;
+    assert(total_w > 10000.0f);
+    umber_text_close(cold_t);
+
+    /* Measure uncached cost: 10 fresh cold queries (5 queries/event * 2 events) scaled to MOTION_EVENTS. */
+    enum { COLD_EVENTS = 4 };
+    double cold_us = 0.0;
+    for (int e = 0; e < COLD_EVENTS; e++) {
+        float x_focus = total_w * ((float)(e + 1) / (float)(COLD_EVENTS + 1));
+        uint32_t anchor = LINE_LEN / 4u;
+        umber_text_hit_result h1 = {0}, h2 = {0};
+        umber_text_caret_rect ca = {0}, cf = {0};
+        umber_text_sel_rect sr[4] = {0};
+        for (int q = 0; q < 5; q++) {
+            umber_text *ct = umber_text_open(faces, 3, why, sizeof why);
+            assert(ct != NULL);
+            /* Warm sized face so timing reflects shaping + cluster layout, not FT_New_Face. */
+            umber_text_caret_rect prime = {0};
+            assert(umber_text_query_caret(ct, "x", 1, 16.0f, 400, 0, 1, &prime));
+            double t0 = monotonic_us();
+            if (q == 0) {
+                assert(umber_text_query_hit(ct, line, LINE_LEN, 16.0f, 400, 0, x_focus, &h1));
+            } else if (q == 1) {
+                assert(umber_text_query_caret(ct, line, LINE_LEN, 16.0f, 400, 0, anchor, &ca));
+            } else if (q == 2) {
+                assert(umber_text_query_caret(ct, line, LINE_LEN, 16.0f, 400, 0, h1.byte_offset, &cf));
+            } else if (q == 3) {
+                assert(umber_text_query_selection(ct, line, LINE_LEN, 16.0f, 400, 0, anchor, h1.byte_offset, sr, 4) >=
+                       1u);
+            } else {
+                assert(umber_text_query_hit(ct, line, LINE_LEN, 16.0f, 400, 0, x_focus + 2.0f, &h2));
+            }
+            cold_us += monotonic_us() - t0;
+            umber_text_close(ct);
+        }
+    }
+    double cold_per_event_us = cold_us / COLD_EVENTS;
+
+    /* Warm cached drag-selection sweep: 200 motion events x 5 queries/event = 1,000 queries. */
+    umber_text *warm_t = umber_text_open(faces, 3, why, sizeof why);
+    assert(warm_t != NULL);
+    umber_text_caret_rect seed_c = {0};
+    assert(umber_text_query_caret(warm_t, line, LINE_LEN, 16.0f, 400, 0, 0, &seed_c));
+    hb_shape_calls = 0;
+    uint32_t anchor = LINE_LEN / 4u;
+    double warm_t0 = monotonic_us();
+    for (int e = 0; e < MOTION_EVENTS; e++) {
+        float x_focus = total_w * ((float)(e + 1) / (float)(MOTION_EVENTS + 1));
+        umber_text_hit_result h1 = {0}, h2 = {0};
+        umber_text_caret_rect ca = {0}, cf = {0};
+        umber_text_sel_rect sr[4] = {0};
+        assert(umber_text_query_hit(warm_t, line, LINE_LEN, 16.0f, 400, 0, x_focus, &h1));
+        assert(umber_text_query_caret(warm_t, line, LINE_LEN, 16.0f, 400, 0, anchor, &ca));
+        assert(umber_text_query_caret(warm_t, line, LINE_LEN, 16.0f, 400, 0, h1.byte_offset, &cf));
+        uint32_t nsel =
+            umber_text_query_selection(warm_t, line, LINE_LEN, 16.0f, 400, 0, anchor, h1.byte_offset, sr, 4);
+        assert(h1.byte_offset == anchor ? nsel == 0u : nsel == 1u);
+        assert(umber_text_query_hit(warm_t, line, LINE_LEN, 16.0f, 400, 0, x_focus + 2.0f, &h2));
+    }
+    double warm_total_us = monotonic_us() - warm_t0;
+    double warm_per_event_us = warm_total_us / MOTION_EVENTS;
+    assert(hb_shape_calls == 0);
+
+    umber_text_stats st = {0};
+    umber_text_stats_get(warm_t, &st);
+    assert(st.cluster_misses == 1u);
+    assert(st.cluster_hits == (uint64_t)MOTION_EVENTS * 5u);
+
+    if (getenv("UMBER_TEXT_BENCH") != NULL) {
+        printf("bench drag_selection (len=%d, 5q/event, %d events): cold_event_us=%.2f warm_event_us=%.3f "
+               "speedup=%.1fx\n",
+               LINE_LEN, MOTION_EVENTS, cold_per_event_us, warm_per_event_us,
+               warm_per_event_us > 0.0 ? cold_per_event_us / warm_per_event_us : 0.0);
+    }
+    umber_text_close(warm_t);
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s REGULAR.ttf BOLD.ttf FALLBACK.ttf\n", argv[0]);
@@ -3376,6 +3757,8 @@ int main(int argc, char **argv) {
     test_clear_fill_culling_linear();
     test_text_geometry_queries(argv[1], argv[2], argv[3]);
     test_text_geometry_rtl_and_bidi(argv[1], argv[3]);
+    test_cluster_cache_parity_and_eviction(argv[1], argv[2], argv[3]);
+    test_drag_selection_benchmark(argv[1], argv[2], argv[3]);
     test_multiscript_fallback_and_thai(argv[1], argv[2], argv[3]);
     test_quarter_layout(argv[1]);
     test_quarter_run_phases(argv[1], argv[3]);
