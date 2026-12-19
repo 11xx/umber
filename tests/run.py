@@ -750,6 +750,22 @@ def main() -> int:
         ])
         run([str(cpu_bin), str(REGULAR), str(BOLD), str(FALLBACK)])
 
+        # 1d. Sanitized CPU glass tests (golden corpus, scalar material_ref, damage parity, caching).
+        cpu_glass_bin = scratch / "test_cpu_glass"
+        run([
+            CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'extensions/cpu'}",
+            f"-I{ROOT / 'extensions/material_ref'}", f"-I{ROOT / 'tests/corpus'}",
+            str(ROOT / "tests/test_cpu_glass.c"),
+            str(OUT / "sanitized/libumber_cpu.a"),
+            str(OUT / "sanitized/libumber_material_ref.a"),
+            str(OUT / "sanitized/libumber.a"),
+            *san_libs,
+            "-o", str(cpu_glass_bin),
+        ])
+        run([str(cpu_glass_bin), str(ROOT / "tests/corpus"), str(REGULAR)])
+
         # 2. Vulkan rendering, lifecycle, pipeline cache, interposer, and example.
         vk_env = dict(os.environ)
         icd = find_lavapipe_icd(vk_env)
@@ -759,6 +775,24 @@ def main() -> int:
         vk_env.pop("VK_ADD_DRIVER_FILES", None)
         vk_env.update(VK_DRIVER_FILES=str(manifest), VK_ICD_FILENAMES=str(manifest))
         vk_env["ASAN_OPTIONS"] = f"{vk_env.get('ASAN_OPTIONS', '')}:detect_leaks=1"
+
+        # 2a. CPU glass vs Vulkan parity (on lavapipe).
+        cpu_glass_vk_bin = scratch / "test_cpu_glass_vk"
+        run([
+            CC, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-prototypes",
+            "-Wmissing-prototypes", "-Wvla", "-Wno-unused-parameter", "-Werror",
+            f"-I{ROOT / 'include'}", f"-I{ROOT / 'extensions/cpu'}",
+            f"-I{ROOT / 'extensions/material_ref'}", f"-I{ROOT / 'tests/corpus'}",
+            str(ROOT / "tests/test_cpu_glass.c"),
+            str(OUT / "libumber_cpu.a"),
+            str(OUT / "libumber_material_ref.a"),
+            str(OUT / "libumber.a"),
+            *libs,
+            "-o", str(cpu_glass_vk_bin),
+        ])
+        vulkan_phase("CPU glass vs Vulkan parity",
+                     [str(cpu_glass_vk_bin), str(ROOT / "tests/corpus"), str(REGULAR), "--vulkan"],
+                     vk_env, 60)
 
         vk_bin = scratch / "test_vulkan"
         run([

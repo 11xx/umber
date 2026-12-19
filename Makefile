@@ -26,9 +26,10 @@ INSPECTOR_OBJ = $(OUT)/inspector.o
 AUTOPSY_OBJ = $(OUT)/autopsy.o
 MATERIAL_REF_OBJ = $(OUT)/material_ref.o
 GATE_OBJ = $(OUT)/gate.o
-CPU_SOURCES = extensions/cpu/cpu.c extensions/cpu/cpu_text.c
+CPU_SOURCES = extensions/cpu/cpu.c extensions/cpu/cpu_text.c extensions/cpu/cpu_glass.c \
+              extensions/cpu/cpu_glass_take.c extensions/cpu/cpu_glass_shade.c
 CPU_OBJS = $(CPU_SOURCES:extensions/cpu/%.c=$(OUT)/%.o)
-CPU_HEADERS = extensions/cpu/cpu.h extensions/cpu/cpu_internal.h
+CPU_HEADERS = extensions/cpu/cpu.h extensions/cpu/cpu_internal.h extensions/cpu/cpu_glass.h
 STUDIO_SOURCES = extensions/studio/studio_core.c extensions/studio/studio_panel.c \
                  extensions/studio/studio_input.c extensions/studio/studio_pins.c \
                  extensions/studio/studio_isolate.c extensions/studio/studio_thumb.c \
@@ -96,6 +97,10 @@ $(OUT)/cpu.o: extensions/cpu/cpu.c $(CPU_HEADERS) include/umber.h
 	$(CC) $(EXT_CFLAGS) -Iextensions/cpu -c $< -o $@
 
 $(OUT)/cpu_text.o: extensions/cpu/cpu_text.c $(CPU_HEADERS) include/umber.h
+	@mkdir -p $(OUT)
+	$(CC) $(EXT_CFLAGS) -Iextensions/cpu -c $< -o $@
+
+$(OUT)/cpu_%.o: extensions/cpu/cpu_%.c $(CPU_HEADERS) include/umber.h
 	@mkdir -p $(OUT)
 	$(CC) $(EXT_CFLAGS) -Iextensions/cpu -c $< -o $@
 
@@ -211,6 +216,10 @@ check-install:
 	  '  uint8_t pxbuf[16] = {0}; umber_frame cf = {.clear = 0xFF112233u};' \
 	  '  umber_cpu_target ct = {.pixels = pxbuf, .width = 2, .height = 2, .stride = 8u, .format = UMBER_CPU_FORMAT_ARGB8888};' \
 	  '  umber_cpu_rect cr = {.x = 0, .y = 0, .w = 1, .h = 1};' \
+	  '  umber_cpu_backdrop cb = {0}; umber_cpu_glass_stats cg = {0};' \
+	  '  if (!umber_cpu_set_backdrop(cpu, &cb) || !umber_cpu_has_backdrop(cpu)) return 16;' \
+	  '  umber_cpu_glass_stats_get(cpu, &cg);' \
+	  '  if (!umber_cpu_set_backdrop(cpu, NULL) || umber_cpu_has_backdrop(cpu)) return 17;' \
 	  '  if (!umber_cpu_draw_target(cpu, &cf, &ct) || !umber_cpu_draw_damaged(cpu, &cf, &ct, &cr, 1u)) return 15;' \
 	  '  umber_cpu_close(cpu);' \
 	  '  umber *g = umber_open(NULL, NULL, 0, why, sizeof why);' \

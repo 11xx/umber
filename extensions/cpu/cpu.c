@@ -531,6 +531,7 @@ void umber_cpu_close(umber_cpu *c) {
         }
         free(c->images);
     }
+    umber_cpu_priv_glass_free(c);
     umber_cpu_priv_text_deinit(c);
     free(c);
 }
@@ -566,6 +567,7 @@ bool umber_cpu_set_image_ex(umber_cpu *c, uint32_t slot, int w, int h, const uin
     if (!ensure_cpu_image_cap(c, slot)) {
         return false;
     }
+    c->image_generation++;
     cpu_image_entry *ent = &c->images[slot];
     if (ent->rgba != NULL && ent->width == w && ent->height == h && ent->free_fn == NULL) {
         memcpy(ent->rgba, rgba, bytes);
@@ -593,6 +595,7 @@ bool umber_cpu_set_image_take(umber_cpu *c, uint32_t slot, int w, int h, uint8_t
         release_cpu_rgba(rgba, free_fn, free_ctx);
         return false;
     }
+    c->image_generation++;
     cpu_image_entry *ent = &c->images[slot];
     release_cpu_rgba(ent->rgba, ent->free_fn, ent->free_ctx);
     *ent = (cpu_image_entry){.width = w, .height = h, .rgba = rgba, .free_fn = free_fn, .free_ctx = free_ctx};
@@ -609,6 +612,7 @@ bool umber_cpu_set_image_subrect(umber_cpu *c, uint32_t slot, int x, int y, int 
         (int64_t)y + (int64_t)h > (int64_t)ent->height) {
         return false;
     }
+    c->image_generation++;
     size_t row_bytes = (size_t)w * 4u;
     for (int row = 0; row < h; row++) {
         uint8_t *dst = ent->rgba + ((size_t)(y + row) * (size_t)ent->width + (size_t)x) * 4u;
@@ -621,6 +625,7 @@ void umber_cpu_drop_image(umber_cpu *c, uint32_t slot) {
     if (c == NULL || slot < 1u || slot >= c->image_cap) {
         return;
     }
+    c->image_generation++;
     release_cpu_rgba(c->images[slot].rgba, c->images[slot].free_fn, c->images[slot].free_ctx);
     c->images[slot] = (cpu_image_entry){0};
 }
@@ -676,64 +681,114 @@ static void clear_surface_rect(const cpu_surface *surf, const uint8_t px[4]) {
     }
 }
 
-static void draw_surface_commands(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf) {
+static bool scope_member(const cpu_draw_scope *scope, const umber_command *cmd) {
+    if (!scope->screen) {
+        return true;
+    }
+    return cmd->plane < scope->plane_limit && cmd->reflect < 32u &&
+           (scope->sources == 0u || (scope->sources & (UINT32_C(1) << cmd->reflect)) != 0u);
+}
+
+static void extend_skip(uint32_t *skip, uint32_t i, uint32_t count, uint32_t fallbacks) {
+    uint32_t rem = count - i - 1u;
+    uint32_t end = fallbacks >= rem ? count : i + 1u + fallbacks;
+    *skip = end > *skip ? end : *skip;
+}
+
+static void draw_material_command(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
+                                  const cpu_draw_scope *scope, uint32_t i, bool member, uint32_t *skip) {
+    const umber_command *cmd = &frame->commands[i];
+    if (frame->placements == NULL || cmd->ref >= frame->placement_count) {
+        return;
+    }
+    const umber_material_placement *pl = &frame->placements[cmd->ref];
+    if (frame->materials == NULL || pl->material >= frame->material_count) {
+        return;
+    }
+    const umber_material *mat = &frame->materials[pl->material];
+    float op = isfinite(pl->opacity) ? cpu_clampf(pl->opacity, 0.0f, 1.0f) : 0.0f;
+    bool trans = isfinite(mat->transmission) && mat->transmission > 0.0f;
+    if (trans && umber_cpu_priv_glass_ready(c, frame, cmd, scope->depth)) {
+        if (member) {
+            umber_cpu_priv_draw_glass(c, frame, surf, i, scope->depth);
+        }
+        extend_skip(skip, i, frame->count, pl->fallbacks);
+        return;
+    }
+    if (trans && pl->fallbacks > 0u) {
+        return;
+    }
+    if (op > 0.0f && member) {
+        umber_command fb = *cmd;
+        fb.kind = UMBER_FILL;
+        fb.colour = pack_material_rgba(trans ? mat->fallback_colour : mat->base_colour, op);
+        draw_fill_or_gradient(surf, frame, &fb, false);
+    }
+    if (!trans && pl->fallbacks > 0u) {
+        extend_skip(skip, i, frame->count, pl->fallbacks);
+    }
+}
+
+static void draw_lens_command(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
+                              const cpu_draw_scope *scope, uint32_t i, bool member, uint32_t *skip) {
+    const umber_command *cmd = &frame->commands[i];
+    if (!umber_cpu_priv_glass_ready(c, frame, cmd, scope->depth)) {
+        return;
+    }
+    if (member) {
+        umber_cpu_priv_draw_glass(c, frame, surf, i, scope->depth);
+    }
+    extend_skip(skip, i, frame->count, frame->lenses[cmd->ref].fallbacks);
+}
+
+static void draw_plain_command(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
+                               const umber_command *cmd) {
+    switch (cmd->kind) {
+    case UMBER_FILL:
+        draw_fill_or_gradient(surf, frame, cmd, false);
+        break;
+    case UMBER_GRADIENT:
+        draw_fill_or_gradient(surf, frame, cmd, true);
+        break;
+    case UMBER_BORDER:
+        draw_border(surf, frame, cmd);
+        break;
+    case UMBER_SHADOW:
+        draw_shadow(surf, frame, cmd);
+        break;
+    case UMBER_ARC:
+        draw_arc(surf, frame, cmd);
+        break;
+    case UMBER_PUNCH:
+        draw_punch(surf, frame, cmd);
+        break;
+    case UMBER_TEXT:
+        umber_cpu_priv_draw_text(c, surf, frame, cmd);
+        break;
+    case UMBER_IMAGE:
+        draw_image(c, surf, frame, cmd);
+        break;
+    default:
+        break;
+    }
+}
+
+void umber_cpu_priv_draw_commands(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
+                                  const cpu_draw_scope *scope) {
     uint32_t skip = 0u;
-    for (uint32_t i = 0u; i < frame->count; i++) {
+    uint32_t end = scope->end < frame->count ? scope->end : frame->count;
+    for (uint32_t i = 0u; i < end; i++) {
         if (i < skip) {
             continue;
         }
         const umber_command *cmd = &frame->commands[i];
-        switch (cmd->kind) {
-        case UMBER_FILL:
-            draw_fill_or_gradient(surf, frame, cmd, false);
-            break;
-        case UMBER_GRADIENT:
-            draw_fill_or_gradient(surf, frame, cmd, true);
-            break;
-        case UMBER_BORDER:
-            draw_border(surf, frame, cmd);
-            break;
-        case UMBER_SHADOW:
-            draw_shadow(surf, frame, cmd);
-            break;
-        case UMBER_ARC:
-            draw_arc(surf, frame, cmd);
-            break;
-        case UMBER_PUNCH:
-            draw_punch(surf, frame, cmd);
-            break;
-        case UMBER_TEXT:
-            umber_cpu_priv_draw_text(c, surf, frame, cmd);
-            break;
-        case UMBER_IMAGE:
-            draw_image(c, surf, frame, cmd);
-            break;
-        case UMBER_MATERIAL:
-            if (frame->placements != NULL && cmd->ref < frame->placement_count) {
-                const umber_material_placement *pl = &frame->placements[cmd->ref];
-                if (frame->materials != NULL && pl->material < frame->material_count) {
-                    const umber_material *mat = &frame->materials[pl->material];
-                    float op = isfinite(pl->opacity) ? cpu_clampf(pl->opacity, 0.0f, 1.0f) : 0.0f;
-                    bool trans = isfinite(mat->transmission) && mat->transmission > 0.0f;
-                    if (trans && pl->fallbacks > 0u) {
-                        break;
-                    }
-                    if (op > 0.0f) {
-                        umber_command fb = *cmd;
-                        fb.kind = UMBER_FILL;
-                        fb.colour = pack_material_rgba(trans ? mat->fallback_colour : mat->base_colour, op);
-                        draw_fill_or_gradient(surf, frame, &fb, false);
-                    }
-                    if (!trans && pl->fallbacks > 0u) {
-                        uint32_t rem = frame->count - i - 1u;
-                        uint32_t end = pl->fallbacks >= rem ? frame->count : i + 1u + pl->fallbacks;
-                        skip = end > skip ? end : skip;
-                    }
-                }
-            }
-            break;
-        default:
-            break;
+        bool member = scope_member(scope, cmd);
+        if (cmd->kind == UMBER_MATERIAL) {
+            draw_material_command(c, frame, surf, scope, i, member, &skip);
+        } else if (cmd->kind == UMBER_LENS) {
+            draw_lens_command(c, frame, surf, scope, i, member, &skip);
+        } else if (member) {
+            draw_plain_command(c, frame, surf, cmd);
         }
     }
 }
@@ -792,7 +847,8 @@ bool umber_cpu_draw_damaged(umber_cpu *c, const umber_frame *frame, const umber_
         surf.clip_x1 = x1;
         surf.clip_y1 = y1;
         clear_surface_rect(&surf, clear_px);
-        draw_surface_commands(c, frame, &surf);
+        cpu_draw_scope scope = {.end = frame->count};
+        umber_cpu_priv_draw_commands(c, frame, &surf, &scope);
     }
     return true;
 }

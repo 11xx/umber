@@ -12,10 +12,10 @@
 extern "C" {
 #endif
 
-#define UMBER_VERSION "0.1.5.0"
+#define UMBER_VERSION "0.1.6.0"
 #define UMBER_VERSION_MAJOR 0
 #define UMBER_VERSION_MINOR 1
-#define UMBER_VERSION_PATCH 5
+#define UMBER_VERSION_PATCH 6
 #define UMBER_VERSION_TWEAK 0
 
 typedef struct umber umber;

@@ -84,6 +84,40 @@ bool umber_cpu_draw_target(umber_cpu *c, const umber_frame *frame, const umber_c
 bool umber_cpu_draw_damaged(umber_cpu *c, const umber_frame *frame, const umber_cpu_target *target,
                             const umber_cpu_rect *damage, uint32_t damage_count);
 
+#define UMBER_CPU_HAS_GLASS 1
+
+/* Pixels lying beneath C's targets, placed at target pixel (X, Y); glass refracts them. */
+typedef struct umber_cpu_backdrop {
+    const uint8_t *pixels; /* NULL with zero size: a transparent backdrop */
+    int width;
+    int height;
+    size_t stride; /* bytes per row; must be >= (size_t)width * 4 */
+    umber_cpu_format format;
+    int32_t x;
+    int32_t y;
+} umber_cpu_backdrop;
+
+/* Copies BACKDROP for later draws' UMBER_LENS and transmissive materials; NULL drops it and every glass cache.
+ * Returns false and holds no backdrop on invalid input or allocation failure. */
+bool umber_cpu_set_backdrop(umber_cpu *c, const umber_cpu_backdrop *backdrop);
+
+/* Returns true while C holds a backdrop. */
+bool umber_cpu_has_backdrop(const umber_cpu *c);
+
+/* Cumulative glass counters since C opened. */
+typedef struct umber_cpu_glass_stats {
+    uint64_t drawn; /* glass commands drawn from the backdrop */
+    uint64_t take_builds; /* filtered backdrop takes built */
+    uint64_t take_hits; /* filtered backdrop takes reused */
+    uint64_t layer_tiles; /* 32 x 32 glass tiles evaluated */
+    uint64_t take_ns; /* time building takes */
+    uint64_t layer_ns; /* time evaluating tiles */
+    uint64_t cache_bytes; /* bytes the backdrop and glass caches hold now */
+} umber_cpu_glass_stats;
+
+/* Writes C's glass counters into OUT (zeroes when C is NULL). */
+void umber_cpu_glass_stats_get(const umber_cpu *c, umber_cpu_glass_stats *out);
+
 /* Hit-tests pixel X relative to run start against shaped single-line UTF-8 TEXT. */
 bool umber_cpu_text_hit(umber_cpu *c, const char *text, uint32_t length, float size, int weight, uint32_t family,
                         float x, umber_text_hit_result *out);

@@ -3,6 +3,10 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.6.0
+
+- CPU rasterizer glass lenses and transmissive materials (`UMBER_CPU_HAS_GLASS`, `umber_cpu_backdrop`, `umber_cpu_set_backdrop`, `umber_cpu_has_backdrop`, `umber_cpu_glass_stats`, `umber_cpu_glass_stats_get` in `extensions/cpu/cpu.h`, `extensions/cpu/cpu.c`, `extensions/cpu/cpu_glass*.c`): renders `UMBER_LENS` and transmissive `UMBER_MATERIAL` commands (including `UMBER_BACKDROP_SCREEN`) on the CPU against a caller-supplied backdrop image with separable tent downsampling and Gaussian blur, linear/exact frost transport, Rec.709 saturation, analytic rim refraction/scatter/softness, dome bulge, studio lighting, specular rim highlights, corner radii, and LRU-cached takes and 32×32 tiles while preserving fallback behavior when no backdrop is set.
+
 ## 0.1.5.0
 
 - CPU rasterizer native `wl_shm` formats and damage-limited drawing (`umber_cpu_format`, `umber_cpu_rect`, `umber_cpu_target`, `umber_cpu_draw_target`, `umber_cpu_draw_damaged` in `extensions/cpu/cpu.h`, `extensions/cpu/cpu.c`, `extensions/cpu/cpu_text.c`): supports direct rasterization into premultiplied `UMBER_CPU_FORMAT_ARGB8888`, opaque `UMBER_CPU_FORMAT_XRGB8888`, and `UMBER_CPU_FORMAT_RGBA8` buffers with explicit row stride, plus scissored multi-rectangle damage drawing that leaves pixels outside the requested rectangles untouched while producing bit-for-bit identical output inside them.

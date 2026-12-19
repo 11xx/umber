@@ -100,7 +100,11 @@ typedef struct cpu_glyph_entry {
     uint8_t *bitmap;
 } cpu_glyph_entry;
 
+typedef struct cpu_glass_state cpu_glass_state;
+
 struct umber_cpu {
+    cpu_glass_state *glass;
+    uint64_t image_generation;
     FT_Library ft;
     cpu_face_entry faces[UMBER_MAX_FACES];
     int face_count;
@@ -234,6 +238,21 @@ static inline void cpu_punch_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, float
     memcpy(dst, &opx, 4u);
 }
 
+/* Commands one draw visits: [0, end), or with SCREEN only those below PLANE_LIMIT in SOURCES. */
+typedef struct cpu_draw_scope {
+    uint32_t end;
+    uint32_t sources;
+    uint32_t depth;
+    uint16_t plane_limit;
+    bool screen;
+} cpu_draw_scope;
+
+void umber_cpu_priv_draw_commands(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
+                                  const cpu_draw_scope *scope);
+bool umber_cpu_priv_glass_ready(const umber_cpu *c, const umber_frame *frame, const umber_command *cmd, uint32_t depth);
+void umber_cpu_priv_draw_glass(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf, uint32_t index,
+                               uint32_t depth);
+void umber_cpu_priv_glass_free(umber_cpu *c);
 bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, const cpu_surface *surf, float fx0,
                                 float fy0, float fx1, float fy1, int *x0, int *y0, int *x1, int *y1);
 bool umber_cpu_priv_text_init(umber_cpu *c, const umber_face *faces, int face_count, char *why, size_t why_size);
