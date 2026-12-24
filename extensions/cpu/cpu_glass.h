@@ -135,6 +135,8 @@ typedef struct glass_ctx {
     bool has_absorption;
     bool has_studio;
     bool has_rim_light;
+    bool plain; /* exact transmission with no surface term: the encoded sample is the result */
+    bool passthrough; /* unbent pixels already hold their own backdrop */
 } glass_ctx;
 
 static inline float umber_cpu_priv_glass_lut(const float *lut, float x) {
@@ -154,8 +156,10 @@ float umber_cpu_priv_srgb_to_linear(float c);
 float umber_cpu_priv_linear_to_srgb(float c);
 bool umber_cpu_priv_glass_build_take(umber_cpu *c, const umber_frame *frame, const cpu_draw_scope *scope,
                                      const umber_cpu_target_size *ts, const int32_t u[4], glass_take *t);
+/* IN_PLACE says the target already holds, beneath this glass, exactly what TAKE was rendered from. */
 void umber_cpu_priv_glass_prepare(glass_ctx *ctx, const cpu_glass_state *g, const glass_params *p,
-                                  const umber_studio *studio, const glass_take *take, int viewport_w, int viewport_h);
+                                  const umber_studio *studio, const glass_take *take, int viewport_w, int viewport_h,
+                                  bool in_place);
 void umber_cpu_priv_glass_composite(cpu_glass_state *g, const glass_ctx *ctx, glass_layer *layer,
                                     const cpu_surface *surf, const int clip[4], float opacity);
 

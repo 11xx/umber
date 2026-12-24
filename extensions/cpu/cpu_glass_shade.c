@@ -567,7 +567,36 @@ static inline void transmitted(const glass_ctx *ctx, const glass_hs *hs, const f
     *alpha = cpu_clampf(ta + tra * (1.0f - ta), 0.0f, 1.0f);
 }
 
+static inline void plain_pixel(const glass_ctx *ctx, const glass_hs *hs, int ix, int iy, float px, float py,
+                               float out[4]) {
+    const glass_params *p = &ctx->p;
+    float s[4];
+    transmitted_sample(ctx, hs, px, py, s);
+    float under = cpu_clampf(s[3], 0.0f, 1.0f);
+    float ta = p->tint[3];
+    float a = cpu_clampf(ta + under * (1.0f - ta), 0.0f, 1.0f);
+    if (under > 1e-6f && p->vivid != 0.0f) {
+        float st[3];
+        for (int k = 0; k < 3; k++) {
+            st[k] = cpu_clampf(s[k] / under, 0.0f, 1.0f);
+        }
+        apply_vivid(st, p->vivid, true);
+        for (int k = 0; k < 3; k++) {
+            s[k] = st[k] * under;
+        }
+    }
+    float noise = (dither_noise(ix, iy) - 0.5f) * p->dither * (1.0f / 255.0f) * a;
+    for (int k = 0; k < 3; k++) {
+        out[k] = cpu_clampf(p->tint[k] * ta + s[k] * (1.0f - ta) + noise, 0.0f, a);
+    }
+    out[3] = a;
+}
+
 static void surface_pixel(const glass_ctx *ctx, const glass_hs *hs, int ix, int iy, float px, float py, float out[4]) {
+    if (ctx->plain) {
+        plain_pixel(ctx, hs, ix, iy, px, py, out);
+        return;
+    }
     const glass_params *p = &ctx->p;
     float atten[3] = {1.0f, 1.0f, 1.0f};
     if (ctx->has_absorption) {
@@ -697,7 +726,8 @@ static void prepare_env(glass_ctx *ctx) {
 }
 
 void umber_cpu_priv_glass_prepare(glass_ctx *ctx, const cpu_glass_state *g, const glass_params *p,
-                                  const umber_studio *studio, const glass_take *take, int viewport_w, int viewport_h) {
+                                  const umber_studio *studio, const glass_take *take, int viewport_w, int viewport_h,
+                                  bool in_place) {
     memset(ctx, 0, sizeof *ctx);
     ctx->g = g;
     ctx->p = *p;
@@ -727,6 +757,10 @@ void umber_cpu_priv_glass_prepare(glass_ctx *ctx, const cpu_glass_state *g, cons
         ctx->em_lin[k] = umber_cpu_priv_srgb_to_linear(p->emission[k]) * p->emission[3];
         ctx->tint_lin[k] = umber_cpu_priv_srgb_to_linear(p->tint[k]);
     }
+    ctx->plain = (p->flags & GLASS_EXACT) != 0u && p->transmission >= 1.0f && p->metallic <= 0.0f &&
+                 p->emission[3] <= 0.0f && !ctx->has_absorption && !ctx->has_studio;
+    ctx->passthrough =
+        in_place && ctx->plain && !ctx->has_dome && take->body.copy_only && p->vivid == 0.0f && p->tint[3] <= 0.0f;
     float ior = fmaxf(p->ior, 1.0f);
     float r = (ior - 1.0f) / (ior + 1.0f);
     ctx->f0 = r * r;
@@ -790,18 +824,29 @@ static bool tile_is_interior(const glass_ctx *ctx, const glass_layer *l, int lx0
         return false;
     }
     float pad = fmaxf(ctx->band, ctx->has_rim_light ? ctx->p.rim_width + 0.5f : 0.5f);
+    float px0 = (float)(l->x0 + lx0) + 0.5f - ctx->cx;
+    float px1 = (float)(l->x0 + lx1 - 1) + 0.5f - ctx->cx;
+    float py0 = (float)(l->y0 + ly0) + 0.5f - ctx->cy;
+    float py1 = (float)(l->y0 + ly1 - 1) + 0.5f - ctx->cy;
+    float least = fminf(fminf(ctx->r_true[0], ctx->r_true[1]), fminf(ctx->r_true[2], ctx->r_true[3]));
+    if (least >= ctx->band) {
+        /* The inset outline is convex, so a tile lies inside it when its four corner pixels do. */
+        return rbox_sdf_clamped(px0, py0, ctx->hx, ctx->hy, ctx->r_true) <= -pad &&
+               rbox_sdf_clamped(px1, py0, ctx->hx, ctx->hy, ctx->r_true) <= -pad &&
+               rbox_sdf_clamped(px0, py1, ctx->hx, ctx->hy, ctx->r_true) <= -pad &&
+               rbox_sdf_clamped(px1, py1, ctx->hx, ctx->hy, ctx->r_true) <= -pad;
+    }
     for (int k = 0; k < 4; k++) {
         pad = fmaxf(pad, ctx->r_true[k]);
     }
-    float x_lo = ctx->cx - (ctx->hx - pad);
-    float x_hi = ctx->cx + (ctx->hx - pad);
-    float y_lo = ctx->cy - (ctx->hy - pad);
-    float y_hi = ctx->cy + (ctx->hy - pad);
-    float px0 = (float)(l->x0 + lx0) + 0.5f;
-    float px1 = (float)(l->x0 + lx1 - 1) + 0.5f;
-    float py0 = (float)(l->y0 + ly0) + 0.5f;
-    float py1 = (float)(l->y0 + ly1 - 1) + 0.5f;
-    return px0 >= x_lo && px1 <= x_hi && py0 >= y_lo && py1 <= y_hi;
+    return px0 >= pad - ctx->hx && px1 <= ctx->hx - pad && py0 >= pad - ctx->hy && py1 <= ctx->hy - pad;
+}
+
+static void clear_tile(glass_layer *l, int lx0, int ly0, int lx1, int ly1) {
+    for (int y = ly0; y < ly1; y++) {
+        size_t i = (size_t)y * (size_t)l->w + (size_t)lx0;
+        memset(l->kind + i, 0, (size_t)(lx1 - lx0));
+    }
 }
 
 static void eval_tile_interior(const glass_ctx *ctx, glass_layer *l, int lx0, int ly0, int lx1, int ly1) {
@@ -867,6 +912,10 @@ static void eval_tile(const glass_ctx *ctx, glass_layer *l, int tx, int ty) {
     int lx1 = lx0 + GLASS_TILE < l->w ? lx0 + GLASS_TILE : l->w;
     int ly1 = ly0 + GLASS_TILE < l->h ? ly0 + GLASS_TILE : l->h;
     if (tile_is_interior(ctx, l, lx0, ly0, lx1, ly1)) {
+        if (ctx->passthrough) {
+            clear_tile(l, lx0, ly0, lx1, ly1);
+            return;
+        }
         eval_tile_interior(ctx, l, lx0, ly0, lx1, ly1);
         return;
     }
@@ -880,6 +929,10 @@ static void eval_tile(const glass_ctx *ctx, glass_layer *l, int tx, int ty) {
             float px = (float)ix + 0.5f;
             glass_hs hs;
             eval_height(ctx, px, py, &hs);
+            if (ctx->passthrough && hs.cov > 0.0f && hs.rim_k <= 0.0f && !ctx->has_rim_light) {
+                l->kind[i] = 0u;
+                continue;
+            }
             float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float rim[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             if (hs.cov > 0.0f) {

@@ -3,6 +3,10 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.7.1
+
+- CPU glass over its own frame (`extensions/cpu/cpu_glass.c`, `extensions/cpu/cpu_glass_shade.c`, `extensions/cpu/cpu_glass_take.c`): a clear lens or material reading `backdrop` from the same frame leaves unbent pixels untouched, exact transmission without surface terms skips the linear round trip, takes cover only what the clipped glass can read (inward rims read no margin), and interior tiles are found inside rounded ends. A clear 470 x 66 capsule with a mirroring rim costs about half as much per changing frame, and clipping it cuts the rest in proportion.
+
 ## 0.1.7.0
 
 - CPU rasterizer fast paths and draw telemetry (`UMBER_CPU_HAS_DRAW_STATS`, `umber_cpu_draw_stats`, `umber_cpu_draw_stats_get`, `umber_cpu_draw_stats_reset` in `extensions/cpu/cpu.h`, `extensions/cpu/cpu_internal.h`, `extensions/cpu/cpu.c`, `extensions/cpu/cpu_text.c`): adds bit-exact fast division and SWAR/SSE2 span fills and blends, rounded-box interior span splitting for fills, gradients, punches, and hollow borders, LUT-accelerated shadow evaluation, optics alpha-LUT caching, shaped-run caching with exact ink-bounds culling, and cumulative monotonic draw counters.

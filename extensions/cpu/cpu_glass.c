@@ -451,7 +451,25 @@ static float rim_reads_legacy(const glass_params *p) {
     return ceilf(most);
 }
 
-static float displacement_margin(const glass_params *p, float softness) {
+/* Farthest a rim that reads inward carries past the opposite side of its glass. */
+static double inward_overshoot(const glass_params *p, double band) {
+    double thick = fmin((double)p->box[2], (double)p->box[3]);
+    double most = 0.0;
+    for (int i = 0; i <= 64; i++) {
+        double d = band * (double)i / 64.0;
+        double k = 1.0 - d / band;
+        most = fmax(most, (double)p->refraction * k * k + (double)p->rim_scatter * k + d - thick);
+    }
+    return most + 1.0;
+}
+
+/* Reads beyond the glass box (MARGIN) and, from any one pixel, in any direction (REACH). */
+typedef struct glass_reads {
+    float margin;
+    float reach;
+} glass_reads;
+
+static glass_reads displacement_reads(const glass_params *p, float softness) {
     double rho0 = 0.5 * fmin((double)p->box[2], (double)p->box[3]);
     double band_eff = fmin((double)p->rim_band, rho0);
     bool tight = false;
@@ -461,15 +479,26 @@ static float displacement_margin(const glass_params *p, float softness) {
         }
     }
     double ref = fabs((double)p->refraction);
-    double rim = p->rim_band > 0.0f
-                     ? ((tight ? 1.70 * ref + 1.35 * p->rim_scatter : ref + p->rim_scatter) + 3.5 * (double)softness)
-                     : 0.0;
-    double dome = p->bulge != 0.0f && rho0 > 0.0 ? 1.53960071783900203869 * fabs((double)p->bulge) : 0.0;
-    float m = (float)ceil(rim + ref * dome);
-    if (p->flags & GLASS_LEGACY) {
-        m = fmaxf(m, rim_reads_legacy(p));
+    double rim = 0.0;
+    double outward = 0.0;
+    double soft = 3.5 * (double)softness;
+    if (p->rim_band > 0.0f) {
+        rim = tight ? 1.70 * ref + 1.35 * p->rim_scatter : ref + p->rim_scatter;
+        bool inward = !tight && band_eff > 0.0 && p->refraction > 0.0f && p->bulge == 0.0f;
+        outward = inward ? fmin(rim, inward_overshoot(p, band_eff)) : rim;
+        rim += soft;
+        outward += soft;
     }
-    return m;
+    double dome = p->bulge != 0.0f && rho0 > 0.0 ? 1.53960071783900203869 * fabs((double)p->bulge) : 0.0;
+    glass_reads out = {
+        .margin = (float)ceil(outward + ref * dome),
+        .reach = (float)ceil(rim + ref * dome),
+    };
+    if (p->flags & GLASS_LEGACY) {
+        out.margin = fmaxf(out.margin, rim_reads_legacy(p));
+        out.reach = fmaxf(out.reach, out.margin);
+    }
+    return out;
 }
 
 static int32_t align_down(double v, int a) {
@@ -480,7 +509,9 @@ static int32_t align_up(double v, int a) {
     return (int32_t)ceil(v / (double)a) * a;
 }
 
-static void plan_take(const glass_params *p, const int32_t u[4], double dev, float margin, glass_filter *t) {
+/* VISIBLE is the part of the glass that can be drawn, as x0, y0, x1, y1. */
+static void plan_take(const glass_params *p, const int32_t u[4], const int visible[4], double dev, glass_reads reads,
+                      glass_filter *t) {
     kernel_params(dev, &t->f, &t->sigma, &t->r);
     t->copy_only = !(dev > 0.0);
     if (t->copy_only) {
@@ -489,12 +520,13 @@ static void plan_take(const glass_params *p, const int32_t u[4], double dev, flo
         t->r = 0;
     }
     int a = GLASS_ALIGN > t->f ? GLASS_ALIGN : t->f;
-    double pad = (double)margin + (double)(t->r + 2) * (double)t->f;
     double lim = (double)(t->r + 2) * (double)t->f;
-    int32_t x0 = align_down((double)p->box[0] - pad, a);
-    int32_t y0 = align_down((double)p->box[1] - pad, a);
-    int32_t x1 = align_up((double)p->box[0] + (double)p->box[2] + pad, a);
-    int32_t y1 = align_up((double)p->box[1] + (double)p->box[3] + pad, a);
+    double pad = (double)reads.margin + lim;
+    double far = (double)reads.reach + lim;
+    int32_t x0 = align_down(fmax((double)p->box[0] - pad, (double)visible[0] - far), a);
+    int32_t y0 = align_down(fmax((double)p->box[1] - pad, (double)visible[1] - far), a);
+    int32_t x1 = align_up(fmin((double)p->box[0] + (double)p->box[2] + pad, (double)visible[2] + far), a);
+    int32_t y1 = align_up(fmin((double)p->box[1] + (double)p->box[3] + pad, (double)visible[3] + far), a);
     int32_t ux0 = align_down((double)u[0] - lim, a);
     int32_t uy0 = align_down((double)u[1] - lim, a);
     int32_t ux1 = align_up((double)u[2] + lim, a);
@@ -581,7 +613,7 @@ static void union_rect(const glass_params *p, const umber_cpu_target_size *ts, c
 }
 
 static glass_take *acquire_take(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf, const glass_params *p,
-                                const glass_source *src, uint32_t index, uint32_t depth) {
+                                const glass_source *src, uint32_t index, uint32_t depth, const int visible[4]) {
     cpu_glass_state *g = c->glass;
     umber_cpu_target_size ts = {.width = surf->width, .height = surf->height};
     int32_t u[4];
@@ -589,11 +621,10 @@ static glass_take *acquire_take(umber_cpu *c, const umber_frame *frame, const cp
     glass_filter body = {0};
     glass_filter rim = {0};
     double dev = (double)p->frost;
-    plan_take(p, u, dev, displacement_margin(p, 0.0f), &body);
+    plan_take(p, u, visible, dev, displacement_reads(p, 0.0f), &body);
     bool has_rim = (p->flags & GLASS_LEGACY) == 0u && p->rim_band > 0.0f && p->rim_softness > 0.0f;
     if (has_rim) {
-        float m = fmaxf(displacement_margin(p, 0.0f), displacement_margin(p, p->rim_softness));
-        plan_take(p, u, hypot(dev, (double)p->rim_softness), m, &rim);
+        plan_take(p, u, visible, hypot(dev, (double)p->rim_softness), displacement_reads(p, p->rim_softness), &rim);
         rim.copy_only = false;
     }
     if (body.w <= 0 || body.h <= 0 || (has_rim && (rim.w <= 0 || rim.h <= 0))) {
@@ -713,17 +744,19 @@ void umber_cpu_priv_draw_glass(umber_cpu *c, const umber_frame *frame, const cpu
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
-    glass_take *take = acquire_take(c, frame, surf, &p, &src, index, depth);
+    glass_take *take = acquire_take(c, frame, surf, &p, &src, index, depth, bbox);
     if (take == NULL) {
         return;
     }
+    /* Every command below this one is already on the target, over nothing. */
+    bool in_place = depth == 0u && !src.screen && src.backdrop == index && c->glass->bw == 0;
     glass_ctx ctx;
-    umber_cpu_priv_glass_prepare(&ctx, c->glass, &p, frame->studio, take, surf->width, surf->height);
+    umber_cpu_priv_glass_prepare(&ctx, c->glass, &p, frame->studio, take, surf->width, surf->height, in_place);
     uint64_t key = hash_bytes(take->key, &p, sizeof p);
     if (p.studio_gain > 0.0f) {
         key = hash_bytes(key, &ctx.studio, sizeof ctx.studio);
     }
-    key = hash_u64(key, (uint64_t)surf->format);
+    key = hash_u64(key, ((uint64_t)surf->format << 1) | (ctx.passthrough ? 1u : 0u));
     key = hash_bytes(key, bbox, sizeof(int) * 4u);
     glass_layer *layer = acquire_layer(c->glass, key, bbox, ctx.has_rim_light, take);
     if (layer == NULL) {

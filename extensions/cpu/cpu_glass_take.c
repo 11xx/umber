@@ -196,8 +196,20 @@ static bool build_source(umber_cpu *c, const umber_frame *frame, const cpu_draw_
         }
         return true;
     }
+    bool own = scratch != NULL && g->backdrop == NULL && src->x0 >= 0 && src->y0 >= 0 &&
+               src->x0 + src->w <= ts->width && src->y0 + src->h <= ts->height;
     for (int y = 0; y < src->h; y++) {
         float *row = src->rgba + (size_t)y * (size_t)src->w * 4u;
+        if (own) {
+            const uint8_t *sp = scratch + ((size_t)(src->y0 + y) * (size_t)ts->width + (size_t)src->x0) * 4u;
+            for (int x = 0; x < src->w; x++, sp += 4) {
+                uint32_t argb = 0u;
+                memcpy(&argb, sp, 4u);
+                uint8_t px[4] = {(uint8_t)(argb >> 16), (uint8_t)(argb >> 8), (uint8_t)argb, (uint8_t)(argb >> 24)};
+                decode_px(g, px, linear, row + (size_t)x * 4u);
+            }
+            continue;
+        }
         for (int x = 0; x < src->w; x++) {
             uint8_t px[4];
             source_px(g, scratch, ts->width, ts->height, src->x0 + x, src->y0 + y, px);

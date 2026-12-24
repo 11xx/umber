@@ -196,7 +196,7 @@ static umber_ref_studio ref_studio_default(void) {
     return umber_ref_default_studio();
 }
 
-enum { MAT_CASES = 6 };
+enum { MAT_CASES = 7 };
 
 static umber_material material_case(int i) {
     umber_material m = umber_default_material();
@@ -244,12 +244,21 @@ static umber_material material_case(int i) {
         m.vivid = 0.3f;
         m.studio_gain = 0.6f;
         m.light_anchor = UMBER_ANCHOR_ELEMENT;
+    } else if (i == 6) {
+        /* Clear glass whose rim mirrors what lies inside it. */
+        m.frost_space = UMBER_FROST_EXACT;
+        m.frost = 0.0f;
+        m.refraction = 44.0f;
+        m.rim_scatter = 0.0f;
+        m.rim_softness = 1.5f;
+        m.vivid = 0.0f;
+        m.tint[3] = 0.0f;
     }
     return m;
 }
 
 static void material_case_radii(int i, float radii[4]) {
-    float r = i == 4 ? 6.0f : (i == 0 ? 30.0f : 18.0f);
+    float r = i == 4 ? 6.0f : (i == 0 ? 30.0f : (i == 6 ? 40.0f : 18.0f));
     radii[0] = radii[1] = radii[2] = radii[3] = r;
     if (i == 1) {
         radii[1] = 4.0f;
@@ -303,6 +312,73 @@ static uint32_t stripe_commands(int w, int h, umber_command *cmds) {
     cmds[n++] = (umber_command){.kind = UMBER_FILL, .x = (float)(w / 2), .y = 0.0f, .w = 7.0f, .h = (float)h,
                                 .colour = RGBA(10, 12, 20, 255)};
     return n;
+}
+
+/* Clear glass over its own frame leaves unbent pixels alone; the long way round must agree. */
+static void test_in_frame_glass(void) {
+    enum { W = 200, H = 120 };
+    char why[256] = "";
+    umber_cpu *near = umber_cpu_open(NULL, 0, why, sizeof why);
+    umber_cpu *far = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(near != NULL && far != NULL);
+    static const uint8_t dot[4];
+    umber_cpu_backdrop none = {0};
+    umber_cpu_backdrop held = {.pixels = dot, .width = 1, .height = 1, .stride = 4u, .format = UMBER_CPU_FORMAT_RGBA8};
+    assert(umber_cpu_set_backdrop(near, &none) && umber_cpu_set_backdrop(far, &held));
+    static const uint32_t clears[2] = {0u, RGBA(20, 24, 30, 255)};
+    for (int i = 0; i < 2; i++) {
+        umber_command cmds[16];
+        uint32_t n = stripe_commands(W, H, cmds);
+        for (uint32_t k = 0; k < n; k++) {
+            cmds[k].colour = (cmds[k].colour & 0x00FFFFFFu) | (i == 0 ? 0xA0000000u : 0xFF000000u);
+        }
+        umber_material m = material_case(6);
+        umber_material_placement pl = umber_default_placement(0);
+        pl.backdrop = n;
+        cmds[n++] = (umber_command){.kind = UMBER_MATERIAL, .x = 12, .y = 10, .w = 176, .h = 100,
+                                    .radii = {50, 50, 50, 50}};
+        umber_frame fr = {.commands = cmds, .count = n, .clear = clears[i], .materials = &m, .material_count = 1,
+                          .placements = &pl, .placement_count = 1};
+        umber_frame bare = fr;
+        bare.count = n - 1u;
+        static uint8_t a[W * H * 4], b[W * H * 4], under[W * H * 4];
+        assert(draw_argb(near, &fr, W, H, a) && draw_argb(far, &fr, W, H, b) && draw_argb(near, &bare, W, H, under));
+        size_t at = 0;
+        assert(max_diff(a, b, sizeof a, &at) <= 1);
+        size_t middle = ((size_t)60 * W + 40u) * 4u;
+        assert(memcmp(a + middle, under + middle, 120u * 4u) == 0);
+        assert(max_diff(a, under, sizeof a, &at) > 60);
+    }
+    umber_cpu_close(near);
+    umber_cpu_close(far);
+}
+
+/* A clip narrows what glass captures and must not change the pixels it leaves visible. */
+static void test_clipped_glass(void) {
+    enum { W = 320, H = 200 };
+    char why[256] = "";
+    umber_cpu *c = umber_cpu_open(NULL, 0, why, sizeof why);
+    static uint8_t bd[W * H * 4], whole[W * H * 4], part[W * H * 4];
+    make_backdrop(bd, W, H, 255);
+    umber_cpu_backdrop b = {.pixels = bd, .width = W, .height = H, .stride = W * 4u, .format = UMBER_CPU_FORMAT_RGBA8};
+    assert(c != NULL && umber_cpu_set_backdrop(c, &b));
+    static const int32_t clip[4] = {150, 60, 57, 81};
+    for (int i = 0; i < MAT_CASES; i++) {
+        umber_material m = material_case(i);
+        umber_material_placement pl = umber_default_placement(0);
+        umber_command cmd = {.kind = UMBER_MATERIAL, .x = 10, .y = 12, .w = 290, .h = 170};
+        material_case_radii(i, cmd.radii);
+        umber_frame fr = {.commands = &cmd, .count = 1, .clips = clip, .clip_count = 1, .materials = &m,
+                          .material_count = 1, .placements = &pl, .placement_count = 1};
+        assert(draw_argb(c, &fr, W, H, whole));
+        cmd.clip = 1;
+        assert(draw_argb(c, &fr, W, H, part));
+        for (int y = clip[1]; y < clip[1] + clip[3]; y++) {
+            size_t off = ((size_t)y * W + (size_t)clip[0]) * 4u;
+            assert(memcmp(whole + off, part + off, (size_t)clip[2] * 4u) == 0);
+        }
+    }
+    umber_cpu_close(c);
 }
 
 static void test_vulkan_parity(void) {
@@ -616,6 +692,8 @@ int main(int argc, char **argv) {
     }
     test_corpus_golden(argv[1]);
     test_reference_parity();
+    test_in_frame_glass();
+    test_clipped_glass();
     test_damage_parity_and_caching(argv[2]);
     test_fallbacks_and_screen();
     if (vulkan) {
