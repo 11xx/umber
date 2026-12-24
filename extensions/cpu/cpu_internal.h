@@ -10,6 +10,10 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <hb-ft.h>
@@ -17,12 +21,55 @@
 
 enum {
     CPU_GLYPH_CACHE_SLOTS = 2048,
+    CPU_ALPHA_LUT_SLOTS = 8,
+    CPU_SHAPED_CACHE_SETS = 128,
+    CPU_SHAPED_CACHE_WAYS = 2,
+    CPU_SHAPED_CACHE_MAX_LEN = 512,
+    CPU_SHAPED_CACHE_MAX_GLYPHS = 512,
     CPU_CLUSTER_CACHE_SLOTS = 128,
     CPU_CLUSTER_CACHE_BUCKETS = 256,
     CPU_CLUSTER_CACHE_MAX_KEY_BYTES = 64 << 10,
     CPU_CLUSTER_CACHE_MAX_BYTES = 4 << 20,
     CPU_CLUSTER_NONE = -1,
 };
+
+typedef struct cpu_alpha_lut_entry {
+    uint32_t colour;
+    bool valid;
+    uint8_t lut[256];
+} cpu_alpha_lut_entry;
+
+typedef struct cpu_shaped_glyph {
+    uint32_t codepoint;
+    float gx;
+    float oy;
+    float scale;
+    uint16_t face_idx;
+    uint16_t line_face;
+    int16_t smear;
+    uint8_t phases;
+} cpu_shaped_glyph;
+
+typedef struct cpu_shaped_entry {
+    uint64_t hash;
+    int px;
+    int weight;
+    uint32_t family;
+    uint32_t length;
+    bool text_quarter;
+    bool used;
+    bool has_ink_bounds;
+    bool has_any_ink;
+    float ink_left;
+    float ink_top;
+    float ink_bot;
+    float ink_min_x;
+    float ink_max_x;
+    uint32_t glyph_count;
+    void *storage;
+    cpu_shaped_glyph *glyphs;
+    char *text;
+} cpu_shaped_entry;
 
 typedef struct cpu_cluster_span {
     float vis_x0;
@@ -114,6 +161,11 @@ struct umber_cpu {
     uint32_t image_cap;
     umber_text_optics text_optics;
     bool text_quarter;
+    umber_cpu_draw_stats draw_stats;
+    cpu_alpha_lut_entry alpha_luts[CPU_ALPHA_LUT_SLOTS];
+    uint32_t alpha_lut_next;
+    cpu_shaped_entry shaped_cache[CPU_SHAPED_CACHE_SETS * CPU_SHAPED_CACHE_WAYS];
+    uint8_t shaped_replace[CPU_SHAPED_CACHE_SETS];
     cpu_cluster_cache cluster_cache;
     cpu_cluster_span *cluster_scratch;
     uint32_t cluster_scratch_cap;
@@ -121,6 +173,12 @@ struct umber_cpu {
 
 static inline float cpu_clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* Exact rounded division by 255 for all products in [0, 65025]. */
+static inline uint32_t cpu_div255(uint32_t v) {
+    uint32_t t = v + 128u;
+    return (t + (t >> 8)) >> 8;
 }
 
 static inline void cpu_unpack_rgba(uint32_t c, uint8_t out[4]) {
@@ -142,10 +200,10 @@ static inline void cpu_blend_pixel(uint8_t *dst, uint8_t sr, uint8_t sg, uint8_t
         return;
     }
     uint32_t inv = 255u - sa;
-    dst[0] = (uint8_t)((sr * sa + dst[0] * inv + 127u) / 255u);
-    dst[1] = (uint8_t)((sg * sa + dst[1] * inv + 127u) / 255u);
-    dst[2] = (uint8_t)((sb * sa + dst[2] * inv + 127u) / 255u);
-    uint32_t out_a = sa + (dst[3] * inv + 127u) / 255u;
+    dst[0] = (uint8_t)cpu_div255((uint32_t)sr * sa + (uint32_t)dst[0] * inv);
+    dst[1] = (uint8_t)cpu_div255((uint32_t)sg * sa + (uint32_t)dst[1] * inv);
+    dst[2] = (uint8_t)cpu_div255((uint32_t)sb * sa + (uint32_t)dst[2] * inv);
+    uint32_t out_a = sa + cpu_div255((uint32_t)dst[3] * inv);
     dst[3] = (uint8_t)(out_a > 255u ? 255u : out_a);
 }
 
@@ -167,12 +225,32 @@ static inline void cpu_pack_clear_pixel(const uint8_t c[4], umber_cpu_format fmt
         return;
     }
     uint32_t a = c[3];
-    uint32_t pr = a == 255u ? c[0] : ((uint32_t)c[0] * a + 127u) / 255u;
-    uint32_t pg = a == 255u ? c[1] : ((uint32_t)c[1] * a + 127u) / 255u;
-    uint32_t pb = a == 255u ? c[2] : ((uint32_t)c[2] * a + 127u) / 255u;
+    uint32_t pr = a == 255u ? c[0] : cpu_div255((uint32_t)c[0] * a);
+    uint32_t pg = a == 255u ? c[1] : cpu_div255((uint32_t)c[1] * a);
+    uint32_t pb = a == 255u ? c[2] : cpu_div255((uint32_t)c[2] * a);
     uint32_t oa = fmt == UMBER_CPU_FORMAT_XRGB8888 ? 255u : a;
     uint32_t px = (oa << 24) | (pr << 16) | (pg << 8) | pb;
     memcpy(out, &px, 4u);
+}
+
+static inline void cpu_fill_span_u32(uint8_t *dst, int count, uint32_t px) {
+    if (count <= 0) {
+        return;
+    }
+    if (px == 0u) {
+        memset(dst, 0, (size_t)count * 4u);
+        return;
+    }
+    int i = 0;
+#if defined(__SSE2__)
+    __m128i vpx = _mm_set1_epi32((int)px);
+    for (; i + 4 <= count; i += 4) {
+        _mm_storeu_si128((__m128i *)(dst + (size_t)i * 4u), vpx);
+    }
+#endif
+    for (; i < count; i++) {
+        memcpy(dst + (size_t)i * 4u, &px, 4u);
+    }
 }
 
 static inline void cpu_blend_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, uint8_t sr, uint8_t sg, uint8_t sb,
@@ -191,23 +269,98 @@ static inline void cpu_blend_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, uint8
     }
     uint32_t dpx = 0u;
     memcpy(&dpx, dst, 4u);
-    uint32_t db = dpx & 0xFFu;
-    uint32_t dg = (dpx >> 8) & 0xFFu;
-    uint32_t dr = (dpx >> 16) & 0xFFu;
-    uint32_t da = (dpx >> 24) & 0xFFu;
     uint32_t inv = 255u - sa;
-    uint32_t r = ((uint32_t)sr * sa + dr * inv + 127u) / 255u;
-    uint32_t g = ((uint32_t)sg * sa + dg * inv + 127u) / 255u;
-    uint32_t b = ((uint32_t)sb * sa + db * inv + 127u) / 255u;
-    uint32_t oa = 255u;
-    if (fmt == UMBER_CPU_FORMAT_ARGB8888) {
-        oa = sa + (da * inv + 127u) / 255u;
-        if (oa > 255u) {
-            oa = 255u;
+    uint32_t rb = (dpx & 0x00FF00FFu) * inv + (((uint32_t)sr * sa) << 16 | ((uint32_t)sb * sa)) + 0x00800080u;
+    rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    uint32_t ga = ((dpx >> 8) & 0x00FF00FFu) * inv + (((255u * sa) << 16) | ((uint32_t)sg * sa)) + 0x00800080u;
+    ga = ((ga + ((ga >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+    uint32_t opx =
+        fmt == UMBER_CPU_FORMAT_ARGB8888 ? (rb | (ga << 8)) : (UINT32_C(0xFF000000) | rb | ((ga & 0xFFu) << 8));
+    memcpy(dst, &opx, 4u);
+}
+
+static inline void cpu_blend_span_const(uint8_t *dst, int count, umber_cpu_format fmt, uint8_t sr, uint8_t sg,
+                                        uint8_t sb, uint32_t sa) {
+    if (count <= 0 || sa == 0u) {
+        return;
+    }
+    if (sa >= 255u) {
+        uint8_t raw[4] = {sr, sg, sb, 255u};
+        uint8_t packed[4];
+        cpu_pack_clear_pixel(raw, fmt, packed);
+        uint32_t px = 0u;
+        memcpy(&px, packed, 4u);
+        cpu_fill_span_u32(dst, count, px);
+        return;
+    }
+    uint32_t inv = 255u - sa;
+    int i = 0;
+#if defined(__SSE2__)
+    if (count >= 4) {
+        __m128i zero = _mm_setzero_si128();
+        __m128i vinv = _mm_set1_epi16((short)inv);
+        uint16_t c0 = (uint16_t)((fmt == UMBER_CPU_FORMAT_RGBA8 ? (uint32_t)sr : (uint32_t)sb) * sa + 128u);
+        uint16_t c1 = (uint16_t)((uint32_t)sg * sa + 128u);
+        uint16_t c2 = (uint16_t)((fmt == UMBER_CPU_FORMAT_RGBA8 ? (uint32_t)sb : (uint32_t)sr) * sa + 128u);
+        uint16_t c3 = (uint16_t)(255u * sa + 128u);
+        __m128i vsrc =
+            _mm_set_epi16((short)c3, (short)c2, (short)c1, (short)c0, (short)c3, (short)c2, (short)c1, (short)c0);
+        __m128i alpha_or =
+            fmt == UMBER_CPU_FORMAT_XRGB8888 ? _mm_set1_epi32((int)UINT32_C(0xFF000000)) : _mm_setzero_si128();
+        for (; i + 4 <= count; i += 4) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(dst + (size_t)i * 4u));
+            __m128i lo = _mm_add_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(v, zero), vinv), vsrc);
+            __m128i hi = _mm_add_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(v, zero), vinv), vsrc);
+            lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
+            hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
+            __m128i out = _mm_or_si128(_mm_packus_epi16(lo, hi), alpha_or);
+            _mm_storeu_si128((__m128i *)(dst + (size_t)i * 4u), out);
         }
     }
-    uint32_t opx = (oa << 24) | (r << 16) | (g << 8) | b;
-    memcpy(dst, &opx, 4u);
+#endif
+    dst += (size_t)i * 4u;
+    int rem = count - i;
+    if (rem <= 0) {
+        return;
+    }
+    if (fmt == UMBER_CPU_FORMAT_RGBA8) {
+        uint32_t sra = (uint32_t)sr * sa;
+        uint32_t sga = (uint32_t)sg * sa;
+        uint32_t sba = (uint32_t)sb * sa;
+        for (int k = 0; k < rem; k++, dst += 4) {
+            dst[0] = (uint8_t)cpu_div255(sra + (uint32_t)dst[0] * inv);
+            dst[1] = (uint8_t)cpu_div255(sga + (uint32_t)dst[1] * inv);
+            dst[2] = (uint8_t)cpu_div255(sba + (uint32_t)dst[2] * inv);
+            uint32_t oa = sa + cpu_div255((uint32_t)dst[3] * inv);
+            dst[3] = (uint8_t)(oa > 255u ? 255u : oa);
+        }
+        return;
+    }
+    uint32_t srb_a = (((uint32_t)sr * sa) << 16) | ((uint32_t)sb * sa);
+    uint32_t sga_a = ((255u * sa) << 16) | ((uint32_t)sg * sa);
+    if (fmt == UMBER_CPU_FORMAT_ARGB8888) {
+        for (int k = 0; k < rem; k++, dst += 4) {
+            uint32_t dpx = 0u;
+            memcpy(&dpx, dst, 4u);
+            uint32_t rb = (dpx & 0x00FF00FFu) * inv + srb_a + 0x00800080u;
+            rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+            uint32_t ga = ((dpx >> 8) & 0x00FF00FFu) * inv + sga_a + 0x00800080u;
+            ga = ((ga + ((ga >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+            uint32_t opx = rb | (ga << 8);
+            memcpy(dst, &opx, 4u);
+        }
+        return;
+    }
+    uint32_t sga_x = (uint32_t)sg * sa;
+    for (int k = 0; k < rem; k++, dst += 4) {
+        uint32_t dpx = 0u;
+        memcpy(&dpx, dst, 4u);
+        uint32_t rb = (dpx & 0x00FF00FFu) * inv + srb_a + 0x00800080u;
+        rb = ((rb + ((rb >> 8) & 0x00FF00FFu)) >> 8) & 0x00FF00FFu;
+        uint32_t g = cpu_div255(((dpx >> 8) & 0xFFu) * inv + sga_x);
+        uint32_t opx = UINT32_C(0xFF000000) | rb | (g << 8);
+        memcpy(dst, &opx, 4u);
+    }
 }
 
 static inline void cpu_punch_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, float cov) {
@@ -217,7 +370,7 @@ static inline void cpu_punch_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, float
         } else {
             uint32_t keep = (uint32_t)((1.0f - cov) * 255.0f + 0.5f);
             for (int k = 0; k < 4; k++) {
-                dst[k] = (uint8_t)(((uint32_t)dst[k] * keep + 127u) / 255u);
+                dst[k] = (uint8_t)cpu_div255((uint32_t)dst[k] * keep);
             }
         }
         return;
@@ -230,10 +383,10 @@ static inline void cpu_punch_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, float
     uint32_t dpx = 0u;
     memcpy(&dpx, dst, 4u);
     uint32_t keep = (uint32_t)((1.0f - cov) * 255.0f + 0.5f);
-    uint32_t b = ((dpx & 0xFFu) * keep + 127u) / 255u;
-    uint32_t g = (((dpx >> 8) & 0xFFu) * keep + 127u) / 255u;
-    uint32_t r = (((dpx >> 16) & 0xFFu) * keep + 127u) / 255u;
-    uint32_t a = fmt == UMBER_CPU_FORMAT_XRGB8888 ? 255u : ((((dpx >> 24) & 0xFFu) * keep + 127u) / 255u);
+    uint32_t b = cpu_div255((dpx & 0xFFu) * keep);
+    uint32_t g = cpu_div255(((dpx >> 8) & 0xFFu) * keep);
+    uint32_t r = cpu_div255(((dpx >> 16) & 0xFFu) * keep);
+    uint32_t a = fmt == UMBER_CPU_FORMAT_XRGB8888 ? 255u : cpu_div255(((dpx >> 24) & 0xFFu) * keep);
     uint32_t opx = (a << 24) | (r << 16) | (g << 8) | b;
     memcpy(dst, &opx, 4u);
 }

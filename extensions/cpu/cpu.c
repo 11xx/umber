@@ -1,4 +1,5 @@
 /* CPU software rasterizer core: lifecycle, text optics, dynamic image slots, and shapes. */
+#define _POSIX_C_SOURCE 200809L
 #include "cpu.h"
 #include "cpu_internal.h"
 
@@ -7,18 +8,75 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static const float CPU_PI = 3.14159265358979323846f;
 static const float CPU_SQRT2 = 1.41421356237309504880f;
 
-static float sd_rounded_box(float px, float py, float bx, float by, const float r[4]) {
-    float rad = px >= 0.0f ? (py < 0.0f ? r[1] : r[2]) : (py < 0.0f ? r[0] : r[3]);
-    float max_r = bx < by ? bx : by;
-    if (!isfinite(rad) || rad < 0.0f) {
-        rad = 0.0f;
-    } else if (rad > max_r) {
-        rad = max_r;
+enum {
+    CPU_SHADOW_SIDE_MAX = 256,
+    CPU_ERFC_STEPS = 256,
+};
+
+/* Quantized 0.5 * erfc(z) over z in [0, 2.6] scaled by 65535; negative z uses 1 - f(|z|). */
+static const uint16_t CPU_HALF_ERFC_LUT[CPU_ERFC_STEPS + 1] = {
+    32768u, 32392u, 32017u, 31641u, 31266u, 30892u, 30517u, 30143u, 29770u, 29397u, 29025u, 28654u, 28283u, 27914u,
+    27545u, 27178u, 26812u, 26447u, 26083u, 25720u, 25359u, 25000u, 24642u, 24285u, 23930u, 23577u, 23226u, 22877u,
+    22530u, 22184u, 21841u, 21500u, 21161u, 20824u, 20490u, 20158u, 19828u, 19501u, 19176u, 18853u, 18534u, 18217u,
+    17902u, 17591u, 17282u, 16976u, 16672u, 16372u, 16074u, 15780u, 15488u, 15199u, 14914u, 14631u, 14352u, 14075u,
+    13802u, 13532u, 13265u, 13001u, 12740u, 12483u, 12229u, 11978u, 11730u, 11485u, 11244u, 11006u, 10771u, 10540u,
+    10312u, 10087u, 9865u,  9647u,  9432u,  9220u,  9011u,  8806u,  8604u,  8405u,  8209u,  8017u,  7828u,  7642u,
+    7459u,  7279u,  7102u,  6929u,  6758u,  6591u,  6426u,  6265u,  6107u,  5951u,  5799u,  5650u,  5503u,  5359u,
+    5218u,  5080u,  4945u,  4813u,  4683u,  4556u,  4431u,  4310u,  4191u,  4074u,  3960u,  3848u,  3739u,  3633u,
+    3529u,  3427u,  3327u,  3230u,  3136u,  3043u,  2953u,  2864u,  2778u,  2694u,  2612u,  2532u,  2455u,  2379u,
+    2305u,  2233u,  2162u,  2094u,  2027u,  1963u,  1900u,  1838u,  1778u,  1720u,  1664u,  1609u,  1555u,  1503u,
+    1453u,  1404u,  1356u,  1310u,  1265u,  1222u,  1179u,  1138u,  1099u,  1060u,  1022u,  986u,   951u,   917u,
+    884u,   852u,   821u,   791u,   762u,   734u,   706u,   680u,   655u,   630u,   606u,   583u,   561u,   539u,
+    518u,   498u,   479u,   460u,   442u,   425u,   408u,   392u,   376u,   361u,   346u,   332u,   319u,   306u,
+    293u,   281u,   269u,   258u,   247u,   237u,   227u,   217u,   208u,   199u,   191u,   183u,   175u,   167u,
+    160u,   153u,   146u,   140u,   133u,   127u,   122u,   116u,   111u,   106u,   101u,   97u,    92u,    88u,
+    84u,    80u,    76u,    73u,    69u,    66u,    63u,    60u,    57u,    54u,    52u,    49u,    47u,    45u,
+    42u,    40u,    38u,    36u,    35u,    33u,    31u,    30u,    28u,    27u,    25u,    24u,    23u,    22u,
+    21u,    20u,    19u,    18u,    17u,    16u,    15u,    14u,    13u,    13u,    12u,    11u,    11u,    10u,
+    10u,    9u,     9u,     8u,     8u,
+};
+
+static inline float fast_half_erfc(float z) {
+    if (z >= 2.6f) {
+        return 0.0f;
     }
+    if (z <= -2.6f) {
+        return 1.0f;
+    }
+    float az = fabsf(z);
+    float pos = az * ((float)CPU_ERFC_STEPS / 2.6f);
+    int idx = (int)pos;
+    if (idx >= CPU_ERFC_STEPS) {
+        idx = CPU_ERFC_STEPS - 1;
+    }
+    float frac = pos - (float)idx;
+    float a = (float)CPU_HALF_ERFC_LUT[idx];
+    float b = (float)CPU_HALF_ERFC_LUT[idx + 1];
+    float v = (a + (b - a) * frac) * (1.0f / 65535.0f);
+    return z < 0.0f ? (1.0f - v) : v;
+}
+
+static uint64_t cpu_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static void clamp_radii(const float r[4], float hx, float hy, float out[4]) {
+    float max_r = hx < hy ? hx : hy;
+    for (int i = 0; i < 4; i++) {
+        float v = r[i];
+        out[i] = (!isfinite(v) || v <= 0.0f) ? 0.0f : (v > max_r ? max_r : v);
+    }
+}
+
+static inline float sd_rounded_box_clamped(float px, float py, float bx, float by, const float cr[4]) {
+    float rad = px >= 0.0f ? (py < 0.0f ? cr[1] : cr[2]) : (py < 0.0f ? cr[0] : cr[3]);
     float qx = fabsf(px) - bx + rad;
     float qy = fabsf(py) - by + rad;
     float ox = qx > 0.0f ? qx : 0.0f;
@@ -27,7 +85,60 @@ static float sd_rounded_box(float px, float py, float bx, float by, const float 
     if (inside > 0.0f) {
         inside = 0.0f;
     }
-    return hypotf(ox, oy) + inside - rad;
+    return sqrtf(ox * ox + oy * oy) + inside - rad;
+}
+
+static int clamp_i_ceil(double v, int lo, int hi) {
+    double c = ceil(v);
+    if (c <= (double)lo) {
+        return lo;
+    }
+    if (c >= (double)hi) {
+        return hi;
+    }
+    return (int)c;
+}
+
+static int clamp_i_floor_plus1(double v, int lo, int hi) {
+    double f = floor(v) + 1.0;
+    if (f <= (double)lo) {
+        return lo;
+    }
+    if (f >= (double)hi) {
+        return hi;
+    }
+    return (int)f;
+}
+
+/* Computes [sx0, sx1) on row PY where SDF <= -PAD is guaranteed outside corner arcs. */
+static void row_interior_span(float py, float hy, float x_lo, float x_hi, const float cr[4], float pad, int x0, int x1,
+                              int *sx0, int *sx1) {
+    if (fabsf(py) > hy - pad) {
+        *sx0 = x1;
+        *sx1 = x1;
+        return;
+    }
+    float rad_l = py < 0.0f ? cr[0] : cr[3];
+    float rad_r = py < 0.0f ? cr[1] : cr[2];
+    bool in_l = py < 0.0f ? (py < -hy + cr[0]) : (py > hy - cr[3]);
+    bool in_r = py < 0.0f ? (py < -hy + cr[1]) : (py > hy - cr[2]);
+    float ml = (in_l && rad_l > pad) ? rad_l : pad;
+    float mr = (in_r && rad_r > pad) ? rad_r : pad;
+    int ix0 = clamp_i_ceil((double)x_lo + (double)ml - 0.5, x0, x1);
+    int ix1 = clamp_i_floor_plus1((double)x_hi - (double)mr - 0.5, x0, x1);
+    while (ix0 < ix1 && ((float)ix0 + 0.5f) < x_lo + ml) {
+        ix0++;
+    }
+    while (ix1 > ix0 && ((float)(ix1 - 1) + 0.5f) > x_hi - mr) {
+        ix1--;
+    }
+    if (ix0 >= ix1) {
+        *sx0 = x1;
+        *sx1 = x1;
+        return;
+    }
+    *sx0 = ix0;
+    *sx1 = ix1;
 }
 
 static uint8_t lerp_u8(uint8_t a, uint8_t b, float t) {
@@ -83,22 +194,46 @@ bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, con
 }
 
 static void draw_sharp_fill_fast(const cpu_surface *surf, int x0, int y0, int x1, int y1, const uint8_t c0[4]) {
-    if (c0[3] == 255u) {
-        uint8_t px[4];
-        cpu_pack_clear_pixel(c0, surf->format, px);
-        for (int y = y0; y < y1; y++) {
-            uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-            for (int x = x0; x < x1; x++, p += 4) {
-                memcpy(p, px, 4u);
+    int count = x1 - x0;
+    if (count <= 0 || c0[3] == 0u) {
+        return;
+    }
+    for (int y = y0; y < y1; y++) {
+        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
+        cpu_blend_span_const(p, count, surf->format, c0[0], c0[1], c0[2], c0[3]);
+    }
+}
+
+static void draw_fill_sdf_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx, float hx,
+                               float hy, const float cr[4], const uint8_t c0[4]) {
+    for (int x = x0; x < x1; x++, p += 4) {
+        float px = ((float)x + 0.5f) - cx;
+        float cov = cpu_clampf(0.5f - sd_rounded_box_clamped(px, py, hx, hy, cr), 0.0f, 1.0f);
+        if (cov > 0.0f) {
+            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
+        }
+    }
+}
+
+static void draw_grad_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx, float hx, float hy,
+                           const float cr[4], const uint8_t c0[4], const uint8_t c1[4], float gdx, float gdy,
+                           float ginv, bool interior) {
+    for (int x = x0; x < x1; x++, p += 4) {
+        float px = ((float)x + 0.5f) - cx;
+        float cov = 1.0f;
+        if (!interior) {
+            cov = cpu_clampf(0.5f - sd_rounded_box_clamped(px, py, hx, hy, cr), 0.0f, 1.0f);
+            if (cov <= 0.0f) {
+                continue;
             }
         }
-    } else if (c0[3] > 0u) {
-        for (int y = y0; y < y1; y++) {
-            uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-            for (int x = x0; x < x1; x++, p += 4) {
-                cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], c0[3]);
-            }
-        }
+        float t = cpu_clampf((px * gdx + py * gdy) * ginv + 0.5f, 0.0f, 1.0f);
+        uint8_t r = lerp_u8(c0[0], c1[0], t);
+        uint8_t g = lerp_u8(c0[1], c1[1], t);
+        uint8_t b = lerp_u8(c0[2], c1[2], t);
+        uint8_t a = lerp_u8(c0[3], c1[3], t);
+        uint32_t sa = interior ? (uint32_t)a : (uint32_t)((float)a * cov + 0.5f);
+        cpu_blend_pixel_fmt(p, surf->format, r, g, b, sa);
     }
 }
 
@@ -119,6 +254,12 @@ static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *fr
     uint8_t c1[4];
     cpu_unpack_rgba(cmd->colour, c0);
     cpu_unpack_rgba(cmd->colour2, c1);
+    if (!is_grad && c0[3] == 0u) {
+        return;
+    }
+    if (is_grad && c0[3] == 0u && c1[3] == 0u) {
+        return;
+    }
     if (!is_grad && radii_sharp(cmd->radii) && cmd->x == floorf(cmd->x) && cmd->y == floorf(cmd->y) &&
         cmd->w == floorf(cmd->w) && cmd->h == floorf(cmd->h)) {
         draw_sharp_fill_fast(surf, x0, y0, x1, y1, c0);
@@ -128,6 +269,8 @@ static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *fr
     float cy = cmd->y + cmd->h * 0.5f;
     float hx = cmd->w * 0.5f;
     float hy = cmd->h * 0.5f;
+    float cr[4];
+    clamp_radii(cmd->radii, hx, hy, cr);
     float gdx = 1.0f;
     float gdy = 0.0f;
     float ginv = 0.0f;
@@ -140,25 +283,40 @@ static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *fr
     }
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-        for (int x = x0; x < x1; x++, p += 4) {
-            float px = ((float)x + 0.5f) - cx;
-            float cov = cpu_clampf(0.5f - sd_rounded_box(px, py, hx, hy, cmd->radii), 0.0f, 1.0f);
-            if (cov <= 0.0f) {
-                continue;
+        uint8_t *row = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
+        int sx0 = x1;
+        int sx1 = x1;
+        row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, 0.5f, x0, x1, &sx0, &sx1);
+        if (!is_grad) {
+            draw_fill_sdf_span(surf, row, x0, sx0, py, cx, hx, hy, cr, c0);
+            if (sx0 < sx1) {
+                cpu_blend_span_const(row + (size_t)(sx0 - x0) * 4u, sx1 - sx0, surf->format, c0[0], c0[1], c0[2],
+                                     c0[3]);
             }
-            uint8_t r = c0[0];
-            uint8_t g = c0[1];
-            uint8_t b = c0[2];
-            uint8_t a = c0[3];
-            if (is_grad) {
-                float t = cpu_clampf((px * gdx + py * gdy) * ginv + 0.5f, 0.0f, 1.0f);
-                r = lerp_u8(c0[0], c1[0], t);
-                g = lerp_u8(c0[1], c1[1], t);
-                b = lerp_u8(c0[2], c1[2], t);
-                a = lerp_u8(c0[3], c1[3], t);
+            draw_fill_sdf_span(surf, row + (size_t)(sx1 - x0) * 4u, sx1, x1, py, cx, hx, hy, cr, c0);
+        } else {
+            bool vertical = fabsf(gdx * ginv) < 1e-6f;
+            if (vertical) {
+                float t = cpu_clampf(py * gdy * ginv + 0.5f, 0.0f, 1.0f);
+                uint8_t rc[4] = {lerp_u8(c0[0], c1[0], t), lerp_u8(c0[1], c1[1], t), lerp_u8(c0[2], c1[2], t),
+                                 lerp_u8(c0[3], c1[3], t)};
+                if (rc[3] > 0u) {
+                    draw_fill_sdf_span(surf, row, x0, sx0, py, cx, hx, hy, cr, rc);
+                    if (sx0 < sx1) {
+                        cpu_blend_span_const(row + (size_t)(sx0 - x0) * 4u, sx1 - sx0, surf->format, rc[0], rc[1],
+                                             rc[2], rc[3]);
+                    }
+                    draw_fill_sdf_span(surf, row + (size_t)(sx1 - x0) * 4u, sx1, x1, py, cx, hx, hy, cr, rc);
+                }
+            } else {
+                draw_grad_span(surf, row, x0, sx0, py, cx, hx, hy, cr, c0, c1, gdx, gdy, ginv, false);
+                if (sx0 < sx1) {
+                    draw_grad_span(surf, row + (size_t)(sx0 - x0) * 4u, sx0, sx1, py, cx, hx, hy, cr, c0, c1, gdx, gdy,
+                                   ginv, true);
+                }
+                draw_grad_span(surf, row + (size_t)(sx1 - x0) * 4u, sx1, x1, py, cx, hx, hy, cr, c0, c1, gdx, gdy, ginv,
+                               false);
             }
-            cpu_blend_pixel_fmt(p, surf->format, r, g, b, (uint32_t)((float)a * cov + 0.5f));
         }
     }
 }
@@ -186,6 +344,30 @@ static void eval_border_colour(const uint8_t c0[4], const uint8_t c1[4], float m
     }
 }
 
+static void draw_border_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx, float hx,
+                             float hy, const float cr[4], float bw, const uint8_t c0[4], const uint8_t c1[4],
+                             float mode, float tail, float gdx, float gdy, float ginv, bool flat) {
+    for (int x = x0; x < x1; x++, p += 4) {
+        float px = ((float)x + 0.5f) - cx;
+        float d = sd_rounded_box_clamped(px, py, hx, hy, cr);
+        if (d < -(bw + 1.0f) || d > 1.0f) {
+            continue;
+        }
+        float cov = cpu_clampf(0.5f - d, 0.0f, 1.0f) - cpu_clampf(0.5f - (d + bw), 0.0f, 1.0f);
+        if (cov <= 0.0f) {
+            continue;
+        }
+        if (flat) {
+            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
+            continue;
+        }
+        uint8_t col[4];
+        float t = cpu_clampf((px * gdx + py * gdy) * ginv + 0.5f, 0.0f, 1.0f);
+        eval_border_colour(c0, c1, mode, tail, t, col);
+        cpu_blend_pixel_fmt(p, surf->format, col[0], col[1], col[2], (uint32_t)((float)col[3] * cov + 0.5f));
+    }
+}
+
 static void draw_border(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd) {
     float bw = cmd->p[0];
     if (!isfinite(cmd->w) || !isfinite(cmd->h) || !isfinite(bw) || cmd->w <= 0.0f || cmd->h <= 0.0f || bw <= 0.0f) {
@@ -204,6 +386,13 @@ static void draw_border(const cpu_surface *surf, const umber_frame *frame, const
     cpu_unpack_rgba(cmd->colour, c0);
     cpu_unpack_rgba(cmd->colour2, c1);
     float mode = isfinite(cmd->p[2]) ? cmd->p[2] : 0.0f;
+    bool flat = mode < 0.5f;
+    if (flat && c0[3] == 0u) {
+        return;
+    }
+    if (!flat && c0[3] == 0u && c1[3] == 0u) {
+        return;
+    }
     float tail = isfinite(cmd->p[3]) ? cmd->p[3] : 0.0f;
     float rad = (isfinite(cmd->p[1]) ? cmd->p[1] : 0.0f) * (CPU_PI / 180.0f);
     float gdx = cosf(rad);
@@ -214,24 +403,49 @@ static void draw_border(const cpu_surface *surf, const umber_frame *frame, const
     float cy = cmd->y + cmd->h * 0.5f;
     float hx = cmd->w * 0.5f;
     float hy = cmd->h * 0.5f;
+    float cr[4];
+    clamp_radii(cmd->radii, hx, hy, cr);
+    float hollow_pad = bw + 1.0f;
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-        for (int x = x0; x < x1; x++, p += 4) {
-            float px = ((float)x + 0.5f) - cx;
-            float d = sd_rounded_box(px, py, hx, hy, cmd->radii);
-            if (d < -(bw + 1.0f) || d > 1.0f) {
-                continue;
-            }
-            float cov = cpu_clampf(0.5f - d, 0.0f, 1.0f) - cpu_clampf(0.5f - (d + bw), 0.0f, 1.0f);
-            if (cov <= 0.0f) {
-                continue;
-            }
-            uint8_t col[4];
-            float t = cpu_clampf((px * gdx + py * gdy) * ginv + 0.5f, 0.0f, 1.0f);
-            eval_border_colour(c0, c1, mode, tail, t, col);
-            cpu_blend_pixel_fmt(p, surf->format, col[0], col[1], col[2], (uint32_t)((float)col[3] * cov + 0.5f));
+        uint8_t *row = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
+        int hx0 = x1;
+        int hx1 = x1;
+        row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, hollow_pad, x0, x1, &hx0, &hx1);
+        draw_border_span(surf, row, x0, hx0, py, cx, hx, hy, cr, bw, c0, c1, mode, tail, gdx, gdy, ginv, flat);
+        draw_border_span(surf, row + (size_t)(hx1 - x0) * 4u, hx1, x1, py, cx, hx, hy, cr, bw, c0, c1, mode, tail, gdx,
+                         gdy, ginv, flat);
+    }
+}
+
+static void draw_shadow_sdf_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx, float hx,
+                                 float hy, const float cr[4], float inv_s, const uint8_t c0[4]) {
+    for (int x = x0; x < x1; x++, p += 4) {
+        float px = ((float)x + 0.5f) - cx;
+        float cov = fast_half_erfc(sd_rounded_box_clamped(px, py, hx, hy, cr) * inv_s);
+        if (cov > 0.002f) {
+            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
         }
+    }
+}
+
+static void draw_shadow_lut_span(const cpu_surface *surf, uint8_t *p, const uint8_t *sa_lut, int count,
+                                 const uint8_t c0[4]) {
+    for (int i = 0; i < count; i++, p += 4) {
+        uint8_t sa = sa_lut[i];
+        if (sa != 0u) {
+            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], sa);
+        }
+    }
+}
+
+static void fill_shadow_side_lut(uint8_t *lut, int start_x, int count, float cx, float hx, float inv_s,
+                                 const uint8_t c0[4], bool is_right) {
+    for (int i = 0; i < count; i++) {
+        float px = ((float)(start_x + i) + 0.5f) - cx;
+        float d = (is_right ? px : -px) - hx;
+        float cov = fast_half_erfc(d * inv_s);
+        lut[i] = cov <= 0.002f ? 0u : (uint8_t)((float)c0[3] * cov + 0.5f);
     }
 }
 
@@ -259,17 +473,67 @@ static void draw_shadow(const cpu_surface *surf, const umber_frame *frame, const
     float cy = cmd->y + cmd->h * 0.5f;
     float hx = cmd->w * 0.5f;
     float hy = cmd->h * 0.5f;
+    float cr[4];
+    clamp_radii(cmd->radii, hx, hy, cr);
     float inv_s = 1.0f / (sigma * CPU_SQRT2);
+    float sat_d = 2.6f / inv_s;
+    float max_lr = cr[0] > cr[3] ? cr[0] : cr[3];
+    float max_rr = cr[1] > cr[2] ? cr[1] : cr[2];
+    int span_w = x1 - x0;
+    int side_n = span_w < CPU_SHADOW_SIDE_MAX ? span_w : CPU_SHADOW_SIDE_MAX;
+    uint8_t left_lut[CPU_SHADOW_SIDE_MAX];
+    uint8_t right_lut[CPU_SHADOW_SIDE_MAX];
+    int right_base = x1 - side_n;
+    fill_shadow_side_lut(left_lut, x0, side_n, cx, hx, inv_s, c0, false);
+    fill_shadow_side_lut(right_lut, right_base, side_n, cx, hx, inv_s, c0, true);
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-        for (int x = x0; x < x1; x++, p += 4) {
-            float px = ((float)x + 0.5f) - cx;
-            float cov = 0.5f * erfcf(sd_rounded_box(px, py, hx, hy, cmd->radii) * inv_s);
-            if (cov <= 0.002f) {
-                continue;
+        uint8_t *row = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
+        float dy_in = hy - fabsf(py);
+        float need_in = dy_in <= 0.0f ? 0.0f : (dy_in < sat_d ? dy_in : sat_d);
+        float rad_l = py < 0.0f ? cr[0] : cr[3];
+        float rad_r = py < 0.0f ? cr[1] : cr[2];
+        float ml = rad_l > need_in ? rad_l : need_in;
+        float mr = rad_r > need_in ? rad_r : need_in;
+        if (ml + mr > cmd->w) {
+            draw_shadow_sdf_span(surf, row, x0, x1, py, cx, hx, hy, cr, inv_s, c0);
+            continue;
+        }
+        int left_end = clamp_i_ceil((double)cmd->x + (double)ml - 0.5, x0, x1);
+        int right_start = clamp_i_floor_plus1((double)cmd->x + (double)cmd->w - (double)mr - 0.5, x0, x1);
+        while (left_end < x1 && (((float)left_end + 0.5f) - cx) < -hx + ml) {
+            left_end++;
+        }
+        while (right_start > x0 && (((float)(right_start - 1) + 0.5f) - cx) > hx - mr) {
+            right_start--;
+        }
+        if (left_end > right_start) {
+            left_end = right_start;
+        }
+        int ln = left_end - x0;
+        if (ln > 0) {
+            if (fabsf(py) <= hy - max_lr && ln <= side_n && (((float)(left_end - 1) + 0.5f) - cx) < 0.0f) {
+                draw_shadow_lut_span(surf, row, left_lut, ln, c0);
+            } else {
+                draw_shadow_sdf_span(surf, row, x0, left_end, py, cx, hx, hy, cr, inv_s, c0);
             }
-            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
+        }
+        if (left_end < right_start) {
+            float row_cov = fast_half_erfc((fabsf(py) - hy) * inv_s);
+            if (row_cov > 0.002f) {
+                uint32_t row_sa = (uint32_t)((float)c0[3] * row_cov + 0.5f);
+                cpu_blend_span_const(row + (size_t)(left_end - x0) * 4u, right_start - left_end, surf->format, c0[0],
+                                     c0[1], c0[2], row_sa);
+            }
+        }
+        int rn = x1 - right_start;
+        if (rn > 0) {
+            uint8_t *rp = row + (size_t)(right_start - x0) * 4u;
+            if (fabsf(py) <= hy - max_rr && rn <= side_n && (((float)right_start + 0.5f) - cx) >= 0.0f) {
+                draw_shadow_lut_span(surf, rp, right_lut + (right_start - right_base), rn, c0);
+            } else {
+                draw_shadow_sdf_span(surf, rp, right_start, x1, py, cx, hx, hy, cr, inv_s, c0);
+            }
         }
     }
 }
@@ -303,7 +567,7 @@ static void draw_arc(const cpu_surface *surf, const umber_frame *frame, const um
         uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
         for (int x = x0; x < x1; x++, p += 4) {
             float px = ((float)x + 0.5f) - cx;
-            float dist = hypotf(px, py);
+            float dist = sqrtf(px * px + py * py);
             float cov =
                 cpu_clampf(0.5f - (dist - outer_r), 0.0f, 1.0f) - cpu_clampf(0.5f - (dist - inner_r), 0.0f, 1.0f);
             if (cov <= 0.0f) {
@@ -318,6 +582,17 @@ static void draw_arc(const cpu_surface *surf, const umber_frame *frame, const um
                 }
             }
             cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
+        }
+    }
+}
+
+static void draw_punch_sdf_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx, float hx,
+                                float hy, const float cr[4]) {
+    for (int x = x0; x < x1; x++, p += 4) {
+        float px = ((float)x + 0.5f) - cx;
+        float cov = cpu_clampf(0.5f - sd_rounded_box_clamped(px, py, hx, hy, cr), 0.0f, 1.0f);
+        if (cov > 0.0f) {
+            cpu_punch_pixel_fmt(p, surf->format, cov);
         }
     }
 }
@@ -338,17 +613,20 @@ static void draw_punch(const cpu_surface *surf, const umber_frame *frame, const 
     float cy = cmd->y + cmd->h * 0.5f;
     float hx = cmd->w * 0.5f;
     float hy = cmd->h * 0.5f;
+    float cr[4];
+    clamp_radii(cmd->radii, hx, hy, cr);
+    uint32_t punch_px = surf->format == UMBER_CPU_FORMAT_XRGB8888 ? UINT32_C(0xFF000000) : 0u;
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
-        uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-        for (int x = x0; x < x1; x++, p += 4) {
-            float px = ((float)x + 0.5f) - cx;
-            float cov = cpu_clampf(0.5f - sd_rounded_box(px, py, hx, hy, cmd->radii), 0.0f, 1.0f);
-            if (cov <= 0.0f) {
-                continue;
-            }
-            cpu_punch_pixel_fmt(p, surf->format, cov);
+        uint8_t *row = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
+        int sx0 = x1;
+        int sx1 = x1;
+        row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, 0.5f, x0, x1, &sx0, &sx1);
+        draw_punch_sdf_span(surf, row, x0, sx0, py, cx, hx, hy, cr);
+        if (sx0 < sx1) {
+            cpu_fill_span_u32(row + (size_t)(sx0 - x0) * 4u, sx1 - sx0, punch_px);
         }
+        draw_punch_sdf_span(surf, row + (size_t)(sx1 - x0) * 4u, sx1, x1, py, cx, hx, hy, cr);
     }
 }
 
@@ -403,6 +681,8 @@ static void draw_image(const umber_cpu *c, const cpu_surface *surf, const umber_
     float cy = cmd->y + cmd->h * 0.5f;
     float hx = cmd->w * 0.5f;
     float hy = cmd->h * 0.5f;
+    float cr[4];
+    clamp_radii(cmd->radii, hx, hy, cr);
     bool has_uv = isfinite(cmd->p[0]) && isfinite(cmd->p[1]) && isfinite(cmd->p[2]) && isfinite(cmd->p[3]) &&
                   cmd->p[2] > cmd->p[0] && cmd->p[3] > cmd->p[1];
     float u0 = has_uv ? cmd->p[0] : 0.0f;
@@ -434,7 +714,7 @@ static void draw_image(const umber_cpu *c, const cpu_surface *surf, const umber_
             float px_abs = (float)x + 0.5f;
             float px = px_abs - cx;
             float cov = sharp ? fminf(cpu_clampf(0.5f - (fabsf(px) - hx), 0.0f, 1.0f), y_cov)
-                              : cpu_clampf(0.5f - sd_rounded_box(px, py, hx, hy, cmd->radii), 0.0f, 1.0f);
+                              : cpu_clampf(0.5f - sd_rounded_box_clamped(px, py, hx, hy, cr), 0.0f, 1.0f);
             if (cov <= 0.0f) {
                 continue;
             }
@@ -547,6 +827,8 @@ void umber_cpu_set_text_optics(umber_cpu *c, umber_text_optics optics) {
         .gamma = gamma,
         .contrast = contrast == 0.0f ? 0.0f : contrast,
     };
+    memset(c->alpha_luts, 0, sizeof c->alpha_luts);
+    c->alpha_lut_next = 0u;
 }
 
 umber_text_optics umber_cpu_text_optics_get(const umber_cpu *c) {
@@ -667,17 +949,12 @@ static bool clamp_damage_rect(const umber_cpu_rect *r, int w, int h, int *x0, in
 }
 
 static void clear_surface_rect(const cpu_surface *surf, const uint8_t px[4]) {
-    size_t row_bytes = (size_t)(surf->clip_x1 - surf->clip_x0) * 4u;
-    bool all_zero = px[0] == 0u && px[1] == 0u && px[2] == 0u && px[3] == 0u;
+    int count = surf->clip_x1 - surf->clip_x0;
+    uint32_t packed = 0u;
+    memcpy(&packed, px, 4u);
     for (int y = surf->clip_y0; y < surf->clip_y1; y++) {
         uint8_t *p = surf->pixels + (size_t)y * surf->stride + (size_t)surf->clip_x0 * 4u;
-        if (all_zero) {
-            memset(p, 0, row_bytes);
-        } else {
-            for (int x = surf->clip_x0; x < surf->clip_x1; x++, p += 4) {
-                memcpy(p, px, 4u);
-            }
-        }
+        cpu_fill_span_u32(p, count, packed);
     }
 }
 
@@ -820,6 +1097,7 @@ bool umber_cpu_draw_damaged(umber_cpu *c, const umber_frame *frame, const umber_
     if (damage_count == 0u) {
         return true;
     }
+    uint64_t t0 = cpu_now_ns();
     uint8_t clear_c[4];
     uint8_t clear_px[4];
     cpu_unpack_rgba(frame->clear, clear_c);
@@ -831,6 +1109,8 @@ bool umber_cpu_draw_damaged(umber_cpu *c, const umber_frame *frame, const umber_
         .stride = target->stride,
         .format = target->format,
     };
+    uint64_t rects = 0u;
+    uint64_t pixels = 0u;
     for (uint32_t d = 0u; d < damage_count; d++) {
         int x0 = 0;
         int y0 = 0;
@@ -849,8 +1129,34 @@ bool umber_cpu_draw_damaged(umber_cpu *c, const umber_frame *frame, const umber_
         clear_surface_rect(&surf, clear_px);
         cpu_draw_scope scope = {.end = frame->count};
         umber_cpu_priv_draw_commands(c, frame, &surf, &scope);
+        rects++;
+        pixels += (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
     }
+    uint64_t dt = cpu_now_ns() - t0;
+    c->draw_stats.draws++;
+    c->draw_stats.damage_rects += rects;
+    c->draw_stats.pixels += pixels;
+    c->draw_stats.commands += rects * (uint64_t)frame->count;
+    c->draw_stats.last_draw_ns = dt;
+    c->draw_stats.total_draw_ns += dt;
     return true;
+}
+
+void umber_cpu_draw_stats_get(const umber_cpu *c, umber_cpu_draw_stats *out) {
+    if (out == NULL) {
+        return;
+    }
+    if (c == NULL) {
+        *out = (umber_cpu_draw_stats){0};
+        return;
+    }
+    *out = c->draw_stats;
+}
+
+void umber_cpu_draw_stats_reset(umber_cpu *c) {
+    if (c != NULL) {
+        c->draw_stats = (umber_cpu_draw_stats){0};
+    }
 }
 
 bool umber_cpu_draw_target(umber_cpu *c, const umber_frame *frame, const umber_cpu_target *target) {

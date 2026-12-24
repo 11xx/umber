@@ -118,6 +118,28 @@ typedef struct umber_cpu_glass_stats {
 /* Writes C's glass counters into OUT (zeroes when C is NULL). */
 void umber_cpu_glass_stats_get(const umber_cpu *c, umber_cpu_glass_stats *out);
 
+#define UMBER_CPU_HAS_DRAW_STATS 1
+
+/* Cumulative software rasterization counters since C opened or was reset. */
+typedef struct umber_cpu_draw_stats {
+    uint64_t draws; /* draw calls completed */
+    uint64_t damage_rects; /* non-empty clamped damage rectangles rasterized */
+    uint64_t pixels; /* total pixels inside rasterized damage rectangles */
+    uint64_t commands; /* total frame commands visited across draws */
+    uint64_t last_draw_ns; /* monotonic wall time of the most recent draw */
+    uint64_t total_draw_ns; /* cumulative monotonic wall time across all draws */
+    uint64_t text_drawn; /* text commands rasterized */
+    uint64_t text_culled; /* text commands skipped outside the damage rect */
+    uint64_t text_cache_hits; /* text commands served from the shaped-run cache */
+    uint64_t text_cache_misses; /* text commands shaped via HarfBuzz */
+} umber_cpu_draw_stats;
+
+/* Writes C's draw counters into OUT (zeroes when C is NULL). */
+void umber_cpu_draw_stats_get(const umber_cpu *c, umber_cpu_draw_stats *out);
+
+/* Zeroes C's draw counters; safe on NULL. */
+void umber_cpu_draw_stats_reset(umber_cpu *c);
+
 /* Hit-tests pixel X relative to run start against shaped single-line UTF-8 TEXT. */
 bool umber_cpu_text_hit(umber_cpu *c, const char *text, uint32_t length, float size, int weight, uint32_t family,
                         float x, umber_text_hit_result *out);

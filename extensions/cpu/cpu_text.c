@@ -184,12 +184,22 @@ static void clear_glyph_cache(umber_cpu *c) {
     }
 }
 
+static void clear_shaped_cache(umber_cpu *c) {
+    int total = CPU_SHAPED_CACHE_SETS * CPU_SHAPED_CACHE_WAYS;
+    for (int i = 0; i < total; i++) {
+        free(c->shaped_cache[i].storage);
+        c->shaped_cache[i] = (cpu_shaped_entry){0};
+    }
+    memset(c->shaped_replace, 0, sizeof c->shaped_replace);
+}
+
 void umber_cpu_set_text_quarter(umber_cpu *c, bool enabled) {
     if (!c || c->text_quarter == enabled) {
         return;
     }
     c->text_quarter = enabled;
     clear_glyph_cache(c);
+    clear_shaped_cache(c);
     cpu_cluster_cache_clear(&c->cluster_cache);
     for (int i = 0; i < c->face_count; i++) {
         cpu_face_entry *fe = &c->faces[i];
@@ -200,6 +210,7 @@ void umber_cpu_set_text_quarter(umber_cpu *c, bool enabled) {
 
 void umber_cpu_priv_text_deinit(umber_cpu *c) {
     clear_glyph_cache(c);
+    clear_shaped_cache(c);
     cpu_cluster_cache_clear(&c->cluster_cache);
     free(c->cluster_scratch);
     c->cluster_scratch = NULL;
@@ -361,7 +372,11 @@ static const cpu_glyph_entry *get_cached_glyph(umber_cpu *c, const cpu_strike *s
     if (e->used && e->key == key) {
         return e;
     }
-    FT_Face f = c->faces[s->face_idx].ft_face;
+    cpu_face_entry *fe = &c->faces[s->face_idx];
+    if (!ensure_face_px(fe, s->px)) {
+        return NULL;
+    }
+    FT_Face f = fe->ft_face;
     FT_Int32 flags = FT_LOAD_RENDER | (FT_IS_SCALABLE(f) ? FT_LOAD_TARGET_LIGHT : FT_LOAD_COLOR);
     if (FT_Load_Glyph(f, gid, c->text_quarter ? native_flags(f) : flags) != 0) {
         return NULL;
@@ -791,6 +806,211 @@ static int clamp_text_px(float size) {
     return (int)lroundf(clamped);
 }
 
+static const uint8_t *get_mono_alpha_lut(umber_cpu *c, uint32_t colour, const uint8_t col[4]) {
+    for (int i = 0; i < CPU_ALPHA_LUT_SLOTS; i++) {
+        if (c->alpha_luts[i].valid && c->alpha_luts[i].colour == colour) {
+            return c->alpha_luts[i].lut;
+        }
+    }
+    uint32_t slot = c->alpha_lut_next % (uint32_t)CPU_ALPHA_LUT_SLOTS;
+    c->alpha_lut_next = slot + 1u;
+    cpu_alpha_lut_entry *e = &c->alpha_luts[slot];
+    e->colour = colour;
+    e->valid = true;
+    build_mono_alpha_lut(col, c->text_optics, e->lut);
+    return e->lut;
+}
+
+static uint64_t cpu_hash_cluster_key(const char *text, const cpu_cluster_key *key);
+
+static cpu_shaped_entry *shaped_cache_lookup(umber_cpu *c, uint64_t hash, const cpu_cluster_key *key,
+                                             const char *text) {
+    uint32_t set = (uint32_t)hash & (CPU_SHAPED_CACHE_SETS - 1u);
+    uint32_t base = set * (uint32_t)CPU_SHAPED_CACHE_WAYS;
+    for (uint32_t w = 0u; w < (uint32_t)CPU_SHAPED_CACHE_WAYS; w++) {
+        cpu_shaped_entry *e = &c->shaped_cache[base + w];
+        if (e->used && e->hash == hash && e->px == key->px && e->weight == key->weight && e->family == key->family &&
+            e->length == key->length && e->text_quarter == key->text_quarter &&
+            memcmp(e->text, text, key->length) == 0) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static cpu_shaped_entry *shaped_cache_build(umber_cpu *c, uint64_t hash, const cpu_cluster_key *key, const char *text,
+                                            int primary_idx) {
+    cpu_shaped_glyph scratch[CPU_SHAPED_CACHE_MAX_GLYPHS];
+    uint32_t total = 0u;
+    bool quarter = c->text_quarter;
+    float pen_x = 0.0f;
+    cpu_run_iter it;
+    cpu_run_iter_init(&it, c, text, (size_t)key->length, primary_idx, key->weight);
+    cpu_text_run run;
+    while (cpu_run_iter_next(&it, &run)) {
+        if (!shape_run(c, &run, text, key->px)) {
+            continue;
+        }
+        cpu_strike s = run_strike(c, run.face_idx, key->px, key->weight);
+        FT_Face f = c->faces[s.face_idx].ft_face;
+        uint8_t phases = (quarter && FT_IS_SCALABLE(f) && !FT_HAS_COLOR(f)) ? 1u : 0u;
+        unsigned int count = 0u;
+        hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(c->hb_buf, &count);
+        hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(c->hb_buf, &count);
+        if (count > (unsigned int)CPU_SHAPED_CACHE_MAX_GLYPHS - total) {
+            return NULL;
+        }
+        float base = quarter ? pen_x : 0.0f;
+        float local = quarter ? 0.0f : pen_x;
+        for (unsigned int i = 0u; i < count; i++) {
+            float offset = (float)pos[i].x_offset / 64.0f;
+            float gx = quarter ? base + (local + offset) * s.scale : local + offset * s.scale;
+            float oy = -((float)pos[i].y_offset / 64.0f) * s.scale;
+            local += glyph_advance(pos[i].x_advance, &s) * (quarter ? 1.0f : s.scale);
+            scratch[total++] = (cpu_shaped_glyph){
+                .codepoint = infos[i].codepoint,
+                .gx = gx,
+                .oy = oy,
+                .scale = s.scale,
+                .face_idx = (uint16_t)s.face_idx,
+                .line_face = (uint16_t)s.line_face,
+                .smear = (int16_t)s.smear,
+                .phases = phases,
+            };
+        }
+        pen_x = quarter ? base + local * s.scale : local;
+    }
+    size_t gbytes = (size_t)total * sizeof(cpu_shaped_glyph);
+    void *storage = malloc(gbytes + (size_t)key->length);
+    if (storage == NULL) {
+        return NULL;
+    }
+    cpu_shaped_glyph *dst_g = total > 0u ? (cpu_shaped_glyph *)storage : NULL;
+    char *dst_t = (char *)storage + gbytes;
+    if (total > 0u) {
+        memcpy(dst_g, scratch, gbytes);
+    }
+    memcpy(dst_t, text, key->length);
+    uint32_t set = (uint32_t)hash & (CPU_SHAPED_CACHE_SETS - 1u);
+    uint32_t base = set * (uint32_t)CPU_SHAPED_CACHE_WAYS;
+    uint32_t way = c->shaped_replace[set] & (CPU_SHAPED_CACHE_WAYS - 1u);
+    for (uint32_t w = 0u; w < (uint32_t)CPU_SHAPED_CACHE_WAYS; w++) {
+        if (!c->shaped_cache[base + w].used) {
+            way = w;
+            break;
+        }
+    }
+    c->shaped_replace[set] = (uint8_t)((way + 1u) & (CPU_SHAPED_CACHE_WAYS - 1u));
+    cpu_shaped_entry *e = &c->shaped_cache[base + way];
+    free(e->storage);
+    *e = (cpu_shaped_entry){
+        .hash = hash,
+        .px = key->px,
+        .weight = key->weight,
+        .family = key->family,
+        .length = key->length,
+        .text_quarter = key->text_quarter,
+        .used = true,
+        .glyph_count = total,
+        .storage = storage,
+        .glyphs = dst_g,
+        .text = dst_t,
+    };
+    return e;
+}
+
+static void ensure_shaped_ink_bounds(umber_cpu *c, cpu_shaped_entry *e) {
+    if (e->has_ink_bounds) {
+        return;
+    }
+    float left = 0.0f;
+    bool any = false;
+    float min_y = 0.0f;
+    float max_y = 0.0f;
+    float min_x = 0.0f;
+    float max_x = 0.0f;
+    bool quarter = e->text_quarter;
+    for (uint32_t i = 0u; i < e->glyph_count; i++) {
+        const cpu_shaped_glyph *g = &e->glyphs[i];
+        float snapped = g->phases ? floorf(g->gx * 4.0f + 0.5f) * 0.25f : floorf(g->gx + (quarter ? 0.5f : 0.0f));
+        float at = floorf(snapped);
+        unsigned phase = (unsigned)((snapped - at) * 4.0f);
+        cpu_strike s = {
+            .face_idx = g->face_idx, .px = e->px, .line_face = g->line_face, .smear = g->smear, .scale = g->scale};
+        const cpu_glyph_entry *ge = get_cached_glyph(c, &s, g->codepoint, phase);
+        if (!ge || !ge->bitmap) {
+            continue;
+        }
+        if (ge->embedded_bitmap) {
+            at = floorf(g->gx + 0.5f);
+        }
+        float gx0 = at + (float)ge->left;
+        float gx1 = gx0 + (float)ge->width;
+        float gy0 = (quarter ? roundf(g->oy) : floorf(g->oy)) - (float)ge->top;
+        float gy1 = gy0 + (float)ge->height;
+        left = fminf(left, gx0);
+        if (!any) {
+            min_x = gx0;
+            max_x = gx1;
+            min_y = gy0;
+            max_y = gy1;
+            any = true;
+        } else {
+            min_x = fminf(min_x, gx0);
+            max_x = fmaxf(max_x, gx1);
+            min_y = fminf(min_y, gy0);
+            max_y = fmaxf(max_y, gy1);
+        }
+    }
+    e->ink_left = left;
+    e->ink_min_x = min_x;
+    e->ink_max_x = max_x;
+    e->ink_top = min_y;
+    e->ink_bot = max_y;
+    e->has_any_ink = any;
+    e->has_ink_bounds = true;
+}
+
+static void blit_shaped_entry(umber_cpu *c, const cpu_surface *surf, int x0, int y0, int x1, int y1,
+                              const cpu_shaped_entry *e, float baseline, const uint8_t col[4],
+                              const uint8_t alpha_lut[256], float base_x, float origin) {
+    bool quarter = e->text_quarter;
+    float margin = e->px > 16 ? (float)e->px : 16.0f;
+    for (uint32_t i = 0u; i < e->glyph_count; i++) {
+        const cpu_shaped_glyph *g = &e->glyphs[i];
+        float gx = quarter ? g->gx : (base_x + g->gx);
+        if (!quarter && gx > (float)x1 + margin) {
+            return;
+        }
+        float snapped = g->phases ? floorf(gx * 4.0f + 0.5f) * 0.25f : floorf(gx + (quarter ? 0.5f : 0.0f));
+        float at = floorf(snapped);
+        unsigned phase = (unsigned)((snapped - at) * 4.0f);
+        cpu_strike s = {
+            .face_idx = g->face_idx, .px = e->px, .line_face = g->line_face, .smear = g->smear, .scale = g->scale};
+        const cpu_glyph_entry *ge = get_cached_glyph(c, &s, g->codepoint, phase);
+        if (!ge || !ge->bitmap) {
+            continue;
+        }
+        if (ge->embedded_bitmap) {
+            at = floorf(gx + 0.5f);
+        }
+        float dx = origin + at + (float)ge->left;
+        float dy = (quarter ? baseline + roundf(g->oy) : floorf(baseline + g->oy)) - (float)ge->top;
+        if (!(dx < x1 && dy < y1 && dx + ge->width > x0 && dy + ge->height > y0)) {
+            continue;
+        }
+        int dst_x = (int)dx;
+        int dst_y = (int)dy;
+        int rx0 = dst_x < x0 ? (x0 - dst_x) : 0;
+        int ry0 = dst_y < y0 ? (y0 - dst_y) : 0;
+        int rx1 = (int64_t)dst_x + ge->width > x1 ? (x1 - dst_x) : ge->width;
+        int ry1 = (int64_t)dst_y + ge->height > y1 ? (y1 - dst_y) : ge->height;
+        if (rx0 < rx1 && ry0 < ry1) {
+            blit_glyph(surf, dst_x, dst_y, rx0, ry0, rx1, ry1, ge, col, alpha_lut);
+        }
+    }
+}
+
 void umber_cpu_priv_draw_text(umber_cpu *c, const cpu_surface *surf, const umber_frame *frame,
                               const umber_command *cmd) {
     if (!isfinite(cmd->x) || !isfinite(cmd->y) || !isfinite(cmd->w) || !isfinite(cmd->h) || cmd->text == NULL ||
@@ -816,6 +1036,7 @@ void umber_cpu_priv_draw_text(umber_cpu *c, const cpu_surface *surf, const umber
     if (!umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, stock ? cmd->x : 0.0f, stock ? cmd->y : 0.0f,
                                     stock ? cmd->x + cmd->w : (float)surf->width,
                                     stock ? cmd->y + cmd->h : (float)surf->height, &x0, &y0, &x1, &y1)) {
+        c->draw_stats.text_culled++;
         return;
     }
     cpu_face_entry *primary_fe = &c->faces[primary_idx];
@@ -826,8 +1047,41 @@ void umber_cpu_priv_draw_text(umber_cpu *c, const cpu_surface *surf, const umber
     float desc = (float)primary_fe->ft_face->size->metrics.descender / 64.0f;
     float height = stock ? asc - desc : native_line_height(primary_fe, &asc);
     float baseline = floorf(cmd->y + (cmd->h - height) * 0.5f + asc + (stock ? 0 : 0.5f));
-    uint8_t alpha_lut[256];
-    build_mono_alpha_lut(col, c->text_optics, alpha_lut);
+    if (cmd->length <= (uint32_t)CPU_SHAPED_CACHE_MAX_LEN) {
+        cpu_cluster_key key = {
+            .px = px, .weight = weight, .family = cmd->ref, .length = cmd->length, .text_quarter = !stock};
+        uint64_t hash = cpu_hash_cluster_key(cmd->text, &key);
+        cpu_shaped_entry *ent = shaped_cache_lookup(c, hash, &key, cmd->text);
+        bool hit = ent != NULL;
+        if (!hit) {
+            c->draw_stats.text_cache_misses++;
+            ent = shaped_cache_build(c, hash, &key, cmd->text, primary_idx);
+        }
+        if (ent != NULL) {
+            ensure_shaped_ink_bounds(c, ent);
+            float base_x = stock ? floorf(cmd->x) : 0.0f;
+            float left = (!stock && cmd->p[2] == 0.0f) ? ent->ink_left : 0.0f;
+            float origin = stock ? 0.0f : floorf(cmd->x + 0.5f) - left;
+            bool outside =
+                !ent->has_any_ink || (baseline + ent->ink_bot <= (float)y0) || (baseline + ent->ink_top >= (float)y1) ||
+                (!stock && ((origin + ent->ink_max_x <= (float)x0) || (origin + ent->ink_min_x >= (float)x1)));
+            if (outside) {
+                c->draw_stats.text_culled++;
+                return;
+            }
+            if (hit) {
+                c->draw_stats.text_cache_hits++;
+            }
+            c->draw_stats.text_drawn++;
+            const uint8_t *alpha_lut = get_mono_alpha_lut(c, cmd->colour, col);
+            blit_shaped_entry(c, surf, x0, y0, x1, y1, ent, baseline, col, alpha_lut, base_x, origin);
+            return;
+        }
+    } else {
+        c->draw_stats.text_cache_misses++;
+    }
+    c->draw_stats.text_drawn++;
+    const uint8_t *alpha_lut = get_mono_alpha_lut(c, cmd->colour, col);
     float left = 0;
     /* For ink alignment, measure the whole line before painting. Cache entries may move between visits. */
     for (int pass = !stock && cmd->p[2] == 0 ? 0 : 1; pass <= 1; pass++) {

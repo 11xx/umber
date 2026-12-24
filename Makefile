@@ -216,9 +216,9 @@ check-install:
 	  '  uint8_t pxbuf[16] = {0}; umber_frame cf = {.clear = 0xFF112233u};' \
 	  '  umber_cpu_target ct = {.pixels = pxbuf, .width = 2, .height = 2, .stride = 8u, .format = UMBER_CPU_FORMAT_ARGB8888};' \
 	  '  umber_cpu_rect cr = {.x = 0, .y = 0, .w = 1, .h = 1};' \
-	  '  umber_cpu_backdrop cb = {0}; umber_cpu_glass_stats cg = {0};' \
+	  '  umber_cpu_backdrop cb = {0}; umber_cpu_glass_stats cg = {0}; umber_cpu_draw_stats cd = {0};' \
 	  '  if (!umber_cpu_set_backdrop(cpu, &cb) || !umber_cpu_has_backdrop(cpu)) return 16;' \
-	  '  umber_cpu_glass_stats_get(cpu, &cg);' \
+	  '  umber_cpu_glass_stats_get(cpu, &cg); umber_cpu_draw_stats_get(cpu, &cd); umber_cpu_draw_stats_reset(cpu);' \
 	  '  if (!umber_cpu_set_backdrop(cpu, NULL) || umber_cpu_has_backdrop(cpu)) return 17;' \
 	  '  if (!umber_cpu_draw_target(cpu, &cf, &ct) || !umber_cpu_draw_damaged(cpu, &cf, &ct, &cr, 1u)) return 15;' \
 	  '  umber_cpu_close(cpu);' \

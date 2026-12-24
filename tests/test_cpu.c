@@ -1055,6 +1055,247 @@ static void test_native_formats_and_damage(const char *regular_font, const char 
     umber_cpu_close(c);
 }
 
+static void test_draw_stats_and_text_cull_cache(const char *regular_ttf) {
+    umber_cpu_draw_stats st = {.draws = 77u};
+    umber_cpu_draw_stats_get(NULL, &st);
+    assert(st.draws == 0u && st.total_draw_ns == 0u);
+    umber_cpu_draw_stats_reset(NULL);
+
+    umber_face face = {.path = regular_ttf, .weight = 400, .family = 0};
+    char why[128] = "";
+    umber_cpu *c = umber_cpu_open(&face, 1, why, sizeof why);
+    assert(c != NULL);
+    umber_cpu_set_text_quarter(c, true);
+
+    enum { W = 320, H = 240 };
+    uint8_t *buf = calloc((size_t)W * (size_t)H, 4u);
+    assert(buf != NULL);
+    umber_cpu_target tgt = {
+        .pixels = buf, .width = W, .height = H, .stride = (size_t)W * 4u, .format = UMBER_CPU_FORMAT_ARGB8888};
+
+    const char *top_txt = "Top header row";
+    const char *bot_txt = "Bottom footer row";
+    umber_command cmds[] = {
+        {.kind = UMBER_SHADOW,
+         .x = 20.0f,
+         .y = 20.0f,
+         .w = 280.0f,
+         .h = 200.0f,
+         .radii = {16.0f, 12.0f, 8.0f, 4.0f},
+         .colour = RGBA(0, 0, 0, 96),
+         .p = {18.0f}},
+        {.kind = UMBER_FILL,
+         .x = 20.0f,
+         .y = 20.0f,
+         .w = 280.0f,
+         .h = 200.0f,
+         .radii = {16.0f, 12.0f, 8.0f, 4.0f},
+         .colour = RGBA(32, 36, 48, 220)},
+        {.kind = UMBER_GRADIENT,
+         .x = 20.0f,
+         .y = 20.0f,
+         .w = 280.0f,
+         .h = 60.0f,
+         .radii = {16.0f, 12.0f, 0.0f, 0.0f},
+         .colour = RGBA(255, 255, 255, 40),
+         .colour2 = RGBA(255, 255, 255, 0),
+         .p = {90.0f}},
+        {.kind = UMBER_TEXT,
+         .x = 32.0f,
+         .y = 28.0f,
+         .w = 240.0f,
+         .h = 24.0f,
+         .colour = RGBA(240, 244, 248, 255),
+         .p = {15.0f, 400.0f, 0.0f},
+         .text = top_txt,
+         .length = (uint32_t)strlen(top_txt)},
+        {.kind = UMBER_TEXT,
+         .x = 32.0f,
+         .y = 188.0f,
+         .w = 240.0f,
+         .h = 24.0f,
+         .colour = RGBA(240, 244, 248, 255),
+         .p = {15.0f, 400.0f, 0.0f},
+         .text = bot_txt,
+         .length = (uint32_t)strlen(bot_txt)},
+    };
+    umber_frame fr = {.commands = cmds, .count = (uint32_t)(sizeof cmds / sizeof *cmds), .clear = RGBA(0, 0, 0, 0)};
+
+    /* First full draw populates shaped cache (2 misses, 0 hits). */
+    assert(umber_cpu_draw_target(c, &fr, &tgt));
+    umber_cpu_draw_stats_get(c, &st);
+    assert(st.draws == 1u && st.damage_rects == 1u && st.pixels == (uint64_t)W * (uint64_t)H);
+    assert(st.commands == fr.count && st.last_draw_ns > 0u && st.total_draw_ns >= st.last_draw_ns);
+    assert(st.text_drawn == 2u && st.text_culled == 0u && st.text_cache_misses == 2u && st.text_cache_hits == 0u);
+
+    /* Second full draw hits shaped cache for both strings. */
+    assert(umber_cpu_draw_target(c, &fr, &tgt));
+    umber_cpu_draw_stats_get(c, &st);
+    assert(st.draws == 2u && st.text_drawn == 4u && st.text_cache_hits == 2u && st.text_cache_misses == 2u);
+
+    /* Partial draw covering only the top band must cull the bottom text command before shaping. */
+    umber_cpu_draw_stats_reset(c);
+    umber_cpu_rect top_dmg = {.x = 0, .y = 0, .w = W, .h = 64};
+    assert(umber_cpu_draw_damaged(c, &fr, &tgt, &top_dmg, 1u));
+    umber_cpu_draw_stats_get(c, &st);
+    assert(st.draws == 1u && st.pixels == (uint64_t)W * 64u);
+    assert(st.text_drawn == 1u && st.text_culled == 1u && st.text_cache_hits == 1u && st.text_cache_misses == 0u);
+
+    free(buf);
+    umber_cpu_close(c);
+}
+
+static void test_fallback_eviction_and_parity_regressions(const char *regular_ttf, const char *fallback_ttf) {
+    /* 1. Fallback face (.family=1) must restore px size on glyph cache miss during shaped-cache hit. */
+    umber_face faces[2] = {
+        {.path = regular_ttf, .weight = 400, .family = 0},
+        {.path = fallback_ttf, .weight = 400, .family = 1},
+    };
+    char why[128] = "";
+    umber_cpu *c = umber_cpu_open(faces, 2, why, sizeof why);
+    umber_cpu *ref = umber_cpu_open(faces, 2, why, sizeof why);
+    assert(c != NULL && ref != NULL);
+    for (int quarter = 0; quarter <= 1; quarter++) {
+        umber_cpu_set_text_quarter(c, quarter != 0);
+        umber_cpu_set_text_quarter(ref, quarter != 0);
+        enum { W = 160, H = 48 };
+        uint8_t *got = calloc((size_t)W * (size_t)H, 4u);
+        uint8_t *exp = calloc((size_t)W * (size_t)H, 4u);
+        assert(got != NULL && exp != NULL);
+        /* U+25C6 BLACK DIAMOND is absent from LiberationMono-Regular and served by NotoSansMono fallback. */
+        const char *sample = "Ab \xE2\x97\x86\xE2\x97\x86";
+        umber_command cmd14 = {
+            .kind = UMBER_TEXT,
+            .x = 6.0f,
+            .y = 8.0f,
+            .w = 148.0f,
+            .h = 28.0f,
+            .colour = RGBA(240, 244, 248, 255),
+            .p = {14.0f, 400.0f, 0.0f},
+            .text = sample,
+            .length = (uint32_t)strlen(sample),
+        };
+        umber_frame f14 = {.commands = &cmd14, .count = 1u, .clear = RGBA(12, 14, 18, 255)};
+        assert(umber_cpu_draw(ref, &f14, exp, W, H));
+        assert(umber_cpu_draw(c, &f14, got, W, H));
+        /* Evict the 2048-slot glyph cache and leave the fallback face parked at 40px. */
+        for (int sz = 16; sz <= 40; sz++) {
+            for (int rep = 0; rep < 4; rep++) {
+                char line[128];
+                snprintf(line, sizeof line,
+                         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 \xE2\x97\x86 %d %d", sz, rep);
+                umber_command flood = {
+                    .kind = UMBER_TEXT,
+                    .x = 0.0f,
+                    .y = 0.0f,
+                    .w = (float)W,
+                    .h = (float)H,
+                    .colour = RGBA(255, 255, 255, 255),
+                    .p = {(float)sz, 400.0f, 0.0f},
+                    .text = line,
+                    .length = (uint32_t)strlen(line),
+                };
+                umber_frame ff = {.commands = &flood, .count = 1u, .clear = RGBA(0, 0, 0, 255)};
+                assert(umber_cpu_draw(c, &ff, got, W, H));
+            }
+        }
+        /* Redraw 14px sample: hits shaped cache while fallback glyphs miss and must reload at 14px. */
+        assert(umber_cpu_draw(c, &f14, got, W, H));
+        assert(memcmp(got, exp, (size_t)W * (size_t)H * 4u) == 0);
+        free(got);
+        free(exp);
+    }
+
+    /* 2. Stacked combining marks on NotoSansMono: ink rises >70px above box; partial draw must match full. */
+    umber_face noto_face = {.path = fallback_ttf, .weight = 400, .family = 0};
+    umber_cpu *cn = umber_cpu_open(&noto_face, 1, why, sizeof why);
+    assert(cn != NULL);
+    umber_cpu_set_text_quarter(cn, true);
+    char stacked[64];
+    stacked[0] = 'A';
+    size_t slen = 1u;
+    for (int i = 0; i < 25; i++) {
+        stacked[slen++] = (char)0xCC;
+        stacked[slen++] = (char)0x81;
+    }
+    stacked[slen] = '\0';
+    enum { SW = 80, SH = 140 };
+    uint8_t *s_full = calloc((size_t)SW * (size_t)SH, 4u);
+    uint8_t *s_part = calloc((size_t)SW * (size_t)SH, 4u);
+    assert(s_full != NULL && s_part != NULL);
+    umber_command scmd = {
+        .kind = UMBER_TEXT,
+        .x = 20.0f,
+        .y = 110.0f,
+        .w = 40.0f,
+        .h = 20.0f,
+        .colour = RGBA(255, 255, 255, 255),
+        .p = {14.0f, 400.0f, 0.0f},
+        .text = stacked,
+        .length = (uint32_t)slen,
+    };
+    umber_frame sfr = {.commands = &scmd, .count = 1u, .clear = RGBA(10, 12, 16, 255)};
+    umber_cpu_target st_full = {
+        .pixels = s_full, .width = SW, .height = SH, .stride = (size_t)SW * 4u, .format = UMBER_CPU_FORMAT_ARGB8888};
+    umber_cpu_target st_part = {
+        .pixels = s_part, .width = SW, .height = SH, .stride = (size_t)SW * 4u, .format = UMBER_CPU_FORMAT_ARGB8888};
+    assert(umber_cpu_draw_target(cn, &sfr, &st_full));
+    memcpy(s_part, s_full, (size_t)SW * (size_t)SH * 4u);
+    /* Damage rect strictly above the old 2*px+8 heuristic band (y=0..65 vs box y=110). */
+    umber_cpu_rect upper = {.x = 0, .y = 0, .w = SW, .h = 65};
+    assert(umber_cpu_draw_damaged(cn, &sfr, &st_part, &upper, 1u));
+    assert(memcmp(s_full, s_part, (size_t)SW * (size_t)SH * 4u) == 0);
+    free(s_full);
+    free(s_part);
+    umber_cpu_close(cn);
+
+    /* 3. Angled gradient sweep: partial vs full must match bit-for-bit across angles and x0 offsets,
+     * plus huge-coord float-cast-overflow guard. */
+    enum { GW = 200, GH = 140 };
+    uint8_t *g_full = calloc((size_t)GW * (size_t)GH, 4u);
+    uint8_t *g_part = calloc((size_t)GW * (size_t)GH, 4u);
+    assert(g_full != NULL && g_part != NULL);
+    const float angles[] = {13.0f, 27.0f, 37.0f, 53.0f, 67.0f, 123.0f};
+    const int xoffs[] = {17, 29, 43, 61, 79, 97};
+    umber_cpu_target gt_full = {
+        .pixels = g_full, .width = GW, .height = GH, .stride = (size_t)GW * 4u, .format = UMBER_CPU_FORMAT_ARGB8888};
+    umber_cpu_target gt_part = {
+        .pixels = g_part, .width = GW, .height = GH, .stride = (size_t)GW * 4u, .format = UMBER_CPU_FORMAT_ARGB8888};
+    for (size_t ai = 0u; ai < sizeof angles / sizeof *angles; ai++) {
+        umber_command gcmds[] = {
+            {.kind = UMBER_GRADIENT,
+             .x = 6.0f,
+             .y = 6.0f,
+             .w = 188.0f,
+             .h = 128.0f,
+             .radii = {14.0f, 10.0f, 18.0f, 6.0f},
+             .colour = RGBA(12, 70, 230, 240),
+             .colour2 = RGBA(250, 140, 20, 200),
+             .p = {angles[ai]}},
+            {.kind = UMBER_FILL, .x = -1e12f, .y = -1e12f, .w = 2e12f, .h = 2e12f, .colour = RGBA(20, 30, 40, 20)},
+            {.kind = UMBER_SHADOW,
+             .x = -1e12f,
+             .y = -1e12f,
+             .w = 2e12f,
+             .h = 2e12f,
+             .colour = RGBA(0, 0, 0, 40),
+             .p = {16.0f}},
+        };
+        umber_frame gfr = {.commands = gcmds, .count = 3u, .clear = RGBA(0, 0, 0, 0)};
+        assert(umber_cpu_draw_target(c, &gfr, &gt_full));
+        for (size_t xi = 0u; xi < sizeof xoffs / sizeof *xoffs; xi++) {
+            memcpy(g_part, g_full, (size_t)GW * (size_t)GH * 4u);
+            umber_cpu_rect gdmg = {.x = xoffs[xi], .y = 19, .w = 83, .h = 91};
+            assert(umber_cpu_draw_damaged(c, &gfr, &gt_part, &gdmg, 1u));
+            assert(memcmp(g_full, g_part, (size_t)GW * (size_t)GH * 4u) == 0);
+        }
+    }
+    free(g_full);
+    free(g_part);
+    umber_cpu_close(ref);
+    umber_cpu_close(c);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 4);
     test_open_close_and_shapes();
@@ -1064,6 +1305,8 @@ int main(int argc, char **argv) {
     test_quarter_text(argv[1]);
     test_cpu_cluster_cache_parity_and_bench(argv[1], argv[2], argv[3]);
     test_native_formats_and_damage(argv[1], argv[2], argv[3]);
+    test_draw_stats_and_text_cull_cache(argv[1]);
+    test_fallback_eviction_and_parity_regressions(argv[1], argv[3]);
     printf("test_cpu OK\n");
     return 0;
 }

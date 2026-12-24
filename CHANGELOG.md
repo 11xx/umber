@@ -3,6 +3,10 @@
 umber follows the [PVP](https://pvp.haskell.org/) (`MAJOR.MINOR.PATCH.TWEAK`).
 It is currently a source-level C11 API and promises no stable ABI yet.
 
+## 0.1.7.0
+
+- CPU rasterizer fast paths and draw telemetry (`UMBER_CPU_HAS_DRAW_STATS`, `umber_cpu_draw_stats`, `umber_cpu_draw_stats_get`, `umber_cpu_draw_stats_reset` in `extensions/cpu/cpu.h`, `extensions/cpu/cpu_internal.h`, `extensions/cpu/cpu.c`, `extensions/cpu/cpu_text.c`): adds bit-exact fast division and SWAR/SSE2 span fills and blends, rounded-box interior span splitting for fills, gradients, punches, and hollow borders, LUT-accelerated shadow evaluation, optics alpha-LUT caching, shaped-run caching with exact ink-bounds culling, and cumulative monotonic draw counters.
+
 ## 0.1.6.0
 
 - CPU rasterizer glass lenses and transmissive materials (`UMBER_CPU_HAS_GLASS`, `umber_cpu_backdrop`, `umber_cpu_set_backdrop`, `umber_cpu_has_backdrop`, `umber_cpu_glass_stats`, `umber_cpu_glass_stats_get` in `extensions/cpu/cpu.h`, `extensions/cpu/cpu.c`, `extensions/cpu/cpu_glass*.c`): renders `UMBER_LENS` and transmissive `UMBER_MATERIAL` commands (including `UMBER_BACKDROP_SCREEN`) on the CPU against a caller-supplied backdrop image with separable tent downsampling and Gaussian blur, linear/exact frost transport, Rec.709 saturation, analytic rim refraction/scatter/softness, dome bulge, studio lighting, specular rim highlights, corner radii, and LRU-cached takes and 32×32 tiles while preserving fallback behavior when no backdrop is set.
