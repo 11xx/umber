@@ -103,41 +103,82 @@ static bool scope_is_empty(const umber_frame *frame, const cpu_draw_scope *scope
     return true;
 }
 
-static bool render_scope(umber_cpu *c, const umber_frame *frame, const cpu_draw_scope *scope,
-                         const umber_cpu_target_size *ts, const glass_src *src, uint8_t **out) {
-    if (scope_is_empty(frame, scope)) {
-        *out = NULL;
-        return true;
+static void clear_rect_argb(uint8_t *pixels, size_t stride, int x0, int y0, int x1, int y1, uint32_t clear_u32) {
+    int count = x1 - x0;
+    if (count <= 0) {
+        return;
     }
-    *out = calloc((size_t)ts->width * (size_t)ts->height, 4u);
-    if (*out == NULL) {
-        return false;
+    for (int y = y0; y < y1; y++) {
+        cpu_fill_span_u32(pixels + (size_t)y * stride + (size_t)x0 * 4u, count, clear_u32);
+    }
+}
+
+static void render_strip(umber_cpu *c, const umber_frame *frame, const cpu_draw_scope *scope,
+                         const umber_cpu_target_size *ts, uint8_t *scratch, uint32_t clear_u32, int x0, int y0, int x1,
+                         int y1) {
+    if (x0 >= x1 || y0 >= y1) {
+        return;
     }
     cpu_surface surf = {
-        .pixels = *out,
+        .pixels = scratch,
         .width = ts->width,
         .height = ts->height,
         .stride = (size_t)ts->width * 4u,
         .format = UMBER_CPU_FORMAT_ARGB8888,
-        .clip_x0 = clampi(src->x0, 0, ts->width),
-        .clip_y0 = clampi(src->y0, 0, ts->height),
-        .clip_x1 = clampi(src->x0 + src->w, 0, ts->width),
-        .clip_y1 = clampi(src->y0 + src->h, 0, ts->height),
+        .clip_x0 = x0,
+        .clip_y0 = y0,
+        .clip_x1 = x1,
+        .clip_y1 = y1,
     };
-    if (surf.clip_x0 >= surf.clip_x1 || surf.clip_y0 >= surf.clip_y1) {
+    clear_rect_argb(scratch, surf.stride, x0, y0, x1, y1, clear_u32);
+    umber_cpu_priv_draw_commands(c, frame, &surf, scope);
+}
+
+/* Draws SCOPE into a new target-sized OUT, except where IN_PLACE already holds it. OUT is NULL when nothing is left. */
+static bool render_scope(umber_cpu *c, const umber_frame *frame, const cpu_draw_scope *scope,
+                         const umber_cpu_target_size *ts, const cpu_surface *in_place, const glass_src *src,
+                         uint8_t **out) {
+    if (scope_is_empty(frame, scope)) {
+        *out = NULL;
         return true;
+    }
+    int sx0 = clampi(src->x0, 0, ts->width);
+    int sy0 = clampi(src->y0, 0, ts->height);
+    int sx1 = clampi(src->x0 + src->w, 0, ts->width);
+    int sy1 = clampi(src->y0 + src->h, 0, ts->height);
+    if (sx0 >= sx1 || sy0 >= sy1) {
+        *out = NULL;
+        return true;
+    }
+    int ox0 = sx0, oy0 = sy0, ox1 = sx0, oy1 = sy0;
+    if (in_place != NULL) {
+        ox0 = sx0 > in_place->clip_x0 ? sx0 : in_place->clip_x0;
+        oy0 = sy0 > in_place->clip_y0 ? sy0 : in_place->clip_y0;
+        ox1 = sx1 < in_place->clip_x1 ? sx1 : in_place->clip_x1;
+        oy1 = sy1 < in_place->clip_y1 ? sy1 : in_place->clip_y1;
+        if (ox0 == sx0 && oy0 == sy0 && ox1 == sx1 && oy1 == sy1) {
+            *out = NULL;
+            return true;
+        }
+    }
+    *out = malloc((size_t)ts->width * (size_t)ts->height * 4u);
+    if (*out == NULL) {
+        return false;
     }
     uint8_t clear_c[4];
     uint8_t clear_px[4];
     cpu_unpack_rgba(frame->clear, clear_c);
     cpu_pack_clear_pixel(clear_c, UMBER_CPU_FORMAT_ARGB8888, clear_px);
-    for (int y = surf.clip_y0; y < surf.clip_y1; y++) {
-        uint8_t *p = surf.pixels + (size_t)y * surf.stride + (size_t)surf.clip_x0 * 4u;
-        for (int x = surf.clip_x0; x < surf.clip_x1; x++, p += 4) {
-            memcpy(p, clear_px, 4u);
-        }
+    uint32_t clear_u32 = 0u;
+    memcpy(&clear_u32, clear_px, 4u);
+    if (in_place != NULL && ox0 < ox1 && oy0 < oy1) {
+        render_strip(c, frame, scope, ts, *out, clear_u32, sx0, sy0, sx1, oy0);
+        render_strip(c, frame, scope, ts, *out, clear_u32, sx0, oy1, sx1, sy1);
+        render_strip(c, frame, scope, ts, *out, clear_u32, sx0, oy0, ox0, oy1);
+        render_strip(c, frame, scope, ts, *out, clear_u32, ox1, oy0, sx1, oy1);
+    } else {
+        render_strip(c, frame, scope, ts, *out, clear_u32, sx0, sy0, sx1, sy1);
     }
-    umber_cpu_priv_draw_commands(c, frame, &surf, scope);
     return true;
 }
 
@@ -171,10 +212,60 @@ static bool plan_source(const glass_take *t, const int32_t u[4], glass_src *src)
     return src->w > 0 && src->h > 0;
 }
 
+static inline bool decode_argb_span(const cpu_glass_state *g, const uint8_t *sp, int count, bool linear, float *out) {
+    bool any = false;
+    for (int x = 0; x < count; x++, sp += 4, out += 4) {
+        uint32_t argb = 0u;
+        memcpy(&argb, sp, 4u);
+        if (argb == 0u) {
+            out[0] = out[1] = out[2] = out[3] = 0.0f;
+            continue;
+        }
+        any = true;
+        uint8_t px[4] = {(uint8_t)(argb >> 16), (uint8_t)(argb >> 8), (uint8_t)argb, (uint8_t)(argb >> 24)};
+        decode_px(g, px, linear, out);
+    }
+    return any;
+}
+
+static bool decode_in_place_source(const cpu_glass_state *g, const umber_cpu_target_size *ts,
+                                   const cpu_surface *in_place, const uint8_t *scratch, bool linear, glass_src *src) {
+    int ox0 = src->x0 > in_place->clip_x0 ? src->x0 : in_place->clip_x0;
+    int oy0 = src->y0 > in_place->clip_y0 ? src->y0 : in_place->clip_y0;
+    int ox1 = src->x0 + src->w < in_place->clip_x1 ? src->x0 + src->w : in_place->clip_x1;
+    int oy1 = src->y0 + src->h < in_place->clip_y1 ? src->y0 + src->h : in_place->clip_y1;
+    bool any = false;
+    for (int y = 0; y < src->h; y++) {
+        int ty = src->y0 + y;
+        float *row = src->rgba + (size_t)y * (size_t)src->w * 4u;
+        if (ty >= oy0 && ty < oy1 && ox0 < ox1) {
+            int left = ox0 - src->x0;
+            int mid = ox1 - ox0;
+            int right = (src->x0 + src->w) - ox1;
+            if (left > 0 && scratch != NULL) {
+                const uint8_t *sp = scratch + ((size_t)ty * (size_t)ts->width + (size_t)src->x0) * 4u;
+                any |= decode_argb_span(g, sp, left, linear, row);
+            }
+            const uint8_t *ip = in_place->pixels + (size_t)ty * in_place->stride + (size_t)ox0 * 4u;
+            any |= decode_argb_span(g, ip, mid, linear, row + (size_t)left * 4u);
+            if (right > 0 && scratch != NULL) {
+                const uint8_t *sp = scratch + ((size_t)ty * (size_t)ts->width + (size_t)ox1) * 4u;
+                any |= decode_argb_span(g, sp, right, linear, row + (size_t)(left + mid) * 4u);
+            }
+        } else if (scratch != NULL) {
+            const uint8_t *sp = scratch + ((size_t)ty * (size_t)ts->width + (size_t)src->x0) * 4u;
+            any |= decode_argb_span(g, sp, src->w, linear, row);
+        }
+    }
+    return any;
+}
+
 static bool build_source(umber_cpu *c, const umber_frame *frame, const cpu_draw_scope *scope,
-                         const umber_cpu_target_size *ts, bool linear, glass_src *src) {
+                         const umber_cpu_target_size *ts, const cpu_surface *in_place, bool linear, glass_src *src,
+                         bool *out_empty) {
+    *out_empty = false;
     uint8_t *scratch = NULL;
-    if (!render_scope(c, frame, scope, ts, src, &scratch)) {
+    if (!render_scope(c, frame, scope, ts, in_place, src, &scratch)) {
         return false;
     }
     src->rgba = malloc((size_t)src->w * (size_t)src->h * 4u * sizeof(float));
@@ -183,7 +274,7 @@ static bool build_source(umber_cpu *c, const umber_frame *frame, const cpu_draw_
         return false;
     }
     const cpu_glass_state *g = c->glass;
-    bool direct = scratch == NULL && g->backdrop != NULL && src->x0 >= g->bx && src->y0 >= g->by &&
+    bool direct = scratch == NULL && in_place == NULL && g->backdrop != NULL && src->x0 >= g->bx && src->y0 >= g->by &&
                   src->x0 + src->w <= g->bx + g->bw && src->y0 + src->h <= g->by + g->bh;
     if (direct) {
         for (int y = 0; y < src->h; y++) {
@@ -196,26 +287,53 @@ static bool build_source(umber_cpu *c, const umber_frame *frame, const cpu_draw_
         }
         return true;
     }
-    bool own = scratch != NULL && g->backdrop == NULL && src->x0 >= 0 && src->y0 >= 0 &&
-               src->x0 + src->w <= ts->width && src->y0 + src->h <= ts->height;
+    bool own_bounds = g->backdrop == NULL && src->x0 >= 0 && src->y0 >= 0 && src->x0 + src->w <= ts->width &&
+                      src->y0 + src->h <= ts->height;
+    if (own_bounds && in_place != NULL && !scope_is_empty(frame, scope)) {
+        *out_empty = !decode_in_place_source(g, ts, in_place, scratch, linear, src);
+        free(scratch);
+        return true;
+    }
+    bool own = scratch != NULL && own_bounds;
+    bool any = !own;
     for (int y = 0; y < src->h; y++) {
         float *row = src->rgba + (size_t)y * (size_t)src->w * 4u;
         if (own) {
             const uint8_t *sp = scratch + ((size_t)(src->y0 + y) * (size_t)ts->width + (size_t)src->x0) * 4u;
-            for (int x = 0; x < src->w; x++, sp += 4) {
-                uint32_t argb = 0u;
-                memcpy(&argb, sp, 4u);
-                uint8_t px[4] = {(uint8_t)(argb >> 16), (uint8_t)(argb >> 8), (uint8_t)argb, (uint8_t)(argb >> 24)};
-                decode_px(g, px, linear, row + (size_t)x * 4u);
-            }
+            any |= decode_argb_span(g, sp, src->w, linear, row);
             continue;
         }
         for (int x = 0; x < src->w; x++) {
+            int tx = src->x0 + x;
+            int ty = src->y0 + y;
             uint8_t px[4];
-            source_px(g, scratch, ts->width, ts->height, src->x0 + x, src->y0 + y, px);
+            if (in_place != NULL && !scope_is_empty(frame, scope)) {
+                int cx = clampi(tx, 0, ts->width - 1);
+                int cy = clampi(ty, 0, ts->height - 1);
+                const uint8_t *sp = NULL;
+                if (cx >= in_place->clip_x0 && cy >= in_place->clip_y0 && cx < in_place->clip_x1 &&
+                    cy < in_place->clip_y1) {
+                    sp = in_place->pixels + (size_t)cy * in_place->stride + (size_t)cx * 4u;
+                } else if (scratch != NULL) {
+                    sp = scratch + ((size_t)cy * (size_t)ts->width + (size_t)cx) * 4u;
+                }
+                if (sp != NULL) {
+                    uint32_t argb = 0u;
+                    memcpy(&argb, sp, 4u);
+                    px[0] = (uint8_t)(argb >> 16);
+                    px[1] = (uint8_t)(argb >> 8);
+                    px[2] = (uint8_t)argb;
+                    px[3] = (uint8_t)(argb >> 24);
+                } else {
+                    memset(px, 0, 4u);
+                }
+            } else {
+                source_px(g, scratch, ts->width, ts->height, tx, ty, px);
+            }
             decode_px(g, px, linear, row + (size_t)x * 4u);
         }
     }
+    *out_empty = !any;
     free(scratch);
     return true;
 }
@@ -402,13 +520,29 @@ static void blur_h_clamped(const float *srow, float *drow, int w, int x, const f
     o[3] = a3;
 }
 
-static void blur_h(const float *src, float *dst, int w, int h, const float *kw, int r) {
-    int in_x0 = r < w ? r : w;
-    int in_x1 = w - r > in_x0 ? w - r : in_x0;
-    for (int y = 0; y < h; y++) {
+static void blur_h(const float *src, float *dst, int w, int h, const float *kw, int r, const int box[4]) {
+    int x0 = box[0], y0 = box[1], x1 = box[2], y1 = box[3];
+    if (y0 > 0) {
+        memset(dst, 0, (size_t)y0 * (size_t)w * 4u * sizeof(float));
+    }
+    if (y1 < h) {
+        memset(dst + (size_t)y1 * (size_t)w * 4u, 0, (size_t)(h - y1) * (size_t)w * 4u * sizeof(float));
+    }
+    int in_x0 = r > x0 ? r : x0;
+    int in_x1 = w - r < x1 ? w - r : x1;
+    if (in_x0 > x1) {
+        in_x0 = x1;
+    }
+    if (in_x1 < in_x0) {
+        in_x1 = in_x0;
+    }
+    for (int y = y0; y < y1; y++) {
         const float *srow = src + (size_t)y * (size_t)w * 4u;
         float *drow = dst + (size_t)y * (size_t)w * 4u;
-        for (int x = 0; x < in_x0; x++) {
+        if (x0 > 0) {
+            memset(drow, 0, (size_t)x0 * 4u * sizeof(float));
+        }
+        for (int x = x0; x < in_x0; x++) {
             blur_h_clamped(srow, drow, w, x, kw, r);
         }
         for (int x = in_x0; x < in_x1; x++) {
@@ -430,30 +564,81 @@ static void blur_h(const float *src, float *dst, int w, int h, const float *kw, 
             o[2] = a2;
             o[3] = a3;
         }
-        for (int x = in_x1; x < w; x++) {
+        for (int x = in_x1; x < x1; x++) {
             blur_h_clamped(srow, drow, w, x, kw, r);
+        }
+        if (x1 < w) {
+            memset(drow + (size_t)x1 * 4u, 0, (size_t)(w - x1) * 4u * sizeof(float));
         }
     }
 }
 
-static void blur_v(const float *src, float *dst, int w, int h, const float *kw, int r) {
+static void blur_v(const float *src, float *dst, int w, int h, const float *kw, int r, const int box[4]) {
     size_t row_floats = (size_t)w * 4u;
+    size_t fx0 = (size_t)box[0] * 4u;
+    size_t fx1 = (size_t)box[2] * 4u;
+    int y0 = box[1], y1 = box[3];
+    if (y0 > 0) {
+        memset(dst, 0, (size_t)y0 * row_floats * sizeof(float));
+    }
+    if (y1 < h) {
+        memset(dst + (size_t)y1 * row_floats, 0, (size_t)(h - y1) * row_floats * sizeof(float));
+    }
     float w0 = kw[0];
-    for (int y = 0; y < h; y++) {
+    for (int y = y0; y < y1; y++) {
         const float *c = src + (size_t)y * row_floats;
         float *o = dst + (size_t)y * row_floats;
-        for (size_t i = 0; i < row_floats; i++) {
+        if (fx0 > 0u) {
+            memset(o, 0, fx0 * sizeof(float));
+        }
+        for (size_t i = fx0; i < fx1; i++) {
             o[i] = c[i] * w0;
         }
         for (int j = 1; j <= r; j++) {
             const float *pa = src + (size_t)clampi(y + j, 0, h - 1) * row_floats;
             const float *pb = src + (size_t)clampi(y - j, 0, h - 1) * row_floats;
             float wj = kw[j];
-            for (size_t i = 0; i < row_floats; i++) {
+            for (size_t i = fx0; i < fx1; i++) {
                 o[i] += (pa[i] + pb[i]) * wj;
             }
         }
+        if (fx1 < row_floats) {
+            memset(o + fx1, 0, (row_floats - fx1) * sizeof(float));
+        }
     }
+}
+
+static void find_nonzero_bounds(const float *rgba, int w, int h, int b[4]) {
+    int x0 = w, y0 = h, x1 = 0, y1 = 0;
+    for (int y = 0; y < h; y++) {
+        const float *row = rgba + (size_t)y * (size_t)w * 4u;
+        int rx0 = w, rx1 = 0;
+        for (int x = 0; x < w; x++) {
+            const float *p = row + (size_t)x * 4u;
+            if (p[0] != 0.0f || p[1] != 0.0f || p[2] != 0.0f || p[3] != 0.0f) {
+                if (x < rx0) {
+                    rx0 = x;
+                }
+                rx1 = x + 1;
+            }
+        }
+        if (rx0 < rx1) {
+            if (y < y0) {
+                y0 = y;
+            }
+            y1 = y + 1;
+            if (rx0 < x0) {
+                x0 = rx0;
+            }
+            if (rx1 > x1) {
+                x1 = rx1;
+            }
+        }
+    }
+    b[0] = x0;
+    b[1] = y0;
+    b[2] = x1;
+    b[3] = y1;
 }
 
 static bool filter_take(const glass_src *s, glass_filter *t) {
@@ -463,6 +648,13 @@ static bool filter_take(const glass_src *s, glass_filter *t) {
     if (t->copy_only) {
         return true;
     }
+    int nz[4];
+    find_nonzero_bounds(t->rgba, t->w, t->h, nz);
+    if (nz[0] >= nz[2] || nz[1] >= nz[3]) {
+        return true;
+    }
+    int hbox[4] = {clampi(nz[0] - t->r, 0, t->w), nz[1], clampi(nz[2] + t->r, 0, t->w), nz[3]};
+    int vbox[4] = {hbox[0], clampi(nz[1] - t->r, 0, t->h), hbox[2], clampi(nz[3] + t->r, 0, t->h)};
     float *kw = blur_weights(t);
     float *other = malloc((size_t)t->w * (size_t)t->h * 4u * sizeof(float));
     if (kw == NULL || other == NULL) {
@@ -470,18 +662,26 @@ static bool filter_take(const glass_src *s, glass_filter *t) {
         free(other);
         return false;
     }
-    blur_h(t->rgba, other, t->w, t->h, kw, t->r);
-    blur_v(other, t->rgba, t->w, t->h, kw, t->r);
+    blur_h(t->rgba, other, t->w, t->h, kw, t->r, hbox);
+    blur_v(other, t->rgba, t->w, t->h, kw, t->r, vbox);
     free(other);
     free(kw);
     return true;
 }
 
 bool umber_cpu_priv_glass_build_take(umber_cpu *c, const umber_frame *frame, const cpu_draw_scope *scope,
-                                     const umber_cpu_target_size *ts, const int32_t u[4], glass_take *t) {
+                                     const umber_cpu_target_size *ts, const cpu_surface *in_place_surf,
+                                     const int32_t u[4], glass_take *t) {
     glass_src src = {0};
-    if (!plan_source(t, u, &src) || !build_source(c, frame, scope, ts, t->linear, &src)) {
+    bool empty = false;
+    if (!plan_source(t, u, &src) || !build_source(c, frame, scope, ts, in_place_surf, t->linear, &src, &empty)) {
         return false;
+    }
+    if (empty) {
+        free(src.rgba);
+        t->empty = true;
+        t->bytes = 0u;
+        return true;
     }
     bool ok = filter_take(&src, &t->body) && (!t->has_rim || filter_take(&src, &t->rim));
     free(src.rgba);

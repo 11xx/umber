@@ -1296,9 +1296,36 @@ static void test_fallback_eviction_and_parity_regressions(const char *regular_tt
     umber_cpu_close(c);
 }
 
+/* A border thicker than its corner radius keeps its full width beside and between the corners. */
+static void test_thick_border_corners(void) {
+    enum { S = 40 };
+    char why[256] = "";
+    umber_cpu *c = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(c != NULL);
+    for (int flat = 0; flat < 2; flat++) {
+        umber_command cmd = {.kind = UMBER_BORDER, .x = 5, .y = 5, .w = 30, .h = 30, .radii = {2, 0, 2, 0},
+                             .colour = 0xFF2060C0u, .colour2 = flat ? 0xFF2060C0u : 0xFE2060C0u,
+                             .p = {4.0f, 0.0f, flat ? 0.0f : 1.0f, 0.0f}};
+        umber_frame fr = {.commands = &cmd, .count = 1};
+        static uint32_t px[S * S];
+        umber_cpu_target t = {.pixels = (uint8_t *)px, .width = S, .height = S, .stride = S * 4u,
+                              .format = UMBER_CPU_FORMAT_ARGB8888};
+        assert(umber_cpu_draw_target(c, &fr, &t));
+        for (int y = 5; y < 35; y++) {
+            for (int x = 5; x < 35; x++) {
+                bool corner = (x < 8 || x >= 32) && (y < 8 || y >= 32);
+                bool border = x < 9 || x >= 31 || y < 9 || y >= 31;
+                assert(corner || (px[y * S + x] >> 24 >= 250u) == border);
+            }
+        }
+    }
+    umber_cpu_close(c);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 4);
     test_open_close_and_shapes();
+    test_thick_border_corners();
     test_dynamic_image_slots();
     test_dynamic_images_phase_b();
     test_text_optics_and_geometry(argv[1], argv[2], argv[3]);

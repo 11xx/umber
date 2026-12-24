@@ -12,6 +12,7 @@ enum {
     GLASS_LUT = 4096,
     GLASS_TAKES = 16,
     GLASS_LAYERS = 16,
+    GLASS_GEOMS = 8,
     GLASS_TILE = 32,
 };
 
@@ -66,8 +67,42 @@ typedef struct glass_take {
     glass_filter rim;
     bool has_rim;
     bool linear;
+    bool empty; /* nothing lies beneath, so no texture is kept */
     size_t bytes;
 } glass_take;
+
+/* Everything the pixels of a glass_geom depend on, without padding so keys compare as bytes. */
+typedef struct glass_geom_key {
+    float box[4];
+    float radii[4];
+    float refraction, rim_band, rim_curve, edge_gain, rim_softness, dither;
+    uint32_t flags;
+    int bbox[4];
+    uint32_t has_rim;
+} glass_geom_key;
+
+/* One pixel the rim changes: where it looks, how much of the softened rim it shows, and how much it covers. */
+typedef struct glass_rim_px {
+    int16_t x, y;
+    float qx, qy;
+    float soft_w;
+    float cov;
+    float dither;
+} glass_rim_px;
+
+/* The bent rim of clear glass, whose middle shows what lies beneath as it is. It outlasts what it bends. */
+typedef struct glass_geom {
+    glass_geom_key key;
+    bool valid;
+    uint64_t used;
+    glass_rim_px *px;
+    uint32_t count;
+    bool has_body;
+    bool has_rim;
+    int body_bounds[4]; /* everything PX samples, as x0, y0, x1, y1 */
+    int rim_bounds[4];
+    size_t bytes;
+} glass_geom;
 
 typedef struct glass_layer {
     uint64_t key;
@@ -96,6 +131,7 @@ struct cpu_glass_state {
     float l2s[GLASS_LUT + 1];
     glass_take takes[GLASS_TAKES];
     glass_layer layers[GLASS_LAYERS];
+    glass_geom geoms[GLASS_GEOMS];
     umber_cpu_glass_stats stats;
 };
 
@@ -155,12 +191,16 @@ static inline float umber_cpu_priv_glass_lut(const float *lut, float x) {
 float umber_cpu_priv_srgb_to_linear(float c);
 float umber_cpu_priv_linear_to_srgb(float c);
 bool umber_cpu_priv_glass_build_take(umber_cpu *c, const umber_frame *frame, const cpu_draw_scope *scope,
-                                     const umber_cpu_target_size *ts, const int32_t u[4], glass_take *t);
+                                     const umber_cpu_target_size *ts, const cpu_surface *in_place_surf,
+                                     const int32_t u[4], glass_take *t);
 /* IN_PLACE says the target already holds, beneath this glass, exactly what TAKE was rendered from. */
 void umber_cpu_priv_glass_prepare(glass_ctx *ctx, const cpu_glass_state *g, const glass_params *p,
                                   const umber_studio *studio, const glass_take *take, int viewport_w, int viewport_h,
                                   bool in_place);
 void umber_cpu_priv_glass_composite(cpu_glass_state *g, const glass_ctx *ctx, glass_layer *layer,
                                     const cpu_surface *surf, const int clip[4], float opacity);
+bool umber_cpu_priv_glass_build_geom(const glass_ctx *ctx, const int bbox[4], glass_geom *out);
+void umber_cpu_priv_glass_composite_geom(const glass_ctx *ctx, const glass_geom *geom, const cpu_surface *surf,
+                                         const int clip[4], float opacity);
 
 #endif

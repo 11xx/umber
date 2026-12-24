@@ -353,6 +353,49 @@ static void test_in_frame_glass(void) {
     umber_cpu_close(far);
 }
 
+/* Clear rims are drawn from kept geometry when the target already holds what they bend. Whatever moves beneath
+ * them, they must match the same rims drawn from a capture. */
+static void test_kept_rims(void) {
+    enum { W = 200, H = 120, RIMS = 6, FRAMES = 3 };
+    char why[256] = "";
+    umber_cpu *near = umber_cpu_open(NULL, 0, why, sizeof why);
+    umber_cpu *far = umber_cpu_open(NULL, 0, why, sizeof why);
+    static const uint8_t dot[4];
+    umber_cpu_backdrop none = {0};
+    umber_cpu_backdrop held = {.pixels = dot, .width = 1, .height = 1, .stride = 4u, .format = UMBER_CPU_FORMAT_RGBA8};
+    assert(near != NULL && far != NULL && umber_cpu_set_backdrop(near, &none) && umber_cpu_set_backdrop(far, &held));
+    static const int32_t clip[4] = {0, 0, 90, 70};
+    for (int i = 0; i < RIMS * FRAMES; i++) {
+        int rim = i / FRAMES;
+        umber_material m = umber_default_material();
+        m.transmission = 1.0f;
+        m.frost = m.studio_gain = 0.0f;
+        m.flags = UMBER_MATERIAL_FLAG_EXACT | (rim == 4 ? UMBER_MATERIAL_FLAG_MITRED_CORNERS : 0u);
+        m.refraction = rim == 1 ? -18.0f : 24.0f;
+        m.rim_band = rim == 2 ? 30.0f : 12.0f;
+        m.rim_softness = rim == 3 ? 0.0f : 0.3f * (float)(rim + 1);
+        m.edge_gain = rim >= 4 ? 0.8f : 0.0f;
+        umber_material_placement pl = umber_default_placement(0);
+        pl.backdrop = 2;
+        pl.opacity = rim == 5 ? 0.6f : 1.0f;
+        float r = rim == 4 ? 4.0f : 34.0f;
+        umber_command cmds[3] = {
+            {.kind = UMBER_FILL, .x = 60, .y = 4, .w = 70, .h = 112, .colour = RGBA(40, 120, 210, 160)},
+            {.kind = UMBER_FILL, .x = (float)(8 + 11 * i), .y = 6, .w = 9, .h = 100, .colour = RGBA(250, 200, 40, 255)},
+            {.kind = UMBER_MATERIAL, .clip = rim == 2 ? 1 : 0, .x = 12, .y = 10, .w = 176, .h = 100,
+             .radii = {r, r, r, r}},
+        };
+        umber_frame fr = {.commands = cmds, .count = 3, .clips = clip, .clip_count = 1, .materials = &m,
+                          .material_count = 1, .placements = &pl, .placement_count = 1};
+        static uint8_t a[W * H * 4], b[W * H * 4];
+        size_t at = 0;
+        assert(draw_argb(near, &fr, W, H, a) && draw_argb(far, &fr, W, H, b));
+        assert(max_diff(a, b, sizeof a, &at) <= 1);
+    }
+    umber_cpu_close(near);
+    umber_cpu_close(far);
+}
+
 /* A clip narrows what glass captures and must not change the pixels it leaves visible. */
 static void test_clipped_glass(void) {
     enum { W = 320, H = 200 };
@@ -693,6 +736,7 @@ int main(int argc, char **argv) {
     test_corpus_golden(argv[1]);
     test_reference_parity();
     test_in_frame_glass();
+    test_kept_rims();
     test_clipped_glass();
     test_damage_parity_and_caching(argv[2]);
     test_fallbacks_and_screen();

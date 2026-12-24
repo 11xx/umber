@@ -4,7 +4,9 @@
 #include "cpu_glass.h"
 #include "cpu_internal.h"
 
+#include <limits.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -427,6 +429,10 @@ static void eval_studio(const glass_ctx *ctx, const float g[2], float px, float 
 }
 
 static inline void sample_filter(const glass_filter *t, float qx, float qy, float out[4]) {
+    if (t->rgba == NULL) {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     float inv_f = 1.0f / (float)t->f;
     float fx = cpu_clampf((qx - (float)t->region[0]) * inv_f - 0.5f, 0.0f, (float)(t->w - 1));
     float fy = cpu_clampf((qy - (float)t->region[1]) * inv_f - 0.5f, 0.0f, (float)(t->h - 1));
@@ -750,15 +756,17 @@ void umber_cpu_priv_glass_prepare(glass_ctx *ctx, const cpu_glass_state *g, cons
     ctx->has_dome = p->bulge != 0.0f && ctx->rho0 > 0.0f;
     ctx->has_absorption = p->absorption[0] > 0.0f || p->absorption[1] > 0.0f || p->absorption[2] > 0.0f;
     ctx->has_studio = p->studio_gain > 0.0f;
-    prepare_studio(ctx, studio);
-    prepare_env(ctx);
-    for (int k = 0; k < 3; k++) {
-        ctx->base_lin[k] = umber_cpu_priv_srgb_to_linear(p->base[k]);
-        ctx->em_lin[k] = umber_cpu_priv_srgb_to_linear(p->emission[k]) * p->emission[3];
-        ctx->tint_lin[k] = umber_cpu_priv_srgb_to_linear(p->tint[k]);
-    }
     ctx->plain = (p->flags & GLASS_EXACT) != 0u && p->transmission >= 1.0f && p->metallic <= 0.0f &&
                  p->emission[3] <= 0.0f && !ctx->has_absorption && !ctx->has_studio;
+    if (!ctx->plain) {
+        prepare_studio(ctx, studio);
+        prepare_env(ctx);
+        for (int k = 0; k < 3; k++) {
+            ctx->base_lin[k] = umber_cpu_priv_srgb_to_linear(p->base[k]);
+            ctx->em_lin[k] = umber_cpu_priv_srgb_to_linear(p->emission[k]) * p->emission[3];
+            ctx->tint_lin[k] = umber_cpu_priv_srgb_to_linear(p->tint[k]);
+        }
+    }
     ctx->passthrough =
         in_place && ctx->plain && !ctx->has_dome && take->body.copy_only && p->vivid == 0.0f && p->tint[3] <= 0.0f;
     float ior = fmaxf(p->ior, 1.0f);
@@ -864,24 +872,28 @@ static void eval_tile_interior(const glass_ctx *ctx, glass_layer *l, int lx0, in
         int y0 = (int)fy;
         int y1 = y0 + 1 < t->h ? y0 + 1 : t->h - 1;
         float ay = fy - (float)y0;
-        const float *r0 = t->rgba + (size_t)y0 * (size_t)t->w * 4u;
-        const float *r1 = t->rgba + (size_t)y1 * (size_t)t->w * 4u;
+        const float *r0 = t->rgba != NULL ? t->rgba + (size_t)y0 * (size_t)t->w * 4u : NULL;
+        const float *r1 = t->rgba != NULL ? t->rgba + (size_t)y1 * (size_t)t->w * 4u : NULL;
         size_t i = (size_t)y * (size_t)l->w + (size_t)lx0;
         for (int x = lx0; x < lx1; x++, i++) {
             int ix = l->x0 + x;
             float px = (float)ix + 0.5f;
             float s[4];
             if (legacy) {
-                float fx = cpu_clampf((px - (float)t->region[0]) * inv_f - 0.5f, 0.0f, max_fx);
-                int x0 = (int)fx;
-                int x1 = x0 + 1 < t->w ? x0 + 1 : t->w - 1;
-                float ax = fx - (float)x0;
-                const float *p00 = r0 + (size_t)x0 * 4u;
-                const float *p10 = r0 + (size_t)x1 * 4u;
-                const float *p01 = r1 + (size_t)x0 * 4u;
-                const float *p11 = r1 + (size_t)x1 * 4u;
-                for (int c = 0; c < 3; c++) {
-                    s[c] = lerpf(lerpf(p00[c], p10[c], ax), lerpf(p01[c], p11[c], ax), ay);
+                if (t->rgba == NULL) {
+                    s[0] = s[1] = s[2] = 0.0f;
+                } else {
+                    float fx = cpu_clampf((px - (float)t->region[0]) * inv_f - 0.5f, 0.0f, max_fx);
+                    int x0 = (int)fx;
+                    int x1 = x0 + 1 < t->w ? x0 + 1 : t->w - 1;
+                    float ax = fx - (float)x0;
+                    const float *p00 = r0 + (size_t)x0 * 4u;
+                    const float *p10 = r0 + (size_t)x1 * 4u;
+                    const float *p01 = r1 + (size_t)x0 * 4u;
+                    const float *p11 = r1 + (size_t)x1 * 4u;
+                    for (int c = 0; c < 3; c++) {
+                        s[c] = lerpf(lerpf(p00[c], p10[c], ax), lerpf(p01[c], p11[c], ax), ay);
+                    }
                 }
                 apply_vivid(s, p->vivid, true);
                 float noise = (dither_noise(ix, iy) - 0.5f) * p->dither * (1.0f / 255.0f);
@@ -1003,6 +1015,124 @@ static void ensure_tiles(cpu_glass_state *g, const glass_ctx *ctx, glass_layer *
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         g->stats.layer_ns += (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec - t0;
+    }
+}
+
+static void expand_bounds(int b[4], bool *has, float qx, float qy) {
+    int x0 = (int)floorf(qx - 0.5f);
+    int y0 = (int)floorf(qy - 0.5f);
+    int x1 = (int)ceilf(qx + 0.5f);
+    int y1 = (int)ceilf(qy + 0.5f);
+    if (!*has) {
+        b[0] = x0;
+        b[1] = y0;
+        b[2] = x1;
+        b[3] = y1;
+        *has = true;
+        return;
+    }
+    if (x0 < b[0]) {
+        b[0] = x0;
+    }
+    if (y0 < b[1]) {
+        b[1] = y0;
+    }
+    if (x1 > b[2]) {
+        b[2] = x1;
+    }
+    if (y1 > b[3]) {
+        b[3] = y1;
+    }
+}
+
+bool umber_cpu_priv_glass_build_geom(const glass_ctx *ctx, const int bbox[4], glass_geom *out) {
+    const glass_params *p = &ctx->p;
+    float soft_scale = ctx->take->has_rim ? cpu_clampf(p->rim_softness * 2.0f, 0.0f, 1.0f) : 0.0f;
+    float dither_scale = p->dither * (1.0f / 255.0f);
+    size_t cap = 0u;
+    uint32_t count = 0u;
+    glass_rim_px *list = NULL;
+    for (int iy = bbox[1]; iy < bbox[3]; iy++) {
+        float py = (float)iy + 0.5f;
+        for (int ix = bbox[0]; ix < bbox[2]; ix++) {
+            float px = (float)ix + 0.5f;
+            glass_hs hs;
+            eval_height(ctx, px, py, &hs);
+            if (hs.cov <= 0.0f || hs.rim_k <= 0.0f) {
+                continue;
+            }
+            if ((size_t)count == cap) {
+                size_t ncap = cap == 0u ? 1024u : cap * 2u;
+                glass_rim_px *grown = realloc(list, ncap * sizeof *grown);
+                if (grown == NULL) {
+                    free(list);
+                    return false;
+                }
+                list = grown;
+                cap = ncap;
+            }
+            float qx = px + p->refraction * hs.gd[0];
+            float qy = py + p->refraction * hs.gd[1];
+            float sw = soft_scale > 0.0f ? smooth01(2.0f * hs.rim_k) * soft_scale : 0.0f;
+            list[count++] = (glass_rim_px){
+                .x = (int16_t)ix,
+                .y = (int16_t)iy,
+                .qx = qx,
+                .qy = qy,
+                .soft_w = sw,
+                .cov = hs.cov,
+                .dither = (dither_noise(ix, iy) - 0.5f) * dither_scale,
+            };
+            if (sw < 1.0f) {
+                expand_bounds(out->body_bounds, &out->has_body, qx, qy);
+            }
+            if (sw > 0.0f) {
+                expand_bounds(out->rim_bounds, &out->has_rim, qx, qy);
+            }
+        }
+    }
+    out->px = list;
+    out->count = count;
+    out->bytes = cap * sizeof *list;
+    return true;
+}
+
+void umber_cpu_priv_glass_composite_geom(const glass_ctx *ctx, const glass_geom *geom, const cpu_surface *surf,
+                                         const int clip[4], float opacity) {
+    const glass_take *t = ctx->take;
+    const uint32_t nothing = surf->format == UMBER_CPU_FORMAT_XRGB8888 ? UINT32_C(0xFF000000) : 0u;
+    for (uint32_t i = 0u; i < geom->count; i++) {
+        const glass_rim_px *rp = &geom->px[i];
+        if (rp->x < clip[0] || rp->x >= clip[2] || rp->y < clip[1] || rp->y >= clip[3]) {
+            continue;
+        }
+        float s[4];
+        sample_filter(rp->soft_w >= 1.0f ? &t->rim : &t->body, rp->qx, rp->qy, s);
+        if (rp->soft_w > 0.0f && rp->soft_w < 1.0f) {
+            float r[4];
+            sample_filter(&t->rim, rp->qx, rp->qy, r);
+            for (int k = 0; k < 4; k++) {
+                s[k] = lerpf(s[k], r[k], rp->soft_w);
+            }
+        }
+        uint8_t *dst = surf->pixels + (size_t)rp->y * surf->stride + (size_t)rp->x * 4u;
+        float a = cpu_clampf(s[3], 0.0f, 1.0f);
+        if (a <= 0.0f && memcmp(dst, &nothing, 4u) == 0) {
+            continue;
+        }
+        float noise = rp->dither * a;
+        float out[4] = {cpu_clampf(s[0] + noise, 0.0f, a), cpu_clampf(s[1] + noise, 0.0f, a),
+                        cpu_clampf(s[2] + noise, 0.0f, a), a};
+        float cover = rp->cov * opacity;
+        if (cover < 1.0f) {
+            float d[4];
+            unpack_px(dst, surf->format, d);
+            for (int k = 0; k < 4; k++) {
+                out[k] = cover * out[k] + (1.0f - cover) * d[k];
+            }
+        }
+        uint32_t px = pack_px(out, surf->format);
+        memcpy(dst, &px, 4u);
     }
 }
 

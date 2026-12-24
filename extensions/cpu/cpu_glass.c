@@ -87,12 +87,20 @@ static void free_layer(glass_layer *l) {
     memset(l, 0, sizeof *l);
 }
 
+static void free_geom(glass_geom *gm) {
+    free(gm->px);
+    memset(gm, 0, sizeof *gm);
+}
+
 static void drop_caches(cpu_glass_state *g) {
     for (int i = 0; i < GLASS_TAKES; i++) {
         free_take(&g->takes[i]);
     }
     for (int i = 0; i < GLASS_LAYERS; i++) {
         free_layer(&g->layers[i]);
+    }
+    for (int i = 0; i < GLASS_GEOMS; i++) {
+        free_geom(&g->geoms[i]);
     }
 }
 
@@ -196,6 +204,9 @@ static size_t cache_bytes(const cpu_glass_state *g) {
     }
     for (int i = 0; i < GLASS_LAYERS; i++) {
         total += g->layers[i].bytes;
+    }
+    for (int i = 0; i < GLASS_GEOMS; i++) {
+        total += g->geoms[i].bytes;
     }
     return total;
 }
@@ -539,6 +550,33 @@ static void plan_take(const glass_params *p, const int32_t u[4], const int visib
     t->h = t->region[3] / t->f;
 }
 
+/* BOUNDS holds every point the glass samples, as x0, y0, x1, y1. */
+static void plan_take_bounds(const int32_t u[4], const int bounds[4], double dev, glass_filter *t) {
+    kernel_params(dev, &t->f, &t->sigma, &t->r);
+    t->copy_only = !(dev > 0.0);
+    if (t->copy_only) {
+        t->f = 1;
+        t->sigma = 0.0f;
+        t->r = 0;
+    }
+    int a = t->f;
+    double lim = (double)(t->r + 2) * (double)t->f;
+    int32_t x0 = align_down((double)bounds[0] - lim, a);
+    int32_t y0 = align_down((double)bounds[1] - lim, a);
+    int32_t x1 = align_up((double)bounds[2] + lim, a);
+    int32_t y1 = align_up((double)bounds[3] + lim, a);
+    int32_t ux0 = align_down((double)u[0] - lim, a);
+    int32_t uy0 = align_down((double)u[1] - lim, a);
+    int32_t ux1 = align_up((double)u[2] + lim, a);
+    int32_t uy1 = align_up((double)u[3] + lim, a);
+    t->region[0] = x0 > ux0 ? x0 : ux0;
+    t->region[1] = y0 > uy0 ? y0 : uy0;
+    t->region[2] = (x1 < ux1 ? x1 : ux1) - t->region[0];
+    t->region[3] = (y1 < uy1 ? y1 : uy1) - t->region[1];
+    t->w = t->region[2] / t->f;
+    t->h = t->region[3] / t->f;
+}
+
 static uint64_t hash_filter(uint64_t h, const glass_filter *t) {
     h = hash_bytes(h, t->region, sizeof t->region);
     h = hash_u64(h, ((uint64_t)(uint32_t)t->f << 32) | (uint32_t)t->r);
@@ -547,7 +585,7 @@ static uint64_t hash_filter(uint64_t h, const glass_filter *t) {
 
 static glass_take *find_take(cpu_glass_state *g, uint64_t key) {
     for (int i = 0; i < GLASS_TAKES; i++) {
-        if (g->takes[i].body.rgba != NULL && g->takes[i].key == key) {
+        if ((g->takes[i].body.rgba != NULL || g->takes[i].empty) && g->takes[i].key == key) {
             return &g->takes[i];
         }
     }
@@ -560,7 +598,8 @@ static void evict_for(cpu_glass_state *g, size_t need, const glass_take *keep_ta
         int which = -1;
         bool layer = false;
         for (int i = 0; i < GLASS_TAKES; i++) {
-            if (g->takes[i].body.rgba != NULL && &g->takes[i] != keep_take && g->takes[i].used < oldest) {
+            if ((g->takes[i].body.rgba != NULL || g->takes[i].empty) && &g->takes[i] != keep_take &&
+                g->takes[i].used < oldest) {
                 oldest = g->takes[i].used;
                 which = i;
                 layer = false;
@@ -587,7 +626,7 @@ static void evict_for(cpu_glass_state *g, size_t need, const glass_take *keep_ta
 static glass_take *take_slot(cpu_glass_state *g) {
     int pick = 0;
     for (int i = 0; i < GLASS_TAKES; i++) {
-        if (g->takes[i].body.rgba == NULL) {
+        if (g->takes[i].body.rgba == NULL && !g->takes[i].empty) {
             return &g->takes[i];
         }
         if (g->takes[i].used < g->takes[pick].used) {
@@ -613,7 +652,8 @@ static void union_rect(const glass_params *p, const umber_cpu_target_size *ts, c
 }
 
 static glass_take *acquire_take(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf, const glass_params *p,
-                                const glass_source *src, uint32_t index, uint32_t depth, const int visible[4]) {
+                                const glass_source *src, uint32_t index, uint32_t depth, const int visible[4],
+                                bool in_place, const glass_geom *geom) {
     cpu_glass_state *g = c->glass;
     umber_cpu_target_size ts = {.width = surf->width, .height = surf->height};
     int32_t u[4];
@@ -621,11 +661,22 @@ static glass_take *acquire_take(umber_cpu *c, const umber_frame *frame, const cp
     glass_filter body = {0};
     glass_filter rim = {0};
     double dev = (double)p->frost;
-    plan_take(p, u, visible, dev, displacement_reads(p, 0.0f), &body);
     bool has_rim = (p->flags & GLASS_LEGACY) == 0u && p->rim_band > 0.0f && p->rim_softness > 0.0f;
-    if (has_rim) {
-        plan_take(p, u, visible, hypot(dev, (double)p->rim_softness), displacement_reads(p, p->rim_softness), &rim);
-        rim.copy_only = false;
+    if (geom != NULL) {
+        const int *bb = geom->has_body ? geom->body_bounds : geom->rim_bounds;
+        plan_take_bounds(u, bb, dev, &body);
+        if (has_rim && geom->has_rim) {
+            plan_take_bounds(u, geom->rim_bounds, hypot(dev, (double)p->rim_softness), &rim);
+            rim.copy_only = false;
+        } else {
+            has_rim = false;
+        }
+    } else {
+        plan_take(p, u, visible, dev, displacement_reads(p, 0.0f), &body);
+        if (has_rim) {
+            plan_take(p, u, visible, hypot(dev, (double)p->rim_softness), displacement_reads(p, p->rim_softness), &rim);
+            rim.copy_only = false;
+        }
     }
     if (body.w <= 0 || body.h <= 0 || (has_rim && (rim.w <= 0 || rim.h <= 0))) {
         return NULL;
@@ -652,7 +703,8 @@ static glass_take *acquire_take(umber_cpu *c, const umber_frame *frame, const cp
     glass_take built = {.key = key, .linear = (p->flags & GLASS_EXACT) == 0u, .has_rim = has_rim};
     built.body = body;
     built.rim = rim;
-    if (!umber_cpu_priv_glass_build_take(c, frame, &scope, &ts, u, &built)) {
+    const cpu_surface *direct = in_place && surf->format == UMBER_CPU_FORMAT_ARGB8888 ? surf : NULL;
+    if (!umber_cpu_priv_glass_build_take(c, frame, &scope, &ts, direct, u, &built)) {
         free_take(&built);
         return NULL;
     }
@@ -727,6 +779,57 @@ static glass_layer *acquire_layer(cpu_glass_state *g, uint64_t key, const int bb
     return l;
 }
 
+/* Whether the glass only bends what the target already holds, with no light, frost or colour of its own. */
+static bool can_use_geom(const glass_params *p, bool in_place) {
+    bool exact = (p->flags & GLASS_EXACT) != 0u;
+    bool legacy = (p->flags & GLASS_LEGACY) != 0u;
+    bool abs_on = p->absorption[0] > 0.0f || p->absorption[1] > 0.0f || p->absorption[2] > 0.0f;
+    bool rim_light = p->rim_width > 0.0f && (p->rim_c0[3] > 0.0f || p->rim_c1[3] > 0.0f);
+    return in_place && exact && !legacy && p->transmission >= 1.0f && p->metallic <= 0.0f && p->emission[3] <= 0.0f &&
+           !abs_on && p->studio_gain <= 0.0f && p->bulge == 0.0f && !(p->frost > 0.0f) && p->vivid == 0.0f &&
+           p->tint[3] <= 0.0f && !rim_light && p->rim_scatter <= 0.0f && p->rim_band > 0.0f;
+}
+
+static glass_geom *acquire_geom(cpu_glass_state *g, const glass_ctx *ctx, const int bbox[4], bool has_rim) {
+    glass_geom_key key = {0};
+    memcpy(key.box, ctx->p.box, sizeof key.box);
+    memcpy(key.radii, ctx->p.radii, sizeof key.radii);
+    key.refraction = ctx->p.refraction;
+    key.rim_band = ctx->p.rim_band;
+    key.rim_curve = ctx->p.rim_curve;
+    key.edge_gain = ctx->p.edge_gain;
+    key.rim_softness = ctx->p.rim_softness;
+    key.dither = ctx->p.dither;
+    key.flags = ctx->p.flags;
+    memcpy(key.bbox, bbox, sizeof key.bbox);
+    key.has_rim = has_rim ? 1u : 0u;
+    g->tick++;
+    int pick = 0;
+    for (int i = 0; i < GLASS_GEOMS; i++) {
+        if (g->geoms[i].valid && memcmp(&g->geoms[i].key, &key, sizeof key) == 0) {
+            g->geoms[i].used = g->tick;
+            return &g->geoms[i];
+        }
+        if (!g->geoms[i].valid) {
+            pick = i;
+            break;
+        }
+        if (g->geoms[i].used < g->geoms[pick].used) {
+            pick = i;
+        }
+    }
+    glass_geom *gm = &g->geoms[pick];
+    free_geom(gm);
+    gm->key = key;
+    if (!umber_cpu_priv_glass_build_geom(ctx, bbox, gm)) {
+        free_geom(gm);
+        return NULL;
+    }
+    gm->valid = true;
+    gm->used = g->tick;
+    return gm;
+}
+
 void umber_cpu_priv_draw_glass(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf, uint32_t index,
                                uint32_t depth) {
     const umber_command *cmd = &frame->commands[index];
@@ -744,12 +847,31 @@ void umber_cpu_priv_draw_glass(umber_cpu *c, const umber_frame *frame, const cpu
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
-    glass_take *take = acquire_take(c, frame, surf, &p, &src, index, depth, bbox);
+    /* Every command below this one is already on the target, over nothing. */
+    bool in_place = depth == 0u && !src.screen && src.backdrop == index && c->glass->bw == 0;
+    int clip[4] = {x0, y0, x1, y1};
+    if (can_use_geom(&p, in_place) && bbox[0] >= INT16_MIN && bbox[1] >= INT16_MIN && bbox[2] <= INT16_MAX &&
+        bbox[3] <= INT16_MAX) {
+        glass_take dummy = {.body = {.copy_only = true}, .has_rim = p.rim_softness > 0.0f};
+        glass_ctx ctx;
+        umber_cpu_priv_glass_prepare(&ctx, c->glass, &p, frame->studio, &dummy, surf->width, surf->height, true);
+        glass_geom *geom = acquire_geom(c->glass, &ctx, bbox, dummy.has_rim);
+        if (geom != NULL) {
+            if (geom->count > 0u) {
+                glass_take *take = acquire_take(c, frame, surf, &p, &src, index, depth, bbox, true, geom);
+                if (take != NULL) {
+                    ctx.take = take;
+                    umber_cpu_priv_glass_composite_geom(&ctx, geom, surf, clip, opacity);
+                }
+            }
+            c->glass->stats.drawn++;
+            return;
+        }
+    }
+    glass_take *take = acquire_take(c, frame, surf, &p, &src, index, depth, bbox, in_place, NULL);
     if (take == NULL) {
         return;
     }
-    /* Every command below this one is already on the target, over nothing. */
-    bool in_place = depth == 0u && !src.screen && src.backdrop == index && c->glass->bw == 0;
     glass_ctx ctx;
     umber_cpu_priv_glass_prepare(&ctx, c->glass, &p, frame->studio, take, surf->width, surf->height, in_place);
     uint64_t key = hash_bytes(take->key, &p, sizeof p);
@@ -763,7 +885,6 @@ void umber_cpu_priv_draw_glass(umber_cpu *c, const umber_frame *frame, const cpu
         return;
     }
     layer->format = surf->format;
-    int clip[4] = {x0, y0, x1, y1};
     umber_cpu_priv_glass_composite(c->glass, &ctx, layer, surf, clip, opacity);
     c->glass->stats.drawn++;
 }

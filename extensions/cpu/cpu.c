@@ -110,20 +110,35 @@ static int clamp_i_floor_plus1(double v, int lo, int hi) {
     return (int)f;
 }
 
-/* Computes [sx0, sx1) on row PY where SDF <= -PAD is guaranteed outside corner arcs. */
+/* Computes [sx0, sx1) on row PY where SDF <= -PAD is guaranteed. */
 static void row_interior_span(float py, float hy, float x_lo, float x_hi, const float cr[4], float pad, int x0, int x1,
                               int *sx0, int *sx1) {
-    if (fabsf(py) > hy - pad) {
+    float ay = fabsf(py);
+    if (ay > hy - pad) {
         *sx0 = x1;
         *sx1 = x1;
         return;
     }
     float rad_l = py < 0.0f ? cr[0] : cr[3];
     float rad_r = py < 0.0f ? cr[1] : cr[2];
-    bool in_l = py < 0.0f ? (py < -hy + cr[0]) : (py > hy - cr[3]);
-    bool in_r = py < 0.0f ? (py < -hy + cr[1]) : (py > hy - cr[2]);
-    float ml = (in_l && rad_l > pad) ? rad_l : pad;
-    float mr = (in_r && rad_r > pad) ? rad_r : pad;
+    float ml = pad;
+    float mr = pad;
+    if (rad_l > pad) {
+        double qy = (double)ay - (double)hy + (double)rad_l;
+        if (qy > 0.0) {
+            double ri = (double)rad_l - (double)pad;
+            double disc = ri * ri - qy * qy;
+            ml = (float)((double)rad_l - (disc > 0.0 ? sqrt(disc) : 0.0) + 1e-3);
+        }
+    }
+    if (rad_r > pad) {
+        double qy = (double)ay - (double)hy + (double)rad_r;
+        if (qy > 0.0) {
+            double ri = (double)rad_r - (double)pad;
+            double disc = ri * ri - qy * qy;
+            mr = (float)((double)rad_r - (disc > 0.0 ? sqrt(disc) : 0.0) + 1e-3);
+        }
+    }
     int ix0 = clamp_i_ceil((double)x_lo + (double)ml - 0.5, x0, x1);
     int ix1 = clamp_i_floor_plus1((double)x_hi - (double)mr - 0.5, x0, x1);
     while (ix0 < ix1 && ((float)ix0 + 0.5f) < x_lo + ml) {
@@ -139,6 +154,47 @@ static void row_interior_span(float py, float hy, float x_lo, float x_hi, const 
     }
     *sx0 = ix0;
     *sx1 = ix1;
+}
+
+/* Computes outer [ox0, ox1) on row PY beyond which SDF > PAD is guaranteed. */
+static void row_outer_span(float py, float hy, float x_lo, float x_hi, const float cr[4], float pad, int x0, int x1,
+                           int *ox0, int *ox1) {
+    float ay = fabsf(py);
+    if (ay > hy + pad) {
+        *ox0 = x1;
+        *ox1 = x1;
+        return;
+    }
+    float rad_l = py < 0.0f ? cr[0] : cr[3];
+    float rad_r = py < 0.0f ? cr[1] : cr[2];
+    double ml = -(double)pad;
+    double mr = -(double)pad;
+    if (rad_l > 0.0f) {
+        double qy = (double)ay - (double)hy + (double)rad_l;
+        if (qy > 0.0) {
+            double ro = (double)rad_l + (double)pad;
+            double disc = ro * ro - qy * qy;
+            ml = (double)rad_l - (disc > 0.0 ? sqrt(disc) : 0.0) - 1e-3;
+        }
+    }
+    if (rad_r > 0.0f) {
+        double qy = (double)ay - (double)hy + (double)rad_r;
+        if (qy > 0.0) {
+            double ro = (double)rad_r + (double)pad;
+            double disc = ro * ro - qy * qy;
+            mr = (double)rad_r - (disc > 0.0 ? sqrt(disc) : 0.0) - 1e-3;
+        }
+    }
+    int ix0 = clamp_i_floor_plus1((double)x_lo + ml - 0.5, x0, x1) - 1;
+    if (ix0 < x0) {
+        ix0 = x0;
+    }
+    int ix1 = clamp_i_ceil((double)x_hi - mr - 0.5, x0, x1) + 1;
+    if (ix1 > x1) {
+        ix1 = x1;
+    }
+    *ox0 = ix0;
+    *ox1 = ix1;
 }
 
 static uint8_t lerp_u8(uint8_t a, uint8_t b, float t) {
@@ -368,6 +424,27 @@ static void draw_border_span(const cpu_surface *surf, uint8_t *p, int x0, int x1
     }
 }
 
+static void draw_border_straight_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx,
+                                      float cov, const uint8_t c0[4], const uint8_t c1[4], float mode, float tail,
+                                      float gdx, float gdy, float ginv, bool flat) {
+    if (x0 >= x1 || cov <= 0.0f) {
+        return;
+    }
+    if (flat) {
+        cpu_blend_span_const(p, x1 - x0, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
+        return;
+    }
+    float py_term = py * gdy * ginv + 0.5f;
+    float dx_step = gdx * ginv;
+    for (int x = x0; x < x1; x++, p += 4) {
+        float px = ((float)x + 0.5f) - cx;
+        uint8_t col[4];
+        float t = cpu_clampf(px * dx_step + py_term, 0.0f, 1.0f);
+        eval_border_colour(c0, c1, mode, tail, t, col);
+        cpu_blend_pixel_fmt(p, surf->format, col[0], col[1], col[2], (uint32_t)((float)col[3] * cov + 0.5f));
+    }
+}
+
 static void draw_border(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd) {
     float bw = cmd->p[0];
     if (!isfinite(cmd->w) || !isfinite(cmd->h) || !isfinite(bw) || cmd->w <= 0.0f || cmd->h <= 0.0f || bw <= 0.0f) {
@@ -409,12 +486,42 @@ static void draw_border(const cpu_surface *surf, const umber_frame *frame, const
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
         uint8_t *row = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-        int hx0 = x1;
-        int hx1 = x1;
-        row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, hollow_pad, x0, x1, &hx0, &hx1);
-        draw_border_span(surf, row, x0, hx0, py, cx, hx, hy, cr, bw, c0, c1, mode, tail, gdx, gdy, ginv, flat);
-        draw_border_span(surf, row + (size_t)(hx1 - x0) * 4u, hx1, x1, py, cx, hx, hy, cr, bw, c0, c1, mode, tail, gdx,
-                         gdy, ginv, flat);
+        int ox0 = x1;
+        int ox1 = x1;
+        row_outer_span(py, hy, cmd->x, cmd->x + cmd->w, cr, 1.0f, x0, x1, &ox0, &ox1);
+        if (ox0 >= ox1) {
+            continue;
+        }
+        int hx0 = ox1;
+        int hx1 = ox1;
+        row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, hollow_pad, ox0, ox1, &hx0, &hx1);
+        if (hx0 < hx1) {
+            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, hx0, py, cx, hx, hy, cr, bw, c0, c1, mode, tail,
+                             gdx, gdy, ginv, flat);
+            draw_border_span(surf, row + (size_t)(hx1 - x0) * 4u, hx1, ox1, py, cx, hx, hy, cr, bw, c0, c1, mode, tail,
+                             gdx, gdy, ginv, flat);
+            continue;
+        }
+        float rad_l = py < 0.0f ? cr[0] : cr[3];
+        float rad_r = py < 0.0f ? cr[1] : cr[2];
+        /* Between the corners, and clear of the side borders, the nearest edge is the one above or below. */
+        float ml = fmaxf(rad_l, hollow_pad);
+        float mr = fmaxf(rad_r, hollow_pad);
+        int mid0 = clamp_i_ceil((double)cmd->x + (double)ml - 0.5, ox0, ox1);
+        int mid1 = clamp_i_floor_plus1((double)cmd->x + (double)cmd->w - (double)mr - 0.5, ox0, ox1);
+        if (mid0 < mid1 && fabsf(py) > hy - hollow_pad) {
+            float d = fabsf(py) - hy;
+            float cov = cpu_clampf(0.5f - d, 0.0f, 1.0f) - cpu_clampf(0.5f - (d + bw), 0.0f, 1.0f);
+            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, mid0, py, cx, hx, hy, cr, bw, c0, c1, mode, tail,
+                             gdx, gdy, ginv, flat);
+            draw_border_straight_span(surf, row + (size_t)(mid0 - x0) * 4u, mid0, mid1, py, cx, cov, c0, c1, mode, tail,
+                                      gdx, gdy, ginv, flat);
+            draw_border_span(surf, row + (size_t)(mid1 - x0) * 4u, mid1, ox1, py, cx, hx, hy, cr, bw, c0, c1, mode,
+                             tail, gdx, gdy, ginv, flat);
+        } else {
+            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, ox1, py, cx, hx, hy, cr, bw, c0, c1, mode, tail,
+                             gdx, gdy, ginv, flat);
+        }
     }
 }
 
@@ -619,14 +726,20 @@ static void draw_punch(const cpu_surface *surf, const umber_frame *frame, const 
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
         uint8_t *row = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-        int sx0 = x1;
-        int sx1 = x1;
-        row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, 0.5f, x0, x1, &sx0, &sx1);
-        draw_punch_sdf_span(surf, row, x0, sx0, py, cx, hx, hy, cr);
+        int ox0 = x1;
+        int ox1 = x1;
+        row_outer_span(py, hy, cmd->x, cmd->x + cmd->w, cr, 0.5f, x0, x1, &ox0, &ox1);
+        if (ox0 >= ox1) {
+            continue;
+        }
+        int sx0 = ox1;
+        int sx1 = ox1;
+        row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, 0.5f, ox0, ox1, &sx0, &sx1);
+        draw_punch_sdf_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, sx0, py, cx, hx, hy, cr);
         if (sx0 < sx1) {
             cpu_fill_span_u32(row + (size_t)(sx0 - x0) * 4u, sx1 - sx0, punch_px);
         }
-        draw_punch_sdf_span(surf, row + (size_t)(sx1 - x0) * 4u, sx1, x1, py, cx, hx, hy, cr);
+        draw_punch_sdf_span(surf, row + (size_t)(sx1 - x0) * 4u, sx1, ox1, py, cx, hx, hy, cr);
     }
 }
 
@@ -647,6 +760,24 @@ static void sample_bilinear_rgba(const uint8_t *row0, const uint8_t *row1, int m
     uint32_t w11 = wx1 * wy1;
     for (int k = 0; k < 4; k++) {
         out[k] = (p00[k] * w00 + p10[k] * w10 + p01[k] * w01 + p11[k] * w11 + 32768u) >> 16;
+    }
+}
+
+static void draw_image_aligned(const cpu_surface *surf, const cpu_image_entry *img, int ix_base, int iy_base, int x0,
+                               int y0, int x1, int y1) {
+    int bx0 = x0 > ix_base ? x0 : ix_base;
+    int by0 = y0 > iy_base ? y0 : iy_base;
+    int bx1 = x1 < ix_base + img->width ? x1 : ix_base + img->width;
+    int by1 = y1 < iy_base + img->height ? y1 : iy_base + img->height;
+    for (int y = by0; y < by1; y++) {
+        const uint8_t *sp = img->rgba + ((size_t)(y - iy_base) * (size_t)img->width + (size_t)(bx0 - ix_base)) * 4u;
+        uint8_t *dst = surf->pixels + (size_t)y * surf->stride + (size_t)bx0 * 4u;
+        for (int x = bx0; x < bx1; x++, dst += 4, sp += 4) {
+            uint32_t sa = sp[3];
+            if (sa != 0u) {
+                cpu_blend_pixel_fmt(dst, surf->format, sp[0], sp[1], sp[2], sa);
+            }
+        }
     }
 }
 
@@ -677,14 +808,19 @@ static void draw_image(const umber_cpu *c, const cpu_surface *surf, const umber_
     }
     bool sharp = radii_sharp(cmd->radii);
     bool unit_tint = tint[0] == 255u && tint[1] == 255u && tint[2] == 255u && tint[3] == 255u;
+    bool has_uv = isfinite(cmd->p[0]) && isfinite(cmd->p[1]) && isfinite(cmd->p[2]) && isfinite(cmd->p[3]) &&
+                  cmd->p[2] > cmd->p[0] && cmd->p[3] > cmd->p[1];
+    if (sharp && unit_tint && !has_uv && cmd->x == floorf(cmd->x) && cmd->y == floorf(cmd->y) &&
+        cmd->w == (float)img->width && cmd->h == (float)img->height) {
+        draw_image_aligned(surf, img, (int)cmd->x, (int)cmd->y, x0, y0, x1, y1);
+        return;
+    }
     float cx = cmd->x + cmd->w * 0.5f;
     float cy = cmd->y + cmd->h * 0.5f;
     float hx = cmd->w * 0.5f;
     float hy = cmd->h * 0.5f;
     float cr[4];
     clamp_radii(cmd->radii, hx, hy, cr);
-    bool has_uv = isfinite(cmd->p[0]) && isfinite(cmd->p[1]) && isfinite(cmd->p[2]) && isfinite(cmd->p[3]) &&
-                  cmd->p[2] > cmd->p[0] && cmd->p[3] > cmd->p[1];
     float u0 = has_uv ? cmd->p[0] : 0.0f;
     float v0 = has_uv ? cmd->p[1] : 0.0f;
     float u_span = has_uv ? (cmd->p[2] - cmd->p[0]) : 1.0f;
