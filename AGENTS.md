@@ -21,3 +21,7 @@ Public headers install at both `<includedir>/umber*.h` and the `<includedir>/umb
 - A clip index of `0` is unclipped; a non-zero clip slot with zero width or height (`{0, 0, 0, 0}`) culls all commands referencing it.
 - Keep `umber` free of windowing, layout-engine, or mandatory 3D dependencies; platform hosting belongs in `umber-shell` and layout belongs in `gishur`.
 - Source-level C11 API (no stable ABI promise while pre-release).
+
+## Mockups and experiments
+
+The sibling `umber-gallery` repository holds worked examples of materials, light and controls with every option that was tried. Before drawing something new, search it (`./gallery find WORDS`). Draw visual options there first, following its `AGENTS.md`; a probe that taught something reusable becomes an entry instead of staying in a cache.
