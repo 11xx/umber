@@ -391,6 +391,33 @@ static inline void cpu_punch_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, float
     memcpy(dst, &opx, 4u);
 }
 
+static inline float cpu_span_over(float s, float lo, float hi) {
+    return fmaxf(0.0f, fminf(s + 0.5f, hi) - fmaxf(s - 0.5f, lo));
+}
+
+static inline float cpu_band_cover(float s, float thick, float wide) {
+    float sc = fminf(s, thick * 0.5f);
+    float over = cpu_span_over(sc, 0.0f, thick);
+    if (2.0f * wide < thick) {
+        over -= cpu_span_over(sc, wide, thick - wide);
+    }
+    return cpu_clampf(over, 0.0f, 1.0f);
+}
+
+typedef struct cpu_turn {
+    float cosine, sine, cx, cy;
+} cpu_turn;
+
+static inline void cpu_unturn(const cpu_turn *turn, float *x, float *y) {
+    float dx = *x - turn->cx;
+    float dy = *y - turn->cy;
+    *x = turn->cx + (turn->cosine * dx + turn->sine * dy);
+    *y = turn->cy + (turn->cosine * dy - turn->sine * dx);
+}
+
+bool umber_cpu_priv_turned_bounds(const umber_frame *frame, const umber_command *cmd, const cpu_surface *surf,
+                                  const cpu_turn *turn, float pad, int bounds[4]);
+
 /* Commands one draw visits: [0, end), or with SCREEN only those below PLANE_LIMIT in SOURCES. */
 typedef struct cpu_draw_scope {
     uint32_t end;
@@ -404,7 +431,7 @@ void umber_cpu_priv_draw_commands(umber_cpu *c, const umber_frame *frame, const 
                                   const cpu_draw_scope *scope);
 bool umber_cpu_priv_glass_ready(const umber_cpu *c, const umber_frame *frame, const umber_command *cmd, uint32_t depth);
 void umber_cpu_priv_draw_glass(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf, uint32_t index,
-                               uint32_t depth);
+                               uint32_t depth, const cpu_turn *turn);
 void umber_cpu_priv_glass_free(umber_cpu *c);
 bool umber_cpu_priv_rect_bounds(const umber_frame *frame, uint16_t clip_idx, const cpu_surface *surf, float fx0,
                                 float fy0, float fx1, float fy1, int *x0, int *y0, int *x1, int *y1);

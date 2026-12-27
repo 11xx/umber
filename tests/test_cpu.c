@@ -1322,10 +1322,200 @@ static void test_thick_border_corners(void) {
     umber_cpu_close(c);
 }
 
+static void test_turn_quarter(umber_cpu *cpu) {
+    enum { S = 96 };
+    uint8_t got[S * S * 4], expected[S * S * 4];
+    const umber_command shapes[] = {
+        {.kind = UMBER_FILL, .colour = RGBA(250, 70, 120, 200)},
+        {.kind = UMBER_GRADIENT, .colour = RGBA(10, 30, 255, 180), .colour2 = RGBA(220, 255, 30, 255), .p = {27}},
+        {.kind = UMBER_BORDER, .colour = 0xffffffffu, .colour2 = RGBA(20, 40, 100, 130), .p = {2.5f, 34, 2, 0.4f}},
+        {.kind = UMBER_ARC, .colour = 0xffffffffu, .p = {2.5f, 0.1f, 0.7f}},
+        {.kind = UMBER_SHADOW, .colour = RGBA(20, 10, 80, 200), .p = {6}},
+        {.kind = UMBER_IMAGE, .colour = RGBA(200, 230, 250, 190), .ref = 1, .p = {0.15f, 0.2f, 0.75f, 0.9f}},
+        {.kind = UMBER_PUNCH},
+    };
+    for (size_t i = 0; i < sizeof shapes / sizeof *shapes; i++) {
+        umber_command cmds[] = {
+            {.kind = UMBER_TURN, .x = 16, .y = 24, .w = 64, .h = 48, .ref = 1},
+            shapes[i],
+        };
+        umber_command *shape = &cmds[1];
+        shape->x = 5;
+        shape->y = 16;
+        shape->w = 50;
+        shape->h = 28;
+        for (int k = 0; k < 4; k++) {
+            shape->radii[k] = shape->kind == UMBER_SHADOW ? 4.0f : (float)(2 * k);
+        }
+        umber_frame frame = {.commands = cmds, .count = 2, .clear = RGBA(55, 80, 120, 210)};
+        umber_frame plain = {.commands = shape, .count = 1, .clear = frame.clear};
+        assert(umber_cpu_draw(cpu, &plain, expected, S, S));
+        assert(umber_cpu_draw(cpu, &frame, got, S, S));
+        assert(memcmp(got, expected, sizeof got) == 0);
+        cmds[0].p[0] = 90;
+        assert(umber_cpu_draw(cpu, &frame, got, S, S));
+        /* One channel unit for rounding and one for truncating the unturned Gaussian tail. */
+        for (int y = 0; y < S; y++) {
+            for (int x = 0; x < S; x++) {
+                for (int k = 0; k < 4; k++) {
+                    assert(abs(px_at(got, S, S - 1 - y, x)[k] - px_at(expected, S, x, y)[k]) <= 2);
+                }
+            }
+        }
+    }
+}
+
+/* The 2 x 2 texture ramps from black to red along u and to green along v, with constant blue. */
+static void test_turn_reference(umber_cpu *cpu, bool shadow) {
+    enum { W = 96, H = 64, N = 16 };
+    uint8_t pixels[W * H * 4];
+    umber_command cmds[] = {
+        {.kind = UMBER_TURN, .x = 3, .y = 2, .w = 64, .h = 44, .p = {6}, .ref = 1},
+        {.kind = UMBER_IMAGE,
+         .x = -6,
+         .y = 13,
+         .w = 84,
+         .h = 38,
+         .radii = {6, 6, 6, 6},
+         .colour = 0xffffffffu,
+         .ref = 1},
+    };
+    if (shadow) {
+        cmds[1].kind = UMBER_SHADOW;
+        cmds[1].p[0] = 8;
+    }
+    umber_frame frame = {.commands = cmds, .count = 2};
+    assert(umber_cpu_draw(cpu, &frame, pixels, W, H));
+    double angle = 6.0 * 3.141592653589793 / 180.0;
+    double worst = 0.0;
+    double total = 0.0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            double sum[4] = {0};
+            for (int j = 0; j < N; j++) {
+                for (int i = 0; i < N; i++) {
+                    double dx = x + (i + 0.5) / N - 35.0;
+                    double dy = y + (j + 0.5) / N - 24.0;
+                    double u = cos(angle) * dx + sin(angle) * dy - 1.0;
+                    double v = cos(angle) * dy - sin(angle) * dx - 8.0;
+                    double qx = fabs(u) - 36.0;
+                    double qy = fabs(v) - 13.0;
+                    double d = hypot(fmax(qx, 0), fmax(qy, 0)) + fmin(fmax(qx, qy), 0) - 6.0;
+                    double a = shadow ? 0.5 * erfc(d / sqrt(32.0)) : (d < 0.0);
+                    sum[0] += a * (shadow ? 255 : 255 * fmin(1, fmax(0, 0.5 + u / 42)));
+                    sum[1] += a * (shadow ? 255 : 255 * fmin(1, fmax(0, 0.5 + v / 19)));
+                    sum[2] += a * (shadow ? 255 : 80);
+                    sum[3] += a * 255;
+                }
+            }
+            for (int k = 0; k < 4; k++) {
+                double reference = sum[k] / (N * N);
+                double actual = px_at(pixels, W, x, y)[k];
+                worst = fmax(worst, fabs(round(reference) - actual));
+                total += fabs(reference - actual);
+            }
+        }
+    }
+    printf("cpu turn %s 8-bit max %.0f mean %.3f\n", shadow ? "shadow" : "image", worst, total / sizeof pixels);
+    /* The shader's one-pixel distance ramp approximates area coverage at curved edges. */
+    assert(worst <= (shadow ? 1.0 : 16.0) && total / sizeof pixels < 0.3);
+}
+
+static void test_turn_damage(umber_cpu *cpu) {
+    enum { W = 128, H = 96 };
+    uint8_t full[W * H * 4], partial[W * H * 4];
+    const int32_t clips[] = {5, 4, 103, 84, 0, 0, 0, 0};
+    umber_command cmds[] = {
+        {.kind = UMBER_TURN, .x = 1, .y = 8, .w = 64, .h = 48, .p = {-28}, .ref = UINT32_MAX},
+        {.kind = UMBER_SHADOW, .x = -12, .y = 9, .w = 90, .h = 42, .colour = 0xaa202020u, .p = {8}},
+        {.kind = UMBER_IMAGE, .x = -13, .y = 7, .w = 90, .h = 42, .colour = 0xffffffffu, .ref = 1},
+    };
+    umber_frame frame = {.commands = cmds, .count = 3, .clips = clips, .clip_count = 2};
+    umber_cpu_target target = {.pixels = partial, .width = W, .height = H, .stride = W * 4u};
+    assert(umber_cpu_draw(cpu, &frame, full, W, H));
+    assert(px_at(full, W, 0, 55)[3] > 0 && px_at(full, W, 61, 0)[3] > 0);
+    cmds[1].clip = cmds[2].clip = 1;
+    memset(partial, 0xff, sizeof partial);
+    for (int y = 0; y < H; y += 32) {
+        for (int x = 0; x < W; x += 32) {
+            umber_cpu_rect tile = {.x = x, .y = y, .w = 32, .h = 32};
+            assert(umber_cpu_draw_damaged(cpu, &frame, &target, &tile, 1));
+        }
+    }
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            const uint8_t *pixel = px_at(partial, W, x, y);
+            if (x >= 5 && x < 108 && y >= 4 && y < 88) {
+                assert(memcmp(pixel, px_at(full, W, x, y), 4) == 0);
+            } else {
+                assert(pixel[3] == 0);
+            }
+        }
+    }
+    for (int k = 0; k < 3; k++) {
+        cmds[k].x += 59;
+        cmds[k].y += 28;
+    }
+    cmds[0].p[0] = 21;
+    umber_cpu_rect damage[] = {{5, 4, 97, 81}, {30, 15, 78, 73}};
+    assert(umber_cpu_draw_damaged(cpu, &frame, &target, damage, 2));
+    assert(umber_cpu_draw(cpu, &frame, full, W, H));
+    assert(memcmp(partial, full, sizeof full) == 0);
+    cmds[1].clip = cmds[2].clip = 2;
+    assert(umber_cpu_draw(cpu, &frame, full, W, H));
+    memset(partial, 0, sizeof partial);
+    assert(memcmp(partial, full, sizeof full) == 0);
+}
+
+static void test_turn_spans(const char *font) {
+    char why[128] = "";
+    umber_face face = {.path = font, .weight = 400};
+    umber_cpu *cpu = umber_cpu_open(&face, 1, why, sizeof why);
+    const uint8_t image[] = {0, 0, 80, 255, 255, 0, 80, 255, 0, 255, 80, 255, 255, 255, 80, 255};
+    assert(cpu && umber_cpu_set_image(cpu, 1, 2, 2, image));
+    test_turn_quarter(cpu);
+    test_turn_reference(cpu, false);
+    test_turn_reference(cpu, true);
+    test_turn_damage(cpu);
+
+    enum { S = 96 };
+    uint8_t got[S * S * 4], expected[S * S * 4];
+    umber_lens lens = {.fallbacks = 2, .opacity = 1};
+    umber_command cmds[] = {
+        {.kind = UMBER_TURN, .w = S, .h = S, .p = {90}, .ref = UINT32_MAX},
+        {.kind = UMBER_FILL, .x = 10, .y = 20, .w = 12, .h = 6, .colour = 0xff00ffffu},
+        {.kind = UMBER_LENS, .w = S, .h = S},
+        {.kind = UMBER_TURN, .w = S, .h = S, .p = {-90}, .ref = 3},
+        {.kind = UMBER_FILL, .x = 3, .y = 6, .w = 9, .h = 4, .colour = 0xffffffffu},
+        {.kind = UMBER_TEXT,
+         .x = 14,
+         .y = 20,
+         .w = 66,
+         .h = 20,
+         .colour = 0xffffffffu,
+         .text = "Text",
+         .length = 4,
+         .p = {15, 400}},
+        {.kind = UMBER_FILL, .x = 20, .y = 9, .w = 17, .h = 3, .colour = 0xff00ff00u},
+        {.kind = UMBER_FILL, .x = 32, .y = 42, .w = 16, .h = 9, .colour = 0xff0000ffu},
+    };
+    umber_frame frame = {.commands = cmds, .count = 8, .lenses = &lens, .lens_count = 1};
+    umber_command upright[] = {
+        {.kind = UMBER_FILL, .x = 70, .y = 10, .w = 6, .h = 12, .colour = 0xff00ffffu}, cmds[4], cmds[5],
+        {.kind = UMBER_FILL, .x = 9, .y = 59, .w = 3, .h = 17, .colour = 0xff00ff00u},  cmds[7],
+    };
+    umber_frame plain = {.commands = upright, .count = 5};
+    assert(umber_cpu_draw(cpu, &frame, got, S, S));
+    assert(umber_cpu_draw(cpu, &plain, expected, S, S));
+    assert(memcmp(got, expected, sizeof got) == 0);
+    umber_cpu_close(cpu);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 4);
     test_open_close_and_shapes();
     test_thick_border_corners();
+    test_turn_spans(argv[1]);
     test_dynamic_image_slots();
     test_dynamic_images_phase_b();
     test_text_optics_and_geometry(argv[1], argv[2], argv[3]);

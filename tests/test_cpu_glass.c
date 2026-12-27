@@ -424,6 +424,41 @@ static void test_clipped_glass(void) {
     umber_cpu_close(c);
 }
 
+static void test_turn_cache(void) {
+    enum { S = 96 };
+    char why[256] = "";
+    umber_cpu *cpu = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(cpu && umber_cpu_set_backdrop(cpu, &(umber_cpu_backdrop){0}));
+    umber_lens lens = {.opacity = 1, .backdrop = UMBER_BACKDROP_SCREEN};
+    umber_command cmds[] = {
+        {.kind = UMBER_TURN, .w = S, .h = S, .p = {90}, .ref = 1, .reflect = UMBER_UNREFLECTED},
+        {.kind = UMBER_FILL, .x = 12, .y = 26, .w = 68, .h = 12, .colour = RGBA(255, 0, 0, 255)},
+        {.kind = UMBER_LENS, .w = S, .h = S, .plane = 1},
+    };
+    umber_frame frame = {.commands = cmds, .count = 3, .lenses = &lens, .lens_count = 1};
+    uint8_t pixels[S * S * 4];
+    assert(umber_cpu_draw(cpu, &frame, pixels, S, S));
+    assert(pixels[(32 * S + 64) * 4] == 255 && pixels[(32 * S + 32) * 4] == 0);
+    cmds[0].p[0] = -90;
+    assert(umber_cpu_draw(cpu, &frame, pixels, S, S));
+    assert(pixels[(32 * S + 64) * 4] == 0 && pixels[(32 * S + 32) * 4] == 255);
+
+    /* Opposite turns about the centre share layer bounds but cover different pixels. */
+    lens.tint[0] = lens.tint[3] = 1;
+    lens.backdrop = 0;
+    cmds[1] = (umber_command){.kind = UMBER_LENS, .x = 4, .y = 22, .w = 88, .h = 52};
+    frame.count = 2;
+    cmds[0].p[0] = 30;
+    assert(umber_cpu_draw(cpu, &frame, pixels, S, S));
+    assert(pixels[(20 * S + 20) * 4 + 3] == 255);
+    cmds[0].p[0] = -30;
+    umber_cpu_target target = {.pixels = pixels, .width = S, .height = S, .stride = S * 4};
+    umber_cpu_rect tiles[] = {{0, 0, 32, S}, {32, 0, 32, S}, {64, 0, 32, S}};
+    assert(umber_cpu_draw_damaged(cpu, &frame, &target, tiles, 3));
+    assert(pixels[(20 * S + 20) * 4 + 3] == 0 && pixels[(20 * S + 75) * 4 + 3] == 255);
+    umber_cpu_close(cpu);
+}
+
 static void test_vulkan_parity(void) {
     enum { W = 192, H = 128 };
     char why[512] = "";
@@ -439,7 +474,8 @@ static void test_vulkan_parity(void) {
     assert(g != NULL && t != NULL && c != NULL);
     umber_cpu_backdrop clear_backdrop = {0};
     assert(umber_cpu_set_backdrop(c, &clear_backdrop));
-    for (int i = 0; i < MAT_CASES + 1; i++) {
+    for (int test = 0; test < 2 * (MAT_CASES + 1); test++) {
+        int i = test % (MAT_CASES + 1);
         umber_command cmds[16];
         uint32_t n = stripe_commands(W, H, cmds);
         uint32_t bd = n;
@@ -451,6 +487,9 @@ static void test_vulkan_parity(void) {
         umber_command glass = {.kind = i < MAT_CASES ? UMBER_MATERIAL : UMBER_LENS, .x = 22.0f, .y = 19.0f,
                                .w = 150.0f, .h = 92.0f};
         material_case_radii(i < MAT_CASES ? i : 0, glass.radii);
+        if (test > MAT_CASES) {
+            cmds[n++] = (umber_command){.kind = UMBER_TURN, .x = 8, .y = 6, .w = 160, .h = 100, .p = {6}, .ref = 1};
+        }
         cmds[n++] = glass;
         umber_studio studio = umber_default_studio();
         umber_frame fr = {.commands = cmds, .count = n, .clear = RGBA(20, 24, 30, 255), .lenses = &lens,
@@ -463,7 +502,7 @@ static void test_vulkan_parity(void) {
         argb_to_rgba(argb, W * H, cpu);
         size_t at = 0;
         int d = max_diff(gpu, cpu, sizeof gpu, &at);
-        printf("cpu glass vs vulkan case %d max_diff=%d at (%zu,%zu)\n", i, d, (at / 4u) % W, (at / 4u) / W);
+        printf("cpu glass vs vulkan case %d max_diff=%d at (%zu,%zu)\n", test, d, (at / 4u) % W, (at / 4u) / W);
         assert(d <= 3);
     }
     umber_cpu_close(c);
@@ -740,6 +779,7 @@ int main(int argc, char **argv) {
     test_clipped_glass();
     test_damage_parity_and_caching(argv[2]);
     test_fallbacks_and_screen();
+    test_turn_cache();
     if (vulkan) {
         test_vulkan_parity();
     }

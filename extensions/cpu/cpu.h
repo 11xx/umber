@@ -74,13 +74,16 @@ typedef struct umber_cpu_target {
     umber_cpu_format format;
 } umber_cpu_target;
 
-/* Rasterizes FRAME into straight-alpha RGBA8 target RGBA (W * H * 4 bytes, R low). */
+/* Rasterizes FRAME into straight-alpha RGBA8 target RGBA (W * H * 4 bytes, R low).
+ * UMBER_TURN leaves text, clips and caller-supplied fallback spans upright. Folded glass
+ * uses the CPU fallback path even inside a turn. */
 bool umber_cpu_draw(umber_cpu *c, const umber_frame *frame, uint8_t *rgba, int w, int h);
 
 /* Rasterizes FRAME across TARGET using TARGET->format and TARGET->stride. */
 bool umber_cpu_draw_target(umber_cpu *c, const umber_frame *frame, const umber_cpu_target *target);
 
-/* Rasterizes FRAME only within DAMAGE[0..DAMAGE_COUNT-1], leaving pixels outside untouched. */
+/* Rasterizes FRAME only within DAMAGE[0..DAMAGE_COUNT-1], leaving pixels outside untouched.
+ * For moving commands, include both transformed footprints and their shadow extents. */
 bool umber_cpu_draw_damaged(umber_cpu *c, const umber_frame *frame, const umber_cpu_target *target,
                             const umber_cpu_rect *damage, uint32_t damage_count);
 

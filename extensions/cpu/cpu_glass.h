@@ -21,10 +21,12 @@ enum {
     GLASS_EXACT = 1u << 1,
     GLASS_ANCHOR_ELEMENT = 1u << 2,
     GLASS_MITRED = 1u << 3,
+    GLASS_TURNED = 1u << 4,
 };
 
 /* Sanitised glass appearance and geometry; every member is 4 bytes so the struct hashes without padding. */
 typedef struct glass_params {
+    cpu_turn turn;
     float box[4];
     float radii[4];
     float base[4];

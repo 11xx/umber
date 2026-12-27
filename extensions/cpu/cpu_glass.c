@@ -413,7 +413,7 @@ static uint64_t hash_scope(const umber_cpu *c, const umber_frame *frame, const c
     uint32_t end = scope->end < frame->count ? scope->end : frame->count;
     for (uint32_t i = 0u; i < end; i++) {
         const umber_command *cmd = &frame->commands[i];
-        bool member = scope_member_of(scope, cmd);
+        bool member = cmd->kind == UMBER_TURN || scope_member_of(scope, cmd);
         bool owner = cmd->kind == UMBER_LENS || cmd->kind == UMBER_MATERIAL;
         if (!member && !owner) {
             continue;
@@ -534,10 +534,20 @@ static void plan_take(const glass_params *p, const int32_t u[4], const int visib
     double lim = (double)(t->r + 2) * (double)t->f;
     double pad = (double)reads.margin + lim;
     double far = (double)reads.reach + lim;
-    int32_t x0 = align_down(fmax((double)p->box[0] - pad, (double)visible[0] - far), a);
-    int32_t y0 = align_down(fmax((double)p->box[1] - pad, (double)visible[1] - far), a);
-    int32_t x1 = align_up(fmin((double)p->box[0] + (double)p->box[2] + pad, (double)visible[2] + far), a);
-    int32_t y1 = align_up(fmin((double)p->box[1] + (double)p->box[3] + pad, (double)visible[3] + far), a);
+    double xlo = (double)visible[0] - far;
+    double ylo = (double)visible[1] - far;
+    double xhi = (double)visible[2] + far;
+    double yhi = (double)visible[3] + far;
+    if (!(p->flags & GLASS_TURNED)) {
+        xlo = fmax((double)p->box[0] - pad, xlo);
+        ylo = fmax((double)p->box[1] - pad, ylo);
+        xhi = fmin((double)p->box[0] + (double)p->box[2] + pad, xhi);
+        yhi = fmin((double)p->box[1] + (double)p->box[3] + pad, yhi);
+    }
+    int32_t x0 = align_down(xlo, a);
+    int32_t y0 = align_down(ylo, a);
+    int32_t x1 = align_up(xhi, a);
+    int32_t y1 = align_up(yhi, a);
     int32_t ux0 = align_down((double)u[0] - lim, a);
     int32_t uy0 = align_down((double)u[1] - lim, a);
     int32_t ux1 = align_up((double)u[2] + lim, a);
@@ -717,12 +727,16 @@ static glass_take *acquire_take(umber_cpu *c, const umber_frame *frame, const cp
     return t;
 }
 
-static bool layer_bbox(const umber_frame *frame, const umber_command *cmd, const cpu_surface *surf, int out[4]) {
+static bool layer_bbox(const umber_frame *frame, const umber_command *cmd, const cpu_surface *surf,
+                       const cpu_turn *turn, int out[4]) {
     cpu_surface full = *surf;
     full.clip_x0 = 0;
     full.clip_y0 = 0;
     full.clip_x1 = surf->width;
     full.clip_y1 = surf->height;
+    if (turn != NULL) {
+        return umber_cpu_priv_turned_bounds(frame, cmd, &full, turn, 1.0f, out);
+    }
     return umber_cpu_priv_rect_bounds(frame, cmd->clip, &full, cmd->x, cmd->y, cmd->x + cmd->w, cmd->y + cmd->h,
                                       &out[0], &out[1], &out[2], &out[3]);
 }
@@ -831,14 +845,19 @@ static glass_geom *acquire_geom(cpu_glass_state *g, const glass_ctx *ctx, const 
 }
 
 void umber_cpu_priv_draw_glass(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf, uint32_t index,
-                               uint32_t depth) {
+                               uint32_t depth, const cpu_turn *turn) {
     const umber_command *cmd = &frame->commands[index];
     glass_params p;
     float opacity = 0.0f;
     glass_source src;
     int bbox[4];
-    if (c->glass == NULL || !resolve_glass(frame, cmd, &p, &opacity, &src) || !layer_bbox(frame, cmd, surf, bbox)) {
+    if (c->glass == NULL || !resolve_glass(frame, cmd, &p, &opacity, &src) ||
+        !layer_bbox(frame, cmd, surf, turn, bbox)) {
         return;
+    }
+    if (turn != NULL) {
+        p.turn = *turn;
+        p.flags |= GLASS_TURNED;
     }
     int x0 = bbox[0] > surf->clip_x0 ? bbox[0] : surf->clip_x0;
     int y0 = bbox[1] > surf->clip_y0 ? bbox[1] : surf->clip_y0;
@@ -850,8 +869,8 @@ void umber_cpu_priv_draw_glass(umber_cpu *c, const umber_frame *frame, const cpu
     /* Every command below this one is already on the target, over nothing. */
     bool in_place = depth == 0u && !src.screen && src.backdrop == index && c->glass->bw == 0;
     int clip[4] = {x0, y0, x1, y1};
-    if (can_use_geom(&p, in_place) && bbox[0] >= INT16_MIN && bbox[1] >= INT16_MIN && bbox[2] <= INT16_MAX &&
-        bbox[3] <= INT16_MAX) {
+    if (turn == NULL && can_use_geom(&p, in_place) && bbox[0] >= INT16_MIN && bbox[1] >= INT16_MIN &&
+        bbox[2] <= INT16_MAX && bbox[3] <= INT16_MAX) {
         glass_take dummy = {.body = {.copy_only = true}, .has_rim = p.rim_softness > 0.0f};
         glass_ctx ctx;
         umber_cpu_priv_glass_prepare(&ctx, c->glass, &p, frame->studio, &dummy, surf->width, surf->height, true);

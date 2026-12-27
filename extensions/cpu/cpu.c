@@ -743,8 +743,8 @@ static void draw_punch(const cpu_surface *surf, const umber_frame *frame, const 
     }
 }
 
-static void sample_bilinear_rgba(const uint8_t *row0, const uint8_t *row1, int max_ix, float sx, uint32_t wy0,
-                                 uint32_t wy1, uint32_t out[4]) {
+static inline void sample_bilinear_rgba(const uint8_t *row0, const uint8_t *row1, int max_ix, float sx, uint32_t wy0,
+                                        uint32_t wy1, uint32_t out[4]) {
     float csx = cpu_clampf(sx, 0.0f, (float)max_ix);
     int ix0 = (int)floorf(csx);
     int ix1 = ix0 < max_ix ? (ix0 + 1) : max_ix;
@@ -869,6 +869,165 @@ static void draw_image(const umber_cpu *c, const cpu_surface *surf, const umber_
             }
             uint32_t sa = cov >= 0.999f ? tex[3] : (uint32_t)((float)tex[3] * cov + 0.5f);
             cpu_blend_pixel_fmt(dst, surf->format, (uint8_t)tex[0], (uint8_t)tex[1], (uint8_t)tex[2], sa);
+        }
+    }
+}
+
+bool umber_cpu_priv_turned_bounds(const umber_frame *frame, const umber_command *cmd, const cpu_surface *surf,
+                                  const cpu_turn *turn, float pad, int bounds[4]) {
+    float hx = cmd->w * 0.5f;
+    float hy = cmd->h * 0.5f;
+    float dx = cmd->x + hx - turn->cx;
+    float dy = cmd->y + hy - turn->cy;
+    float x = turn->cx + (turn->cosine * dx - turn->sine * dy);
+    float y = turn->cy + (turn->sine * dx + turn->cosine * dy);
+    float ex = fabsf(turn->cosine) * hx + fabsf(turn->sine) * hy + pad;
+    float ey = fabsf(turn->sine) * hx + fabsf(turn->cosine) * hy + pad;
+    return umber_cpu_priv_rect_bounds(frame, cmd->clip, surf, x - ex, y - ey, x + ex, y + ey, &bounds[0], &bounds[1],
+                                      &bounds[2], &bounds[3]);
+}
+
+typedef struct turned_paint {
+    uint8_t c0[4], c1[4];
+    float radii[4];
+    float dx, dy, mode, tail;
+    float width, start, sweep, inv_sigma;
+    const cpu_image_entry *image;
+    float u0, v0, du, dv;
+} turned_paint;
+
+static bool prepare_turned(const umber_cpu *c, const umber_command *cmd, turned_paint *p) {
+    cpu_unpack_rgba(cmd->colour, p->c0);
+    cpu_unpack_rgba(cmd->colour2, p->c1);
+    clamp_radii(cmd->radii, cmd->w * 0.5f, cmd->h * 0.5f, p->radii);
+    p->width = fminf(cmd->w, cmd->h);
+    float param = isfinite(cmd->p[0]) ? cmd->p[0] : 0.0f;
+    if (cmd->kind == UMBER_BORDER || cmd->kind == UMBER_ARC) {
+        p->width = param;
+        if (p->width <= 0.0f) {
+            return false;
+        }
+    }
+    switch (cmd->kind) {
+    case UMBER_BORDER:
+    case UMBER_GRADIENT: {
+        bool grad = cmd->kind == UMBER_GRADIENT;
+        float angle = grad ? param : (isfinite(cmd->p[1]) ? cmd->p[1] : 0.0f);
+        float rad = angle * (CPU_PI / 180.0f);
+        float dx = cosf(rad);
+        float dy = sinf(rad);
+        float span = fabsf(dx) * cmd->w + fabsf(dy) * cmd->h;
+        p->dx = span > 0.0f ? dx / span : 0.0f;
+        p->dy = span > 0.0f ? dy / span : 0.0f;
+        p->mode = grad ? 1.0f : (isfinite(cmd->p[2]) ? cmd->p[2] : 0.0f);
+        p->tail = isfinite(cmd->p[3]) ? cmd->p[3] : 0.0f;
+        return true;
+    }
+    case UMBER_ARC:
+        p->start = isfinite(cmd->p[1]) ? cmd->p[1] : 0.0f;
+        p->sweep = cmd->p[2];
+        return isfinite(p->sweep) && p->sweep > 0.0f;
+    case UMBER_SHADOW:
+        if (param >= 0.5f) {
+            p->inv_sigma = 1.0f / (param * 0.5f * CPU_SQRT2);
+            float r = roundf(fmaxf(fmaxf(p->radii[0], p->radii[1]), fmaxf(p->radii[2], p->radii[3])));
+            for (int k = 0; k < 4; k++) {
+                p->radii[k] = r;
+            }
+        }
+        return true;
+    case UMBER_IMAGE: {
+        if (cmd->ref == 0u || cmd->ref >= c->image_cap || c->images[cmd->ref].rgba == NULL) {
+            return false;
+        }
+        p->image = &c->images[cmd->ref];
+        bool uv = isfinite(cmd->p[0]) && isfinite(cmd->p[1]) && isfinite(cmd->p[2]) && isfinite(cmd->p[3]) &&
+                  cmd->p[2] > cmd->p[0] && cmd->p[3] > cmd->p[1];
+        p->u0 = uv ? cmd->p[0] : 0.0f;
+        p->v0 = uv ? cmd->p[1] : 0.0f;
+        p->du = uv ? cmd->p[2] - p->u0 : 1.0f;
+        p->dv = uv ? cmd->p[3] - p->v0 : 1.0f;
+        return isfinite(p->du) && isfinite(p->dv);
+    }
+    case UMBER_FILL:
+    case UMBER_PUNCH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void sample_turned(const turned_paint *p, float u, float v, uint8_t colour[4]) {
+    const cpu_image_entry *img = p->image;
+    /* Above 2^24 the last texel index can round past the row in float. */
+    double sx = ((double)p->u0 + (double)u * p->du) * img->width - 0.5;
+    double sy = ((double)p->v0 + (double)v * p->dv) * img->height - 0.5;
+    sx = fmin(fmax(sx, 0.0), img->width - 1);
+    sy = fmin(fmax(sy, 0.0), img->height - 1);
+    int ix = (int)sx;
+    int iy = (int)sy;
+    uint32_t wy = (uint32_t)lround((sy - iy) * 256.0);
+    size_t stride = (size_t)img->width * 4u;
+    const uint8_t *row = img->rgba + (size_t)iy * stride + (size_t)ix * 4u;
+    uint32_t tex[4];
+    sample_bilinear_rgba(row, iy + 1 < img->height ? row + stride : row, img->width - 1 - ix, (float)(sx - ix),
+                         256u - wy, wy, tex);
+    for (int k = 0; k < 4; k++) {
+        colour[k] = (uint8_t)cpu_div255(tex[k] * p->c0[k]);
+    }
+}
+
+static void draw_turned(const umber_cpu *c, const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd,
+                        const cpu_turn *turn) {
+    if (!(cmd->w > 0.0f && cmd->h > 0.0f) || !isfinite(cmd->w) || !isfinite(cmd->h)) {
+        return;
+    }
+    turned_paint p = {0};
+    if (!prepare_turned(c, cmd, &p)) {
+        return;
+    }
+    float pad = p.inv_sigma > 0.0f ? ceilf(1.5f * cmd->p[0]) + 1.0f : 1.0f;
+    int b[4];
+    if (!umber_cpu_priv_turned_bounds(frame, cmd, surf, turn, pad, b)) {
+        return;
+    }
+    float hx = cmd->w * 0.5f;
+    float hy = cmd->h * 0.5f;
+    float thick = fminf(cmd->w, cmd->h);
+    for (int y = b[1]; y < b[3]; y++) {
+        uint8_t *dst = surf->pixels + (size_t)y * surf->stride + (size_t)b[0] * 4u;
+        for (int x = b[0]; x < b[2]; x++, dst += 4) {
+            float px = (float)x + 0.5f;
+            float py = (float)y + 0.5f;
+            cpu_unturn(turn, &px, &py);
+            px -= cmd->x + hx;
+            py -= cmd->y + hy;
+            float d;
+            if (cmd->kind == UMBER_ARC) {
+                float along = atan2f(px, -py) / (2.0f * CPU_PI) - p.start;
+                if (along - floorf(along) > p.sweep) {
+                    continue;
+                }
+                d = sqrtf(px * px + py * py) - 0.5f * thick;
+            } else {
+                d = sd_rounded_box_clamped(px, py, hx, hy, p.radii);
+            }
+            float cov = p.inv_sigma > 0.0f ? fast_half_erfc(d * p.inv_sigma) : cpu_band_cover(-d, thick, p.width);
+            if (cov <= 0.0f) {
+                continue;
+            }
+            if (cmd->kind == UMBER_PUNCH) {
+                cpu_punch_pixel_fmt(dst, surf->format, cov);
+                continue;
+            }
+            uint8_t colour[4];
+            if (p.image != NULL) {
+                sample_turned(&p, (px + hx) / cmd->w, (py + hy) / cmd->h, colour);
+            } else {
+                float t = cpu_clampf(px * p.dx + py * p.dy + 0.5f, 0.0f, 1.0f);
+                eval_border_colour(p.c0, p.c1, p.mode, p.tail, t, colour);
+            }
+            cpu_blend_pixel_fmt(dst, surf->format, colour[0], colour[1], colour[2], (uint32_t)(colour[3] * cov + 0.5f));
         }
     }
 }
@@ -1108,8 +1267,29 @@ static void extend_skip(uint32_t *skip, uint32_t i, uint32_t count, uint32_t fal
     *skip = end > *skip ? end : *skip;
 }
 
+typedef struct cpu_spans {
+    cpu_turn turn;
+    uint32_t until, skip, unturned;
+} cpu_spans;
+
+static void begin_turn(cpu_spans *spans, const umber_command *cmd, uint32_t i, uint32_t count) {
+    float angle = cmd->p[0] * CPU_PI / 180.0f;
+    spans->until = 0;
+    if (angle == 0.0f || !isfinite(angle)) {
+        return;
+    }
+    spans->turn = (cpu_turn){
+        .cosine = cosf(angle),
+        .sine = sinf(angle),
+        .cx = cmd->x + 0.5f * cmd->w,
+        .cy = cmd->y + 0.5f * cmd->h,
+    };
+    extend_skip(&spans->until, i, count, cmd->ref);
+}
+
 static void draw_material_command(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
-                                  const cpu_draw_scope *scope, uint32_t i, bool member, uint32_t *skip) {
+                                  const cpu_draw_scope *scope, uint32_t i, bool member, cpu_spans *spans,
+                                  const cpu_turn *turn) {
     const umber_command *cmd = &frame->commands[i];
     if (frame->placements == NULL || cmd->ref >= frame->placement_count) {
         return;
@@ -1123,35 +1303,44 @@ static void draw_material_command(umber_cpu *c, const umber_frame *frame, const 
     bool trans = isfinite(mat->transmission) && mat->transmission > 0.0f;
     if (trans && umber_cpu_priv_glass_ready(c, frame, cmd, scope->depth)) {
         if (member) {
-            umber_cpu_priv_draw_glass(c, frame, surf, i, scope->depth);
+            umber_cpu_priv_draw_glass(c, frame, surf, i, scope->depth, turn);
         }
-        extend_skip(skip, i, frame->count, pl->fallbacks);
+        extend_skip(&spans->skip, i, frame->count, pl->fallbacks);
         return;
     }
     if (trans && pl->fallbacks > 0u) {
+        extend_skip(&spans->unturned, i, frame->count, pl->fallbacks);
         return;
     }
     if (op > 0.0f && member) {
         umber_command fb = *cmd;
         fb.kind = UMBER_FILL;
         fb.colour = pack_material_rgba(trans ? mat->fallback_colour : mat->base_colour, op);
-        draw_fill_or_gradient(surf, frame, &fb, false);
+        if (turn != NULL) {
+            draw_turned(c, surf, frame, &fb, turn);
+        } else {
+            draw_fill_or_gradient(surf, frame, &fb, false);
+        }
     }
     if (!trans && pl->fallbacks > 0u) {
-        extend_skip(skip, i, frame->count, pl->fallbacks);
+        extend_skip(&spans->skip, i, frame->count, pl->fallbacks);
     }
 }
 
 static void draw_lens_command(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
-                              const cpu_draw_scope *scope, uint32_t i, bool member, uint32_t *skip) {
+                              const cpu_draw_scope *scope, uint32_t i, bool member, cpu_spans *spans,
+                              const cpu_turn *turn) {
     const umber_command *cmd = &frame->commands[i];
     if (!umber_cpu_priv_glass_ready(c, frame, cmd, scope->depth)) {
+        if (frame->lenses != NULL && cmd->ref < frame->lens_count) {
+            extend_skip(&spans->unturned, i, frame->count, frame->lenses[cmd->ref].fallbacks);
+        }
         return;
     }
     if (member) {
-        umber_cpu_priv_draw_glass(c, frame, surf, i, scope->depth);
+        umber_cpu_priv_draw_glass(c, frame, surf, i, scope->depth, turn);
     }
-    extend_skip(skip, i, frame->count, frame->lenses[cmd->ref].fallbacks);
+    extend_skip(&spans->skip, i, frame->count, frame->lenses[cmd->ref].fallbacks);
 }
 
 static void draw_plain_command(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
@@ -1188,18 +1377,25 @@ static void draw_plain_command(umber_cpu *c, const umber_frame *frame, const cpu
 
 void umber_cpu_priv_draw_commands(umber_cpu *c, const umber_frame *frame, const cpu_surface *surf,
                                   const cpu_draw_scope *scope) {
-    uint32_t skip = 0u;
+    cpu_spans spans = {0};
     uint32_t end = scope->end < frame->count ? scope->end : frame->count;
     for (uint32_t i = 0u; i < end; i++) {
-        if (i < skip) {
+        if (i < spans.skip) {
             continue;
         }
         const umber_command *cmd = &frame->commands[i];
+        if (cmd->kind == UMBER_TURN) {
+            begin_turn(&spans, cmd, i, frame->count);
+            continue;
+        }
+        const cpu_turn *turn = i < spans.until && i >= spans.unturned && cmd->kind != UMBER_TEXT ? &spans.turn : NULL;
         bool member = scope_member(scope, cmd);
         if (cmd->kind == UMBER_MATERIAL) {
-            draw_material_command(c, frame, surf, scope, i, member, &skip);
+            draw_material_command(c, frame, surf, scope, i, member, &spans, turn);
         } else if (cmd->kind == UMBER_LENS) {
-            draw_lens_command(c, frame, surf, scope, i, member, &skip);
+            draw_lens_command(c, frame, surf, scope, i, member, &spans, turn);
+        } else if (member && turn != NULL) {
+            draw_turned(c, surf, frame, cmd, turn);
         } else if (member) {
             draw_plain_command(c, frame, surf, cmd);
         }

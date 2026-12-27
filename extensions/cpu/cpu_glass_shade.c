@@ -66,19 +66,6 @@ static inline float smooth_range(float e0, float e1, float x) {
     return smooth01((x - e0) / denom);
 }
 
-static inline float span_over(float s, float lo, float hi) {
-    return fmaxf(0.0f, fminf(s + 0.5f, hi) - fmaxf(s - 0.5f, lo));
-}
-
-static inline float band_cover(float s, float thick, float wide) {
-    float sc = fminf(s, thick * 0.5f);
-    float over = span_over(sc, 0.0f, thick);
-    if (2.0f * wide < thick) {
-        over -= span_over(sc, wide, thick - wide);
-    }
-    return cpu_clampf(over, 0.0f, 1.0f);
-}
-
 static inline float rbox_sdf_clamped(float lx, float ly, float hx, float hy, const float r_clamped[4]) {
     float r = lx < 0.0f ? (ly < 0.0f ? r_clamped[0] : r_clamped[3]) : (ly < 0.0f ? r_clamped[1] : r_clamped[2]);
     float qx = fabsf(lx) - hx + r;
@@ -305,8 +292,17 @@ static void eval_dome(const glass_ctx *ctx, float lx, float ly, float *h, float 
     g[1] = isfinite(gy) ? gy : 0.0f;
 }
 
+static void rotate_vector(const cpu_turn *turn, float v[2]) {
+    float x = v[0];
+    v[0] = turn->cosine * x - turn->sine * v[1];
+    v[1] = turn->sine * x + turn->cosine * v[1];
+}
+
 static inline void eval_height(const glass_ctx *ctx, float px, float py, glass_hs *hs) {
     memset(hs, 0, sizeof *hs);
+    if (ctx->p.flags & GLASS_TURNED) {
+        cpu_unturn(&ctx->p.turn, &px, &py);
+    }
     float lx = px - ctx->cx;
     float ly = py - ctx->cy;
     hs->sdf = rbox_sdf_clamped(lx, ly, ctx->hx, ctx->hy, ctx->r_true);
@@ -329,6 +325,13 @@ static inline void eval_height(const glass_ctx *ctx, float px, float py, glass_h
     hs->gd[1] = rim.disp[1] + g_dome[1];
     hs->smear[0] = rim.smear[0];
     hs->smear[1] = rim.smear[1];
+    if (ctx->p.flags & GLASS_TURNED) {
+        rotate_vector(&ctx->p.turn, hs->gd);
+        rotate_vector(&ctx->p.turn, hs->smear);
+        if (!(ctx->p.flags & GLASS_ANCHOR_ELEMENT)) {
+            rotate_vector(&ctx->p.turn, hs->gn);
+        }
+    }
 }
 
 static void norm3(const float v[3], float out[3]) {
@@ -407,6 +410,9 @@ static void eval_studio(const glass_ctx *ctx, const float g[2], float px, float 
     float R[3] = {-2.0f * g[0] * inv, -2.0f * g[1] * inv, (1.0f - g2) * inv};
     float ax, ay;
     if (p->flags & GLASS_ANCHOR_ELEMENT) {
+        if (p->flags & GLASS_TURNED) {
+            cpu_unturn(&p->turn, &px, &py);
+        }
         ax = cpu_clampf(2.0f * (px - ctx->cx) / fmaxf(p->box[2], 1.0f), -1.0f, 1.0f);
         ay = cpu_clampf(2.0f * (py - ctx->cy) / fmaxf(p->box[3], 1.0f), -1.0f, 1.0f);
     } else {
@@ -655,9 +661,12 @@ static void surface_pixel(const glass_ctx *ctx, const glass_hs *hs, int ix, int 
 
 static void rim_light(const glass_ctx *ctx, const glass_hs *hs, float px, float py, float out[4]) {
     const glass_params *p = &ctx->p;
-    float cov = band_cover(-hs->sdf, fminf(p->box[2], p->box[3]), p->rim_width);
+    float cov = cpu_band_cover(-hs->sdf, fminf(p->box[2], p->box[3]), p->rim_width);
     if (cov <= 0.0f) {
         return;
+    }
+    if ((p->flags & GLASS_TURNED) && (p->flags & GLASS_ANCHOR_ELEMENT)) {
+        cpu_unturn(&p->turn, &px, &py);
     }
     float t = cpu_clampf((px - ctx->rim_cx) * ctx->rim_dx + (py - ctx->rim_cy) * ctx->rim_dy + 0.5f, 0.0f, 1.0f);
     float lo = cpu_clampf(t * (1.0f / 0.38f), 0.0f, 1.0f);
@@ -828,7 +837,7 @@ static inline void unpack_px(const uint8_t *dst, umber_cpu_format fmt, float d[4
 }
 
 static bool tile_is_interior(const glass_ctx *ctx, const glass_layer *l, int lx0, int ly0, int lx1, int ly1) {
-    if (ctx->has_dome || ctx->has_studio) {
+    if (ctx->has_dome || ctx->has_studio || (ctx->p.flags & GLASS_TURNED)) {
         return false;
     }
     float pad = fmaxf(ctx->band, ctx->has_rim_light ? ctx->p.rim_width + 0.5f : 0.5f);
