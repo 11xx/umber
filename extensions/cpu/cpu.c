@@ -352,27 +352,30 @@ static void draw_grad_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, 
     }
 }
 
-/* A gradient from left to right in a sharp box on whole pixels, where every row is the same. */
-static bool draw_level_gradient(const cpu_surface *surf, int x0, int y0, int x1, int y1, const umber_command *cmd,
-                                const uint8_t c0[4], const uint8_t c1[4], float ginv) {
-    if (!radii_sharp(cmd->radii) || cmd->x != floorf(cmd->x) || cmd->y != floorf(cmd->y) || cmd->w != floorf(cmd->w) ||
-        cmd->h != floorf(cmd->h)) {
-        return false;
-    }
+/* The inside of a gradient from left to right, where every row has the same colours. */
+static void draw_level_inside(const cpu_surface *surf, int x0, int y0, int x1, int y1, const umber_command *cmd,
+                              const float cr[4], const uint8_t c0[4], const uint8_t c1[4], float ginv) {
     float cx = cmd->x + cmd->w * 0.5f;
+    float cy = cmd->y + cmd->h * 0.5f;
     for (int left = x0; left < x1; left += CPU_SPAN) {
-        int n = x1 - left < CPU_SPAN ? x1 - left : CPU_SPAN;
+        int right = x1 - left < CPU_SPAN ? x1 : left + CPU_SPAN;
         uint32_t texels[CPU_SPAN];
-        for (int i = 0; i < n; i++) {
-            float t = cpu_clampf((((float)(left + i) + 0.5f) - cx) * ginv + 0.5f, 0.0f, 1.0f);
-            texels[i] = (uint32_t)lerp_u8(c0[0], c1[0], t) | (uint32_t)lerp_u8(c0[1], c1[1], t) << 8 |
-                        (uint32_t)lerp_u8(c0[2], c1[2], t) << 16 | (uint32_t)lerp_u8(c0[3], c1[3], t) << 24;
+        for (int x = left; x < right; x++) {
+            float t = cpu_clampf((((float)x + 0.5f) - cx) * ginv + 0.5f, 0.0f, 1.0f);
+            texels[x - left] = (uint32_t)lerp_u8(c0[0], c1[0], t) | (uint32_t)lerp_u8(c0[1], c1[1], t) << 8 |
+                               (uint32_t)lerp_u8(c0[2], c1[2], t) << 16 | (uint32_t)lerp_u8(c0[3], c1[3], t) << 24;
         }
         for (int y = y0; y < y1; y++) {
-            cpu_blend_texels(surf->pixels + (size_t)y * surf->stride + (size_t)left * 4u, texels, n, surf->format);
+            int in0 = right;
+            int in1 = right;
+            row_interior_span(((float)y + 0.5f) - cy, cmd->h * 0.5f, cmd->x, cmd->x + cmd->w, cr, 0.5f, left, right,
+                              &in0, &in1);
+            if (in0 < in1) {
+                cpu_blend_texels(surf->pixels + (size_t)y * surf->stride + (size_t)in0 * 4u, texels + (in0 - left),
+                                 in1 - in0, surf->format);
+            }
         }
     }
-    return true;
 }
 
 static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd,
@@ -419,8 +422,9 @@ static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *fr
         float span = fabsf(gdx) * cmd->w + fabsf(gdy) * cmd->h;
         ginv = span > 1e-4f ? (1.0f / span) : 0.0f;
     }
-    if (is_grad && gdy == 0.0f && draw_level_gradient(surf, x0, y0, x1, y1, cmd, c0, c1, ginv)) {
-        return;
+    const bool level = is_grad && gdy == 0.0f;
+    if (level) {
+        draw_level_inside(surf, x0, y0, x1, y1, cmd, cr, c0, c1, ginv);
     }
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
@@ -451,7 +455,7 @@ static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *fr
                 }
             } else {
                 draw_grad_span(surf, row, x0, sx0, py, cx, hx, hy, cr, c0, c1, gdx, gdy, ginv, false);
-                if (sx0 < sx1) {
+                if (sx0 < sx1 && !level) {
                     draw_grad_span(surf, row + (size_t)(sx0 - x0) * 4u, sx0, sx1, py, cx, hx, hy, cr, c0, c1, gdx, gdy,
                                    ginv, true);
                 }
