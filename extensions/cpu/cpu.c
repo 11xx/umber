@@ -485,47 +485,103 @@ static void eval_border_colour(const uint8_t c0[4], const uint8_t c1[4], float m
     }
 }
 
-static void draw_border_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx, float hx,
-                             float hy, const float cr[4], float bw, const uint8_t c0[4], const uint8_t c1[4],
-                             float mode, float tail, float gdx, float gdy, float ginv, bool flat) {
-    for (int x = x0; x < x1; x++, p += 4) {
-        float px = ((float)x + 0.5f) - cx;
-        float d = sd_rounded_box_clamped(px, py, hx, hy, cr);
-        if (d < -(bw + 1.0f) || d > 1.0f) {
-            continue;
+typedef struct border_paint {
+    float cx, hx, hy;
+    float radii[4];
+    float width;
+    uint8_t c0[4], c1[4];
+    float mode, tail;
+    float gdx, gdy, ginv;
+} border_paint;
+
+#if defined(__SSE2__)
+static inline __m128 clamp_unit_four(__m128 v) {
+    return _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+}
+
+/* eval_border_colour for four values of T, with the alpha of each times its COV. */
+static inline __m128i border_colour_four(const border_paint *b, __m128 t, __m128 cov) {
+    __m128 lo = t;
+    __m128 hi = _mm_setzero_ps();
+    if (b->mode < 0.5f) {
+        lo = hi;
+    } else if (b->mode >= 1.5f) {
+        lo = clamp_unit_four(_mm_div_ps(t, _mm_set1_ps(0.38f)));
+        hi = clamp_unit_four(_mm_div_ps(_mm_sub_ps(t, _mm_set1_ps(0.62f)), _mm_set1_ps(0.38f)));
+    }
+    float tail = cpu_clampf(b->tail, 0.0f, 1.0f);
+    __m128i out = _mm_setzero_si128();
+    for (int k = 0; k < 4; k++) {
+        float from = (float)b->c0[k];
+        float to = (float)b->c1[k];
+        __m128 near = _mm_add_ps(_mm_set1_ps(from), _mm_mul_ps(_mm_set1_ps(to - from), lo));
+        __m128 far = _mm_set1_ps(to + (from - to) * tail);
+        __m128 v = _mm_add_ps(near, _mm_mul_ps(_mm_sub_ps(far, near), hi));
+        v = _mm_min_ps(_mm_max_ps(_mm_add_ps(v, _mm_set1_ps(0.5f)), _mm_setzero_ps()), _mm_set1_ps(255.0f));
+        __m128i byte = _mm_cvttps_epi32(v);
+        if (k == 3) {
+            byte = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(byte), cov), _mm_set1_ps(0.5f)));
         }
-        float cov = cpu_clampf(0.5f - d, 0.0f, 1.0f) - cpu_clampf(0.5f - (d + bw), 0.0f, 1.0f);
+        out = _mm_or_si128(out, _mm_slli_epi32(byte, 8 * k));
+    }
+    return out;
+}
+#endif
+
+/* Columns [X0, X1) of a border on row PY. EVEN is the coverage of all of them, or negative if it varies. */
+static void draw_border_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, const border_paint *b,
+                             float even) {
+    if (x0 >= x1 || even == 0.0f) {
+        return;
+    }
+    if (even > 0.0f && b->mode < 0.5f) {
+        cpu_blend_span_const(p, x1 - x0, surf->format, b->c0[0], b->c0[1], b->c0[2],
+                             (uint32_t)((float)b->c0[3] * even + 0.5f));
+        return;
+    }
+    int x = x0;
+#if defined(__SSE2__)
+    for (; x + 4 <= x1; x += 4, p += 16) {
+        __m128 cov = _mm_set1_ps(even);
+        if (even < 0.0f) {
+            __m128 d = sd_rounded_box_four(x, py, b->cx, b->hx, b->hy, b->radii);
+            __m128 half = _mm_set1_ps(0.5f);
+            cov = _mm_sub_ps(clamp_unit_four(_mm_sub_ps(half, d)),
+                             clamp_unit_four(_mm_sub_ps(half, _mm_add_ps(d, _mm_set1_ps(b->width)))));
+            if (_mm_movemask_ps(_mm_cmpgt_ps(cov, _mm_setzero_ps())) == 0) {
+                continue;
+            }
+        }
+        __m128 px = _mm_cvtepi32_ps(_mm_add_epi32(_mm_set1_epi32(x), _mm_set_epi32(3, 2, 1, 0)));
+        px = _mm_sub_ps(_mm_add_ps(px, _mm_set1_ps(0.5f)), _mm_set1_ps(b->cx));
+        __m128 t;
+        if (even < 0.0f) {
+            t = _mm_add_ps(_mm_mul_ps(px, _mm_set1_ps(b->gdx)), _mm_set1_ps(py * b->gdy));
+            t = _mm_add_ps(_mm_mul_ps(t, _mm_set1_ps(b->ginv)), _mm_set1_ps(0.5f));
+        } else {
+            t = _mm_add_ps(_mm_mul_ps(px, _mm_set1_ps(b->gdx * b->ginv)), _mm_set1_ps(py * b->gdy * b->ginv + 0.5f));
+        }
+        t = clamp_unit_four(t);
+        uint32_t four[4];
+        _mm_storeu_si128((__m128i *)(void *)four, border_colour_four(b, t, _mm_max_ps(cov, _mm_setzero_ps())));
+        cpu_blend_texels(p, four, 4, surf->format);
+    }
+#endif
+    for (; x < x1; x++, p += 4) {
+        float px = ((float)x + 0.5f) - b->cx;
+        float cov = even;
+        if (even < 0.0f) {
+            float d = sd_rounded_box_clamped(px, py, b->hx, b->hy, b->radii);
+            cov = cpu_clampf(0.5f - d, 0.0f, 1.0f) - cpu_clampf(0.5f - (d + b->width), 0.0f, 1.0f);
+        }
         if (cov <= 0.0f) {
             continue;
         }
-        if (flat) {
-            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
-            continue;
-        }
         uint8_t col[4];
-        float t = cpu_clampf((px * gdx + py * gdy) * ginv + 0.5f, 0.0f, 1.0f);
-        eval_border_colour(c0, c1, mode, tail, t, col);
-        cpu_blend_pixel_fmt(p, surf->format, col[0], col[1], col[2], (uint32_t)((float)col[3] * cov + 0.5f));
-    }
-}
-
-static void draw_border_straight_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx,
-                                      float cov, const uint8_t c0[4], const uint8_t c1[4], float mode, float tail,
-                                      float gdx, float gdy, float ginv, bool flat) {
-    if (x0 >= x1 || cov <= 0.0f) {
-        return;
-    }
-    if (flat) {
-        cpu_blend_span_const(p, x1 - x0, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
-        return;
-    }
-    float py_term = py * gdy * ginv + 0.5f;
-    float dx_step = gdx * ginv;
-    for (int x = x0; x < x1; x++, p += 4) {
-        float px = ((float)x + 0.5f) - cx;
-        uint8_t col[4];
-        float t = cpu_clampf(px * dx_step + py_term, 0.0f, 1.0f);
-        eval_border_colour(c0, c1, mode, tail, t, col);
+        float t = even < 0.0f ? (px * b->gdx + py * b->gdy) * b->ginv + 0.5f
+                              : px * (b->gdx * b->ginv) + (py * b->gdy * b->ginv + 0.5f);
+        t = cpu_clampf(t, 0.0f, 1.0f);
+        eval_border_colour(b->c0, b->c1, b->mode, b->tail, t, col);
         cpu_blend_pixel_fmt(p, surf->format, col[0], col[1], col[2], (uint32_t)((float)col[3] * cov + 0.5f));
     }
 }
@@ -543,30 +599,28 @@ static void draw_border(const cpu_surface *surf, const umber_frame *frame, const
                                     &x1, &y1)) {
         return;
     }
-    uint8_t c0[4];
-    uint8_t c1[4];
-    cpu_unpack_rgba(cmd->colour, c0);
-    cpu_unpack_rgba(cmd->colour2, c1);
-    float mode = isfinite(cmd->p[2]) ? cmd->p[2] : 0.0f;
-    bool flat = mode < 0.5f;
-    if (flat && c0[3] == 0u) {
+    border_paint b = {
+        .cx = cmd->x + cmd->w * 0.5f,
+        .hx = cmd->w * 0.5f,
+        .hy = cmd->h * 0.5f,
+        .width = bw,
+        .mode = isfinite(cmd->p[2]) ? cmd->p[2] : 0.0f,
+        .tail = isfinite(cmd->p[3]) ? cmd->p[3] : 0.0f,
+    };
+    cpu_unpack_rgba(cmd->colour, b.c0);
+    cpu_unpack_rgba(cmd->colour2, b.c1);
+    if (b.c0[3] == 0u && (b.mode < 0.5f || b.c1[3] == 0u)) {
         return;
     }
-    if (!flat && c0[3] == 0u && c1[3] == 0u) {
-        return;
-    }
-    float tail = isfinite(cmd->p[3]) ? cmd->p[3] : 0.0f;
     float rad = (isfinite(cmd->p[1]) ? cmd->p[1] : 0.0f) * (CPU_PI / 180.0f);
-    float gdx = cosf(rad);
-    float gdy = sinf(rad);
-    float span = fabsf(gdx) * cmd->w + fabsf(gdy) * cmd->h;
-    float ginv = span > 1e-4f ? (1.0f / span) : 0.0f;
-    float cx = cmd->x + cmd->w * 0.5f;
+    b.gdx = cosf(rad);
+    b.gdy = sinf(rad);
+    float span = fabsf(b.gdx) * cmd->w + fabsf(b.gdy) * cmd->h;
+    b.ginv = span > 1e-4f ? (1.0f / span) : 0.0f;
     float cy = cmd->y + cmd->h * 0.5f;
-    float hx = cmd->w * 0.5f;
-    float hy = cmd->h * 0.5f;
-    float cr[4];
-    clamp_radii(cmd->radii, hx, hy, cr);
+    float hy = b.hy;
+    float *cr = b.radii;
+    clamp_radii(cmd->radii, b.hx, hy, cr);
     float hollow_pad = bw + 1.0f;
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
@@ -581,10 +635,8 @@ static void draw_border(const cpu_surface *surf, const umber_frame *frame, const
         int hx1 = ox1;
         row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, hollow_pad, ox0, ox1, &hx0, &hx1);
         if (hx0 < hx1) {
-            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, hx0, py, cx, hx, hy, cr, bw, c0, c1, mode, tail,
-                             gdx, gdy, ginv, flat);
-            draw_border_span(surf, row + (size_t)(hx1 - x0) * 4u, hx1, ox1, py, cx, hx, hy, cr, bw, c0, c1, mode, tail,
-                             gdx, gdy, ginv, flat);
+            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, hx0, py, &b, -1.0f);
+            draw_border_span(surf, row + (size_t)(hx1 - x0) * 4u, hx1, ox1, py, &b, -1.0f);
             continue;
         }
         float rad_l = py < 0.0f ? cr[0] : cr[3];
@@ -597,15 +649,11 @@ static void draw_border(const cpu_surface *surf, const umber_frame *frame, const
         if (mid0 < mid1 && fabsf(py) > hy - hollow_pad) {
             float d = fabsf(py) - hy;
             float cov = cpu_clampf(0.5f - d, 0.0f, 1.0f) - cpu_clampf(0.5f - (d + bw), 0.0f, 1.0f);
-            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, mid0, py, cx, hx, hy, cr, bw, c0, c1, mode, tail,
-                             gdx, gdy, ginv, flat);
-            draw_border_straight_span(surf, row + (size_t)(mid0 - x0) * 4u, mid0, mid1, py, cx, cov, c0, c1, mode, tail,
-                                      gdx, gdy, ginv, flat);
-            draw_border_span(surf, row + (size_t)(mid1 - x0) * 4u, mid1, ox1, py, cx, hx, hy, cr, bw, c0, c1, mode,
-                             tail, gdx, gdy, ginv, flat);
+            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, mid0, py, &b, -1.0f);
+            draw_border_span(surf, row + (size_t)(mid0 - x0) * 4u, mid0, mid1, py, &b, fmaxf(cov, 0.0f));
+            draw_border_span(surf, row + (size_t)(mid1 - x0) * 4u, mid1, ox1, py, &b, -1.0f);
         } else {
-            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, ox1, py, cx, hx, hy, cr, bw, c0, c1, mode, tail,
-                             gdx, gdy, ginv, flat);
+            draw_border_span(surf, row + (size_t)(ox0 - x0) * 4u, ox0, ox1, py, &b, -1.0f);
         }
     }
 }
