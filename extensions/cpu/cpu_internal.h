@@ -363,6 +363,53 @@ static inline void cpu_blend_span_const(uint8_t *dst, int count, umber_cpu_forma
     }
 }
 
+/* Blends COUNT straight RGBA8 pixels (R low) over DST, with the rounding of cpu_blend_pixel_fmt. */
+static inline void cpu_blend_texels(uint8_t *dst, const uint32_t *src, int count, umber_cpu_format fmt) {
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i alpha = _mm_set1_epi32((int)UINT32_C(0xFF000000));
+    const __m128i low = _mm_set1_epi32(0x000000FF);
+    const __m128i green = _mm_set1_epi32(0x0000FF00);
+    for (; i + 4 <= count; i += 4) {
+        __m128i s = _mm_loadu_si128((const __m128i *)(const void *)(src + i));
+        __m128i a = _mm_and_si128(s, alpha);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, zero)) == 0xFFFF) {
+            continue;
+        }
+        if (fmt != UMBER_CPU_FORMAT_RGBA8) {
+            __m128i r = _mm_slli_epi32(_mm_and_si128(s, low), 16);
+            __m128i b = _mm_and_si128(_mm_srli_epi32(s, 16), low);
+            s = _mm_or_si128(_mm_or_si128(r, b), _mm_or_si128(_mm_and_si128(s, green), a));
+        }
+        __m128i *at = (__m128i *)(void *)(dst + (size_t)i * 4u);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, alpha)) == 0xFFFF) {
+            _mm_storeu_si128(at, s);
+            continue;
+        }
+        __m128i d = _mm_loadu_si128(at);
+        __m128i full = _mm_or_si128(s, alpha);
+        __m128i out[2];
+        for (int half = 0; half < 2; half++) {
+            __m128i sv = half ? _mm_unpackhi_epi8(s, zero) : _mm_unpacklo_epi8(s, zero);
+            __m128i fv = half ? _mm_unpackhi_epi8(full, zero) : _mm_unpacklo_epi8(full, zero);
+            __m128i dv = half ? _mm_unpackhi_epi8(d, zero) : _mm_unpacklo_epi8(d, zero);
+            __m128i sa = _mm_shufflehi_epi16(_mm_shufflelo_epi16(sv, 0xFF), 0xFF);
+            __m128i inv = _mm_sub_epi16(_mm_set1_epi16(255), sa);
+            __m128i v = _mm_add_epi16(_mm_mullo_epi16(fv, sa), _mm_mullo_epi16(dv, inv));
+            v = _mm_add_epi16(v, _mm_set1_epi16(128));
+            out[half] = _mm_srli_epi16(_mm_add_epi16(v, _mm_srli_epi16(v, 8)), 8);
+        }
+        __m128i packed = _mm_packus_epi16(out[0], out[1]);
+        _mm_storeu_si128(at, fmt == UMBER_CPU_FORMAT_XRGB8888 ? _mm_or_si128(packed, alpha) : packed);
+    }
+#endif
+    for (; i < count; i++) {
+        uint32_t s = src[i];
+        cpu_blend_pixel_fmt(dst + (size_t)i * 4u, fmt, (uint8_t)s, (uint8_t)(s >> 8), (uint8_t)(s >> 16), s >> 24);
+    }
+}
+
 static inline void cpu_punch_pixel_fmt(uint8_t *dst, umber_cpu_format fmt, float cov) {
     if (fmt == UMBER_CPU_FORMAT_RGBA8) {
         if (cov >= 1.0f) {

@@ -16,6 +16,7 @@ static const float CPU_SQRT2 = 1.41421356237309504880f;
 enum {
     CPU_SHADOW_SIDE_MAX = 256,
     CPU_ERFC_STEPS = 256,
+    CPU_SPAN = 256, /* columns worked on at a time, so their tables fit on the stack */
 };
 
 /* Quantized 0.5 * erfc(z) over z in [0, 2.6] scaled by 65535; negative z uses 1 - f(|z|). */
@@ -87,6 +88,52 @@ static inline float sd_rounded_box_clamped(float px, float py, float bx, float b
     }
     return sqrtf(ox * ox + oy * oy) + inside - rad;
 }
+
+#if defined(__SSE2__)
+/* sd_rounded_box_clamped for the four pixels from X on. */
+static inline __m128 sd_rounded_box_four(int x, float py, float cx, float bx, float by, const float cr[4]) {
+    const __m128 zero = _mm_setzero_ps();
+    __m128 px = _mm_cvtepi32_ps(_mm_add_epi32(_mm_set1_epi32(x), _mm_set_epi32(3, 2, 1, 0)));
+    px = _mm_sub_ps(_mm_add_ps(px, _mm_set1_ps(0.5f)), _mm_set1_ps(cx));
+    __m128 right = _mm_cmpge_ps(px, zero);
+    __m128 rad = _mm_or_ps(_mm_and_ps(right, _mm_set1_ps(py < 0.0f ? cr[1] : cr[2])),
+                           _mm_andnot_ps(right, _mm_set1_ps(py < 0.0f ? cr[0] : cr[3])));
+    __m128 ax = _mm_andnot_ps(_mm_set1_ps(-0.0f), px);
+    __m128 qx = _mm_add_ps(_mm_sub_ps(ax, _mm_set1_ps(bx)), rad);
+    __m128 qy = _mm_add_ps(_mm_set1_ps(fabsf(py) - by), rad);
+    __m128 ox = _mm_max_ps(qx, zero);
+    __m128 oy = _mm_max_ps(qy, zero);
+    __m128 inside = _mm_min_ps(_mm_max_ps(qx, qy), zero);
+    __m128 outside = _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(ox, ox), _mm_mul_ps(oy, oy)));
+    return _mm_sub_ps(_mm_add_ps(outside, inside), rad);
+}
+
+/* fast_half_erfc for four values. */
+static inline __m128 fast_half_erfc_four(__m128 z) {
+    __m128 az = _mm_andnot_ps(_mm_set1_ps(-0.0f), z);
+    __m128 pos = _mm_min_ps(_mm_mul_ps(az, _mm_set1_ps((float)CPU_ERFC_STEPS / 2.6f)), _mm_set1_ps(CPU_ERFC_STEPS));
+    __m128i idx = _mm_min_epi16(_mm_cvttps_epi32(pos), _mm_set1_epi32(CPU_ERFC_STEPS - 1));
+    __m128 frac = _mm_sub_ps(pos, _mm_cvtepi32_ps(idx));
+    int32_t at[4];
+    _mm_storeu_si128((__m128i *)(void *)at, idx);
+    const uint16_t *lut = CPU_HALF_ERFC_LUT;
+    __m128 a = _mm_cvtepi32_ps(_mm_set_epi32(lut[at[3]], lut[at[2]], lut[at[1]], lut[at[0]]));
+    __m128 b = _mm_cvtepi32_ps(_mm_set_epi32(lut[at[3] + 1], lut[at[2] + 1], lut[at[1] + 1], lut[at[0] + 1]));
+    __m128 one = _mm_set1_ps(1.0f);
+    __m128 v = _mm_mul_ps(_mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), frac)), _mm_set1_ps(1.0f / 65535.0f));
+    __m128 negative = _mm_cmplt_ps(z, _mm_setzero_ps());
+    v = _mm_or_ps(_mm_and_ps(negative, _mm_sub_ps(one, v)), _mm_andnot_ps(negative, v));
+    __m128 low = _mm_cmple_ps(z, _mm_set1_ps(-2.6f));
+    v = _mm_andnot_ps(_mm_cmpge_ps(z, _mm_set1_ps(2.6f)), v);
+    return _mm_or_ps(_mm_and_ps(low, one), _mm_andnot_ps(low, v));
+}
+
+/* RGB with the alpha of COV times ALPHA, rounded like the single pixels. */
+static inline void store_covered_four(uint32_t *out, uint32_t rgb, uint32_t alpha, __m128 cov) {
+    __m128i a = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_set1_ps((float)alpha), cov), _mm_set1_ps(0.5f)));
+    _mm_storeu_si128((__m128i *)(void *)out, _mm_or_si128(_mm_set1_epi32((int)rgb), _mm_slli_epi32(a, 24)));
+}
+#endif
 
 static int clamp_i_ceil(double v, int lo, int hi) {
     double c = ceil(v);
@@ -262,7 +309,19 @@ static void draw_sharp_fill_fast(const cpu_surface *surf, int x0, int y0, int x1
 
 static void draw_fill_sdf_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx, float hx,
                                float hy, const float cr[4], const uint8_t c0[4]) {
-    for (int x = x0; x < x1; x++, p += 4) {
+    int x = x0;
+#if defined(__SSE2__)
+    uint32_t rgb = (uint32_t)c0[0] | (uint32_t)c0[1] << 8 | (uint32_t)c0[2] << 16;
+    for (; x + 4 <= x1; x += 4, p += 16) {
+        __m128 d = sd_rounded_box_four(x, py, cx, hx, hy, cr);
+        __m128 cov = _mm_sub_ps(_mm_set1_ps(0.5f), d);
+        cov = _mm_min_ps(_mm_max_ps(cov, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+        uint32_t four[4];
+        store_covered_four(four, rgb, c0[3], cov);
+        cpu_blend_texels(p, four, 4, surf->format);
+    }
+#endif
+    for (; x < x1; x++, p += 4) {
         float px = ((float)x + 0.5f) - cx;
         float cov = cpu_clampf(0.5f - sd_rounded_box_clamped(px, py, hx, hy, cr), 0.0f, 1.0f);
         if (cov > 0.0f) {
@@ -291,6 +350,29 @@ static void draw_grad_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, 
         uint32_t sa = interior ? (uint32_t)a : (uint32_t)((float)a * cov + 0.5f);
         cpu_blend_pixel_fmt(p, surf->format, r, g, b, sa);
     }
+}
+
+/* A gradient from left to right in a sharp box on whole pixels, where every row is the same. */
+static bool draw_level_gradient(const cpu_surface *surf, int x0, int y0, int x1, int y1, const umber_command *cmd,
+                                const uint8_t c0[4], const uint8_t c1[4], float ginv) {
+    if (!radii_sharp(cmd->radii) || cmd->x != floorf(cmd->x) || cmd->y != floorf(cmd->y) || cmd->w != floorf(cmd->w) ||
+        cmd->h != floorf(cmd->h)) {
+        return false;
+    }
+    float cx = cmd->x + cmd->w * 0.5f;
+    for (int left = x0; left < x1; left += CPU_SPAN) {
+        int n = x1 - left < CPU_SPAN ? x1 - left : CPU_SPAN;
+        uint32_t texels[CPU_SPAN];
+        for (int i = 0; i < n; i++) {
+            float t = cpu_clampf((((float)(left + i) + 0.5f) - cx) * ginv + 0.5f, 0.0f, 1.0f);
+            texels[i] = (uint32_t)lerp_u8(c0[0], c1[0], t) | (uint32_t)lerp_u8(c0[1], c1[1], t) << 8 |
+                        (uint32_t)lerp_u8(c0[2], c1[2], t) << 16 | (uint32_t)lerp_u8(c0[3], c1[3], t) << 24;
+        }
+        for (int y = y0; y < y1; y++) {
+            cpu_blend_texels(surf->pixels + (size_t)y * surf->stride + (size_t)left * 4u, texels, n, surf->format);
+        }
+    }
+    return true;
 }
 
 static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *frame, const umber_command *cmd,
@@ -336,6 +418,9 @@ static void draw_fill_or_gradient(const cpu_surface *surf, const umber_frame *fr
         gdy = sinf(rad);
         float span = fabsf(gdx) * cmd->w + fabsf(gdy) * cmd->h;
         ginv = span > 1e-4f ? (1.0f / span) : 0.0f;
+    }
+    if (is_grad && gdy == 0.0f && draw_level_gradient(surf, x0, y0, x1, y1, cmd, c0, c1, ginv)) {
+        return;
     }
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
@@ -525,34 +610,56 @@ static void draw_border(const cpu_surface *surf, const umber_frame *frame, const
     }
 }
 
+/* COUNT texels of a shadow on row PY from column X on. */
+static void shadow_texels(uint32_t *out, int x, int count, float py, float cx, float hx, float hy, const float cr[4],
+                          float inv_s, const uint8_t c0[4]) {
+    uint32_t rgb = (uint32_t)c0[0] | (uint32_t)c0[1] << 8 | (uint32_t)c0[2] << 16;
+    int i = 0;
+#if defined(__SSE2__)
+    for (; i + 4 <= count; i += 4) {
+        __m128 d = sd_rounded_box_four(x + i, py, cx, hx, hy, cr);
+        __m128 cov = fast_half_erfc_four(_mm_mul_ps(d, _mm_set1_ps(inv_s)));
+        store_covered_four(out + i, rgb, c0[3], _mm_and_ps(cov, _mm_cmpgt_ps(cov, _mm_set1_ps(0.002f))));
+    }
+#endif
+    for (; i < count; i++) {
+        float px = ((float)(x + i) + 0.5f) - cx;
+        float cov = fast_half_erfc(sd_rounded_box_clamped(px, py, hx, hy, cr) * inv_s);
+        out[i] = rgb | (cov <= 0.002f ? 0u : (uint32_t)((float)c0[3] * cov + 0.5f)) << 24;
+    }
+}
+
 static void draw_shadow_sdf_span(const cpu_surface *surf, uint8_t *p, int x0, int x1, float py, float cx, float hx,
                                  float hy, const float cr[4], float inv_s, const uint8_t c0[4]) {
-    for (int x = x0; x < x1; x++, p += 4) {
-        float px = ((float)x + 0.5f) - cx;
-        float cov = fast_half_erfc(sd_rounded_box_clamped(px, py, hx, hy, cr) * inv_s);
-        if (cov > 0.002f) {
-            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], (uint32_t)((float)c0[3] * cov + 0.5f));
-        }
+    for (int x = x0; x < x1; x += CPU_SPAN, p += CPU_SPAN * 4) {
+        int n = x1 - x < CPU_SPAN ? x1 - x : CPU_SPAN;
+        uint32_t texels[CPU_SPAN];
+        shadow_texels(texels, x, n, py, cx, hx, hy, cr, inv_s, c0);
+        cpu_blend_texels(p, texels, n, surf->format);
     }
 }
 
-static void draw_shadow_lut_span(const cpu_surface *surf, uint8_t *p, const uint8_t *sa_lut, int count,
-                                 const uint8_t c0[4]) {
-    for (int i = 0; i < count; i++, p += 4) {
-        uint8_t sa = sa_lut[i];
-        if (sa != 0u) {
-            cpu_blend_pixel_fmt(p, surf->format, c0[0], c0[1], c0[2], sa);
-        }
+/* Both ends of a row that is its own mirror image. */
+static void draw_shadow_ends(const cpu_surface *surf, uint8_t *row, int x0, int x1, int ends, float py, float cx,
+                             float hx, float hy, const float cr[4], float inv_s, const uint8_t c0[4]) {
+    uint32_t left[CPU_SPAN];
+    uint32_t right[CPU_SPAN];
+    shadow_texels(left, x0, ends, py, cx, hx, hy, cr, inv_s, c0);
+    for (int i = 0; i < ends; i++) {
+        right[i] = left[ends - 1 - i];
     }
+    cpu_blend_texels(row, left, ends, surf->format);
+    cpu_blend_texels(row + (size_t)(x1 - x0 - ends) * 4u, right, ends, surf->format);
 }
 
-static void fill_shadow_side_lut(uint8_t *lut, int start_x, int count, float cx, float hx, float inv_s,
+static void fill_shadow_side_lut(uint32_t *lut, int start_x, int count, float cx, float hx, float inv_s,
                                  const uint8_t c0[4], bool is_right) {
+    uint32_t rgb = (uint32_t)c0[0] | (uint32_t)c0[1] << 8 | (uint32_t)c0[2] << 16;
     for (int i = 0; i < count; i++) {
         float px = ((float)(start_x + i) + 0.5f) - cx;
         float d = (is_right ? px : -px) - hx;
         float cov = fast_half_erfc(d * inv_s);
-        lut[i] = cov <= 0.002f ? 0u : (uint8_t)((float)c0[3] * cov + 0.5f);
+        lut[i] = rgb | (cov <= 0.002f ? 0u : (uint32_t)((float)c0[3] * cov + 0.5f)) << 24;
     }
 }
 
@@ -588,11 +695,12 @@ static void draw_shadow(const cpu_surface *surf, const umber_frame *frame, const
     float max_rr = cr[1] > cr[2] ? cr[1] : cr[2];
     int span_w = x1 - x0;
     int side_n = span_w < CPU_SHADOW_SIDE_MAX ? span_w : CPU_SHADOW_SIDE_MAX;
-    uint8_t left_lut[CPU_SHADOW_SIDE_MAX];
-    uint8_t right_lut[CPU_SHADOW_SIDE_MAX];
+    uint32_t left_lut[CPU_SHADOW_SIDE_MAX];
+    uint32_t right_lut[CPU_SHADOW_SIDE_MAX];
     int right_base = x1 - side_n;
     fill_shadow_side_lut(left_lut, x0, side_n, cx, hx, inv_s, c0, false);
     fill_shadow_side_lut(right_lut, right_base, side_n, cx, hx, inv_s, c0, true);
+    bool mirrored = (float)x0 + (float)x1 == 2.0f * cx && cr[0] == cr[1] && cr[2] == cr[3];
     for (int y = y0; y < y1; y++) {
         float py = ((float)y + 0.5f) - cy;
         uint8_t *row = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
@@ -618,9 +726,15 @@ static void draw_shadow(const cpu_surface *surf, const umber_frame *frame, const
             left_end = right_start;
         }
         int ln = left_end - x0;
+        int rn = x1 - right_start;
+        bool upright = fabsf(py) <= hy - (max_lr > max_rr ? max_lr : max_rr);
+        if (mirrored && !upright && ln == rn && ln <= CPU_SPAN) {
+            draw_shadow_ends(surf, row, x0, x1, ln, py, cx, hx, hy, cr, inv_s, c0);
+            ln = rn = 0;
+        }
         if (ln > 0) {
             if (fabsf(py) <= hy - max_lr && ln <= side_n && (((float)(left_end - 1) + 0.5f) - cx) < 0.0f) {
-                draw_shadow_lut_span(surf, row, left_lut, ln, c0);
+                cpu_blend_texels(row, left_lut, ln, surf->format);
             } else {
                 draw_shadow_sdf_span(surf, row, x0, left_end, py, cx, hx, hy, cr, inv_s, c0);
             }
@@ -633,11 +747,10 @@ static void draw_shadow(const cpu_surface *surf, const umber_frame *frame, const
                                      c0[1], c0[2], row_sa);
             }
         }
-        int rn = x1 - right_start;
         if (rn > 0) {
             uint8_t *rp = row + (size_t)(right_start - x0) * 4u;
             if (fabsf(py) <= hy - max_rr && rn <= side_n && (((float)right_start + 0.5f) - cx) >= 0.0f) {
-                draw_shadow_lut_span(surf, rp, right_lut + (right_start - right_base), rn, c0);
+                cpu_blend_texels(rp, right_lut + (right_start - right_base), rn, surf->format);
             } else {
                 draw_shadow_sdf_span(surf, rp, right_start, x1, py, cx, hx, hy, cr, inv_s, c0);
             }
@@ -763,6 +876,109 @@ static inline void sample_bilinear_rgba(const uint8_t *row0, const uint8_t *row1
     }
 }
 
+/* For each column the left one of its two texels and the weight of the right one, of 256. */
+typedef struct texel_columns {
+    int32_t left[CPU_SPAN];
+    uint16_t weight[CPU_SPAN];
+    int count, last;
+} texel_columns;
+
+static void place_columns(texel_columns *c, int max_ix, int x0, int x1, float origin, float u_off, float inv_w) {
+    c->count = x1 - x0;
+    c->last = max_ix;
+    for (int i = 0; i < c->count; i++) {
+        float sx = cpu_clampf(u_off + (((float)(x0 + i) + 0.5f) - origin) * inv_w, 0.0f, (float)max_ix);
+        int ix = (int)floorf(sx);
+        c->left[i] = ix;
+        c->weight[i] = (uint16_t)lroundf((sx - (float)ix) * 256.0f);
+        if (ix == max_ix && max_ix > 0) {
+            c->left[i] = ix - 1;
+            c->weight[i] = 256u;
+        }
+    }
+}
+
+/* Each channel of ROW between the two texels of every column, times 256. */
+static void mix_across(const texel_columns *c, const uint8_t *row, uint16_t *out) {
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    for (; c->last > 0 && i + 2 <= c->count; i += 2) {
+        __m128i a = _mm_loadl_epi64((const __m128i *)(const void *)(row + (size_t)c->left[i] * 4u));
+        __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)(row + (size_t)c->left[i + 1] * 4u));
+        __m128i near = _mm_unpacklo_epi8(_mm_unpacklo_epi32(a, b), zero);
+        __m128i far = _mm_unpackhi_epi8(_mm_unpacklo_epi32(a, b), zero);
+        __m128i wf = _mm_unpacklo_epi64(_mm_set1_epi16((short)c->weight[i]), _mm_set1_epi16((short)c->weight[i + 1]));
+        __m128i wn = _mm_sub_epi16(_mm_set1_epi16(256), wf);
+        __m128i mixed = _mm_add_epi16(_mm_mullo_epi16(near, wn), _mm_mullo_epi16(far, wf));
+        _mm_storeu_si128((__m128i *)(void *)(out + (size_t)i * 4u), mixed);
+    }
+#endif
+    for (; i < c->count; i++) {
+        const uint8_t *near = row + (size_t)c->left[i] * 4u;
+        const uint8_t *far = c->last > 0 ? near + 4 : near;
+        for (int k = 0; k < 4; k++) {
+            out[(size_t)i * 4u + (size_t)k] = (uint16_t)(near[k] * (256u - c->weight[i]) + far[k] * c->weight[i]);
+        }
+    }
+}
+
+/* Two rows of mix_across, the lower one with a weight of WY1 of 256. */
+static void mix_down(const uint16_t *upper, const uint16_t *lower, uint32_t wy1, int count, uint32_t *out) {
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128i below = _mm_set1_epi16((short)wy1);
+    const __m128i above = _mm_set1_epi16((short)(256u - wy1));
+    const __m128i half = _mm_set1_epi32(32768);
+    for (; i + 2 <= count; i += 2) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(const void *)(upper + (size_t)i * 4u));
+        __m128i b = _mm_loadu_si128((const __m128i *)(const void *)(lower + (size_t)i * 4u));
+        __m128i lo0 = _mm_mullo_epi16(a, above), hi0 = _mm_mulhi_epu16(a, above);
+        __m128i lo1 = _mm_mullo_epi16(b, below), hi1 = _mm_mulhi_epu16(b, below);
+        __m128i first = _mm_add_epi32(_mm_unpacklo_epi16(lo0, hi0), _mm_unpacklo_epi16(lo1, hi1));
+        __m128i second = _mm_add_epi32(_mm_unpackhi_epi16(lo0, hi0), _mm_unpackhi_epi16(lo1, hi1));
+        first = _mm_srli_epi32(_mm_add_epi32(first, half), 16);
+        second = _mm_srli_epi32(_mm_add_epi32(second, half), 16);
+        first = _mm_packs_epi32(first, second);
+        _mm_storel_epi64((__m128i *)(void *)(out + i), _mm_packus_epi16(first, first));
+    }
+#endif
+    for (; i < count; i++) {
+        uint32_t texel = 0u;
+        for (size_t k = 0; k < 4u; k++) {
+            size_t at = (size_t)i * 4u + k;
+            texel |= (upper[at] * (256u - wy1) + lower[at] * wy1 + 32768u) >> 16 << (8u * k);
+        }
+        out[i] = texel;
+    }
+}
+
+/* Rows of a picture on their way down, of which neighbouring target rows mostly share one. */
+typedef struct mixed_rows {
+    uint16_t texels[2][CPU_SPAN * 4];
+    int row[2]; /* of the picture, -1 for none */
+} mixed_rows;
+
+static const uint16_t *mixed_row(mixed_rows *m, const texel_columns *c, const cpu_image_entry *img, int row,
+                                 int other) {
+    int at = m->row[0] == row ? 0 : m->row[1] == row ? 1 : m->row[0] == other ? 1 : 0;
+    if (m->row[at] != row) {
+        mix_across(c, img->rgba + (size_t)row * (size_t)img->width * 4u, m->texels[at]);
+        m->row[at] = row;
+    }
+    return m->texels[at];
+}
+
+static void tint_texels(uint32_t *texels, int count, const uint8_t tint[4]) {
+    for (int i = 0; i < count; i++) {
+        uint32_t out = 0u;
+        for (int k = 0; k < 4; k++) {
+            out |= ((texels[i] >> (8 * k) & 0xFFu) * tint[k] + 127u) / 255u << (8 * k);
+        }
+        texels[i] = out;
+    }
+}
+
 static void draw_image_aligned(const cpu_surface *surf, const cpu_image_entry *img, int ix_base, int iy_base, int x0,
                                int y0, int x1, int y1) {
     int bx0 = x0 > ix_base ? x0 : ix_base;
@@ -772,11 +988,11 @@ static void draw_image_aligned(const cpu_surface *surf, const cpu_image_entry *i
     for (int y = by0; y < by1; y++) {
         const uint8_t *sp = img->rgba + ((size_t)(y - iy_base) * (size_t)img->width + (size_t)(bx0 - ix_base)) * 4u;
         uint8_t *dst = surf->pixels + (size_t)y * surf->stride + (size_t)bx0 * 4u;
-        for (int x = bx0; x < bx1; x++, dst += 4, sp += 4) {
-            uint32_t sa = sp[3];
-            if (sa != 0u) {
-                cpu_blend_pixel_fmt(dst, surf->format, sp[0], sp[1], sp[2], sa);
-            }
+        for (int x = bx0; x < bx1; x += CPU_SPAN) {
+            int n = bx1 - x < CPU_SPAN ? bx1 - x : CPU_SPAN;
+            uint32_t texels[CPU_SPAN];
+            memcpy(texels, sp + (size_t)(x - bx0) * 4u, (size_t)n * 4u);
+            cpu_blend_texels(dst + (size_t)(x - bx0) * 4u, texels, n, surf->format);
         }
     }
 }
@@ -829,46 +1045,53 @@ static void draw_image(const umber_cpu *c, const cpu_surface *surf, const umber_
     float inv_h = ((float)img->height * v_span) / cmd->h;
     float u_off = u0 * (float)img->width - 0.5f;
     float v_off = v0 * (float)img->height - 0.5f;
-    int max_ix = img->width - 1;
     int max_iy = img->height - 1;
-    for (int y = y0; y < y1; y++) {
-        float py_abs = (float)y + 0.5f;
-        float py = py_abs - cy;
-        float y_cov = sharp ? cpu_clampf(0.5f - (fabsf(py) - hy), 0.0f, 1.0f) : 1.0f;
-        if (y_cov <= 0.0f) {
-            continue;
-        }
-        float sy = cpu_clampf(v_off + (py_abs - cmd->y) * inv_h, 0.0f, (float)max_iy);
-        int iy0 = (int)floorf(sy);
-        int iy1 = iy0 < max_iy ? (iy0 + 1) : max_iy;
-        uint32_t wy1 = (uint32_t)lroundf((sy - (float)iy0) * 256.0f);
-        uint32_t wy0 = 256u - wy1;
-        const uint8_t *row0 = img->rgba + (size_t)iy0 * (size_t)img->width * 4u;
-        const uint8_t *row1 = img->rgba + (size_t)iy1 * (size_t)img->width * 4u;
-        uint8_t *dst = surf->pixels + (size_t)y * surf->stride + (size_t)x0 * 4u;
-        for (int x = x0; x < x1; x++, dst += 4) {
-            float px_abs = (float)x + 0.5f;
-            float px = px_abs - cx;
-            float cov = sharp ? fminf(cpu_clampf(0.5f - (fabsf(px) - hx), 0.0f, 1.0f), y_cov)
-                              : cpu_clampf(0.5f - sd_rounded_box_clamped(px, py, hx, hy, cr), 0.0f, 1.0f);
-            if (cov <= 0.0f) {
+    for (int left = x0; left < x1; left += CPU_SPAN) {
+        int right = x1 - left < CPU_SPAN ? x1 : left + CPU_SPAN;
+        texel_columns columns;
+        mixed_rows rows;
+        rows.row[0] = rows.row[1] = -1;
+        place_columns(&columns, img->width - 1, left, right, cmd->x, u_off, inv_w);
+        for (int y = y0; y < y1; y++) {
+            float py_abs = (float)y + 0.5f;
+            float py = py_abs - cy;
+            float y_cov = sharp ? cpu_clampf(0.5f - (fabsf(py) - hy), 0.0f, 1.0f) : 1.0f;
+            if (y_cov <= 0.0f) {
                 continue;
             }
-            uint32_t tex[4];
-            sample_bilinear_rgba(row0, row1, max_ix, u_off + (px_abs - cmd->x) * inv_w, wy0, wy1, tex);
-            if (tex[3] == 0u) {
-                continue;
-            }
+            float sy = cpu_clampf(v_off + (py_abs - cmd->y) * inv_h, 0.0f, (float)max_iy);
+            int iy0 = (int)floorf(sy);
+            int iy1 = iy0 < max_iy ? (iy0 + 1) : max_iy;
+            uint32_t wy1 = (uint32_t)lroundf((sy - (float)iy0) * 256.0f);
+            const uint16_t *upper = mixed_row(&rows, &columns, img, iy0, iy1);
+            const uint16_t *lower = mixed_row(&rows, &columns, img, iy1, iy0);
+            uint32_t texels[CPU_SPAN];
+            mix_down(upper, lower, wy1, right - left, texels);
             if (!unit_tint) {
-                for (int k = 0; k < 4; k++) {
-                    tex[k] = (tex[k] * tint[k] + 127u) / 255u;
-                }
-                if (tex[3] == 0u) {
-                    continue;
-                }
+                tint_texels(texels, right - left, tint);
             }
-            uint32_t sa = cov >= 0.999f ? tex[3] : (uint32_t)((float)tex[3] * cov + 0.5f);
-            cpu_blend_pixel_fmt(dst, surf->format, (uint8_t)tex[0], (uint8_t)tex[1], (uint8_t)tex[2], sa);
+            int in0 = right;
+            int in1 = right;
+            row_interior_span(py, hy, cmd->x, cmd->x + cmd->w, cr, 0.5f, left, right, &in0, &in1);
+            if (y_cov < 0.999f) {
+                in0 = in1 = right;
+            }
+            for (int x = left; x < right; x++) {
+                if (x == in0) {
+                    x = in1;
+                    if (x >= right) {
+                        break;
+                    }
+                }
+                float px = ((float)x + 0.5f) - cx;
+                float cov = sharp ? fminf(cpu_clampf(0.5f - (fabsf(px) - hx), 0.0f, 1.0f), y_cov)
+                                  : cpu_clampf(0.5f - sd_rounded_box_clamped(px, py, hx, hy, cr), 0.0f, 1.0f);
+                uint32_t texel = texels[x - left];
+                uint32_t sa = cov >= 0.999f ? texel >> 24 : (uint32_t)((float)(texel >> 24) * cov + 0.5f);
+                texels[x - left] = (texel & 0x00FFFFFFu) | sa << 24;
+            }
+            cpu_blend_texels(surf->pixels + (size_t)y * surf->stride + (size_t)left * 4u, texels, right - left,
+                             surf->format);
         }
     }
 }
