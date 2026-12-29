@@ -30,7 +30,7 @@ yet. `src/backend.h` is an internal contract and not yet a promised public exten
 make                          # build/libumber.a, build/libumber_inspector.a, build/umber.pc
 make check                    # style check, sanitized text tests, Vulkan tests, example, install check
 make check-clang              # strict build with clang (-Wcomma -Wenum-float-conversion -Werror)
-make install PREFIX=/usr/local
+make install                  # into ~/.local, or PREFIX=/usr/local for everyone
 ```
 
 Using `pkg-config` after install:

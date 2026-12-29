@@ -3,7 +3,7 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
 OUT ?= build
-PREFIX ?= /usr/local
+PREFIX ?= $(HOME)/.local
 LIBDIR ?= $(PREFIX)/lib
 INCLUDEDIR ?= $(PREFIX)/include
 PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
